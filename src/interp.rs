@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use torcular_layout::{LayoutPage, PageBox, Rect};
+use torcular_layout::{LayoutPage, PageBox, Point, Rect};
+use torcular_render::{DisplayList, DrawOp, PathSegment};
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::{Document, Object, ObjectId};
 
@@ -31,6 +32,9 @@ struct GraphicsState {
     ctm: Matrix,
     text_state: TextState,
     font: Option<Font>,
+    fill: [f32; 4],
+    stroke: [f32; 4],
+    line_width: f32,
 }
 
 pub struct Interpreter {
@@ -40,6 +44,13 @@ pub struct Interpreter {
     current_font: Option<Font>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
+    display_list: DisplayList,
+    path: Vec<PathSegment>,
+    current_point: Option<Point>,
+    subpath_start: Option<Point>,
+    fill: [f32; 4],
+    stroke: [f32; 4],
+    line_width: f32,
 }
 
 impl Interpreter {
@@ -60,6 +71,13 @@ impl Interpreter {
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
+            display_list: DisplayList::default(),
+            path: Vec::new(),
+            current_point: None,
+            subpath_start: None,
+            fill: [0.0, 0.0, 0.0, 1.0],
+            stroke: [0.0, 0.0, 0.0, 1.0],
+            line_width: 1.0,
         }
     }
 
@@ -79,9 +97,17 @@ impl Interpreter {
         self.run(&content)
     }
 
-    pub fn finish(mut self) -> LayoutPage {
+    pub fn display_list(&self) -> &DisplayList {
+        &self.display_list
+    }
+
+    pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
         self.core.page.group();
-        self.core.page
+        (self.core.page, self.display_list)
+    }
+
+    pub fn finish(self) -> LayoutPage {
+        self.finish_page().0
     }
 
     fn run_operations(
@@ -100,18 +126,145 @@ impl Interpreter {
                 ctm: self.core.ctm,
                 text_state: self.core.text_state,
                 font: self.current_font.clone(),
+                fill: self.fill,
+                stroke: self.stroke,
+                line_width: self.line_width,
             }),
             "Q" => {
                 if let Some(state) = self.stack.pop() {
                     self.core.ctm = state.ctm;
                     self.core.text_state = state.text_state;
                     self.current_font = state.font;
+                    self.fill = state.fill;
+                    self.stroke = state.stroke;
+                    self.line_width = state.line_width;
                 }
             }
             "cm" => {
                 if let Some(matrix) = matrix_from_operands(&operation.operands) {
                     self.core.ctm = matrix.then(self.core.ctm);
                 }
+            }
+            "w" => {
+                if let Some(value) = number(&operation.operands, 0) {
+                    self.line_width = value.max(0.0) as f32;
+                }
+            }
+            "g" | "G" => {
+                if let Some(value) = number(&operation.operands, 0) {
+                    let color = [value as f32, value as f32, value as f32, 1.0];
+                    if operation.operator == "g" {
+                        self.fill = color;
+                    } else {
+                        self.stroke = color;
+                    }
+                }
+            }
+            "rg" | "RG" => {
+                let color = [
+                    number(&operation.operands, 0).unwrap_or(0.0) as f32,
+                    number(&operation.operands, 1).unwrap_or(0.0) as f32,
+                    number(&operation.operands, 2).unwrap_or(0.0) as f32,
+                    1.0,
+                ];
+                if operation.operator == "rg" {
+                    self.fill = color;
+                } else {
+                    self.stroke = color;
+                }
+            }
+            "k" | "K" => {
+                let c = number(&operation.operands, 0).unwrap_or(0.0) as f32;
+                let m = number(&operation.operands, 1).unwrap_or(0.0) as f32;
+                let y = number(&operation.operands, 2).unwrap_or(0.0) as f32;
+                let k = number(&operation.operands, 3).unwrap_or(0.0) as f32;
+                let color = [
+                    (1.0 - c) * (1.0 - k),
+                    (1.0 - m) * (1.0 - k),
+                    (1.0 - y) * (1.0 - k),
+                    1.0,
+                ];
+                if operation.operator == "k" {
+                    self.fill = color;
+                } else {
+                    self.stroke = color;
+                }
+            }
+            "m" => {
+                if let Some(point) = self.path_point(&operation.operands, 0) {
+                    self.path.push(PathSegment::MoveTo(point));
+                    self.current_point = Some(point);
+                    self.subpath_start = Some(point);
+                }
+            }
+            "l" => {
+                if let Some(point) = self.path_point(&operation.operands, 0) {
+                    self.path.push(PathSegment::LineTo(point));
+                    self.current_point = Some(point);
+                }
+            }
+            "c" => {
+                let control1 = self.path_point(&operation.operands, 0);
+                let control2 = self.path_point(&operation.operands, 2);
+                let to = self.path_point(&operation.operands, 4);
+                if let (Some(control1), Some(control2), Some(to)) = (control1, control2, to) {
+                    self.path.push(PathSegment::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    });
+                    self.current_point = Some(to);
+                }
+            }
+            "v" => {
+                let control2 = self.path_point(&operation.operands, 0);
+                let to = self.path_point(&operation.operands, 2);
+                if let (Some(control1), Some(control2), Some(to)) =
+                    (self.current_point, control2, to)
+                {
+                    self.path.push(PathSegment::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    });
+                    self.current_point = Some(to);
+                }
+            }
+            "y" => {
+                let control1 = self.path_point(&operation.operands, 0);
+                let to = self.path_point(&operation.operands, 2);
+                if let (Some(control1), Some(to)) = (control1, to) {
+                    self.path.push(PathSegment::CubicTo {
+                        control1,
+                        control2: to,
+                        to,
+                    });
+                    self.current_point = Some(to);
+                }
+            }
+            "h" => self.close_path(),
+            "re" => self.rectangle_path(&operation.operands),
+            "S" => self.emit_path(false, true, false),
+            "s" => {
+                self.close_path();
+                self.emit_path(false, true, false);
+            }
+            "f" | "F" => self.emit_path(true, false, false),
+            "f*" => self.emit_path(true, false, true),
+            "B" => self.emit_path(true, true, false),
+            "B*" => self.emit_path(true, true, true),
+            "b" => {
+                self.close_path();
+                self.emit_path(true, true, false);
+            }
+            "b*" => {
+                self.close_path();
+                self.emit_path(true, true, true);
+            }
+            "n" => {
+                self.path.clear();
+                self.current_point = None;
+                self.subpath_start = None;
             }
             "BT" => {
                 self.core.text_matrix = Matrix::IDENTITY;
@@ -223,6 +376,77 @@ impl Interpreter {
         self.move_text_line(0.0, -self.core.text_state.leading);
     }
 
+    fn path_point(&self, operands: &[Object], index: usize) -> Option<Point> {
+        let x = number(operands, index)?;
+        let y = number(operands, index + 1)?;
+        let (x, y) = self.core.ctm.apply_xy(x, y);
+        Some(Point::new(
+            (x * 1_000_000.0).round() as i64,
+            (y * 1_000_000.0).round() as i64,
+        ))
+    }
+
+    fn close_path(&mut self) {
+        if self.subpath_start.is_some() && !matches!(self.path.last(), Some(PathSegment::Close)) {
+            self.path.push(PathSegment::Close);
+            self.current_point = self.subpath_start;
+        }
+    }
+
+    fn rectangle_path(&mut self, operands: &[Object]) {
+        let Some(x) = number(operands, 0) else {
+            return;
+        };
+        let Some(y) = number(operands, 1) else {
+            return;
+        };
+        let Some(width) = number(operands, 2) else {
+            return;
+        };
+        let Some(height) = number(operands, 3) else {
+            return;
+        };
+        let points = [
+            (x, y),
+            (x + width, y),
+            (x + width, y + height),
+            (x, y + height),
+        ];
+        let mut transformed = Vec::with_capacity(4);
+        for (x, y) in points {
+            let (x, y) = self.core.ctm.apply_xy(x, y);
+            transformed.push(Point::new(
+                (x * 1_000_000.0).round() as i64,
+                (y * 1_000_000.0).round() as i64,
+            ));
+        }
+        self.path.push(PathSegment::MoveTo(transformed[0]));
+        for point in &transformed[1..] {
+            self.path.push(PathSegment::LineTo(*point));
+        }
+        self.path.push(PathSegment::Close);
+        self.current_point = Some(transformed[0]);
+        self.subpath_start = Some(transformed[0]);
+    }
+
+    fn emit_path(&mut self, fill: bool, stroke: bool, even_odd: bool) {
+        if self.path.is_empty() {
+            return;
+        }
+        let segments = std::mem::take(&mut self.path);
+        let bbox = path_bbox(&segments);
+        self.display_list.push(DrawOp::Path {
+            segments,
+            bbox,
+            fill: fill.then_some(self.fill),
+            stroke: stroke.then_some(self.stroke),
+            width: self.line_width,
+            even_odd,
+        });
+        self.current_point = None;
+        self.subpath_start = None;
+    }
+
     fn show_array(&mut self, items: &[Object]) {
         for item in items {
             match item {
@@ -274,6 +498,15 @@ impl Interpreter {
                 vertical: font.vertical,
                 w_vertical: font.vertical_width(code),
             });
+            if let Some(glyph) = self.core.page.glyphs.last() {
+                self.display_list.push(DrawOp::GlyphRun {
+                    font: glyph.font.clone(),
+                    size: glyph.font_size as f64 / 1_000_000.0,
+                    origin: glyph.origin,
+                    text: glyph.text.clone(),
+                    bbox: glyph.bbox_tight,
+                });
+            }
         }
     }
 }
@@ -283,6 +516,39 @@ fn number(operands: &[Object], index: usize) -> Option<f64> {
         .get(index)
         .and_then(|object| object.as_float().ok())
         .map(f64::from)
+}
+
+fn path_bbox(segments: &[PathSegment]) -> Rect {
+    let mut points = Vec::new();
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => points.push(*point),
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                points.push(*control1);
+                points.push(*control2);
+                points.push(*to);
+            }
+            PathSegment::Close => {}
+        }
+    }
+    let Some(first) = points.first() else {
+        return Rect::ZERO;
+    };
+    let mut left = first.x;
+    let mut right = first.x;
+    let mut bottom = first.y;
+    let mut top = first.y;
+    for point in &points[1..] {
+        left = left.min(point.x);
+        right = right.max(point.x);
+        bottom = bottom.min(point.y);
+        top = top.max(point.y);
+    }
+    Rect::new(left, bottom, right, top)
 }
 
 fn matrix_from_operands(operands: &[Object]) -> Option<Matrix> {
@@ -488,6 +754,22 @@ end
         assert_eq!(glyph.text, "中");
         assert_eq!(glyph.gid, 1);
         assert_eq!(glyph.advance.x, 6_000_000);
+    }
+
+    #[test]
+    fn builds_a_filled_rectangle_in_the_display_list() {
+        let (doc, page_id) = page_with_text("0 0 10 10 re 1 0 0 rg f");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 1);
+        match &display_list.ops[0] {
+            DrawOp::Path { fill, even_odd, .. } => {
+                assert_eq!(*fill, Some([1.0, 0.0, 0.0, 1.0]));
+                assert!(!even_odd);
+            }
+            other => panic!("expected a path, got {other:?}"),
+        }
     }
 
     #[test]

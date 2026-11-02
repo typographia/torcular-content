@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-layout = { path = "../torcular-layout" }
+torcular-render = { path = "../torcular-render" }
 
 [lints]
 workspace = true
