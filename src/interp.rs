@@ -36,8 +36,16 @@ struct GraphicsState {
     font: Option<Font>,
     fill: [f32; 4],
     stroke: [f32; 4],
+    fill_alpha: f32,
+    stroke_alpha: f32,
     line_width: f32,
     frame_depth: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExtGState {
+    fill_alpha: f32,
+    stroke_alpha: f32,
 }
 
 struct Frame {
@@ -53,6 +61,7 @@ pub struct Interpreter {
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
+    extgstates: BTreeMap<Vec<u8>, ExtGState>,
     frames: Vec<Frame>,
     pending_clip: Option<Rect>,
     path: Vec<PathSegment>,
@@ -60,6 +69,8 @@ pub struct Interpreter {
     subpath_start: Option<Point>,
     fill: [f32; 4],
     stroke: [f32; 4],
+    fill_alpha: f32,
+    stroke_alpha: f32,
     line_width: f32,
 }
 
@@ -75,6 +86,7 @@ impl Interpreter {
             .collect();
 
         let images = collect_images(doc, page_id);
+        let extgstates = collect_extgstates(doc, page_id);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -84,6 +96,7 @@ impl Interpreter {
             stack: Vec::new(),
             diagnostics: Vec::new(),
             images,
+            extgstates,
             frames: vec![Frame {
                 clip: None,
                 ops: Vec::new(),
@@ -94,6 +107,8 @@ impl Interpreter {
             subpath_start: None,
             fill: [0.0, 0.0, 0.0, 1.0],
             stroke: [0.0, 0.0, 0.0, 1.0],
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
             line_width: 1.0,
         }
     }
@@ -159,6 +174,8 @@ impl Interpreter {
                 font: self.current_font.clone(),
                 fill: self.fill,
                 stroke: self.stroke,
+                fill_alpha: self.fill_alpha,
+                stroke_alpha: self.stroke_alpha,
                 line_width: self.line_width,
                 frame_depth: self.frames.len(),
             }),
@@ -169,6 +186,8 @@ impl Interpreter {
                     self.current_font = state.font;
                     self.fill = state.fill;
                     self.stroke = state.stroke;
+                    self.fill_alpha = state.fill_alpha;
+                    self.stroke_alpha = state.stroke_alpha;
                     self.line_width = state.line_width;
                     while self.frames.len() > state.frame_depth {
                         let frame = self.frames.pop().expect("checked above");
@@ -191,6 +210,14 @@ impl Interpreter {
             "w" => {
                 if let Some(value) = number(&operation.operands, 0) {
                     self.line_width = value.max(0.0) as f32;
+                }
+            }
+            "gs" => {
+                if let Some(Object::Name(name)) = operation.operands.first() {
+                    if let Some(state) = self.extgstates.get(name).copied() {
+                        self.fill_alpha = state.fill_alpha.clamp(0.0, 1.0);
+                        self.stroke_alpha = state.stroke_alpha.clamp(0.0, 1.0);
+                    }
                 }
             }
             "g" | "G" => {
@@ -324,7 +351,11 @@ impl Interpreter {
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     if let Some(image) = self.images.get(name).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
-                        self.push_op(DrawOp::Image { bbox, image });
+                        self.push_op(DrawOp::Image {
+                            bbox,
+                            image,
+                            alpha: self.fill_alpha,
+                        });
                     }
                 }
             }
@@ -500,8 +531,8 @@ impl Interpreter {
         self.push_op(DrawOp::Path {
             segments,
             bbox,
-            fill: fill.then_some(self.fill),
-            stroke: stroke.then_some(self.stroke),
+            fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
+            stroke: stroke.then_some(with_alpha(self.stroke, self.stroke_alpha)),
             width: self.line_width,
             even_odd,
         });
@@ -582,7 +613,7 @@ impl Interpreter {
                     self.push_op(DrawOp::Path {
                         segments: pen.segments,
                         bbox,
-                        fill: Some(self.fill),
+                        fill: Some(with_alpha(self.fill, self.fill_alpha)),
                         stroke: None,
                         width: 0.0,
                         even_odd: false,
@@ -601,10 +632,9 @@ impl Interpreter {
     }
 }
 
-fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
-    let mut images = BTreeMap::new();
+fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_syntax::Dictionary> {
     let Ok((resource_dict, resource_ids)) = doc.get_page_resources(page_id) else {
-        return images;
+        return Vec::new();
     };
 
     let mut resources = Vec::new();
@@ -616,8 +646,12 @@ fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<Im
             resources.push(dict);
         }
     }
+    resources
+}
 
-    for resource in resources {
+fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
+    let mut images = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
         let Ok(xobjects) = resource
             .get_deref(b"XObject", doc)
             .and_then(Object::as_dict)
@@ -642,6 +676,53 @@ fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<Im
         }
     }
     images
+}
+
+fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, ExtGState> {
+    let mut states = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        let Ok(extgstates) = resource
+            .get_deref(b"ExtGState", doc)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (name, value) in extgstates.iter() {
+            let dict = match value {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            let Some(dict) = dict else {
+                continue;
+            };
+            let fill_alpha = dict
+                .get_deref(b"ca", doc)
+                .and_then(Object::as_float)
+                .unwrap_or(1.0);
+            let stroke_alpha = dict
+                .get_deref(b"CA", doc)
+                .and_then(Object::as_float)
+                .unwrap_or(1.0);
+            states.insert(
+                name.clone(),
+                ExtGState {
+                    fill_alpha: fill_alpha.clamp(0.0, 1.0),
+                    stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
+                },
+            );
+        }
+    }
+    states
+}
+
+fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
+    [
+        color[0],
+        color[1],
+        color[2],
+        color[3] * alpha.clamp(0.0, 1.0),
+    ]
 }
 
 fn image_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<ImageData> {
