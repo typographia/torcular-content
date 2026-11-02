@@ -64,6 +64,7 @@ struct FormData {
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
+    properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
 }
 
 struct Frame {
@@ -89,6 +90,7 @@ pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
     fonts: BTreeMap<Vec<u8>, Font>,
+    properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     current_font: Option<Font>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
@@ -115,6 +117,7 @@ impl Interpreter {
     /// before the content stream runs, and stored as owned metrics.
     pub fn for_page(doc: &Document, page_id: ObjectId, page_index: u32, page_box: PageBox) -> Self {
         let fonts = page_fonts(doc, page_id);
+        let properties = collect_properties(doc, page_id);
 
         let images = collect_images(doc, page_id);
         let extgstates = collect_extgstates(doc, page_id);
@@ -125,6 +128,7 @@ impl Interpreter {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
             line_matrix: Matrix::IDENTITY,
             fonts,
+            properties,
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
@@ -517,6 +521,10 @@ impl Interpreter {
                             let merged_shadings = merge_resources(&self.shadings, &form.shadings);
                             let saved_shadings =
                                 std::mem::replace(&mut self.shadings, merged_shadings);
+                            let merged_properties =
+                                merge_resources(&self.properties, &form.properties);
+                            let saved_properties =
+                                std::mem::replace(&mut self.properties, merged_properties);
                             self.core.ctm = form.matrix.then(saved);
                             if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
                                 self.frames.push(Frame {
@@ -539,6 +547,7 @@ impl Interpreter {
                             self.images = saved_images;
                             self.extgstates = saved_extgstates;
                             self.shadings = saved_shadings;
+                            self.properties = saved_properties;
                             self.form_depth -= 1;
                         } else {
                             self.diagnostics
@@ -552,9 +561,15 @@ impl Interpreter {
                     .operands
                     .iter()
                     .rev()
-                    .find_map(|object| object.as_dict().ok())
-                    .and_then(|dict| dict.get(b"ActualText").ok())
-                    .and_then(|object| decode_text_string(object).ok())
+                    .find_map(|object| {
+                        let dict = match object {
+                            Object::Dictionary(dict) => Some(dict),
+                            Object::Name(name) => self.properties.get(name),
+                            _ => None,
+                        };
+                        dict.and_then(|dict| dict.get(b"ActualText").ok())
+                            .and_then(|object| decode_text_string(object).ok())
+                    })
                     .filter(|text| !text.is_empty());
                 self.marked_stack.push(actual.map(|actual| MarkedSpan {
                     start: self.core.page.glyphs.len(),
@@ -1020,6 +1035,43 @@ fn mirror_bracket(ch: char) -> char {
     }
 }
 
+fn collect_properties(
+    doc: &Document,
+    page_id: ObjectId,
+) -> BTreeMap<Vec<u8>, torcular_syntax::Dictionary> {
+    let mut properties = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        extend_properties(doc, resource, &mut properties);
+    }
+    properties
+}
+
+fn extend_properties(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    properties: &mut BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
+) {
+    let Ok(entries) = resource
+        .get_deref(b"Properties", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in entries.iter() {
+        if properties.contains_key(name) {
+            continue;
+        }
+        let dict = match value {
+            Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+            Object::Dictionary(dict) => Some(dict.clone()),
+            _ => None,
+        };
+        if let Some(dict) = dict {
+            properties.insert(name.clone(), dict);
+        }
+    }
+}
+
 fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_syntax::Dictionary> {
     let mut resources = Vec::new();
     let mut current = Some(page_id);
@@ -1275,6 +1327,7 @@ fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<
         extend_images(doc, resource, &mut resources.images);
         extend_extgstates(doc, resource, &mut resources.extgstates);
         extend_shadings(doc, resource, &mut resources.shadings);
+        extend_properties(doc, resource, &mut resources.properties);
     }
     Some(FormData {
         content: Arc::new(content),
@@ -1285,6 +1338,7 @@ fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<
         images: resources.images,
         extgstates: resources.extgstates,
         shadings: resources.shadings,
+        properties: resources.properties,
     })
 }
 
@@ -1294,6 +1348,7 @@ struct ResourceMaps {
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
+    properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
 }
 
 fn merge_resources<K: Ord + Clone, V: Clone>(
