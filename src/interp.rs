@@ -79,7 +79,8 @@ impl Interpreter {
         self.run(&content)
     }
 
-    pub fn finish(self) -> LayoutPage {
+    pub fn finish(mut self) -> LayoutPage {
+        self.core.page.group();
         self.core.page
     }
 
