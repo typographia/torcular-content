@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
-use torcular_render::{DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment};
+use torcular_render::{
+    DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment, ShadingData,
+    ShadingKind,
+};
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::{Document, Object, ObjectId};
 
@@ -62,6 +65,7 @@ pub struct Interpreter {
     diagnostics: Vec<String>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
+    shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     frames: Vec<Frame>,
     pending_clip: Option<Rect>,
     path: Vec<PathSegment>,
@@ -87,6 +91,7 @@ impl Interpreter {
 
         let images = collect_images(doc, page_id);
         let extgstates = collect_extgstates(doc, page_id);
+        let shadings = collect_shadings(doc, page_id);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -97,6 +102,7 @@ impl Interpreter {
             diagnostics: Vec::new(),
             images,
             extgstates,
+            shadings,
             frames: vec![Frame {
                 clip: None,
                 ops: Vec::new(),
@@ -345,6 +351,17 @@ impl Interpreter {
             "W" | "W*" => {
                 if !self.path.is_empty() {
                     self.pending_clip = Some(path_bbox(&self.path));
+                }
+            }
+            "sh" => {
+                if let Some(Object::Name(name)) = operation.operands.first() {
+                    if let Some(shading) = self.shadings.get(name).cloned() {
+                        self.push_op(DrawOp::Shading {
+                            bbox: self.core.page.page_box.crop,
+                            shading,
+                            alpha: self.fill_alpha,
+                        });
+                    }
                 }
             }
             "Do" => {
@@ -716,6 +733,239 @@ fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Ex
     states
 }
 
+fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
+    let mut shadings = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        let Ok(entries) = resource
+            .get_deref(b"Shading", doc)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (name, value) in entries.iter() {
+            let dict = match value {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            let Some(dict) = dict else {
+                continue;
+            };
+            if let Some(shading) = parse_shading(doc, dict) {
+                shadings.insert(name.clone(), Arc::new(shading));
+            }
+        }
+    }
+    shadings
+}
+
+#[derive(Clone, Debug)]
+enum ShadingFunction {
+    Exponential {
+        c0: Vec<f32>,
+        c1: Vec<f32>,
+        n: f32,
+    },
+    Stitching {
+        functions: Vec<ShadingFunction>,
+        bounds: Vec<f32>,
+        encode: Vec<f32>,
+    },
+}
+
+impl ShadingFunction {
+    fn eval(&self, t: f32) -> Vec<f32> {
+        match self {
+            Self::Exponential { c0, c1, n } => {
+                let factor = t.clamp(0.0, 1.0).powf(*n);
+                c0.iter()
+                    .zip(c1.iter())
+                    .map(|(start, end)| start + (end - start) * factor)
+                    .collect()
+            }
+            Self::Stitching {
+                functions,
+                bounds,
+                encode,
+            } => {
+                let t = t.clamp(0.0, 1.0);
+                let mut index = 0;
+                while index < bounds.len() && t > bounds[index] {
+                    index += 1;
+                }
+                let start = if index == 0 { 0.0 } else { bounds[index - 1] };
+                let end = bounds.get(index).copied().unwrap_or(1.0);
+                let span = (end - start).max(f32::EPSILON);
+                let encoded = encode.get(index * 2).copied().unwrap_or(0.0)
+                    + (t - start) / span
+                        * (encode.get(index * 2 + 1).copied().unwrap_or(1.0)
+                            - encode.get(index * 2).copied().unwrap_or(0.0));
+                functions
+                    .get(index)
+                    .map(|function| function.eval(encoded))
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
+fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<ShadingData> {
+    if dict
+        .get_deref(b"ShadingType", doc)
+        .and_then(Object::as_i64)
+        .ok()?
+        != 2
+    {
+        return None;
+    }
+    let coords = dict
+        .get_deref(b"Coords", doc)
+        .and_then(Object::as_array)
+        .ok()?;
+    let mut values = [0.0f32; 4];
+    for (slot, object) in values.iter_mut().zip(coords.iter()) {
+        *slot = doc
+            .dereference(object)
+            .ok()
+            .and_then(|(_, object)| object.as_float().ok())?;
+    }
+    let function = parse_function(doc, dict.get(b"Function").ok()?)?;
+    let color_space = dict
+        .get_deref(b"ColorSpace", doc)
+        .ok()
+        .and_then(|object| match object {
+            Object::Name(name) => Some(name.clone()),
+            Object::Array(array) => array
+                .first()
+                .and_then(|first| first.as_name().ok())
+                .map(Vec::from),
+            _ => None,
+        })
+        .unwrap_or_else(|| b"DeviceRGB".to_vec());
+    let extend = dict
+        .get_deref(b"Extend", doc)
+        .and_then(Object::as_array)
+        .map(|array| {
+            let get = |index: usize| {
+                array
+                    .get(index)
+                    .and_then(|object| object.as_bool().ok())
+                    .unwrap_or(false)
+            };
+            [get(0), get(1)]
+        })
+        .unwrap_or([false, false]);
+
+    let mut stops = Vec::with_capacity(33);
+    for index in 0..=32 {
+        let t = index as f32 / 32.0;
+        let components = function.eval(t);
+        stops.push((t, shading_color(&components, &color_space)));
+    }
+
+    Some(ShadingData {
+        kind: ShadingKind::Axial {
+            start: [values[0], values[1]],
+            end: [values[2], values[3]],
+        },
+        stops,
+        extend,
+    })
+}
+
+fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
+    let (_, object) = doc.dereference(object).ok()?;
+    let dict = object.as_dict().ok()?;
+    match dict.get(b"FunctionType").and_then(Object::as_i64).ok()? {
+        2 => {
+            let c0 = components(doc, dict.get(b"C0").ok());
+            let c1 = components(doc, dict.get(b"C1").ok());
+            let n = dict
+                .get_deref(b"N", doc)
+                .and_then(Object::as_float)
+                .unwrap_or(1.0);
+            Some(ShadingFunction::Exponential { c0, c1, n })
+        }
+        3 => {
+            let functions = dict
+                .get_deref(b"Functions", doc)
+                .and_then(Object::as_array)
+                .ok()?
+                .iter()
+                .filter_map(|function| parse_function(doc, function))
+                .collect::<Vec<_>>();
+            let bounds = numeric_array(doc, dict.get(b"Bounds").ok()?)?;
+            let encode = numeric_array(doc, dict.get(b"Encode").ok()?).unwrap_or_default();
+            Some(ShadingFunction::Stitching {
+                functions,
+                bounds,
+                encode,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn components(doc: &Document, object: Option<&Object>) -> Vec<f32> {
+    object
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn numeric_array(doc: &Document, object: &Object) -> Option<Vec<f32>> {
+    let (_, object) = doc.dereference(object).ok()?;
+    Some(
+        object
+            .as_array()
+            .ok()?
+            .iter()
+            .filter_map(|object| {
+                doc.dereference(object)
+                    .ok()
+                    .and_then(|(_, object)| object.as_float().ok())
+            })
+            .collect(),
+    )
+}
+
+fn shading_color(components: &[f32], color_space: &[u8]) -> [f32; 4] {
+    match color_space {
+        b"DeviceGray" => {
+            let value = components.first().copied().unwrap_or(0.0);
+            [value, value, value, 1.0]
+        }
+        b"DeviceCMYK" => {
+            let c = components.first().copied().unwrap_or(0.0);
+            let m = components.get(1).copied().unwrap_or(0.0);
+            let y = components.get(2).copied().unwrap_or(0.0);
+            let k = components.get(3).copied().unwrap_or(0.0);
+            [
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+                1.0,
+            ]
+        }
+        _ => [
+            components.first().copied().unwrap_or(0.0),
+            components.get(1).copied().unwrap_or(0.0),
+            components.get(2).copied().unwrap_or(0.0),
+            1.0,
+        ],
+    }
+}
+
 fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [
         color[0],
@@ -1060,6 +1310,50 @@ end
         (doc, page_id)
     }
 
+    fn page_with_shading(content: &str) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 0.into()],
+            "Function" => function_id,
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! {
+                "Sh1" => shading_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
     fn page_with_text(content: &str) -> (Document, ObjectId) {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -1165,6 +1459,21 @@ end
                 assert!(!even_odd);
             }
             other => panic!("expected a path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_axial_shading_becomes_a_clipped_shading_op() {
+        let (doc, page_id) = page_with_shading("q 0 0 100 100 re W n /Sh1 sh Q");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 1);
+        match &display_list.ops[0] {
+            DrawOp::Clip { ops, .. } => {
+                assert!(matches!(ops.first(), Some(DrawOp::Shading { .. })));
+            }
+            other => panic!("expected a clipped shading, got {other:?}"),
         }
     }
 
