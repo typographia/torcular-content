@@ -809,19 +809,18 @@ impl ShadingFunction {
 }
 
 fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<ShadingData> {
-    if dict
+    let shading_type = dict
         .get_deref(b"ShadingType", doc)
         .and_then(Object::as_i64)
-        .ok()?
-        != 2
-    {
+        .ok()?;
+    if shading_type != 2 && shading_type != 3 {
         return None;
     }
     let coords = dict
         .get_deref(b"Coords", doc)
         .and_then(Object::as_array)
         .ok()?;
-    let mut values = [0.0f32; 4];
+    let mut values = vec![0.0f32; if shading_type == 3 { 6 } else { 4 }];
     for (slot, object) in values.iter_mut().zip(coords.iter()) {
         *slot = doc
             .dereference(object)
@@ -862,11 +861,21 @@ fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<S
         stops.push((t, shading_color(&components, &color_space)));
     }
 
-    Some(ShadingData {
-        kind: ShadingKind::Axial {
+    let kind = if shading_type == 3 {
+        ShadingKind::Radial {
+            start: [values[0], values[1]],
+            start_radius: values[2],
+            end: [values[3], values[4]],
+            end_radius: values[5],
+        }
+    } else {
+        ShadingKind::Axial {
             start: [values[0], values[1]],
             end: [values[2], values[3]],
-        },
+        }
+    };
+    Some(ShadingData {
+        kind,
         stops,
         extend,
     })

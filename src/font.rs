@@ -18,8 +18,12 @@ use stet_fonts::charstring::execute_charstring;
 use stet_fonts::type1_parser::Type1Font;
 use stet_fonts::type2_charstring::execute_type2_charstring;
 use stet_fonts::{PathSegment as StetSegment, PsPath};
+
+use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
+
+use crate::Matrix;
 
 #[derive(Clone)]
 pub struct Font {
@@ -35,6 +39,8 @@ pub struct Font {
     pub bbox: [f64; 4],
     /// `FontMatrix[0]`; 0.001 for ordinary fonts, different for Type3.
     pub font_matrix_a: f64,
+    /// The full Type3/Type1 font matrix.
+    pub font_matrix: [f64; 6],
     /// A Type0/CID font splits its string into multi-byte codes.
     pub composite: bool,
     /// Vertical writing mode (Identity-V or a `-V` CMap).
@@ -65,6 +71,10 @@ pub struct Font {
     /// Parsed bare CFF or Type1 program, used when skrifa cannot load it.
     pub parsed_cff: Option<Arc<CffFont>>,
     pub parsed_type1: Option<Arc<Type1Font>>,
+    /// Type3 glyph programs and their code → glyph-name encoding.
+    pub type3: bool,
+    pub type3_encoding: Vec<String>,
+    pub type3_charprocs: BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Font {
@@ -88,6 +98,7 @@ impl Default for Font {
             descent: -0.2,
             bbox: [0.0, -0.2, 1.0, 0.8],
             font_matrix_a: 0.001,
+            font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
             composite: false,
             vertical: false,
             code_len: 1,
@@ -103,6 +114,9 @@ impl Default for Font {
             type1_data: None,
             parsed_cff: None,
             parsed_type1: None,
+            type3: false,
+            type3_encoding: Vec::new(),
+            type3_charprocs: BTreeMap::new(),
         }
     }
 }
@@ -117,6 +131,11 @@ impl Font {
 
         if let Ok(subtype) = dict.get_deref(b"Subtype", doc).and_then(Object::as_name) {
             font.composite = subtype == b"Type0";
+            font.type3 = subtype == b"Type3";
+        }
+
+        if font.type3 {
+            font.read_type3(doc, dict);
         }
 
         if font.composite {
@@ -224,7 +243,10 @@ impl Font {
                 }
             }
         }
-        self.stet_outline_to(code, size, pen)
+        if self.stet_outline_to(code, size, pen) {
+            return true;
+        }
+        self.type3_outline_to(code, size, pen)
     }
 
     fn parse_legacy_program(&mut self) {
@@ -237,6 +259,64 @@ impl Font {
             if let Ok(mut fonts) = stet_fonts::cff_parser::parse_cff(data) {
                 if !fonts.is_empty() {
                     self.parsed_cff = Some(Arc::new(fonts.remove(0)));
+                }
+            }
+        }
+    }
+
+    fn type3_outline_to(&self, code: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
+        if !self.type3 {
+            return false;
+        }
+        let Some(name) = self.type3_encoding.get(code as usize) else {
+            return false;
+        };
+        let Some(data) = self.type3_charprocs.get(name) else {
+            return false;
+        };
+        let Ok(content) = Content::decode(data) else {
+            return false;
+        };
+        let mut interpreter = Type3Path::new(self.font_matrix, size);
+        for operation in &content.operations {
+            interpreter.operation(operation);
+        }
+        interpreter.emit(pen);
+        true
+    }
+
+    fn read_type3(&mut self, doc: &Document, dict: &Dictionary) {
+        self.type3_encoding = vec![String::new(); 256];
+        if let Ok(encoding) = dict.get_deref(b"Encoding", doc).and_then(Object::as_dict) {
+            if let Ok(differences) = encoding
+                .get_deref(b"Differences", doc)
+                .and_then(Object::as_array)
+            {
+                let mut code = 0usize;
+                for item in differences {
+                    if let Ok(value) = item.as_i64() {
+                        code = value.max(0) as usize;
+                    } else if let Ok(name) = item.as_name() {
+                        if code < 256 {
+                            self.type3_encoding[code] = String::from_utf8_lossy(name).into_owned();
+                            code += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(procs) = dict.get_deref(b"CharProcs", doc).and_then(Object::as_dict) {
+            for (name, value) in procs.iter() {
+                let stream = match value {
+                    Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
+                    Object::Stream(stream) => Some(stream),
+                    _ => None,
+                };
+                if let Some(stream) = stream {
+                    if let Ok(data) = stream.get_plain_content() {
+                        self.type3_charprocs
+                            .insert(String::from_utf8_lossy(name).into_owned(), Arc::new(data));
+                    }
                 }
             }
         }
@@ -489,6 +569,154 @@ impl Font {
             }
             if found == 4 {
                 self.bbox = values;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Type3Segment {
+    Move(f64, f64),
+    Line(f64, f64),
+    Curve(f64, f64, f64, f64, f64, f64),
+    Close,
+}
+
+struct Type3Path {
+    ctm: Matrix,
+    stack: Vec<Matrix>,
+    font_matrix: [f64; 6],
+    size: f64,
+    current: Option<(f64, f64)>,
+    subpath: Option<(f64, f64)>,
+    segments: Vec<Type3Segment>,
+}
+
+impl Type3Path {
+    fn new(font_matrix: [f64; 6], size: f64) -> Self {
+        Self {
+            ctm: Matrix::IDENTITY,
+            stack: Vec::new(),
+            font_matrix,
+            size,
+            current: None,
+            subpath: None,
+            segments: Vec::new(),
+        }
+    }
+
+    fn operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
+        let n = |index: usize| {
+            operation
+                .operands
+                .get(index)
+                .and_then(|object| object.as_float().ok())
+                .map(f64::from)
+        };
+        match operation.operator.as_str() {
+            "q" => self.stack.push(self.ctm),
+            "Q" => {
+                if let Some(matrix) = self.stack.pop() {
+                    self.ctm = matrix;
+                }
+            }
+            "cm" => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) =
+                    (n(0), n(1), n(2), n(3), n(4), n(5))
+                {
+                    self.ctm = Matrix::new(a, b, c, d, e, f).then(self.ctm);
+                }
+            }
+            "m" => {
+                if let (Some(x), Some(y)) = (n(0), n(1)) {
+                    self.segments.push(Type3Segment::Move(x, y));
+                    self.current = Some((x, y));
+                    self.subpath = Some((x, y));
+                }
+            }
+            "l" => {
+                if let (Some(x), Some(y)) = (n(0), n(1)) {
+                    self.segments.push(Type3Segment::Line(x, y));
+                    self.current = Some((x, y));
+                }
+            }
+            "c" => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) =
+                    (n(0), n(1), n(2), n(3), n(4), n(5))
+                {
+                    self.segments.push(Type3Segment::Curve(a, b, c, d, e, f));
+                    self.current = Some((e, f));
+                }
+            }
+            "v" => {
+                if let (Some(p), Some(c), Some(d), Some(e), Some(f)) =
+                    (self.current, n(0), n(1), n(2), n(3))
+                {
+                    self.segments
+                        .push(Type3Segment::Curve(p.0, p.1, c, d, e, f));
+                    self.current = Some((e, f));
+                }
+            }
+            "y" => {
+                if let (Some(a), Some(b), Some(e), Some(f)) = (n(0), n(1), n(2), n(3)) {
+                    self.segments.push(Type3Segment::Curve(a, b, e, f, e, f));
+                    self.current = Some((e, f));
+                }
+            }
+            "h" => self.close(),
+            "re" => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (n(0), n(1), n(2), n(3)) {
+                    self.segments.push(Type3Segment::Move(x, y));
+                    self.segments.push(Type3Segment::Line(x + w, y));
+                    self.segments.push(Type3Segment::Line(x + w, y + h));
+                    self.segments.push(Type3Segment::Line(x, y + h));
+                    self.segments.push(Type3Segment::Close);
+                    self.current = Some((x, y));
+                    self.subpath = Some((x, y));
+                }
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                if matches!(operation.operator.as_str(), "s" | "b" | "b*") {
+                    self.close();
+                }
+            }
+            "n" => self.segments.clear(),
+            _ => {}
+        }
+    }
+
+    fn close(&mut self) {
+        if self.subpath.is_some() && !matches!(self.segments.last(), Some(Type3Segment::Close)) {
+            self.segments.push(Type3Segment::Close);
+        }
+    }
+
+    fn point(&self, x: f64, y: f64) -> (f32, f32) {
+        let (x, y) = self.ctm.apply_xy(x, y);
+        let fm = self.font_matrix;
+        let gx = fm[0] * x + fm[2] * y + fm[4];
+        let gy = fm[1] * x + fm[3] * y + fm[5];
+        ((gx * self.size) as f32, (gy * self.size) as f32)
+    }
+
+    fn emit(&self, pen: &mut impl OutlinePen) {
+        for segment in &self.segments {
+            match *segment {
+                Type3Segment::Move(x, y) => {
+                    let (x, y) = self.point(x, y);
+                    pen.move_to(x, y);
+                }
+                Type3Segment::Line(x, y) => {
+                    let (x, y) = self.point(x, y);
+                    pen.line_to(x, y);
+                }
+                Type3Segment::Curve(a, b, c, d, e, f) => {
+                    let (ax, ay) = self.point(a, b);
+                    let (cx, cy) = self.point(c, d);
+                    let (ex, ey) = self.point(e, f);
+                    pen.curve_to(ax, ay, cx, cy, ex, ey);
+                }
+                Type3Segment::Close => pen.close(),
             }
         }
     }
