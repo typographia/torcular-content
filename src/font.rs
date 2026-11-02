@@ -10,6 +10,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::{FontRef, MetadataProvider};
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
@@ -48,6 +51,10 @@ pub struct Font {
     pub unicode_utf16: bool,
     /// A simple-font code → text map built from its encoding.
     pub simple_text: HashMap<u8, String>,
+    /// Embedded OpenType/TrueType program (`/FontFile2` or `/FontFile3`).
+    pub font_data: Option<Arc<Vec<u8>>>,
+    /// CID → GID map; `None` means Identity.
+    pub cid_to_gid: Option<Vec<u16>>,
 }
 
 impl Default for Font {
@@ -71,6 +78,8 @@ impl Default for Font {
             to_unicode: None,
             unicode_utf16: false,
             simple_text: HashMap::new(),
+            font_data: None,
+            cid_to_gid: None,
         }
     }
 }
@@ -168,6 +177,44 @@ impl Font {
             .unwrap_or(self.default_vertical_width)
     }
 
+    /// Draws one glyph outline into `pen`, scaled to `size` points, with the
+    /// baseline origin at (0, 0).  Returns false when the font is not
+    /// embedded, has no outline table, or the code has no glyph.
+    pub fn outline_to(
+        &self,
+        code: u32,
+        code_len: u8,
+        size: f64,
+        pen: &mut impl OutlinePen,
+    ) -> bool {
+        let Some(data) = &self.font_data else {
+            return false;
+        };
+        let Ok(font) = FontRef::new(data) else {
+            return false;
+        };
+        let Some(gid) = self.glyph_id(&font, code, code_len) else {
+            return false;
+        };
+        let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) else {
+            return false;
+        };
+        let settings = DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+        glyph.draw(settings, pen).is_ok()
+    }
+
+    fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
+        if self.composite {
+            return match &self.cid_to_gid {
+                Some(map) => map.get(code as usize).copied().map(u32::from),
+                None => Some(code),
+            };
+        }
+        let text = self.decode(code, code_len);
+        let ch = text.chars().next()?;
+        font.charmap().map(ch).map(|gid| gid.to_u32())
+    }
+
     pub fn decode(&self, code: u32, code_len: u8) -> String {
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
@@ -232,6 +279,16 @@ impl Font {
         if let Ok(widths) = descendant.get_deref(b"W2", doc).and_then(Object::as_array) {
             self.vertical_widths = parse_vertical_widths(doc, widths);
         }
+        if let Ok(map) = descendant
+            .get_deref(b"CIDToGIDMap", doc)
+            .and_then(Object::as_stream)
+        {
+            if let Ok(data) = map.get_plain_content() {
+                let (pairs, _) = data.as_chunks::<2>();
+                self.cid_to_gid =
+                    Some(pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect());
+            }
+        }
 
         if let Ok(descriptor) = descendant
             .get_deref(b"FontDescriptor", doc)
@@ -286,6 +343,14 @@ impl Font {
     }
 
     fn read_descriptor(&mut self, doc: &Document, descriptor: &Dictionary) {
+        for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+            if let Ok(stream) = descriptor.get_deref(key, doc).and_then(Object::as_stream) {
+                if let Ok(data) = stream.get_plain_content() {
+                    self.font_data = Some(Arc::new(data));
+                    break;
+                }
+            }
+        }
         if let Ok(missing) = descriptor
             .get_deref(b"MissingWidth", doc)
             .and_then(Object::as_float)

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{DisplayList, DrawOp, PathSegment};
 use torcular_syntax::lopdf::content::Content;
@@ -485,6 +486,15 @@ impl Interpreter {
             let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
             let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
 
+            let text_to_user = self.core.text_matrix.then(self.core.ctm);
+            let mut pen = GlyphPen::new(
+                text_to_user,
+                self.core.text_state.h_scale,
+                self.core.text_state.rise,
+            );
+            let has_outline =
+                font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+
             self.core.record_glyph(GlyphInput {
                 text: font.decode(code, actual_len),
                 gid: code,
@@ -498,14 +508,27 @@ impl Interpreter {
                 vertical: font.vertical,
                 w_vertical: font.vertical_width(code),
             });
-            if let Some(glyph) = self.core.page.glyphs.last() {
-                self.display_list.push(DrawOp::GlyphRun {
-                    font: glyph.font.clone(),
-                    size: glyph.font_size as f64 / 1_000_000.0,
-                    origin: glyph.origin,
-                    text: glyph.text.clone(),
-                    bbox: glyph.bbox_tight,
-                });
+
+            if self.core.text_state.render_mode != 3 {
+                if has_outline && !pen.segments.is_empty() {
+                    let bbox = path_bbox(&pen.segments);
+                    self.display_list.push(DrawOp::Path {
+                        segments: pen.segments,
+                        bbox,
+                        fill: Some(self.fill),
+                        stroke: None,
+                        width: 0.0,
+                        even_odd: false,
+                    });
+                } else if let Some(glyph) = self.core.page.glyphs.last() {
+                    self.display_list.push(DrawOp::GlyphRun {
+                        font: glyph.font.clone(),
+                        size: glyph.font_size as f64 / 1_000_000.0,
+                        origin: glyph.origin,
+                        text: glyph.text.clone(),
+                        bbox: glyph.bbox_tight,
+                    });
+                }
             }
         }
     }
@@ -516,6 +539,78 @@ fn number(operands: &[Object], index: usize) -> Option<f64> {
         .get(index)
         .and_then(|object| object.as_float().ok())
         .map(f64::from)
+}
+
+struct GlyphPen {
+    matrix: Matrix,
+    x_scale: f64,
+    rise: f64,
+    current: Option<(f32, f32)>,
+    segments: Vec<PathSegment>,
+}
+
+impl GlyphPen {
+    fn new(matrix: Matrix, x_scale: f64, rise: f64) -> Self {
+        Self {
+            matrix,
+            x_scale,
+            rise,
+            current: None,
+            segments: Vec::new(),
+        }
+    }
+
+    fn point(&self, x: f32, y: f32) -> Point {
+        let (x, y) = self
+            .matrix
+            .apply_xy(f64::from(x) * self.x_scale, f64::from(y) + self.rise);
+        Point::new(
+            (x * 1_000_000.0).round() as i64,
+            (y * 1_000_000.0).round() as i64,
+        )
+    }
+
+    fn line(&mut self, x: f32, y: f32) {
+        self.segments.push(PathSegment::LineTo(self.point(x, y)));
+        self.current = Some((x, y));
+    }
+
+    fn curve(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.segments.push(PathSegment::CubicTo {
+            control1: self.point(cx0, cy0),
+            control2: self.point(cx1, cy1),
+            to: self.point(x, y),
+        });
+        self.current = Some((x, y));
+    }
+}
+
+impl OutlinePen for GlyphPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.segments.push(PathSegment::MoveTo(self.point(x, y)));
+        self.current = Some((x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.line(x, y);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let (px, py) = self.current.unwrap_or((cx, cy));
+        let c1x = px + 2.0 / 3.0 * (cx - px);
+        let c1y = py + 2.0 / 3.0 * (cy - py);
+        let c2x = x + 2.0 / 3.0 * (cx - x);
+        let c2y = y + 2.0 / 3.0 * (cy - y);
+        self.curve(c1x, c1y, c2x, c2y, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.curve(cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        self.segments.push(PathSegment::Close);
+    }
 }
 
 fn path_bbox(segments: &[PathSegment]) -> Rect {
