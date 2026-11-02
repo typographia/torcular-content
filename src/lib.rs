@@ -1,0 +1,271 @@
+//! L1/L2 — the page tree, resources, fonts and content interpreter.
+//!
+//! The interpreter is the only place that computes text placement.  It emits
+//! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
+//! later, a display list for the renderer.
+
+use torcular_layout::{Glyph, LayoutPage, Point, Rect};
+
+/// A 2D affine matrix in PDF's `[a b c d e f]` convention.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Matrix {
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    pub const fn new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Self {
+        Self { a, b, c, d, e, f }
+    }
+
+    pub const fn translate(x: f64, y: f64) -> Self {
+        Self::new(1.0, 0.0, 0.0, 1.0, x, y)
+    }
+
+    pub fn apply(self, point: Point) -> (f64, f64) {
+        self.apply_xy(point.x as f64, point.y as f64)
+    }
+
+    pub fn apply_xy(self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+
+    /// Matrix product, with PDF's row-vector convention: `self` is applied
+    /// first, then `rhs`.
+    pub fn then(self, rhs: Self) -> Self {
+        Self {
+            a: self.a * rhs.a + self.b * rhs.c,
+            b: self.a * rhs.b + self.b * rhs.d,
+            c: self.c * rhs.a + self.d * rhs.c,
+            d: self.c * rhs.b + self.d * rhs.d,
+            e: self.e * rhs.a + self.f * rhs.c + rhs.e,
+            f: self.e * rhs.b + self.f * rhs.d + rhs.f,
+        }
+    }
+
+    pub fn to_micro(self) -> [i64; 6] {
+        let q = |v: f64| (v * 1_000_000.0).round() as i64;
+        [
+            q(self.a),
+            q(self.b),
+            q(self.c),
+            q(self.d),
+            q(self.e),
+            q(self.f),
+        ]
+    }
+}
+
+/// The text state parameters of ISO 32000-1 §9.3.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextState {
+    pub font_size: f64,
+    pub char_spacing: f64,
+    pub word_spacing: f64,
+    /// `/Tz` divided by 100.
+    pub h_scale: f64,
+    pub leading: f64,
+    pub rise: f64,
+    pub render_mode: u8,
+}
+
+impl Default for TextState {
+    fn default() -> Self {
+        Self {
+            font_size: 0.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            h_scale: 1.0,
+            leading: 0.0,
+            rise: 0.0,
+            render_mode: 0,
+        }
+    }
+}
+
+impl TextState {
+    /// The horizontal displacement of one glyph, in text space.
+    ///
+    /// `w_glyph` is in glyph space; `font_matrix_a` is usually 0.001.
+    /// `tj` is the TJ number (0 for the `Tj` operator).  `word_spacing`
+    /// applies only to single-byte code 32 in horizontal writing mode.
+    pub fn advance_x(&self, w_glyph: f64, font_matrix_a: f64, tj: f64) -> f64 {
+        let w_text = w_glyph * font_matrix_a;
+        (w_text * self.font_size + self.char_spacing + self.word_spacing
+            - tj / 1000.0 * self.font_size)
+            * self.h_scale
+    }
+
+    /// `Tsm = [Tfs*Th, 0, 0, Tfs, 0, Ts]`.
+    pub fn text_space_matrix(&self) -> Matrix {
+        Matrix::new(
+            self.font_size * self.h_scale,
+            0.0,
+            0.0,
+            self.font_size,
+            0.0,
+            self.rise,
+        )
+    }
+
+    /// `Trm = Tsm × Tm × CTM`.
+    pub fn rendering_matrix(&self, tm: Matrix, ctm: Matrix) -> Matrix {
+        self.text_space_matrix().then(tm).then(ctm)
+    }
+}
+
+/// The resolved inputs for one glyph.  Grouped so the interpreter API does not
+/// grow an argument list per PDF text parameter.
+#[derive(Clone, Debug)]
+pub struct GlyphInput {
+    pub text: String,
+    pub gid: u32,
+    pub font: String,
+    pub w_glyph: f64,
+    pub font_matrix_a: f64,
+    pub tj: f64,
+    pub bbox_tight: Rect,
+    pub bbox_loose: Rect,
+}
+
+/// The first slice of the content interpreter: text state, text matrix and the
+/// glyphs emitted so far.  Graphics operators land in M2.
+#[derive(Clone, Debug)]
+pub struct ContentInterpreter {
+    pub text_state: TextState,
+    pub text_matrix: Matrix,
+    pub ctm: Matrix,
+    pub page: LayoutPage,
+}
+
+impl ContentInterpreter {
+    pub fn new(page: LayoutPage) -> Self {
+        Self {
+            text_state: TextState::default(),
+            text_matrix: Matrix::IDENTITY,
+            ctm: Matrix::IDENTITY,
+            page,
+        }
+    }
+
+    /// Records a glyph whose width has already been resolved from the font
+    /// dictionary.  The caller supplies the tight and loose boxes; a later
+    /// slice derives them from the font program.
+    pub fn record_glyph(&mut self, input: GlyphInput) {
+        let advance = self
+            .text_state
+            .advance_x(input.w_glyph, input.font_matrix_a, input.tj);
+        let trm = self.text_state.rendering_matrix(self.text_matrix, self.ctm);
+        let (origin_x, origin_y) = trm.apply_xy(0.0, 0.0);
+        self.page.glyphs.push(Glyph {
+            text: input.text,
+            gid: input.gid,
+            font: input.font,
+            font_size: (self.text_state.font_size * 1_000_000.0).round() as i64,
+            origin: Point::new(
+                (origin_x * 1_000_000.0).round() as i64,
+                (origin_y * 1_000_000.0).round() as i64,
+            ),
+            advance: Point::new((advance * 1_000_000.0).round() as i64, 0),
+            trm: trm.to_micro(),
+            bbox_tight: input.bbox_tight,
+            bbox_loose: input.bbox_loose,
+            render_mode: self.text_state.render_mode,
+            dir: torcular_layout::TextDirection::Ltr,
+            vertical: false,
+            flags: torcular_layout::GlyphFlags::default(),
+        });
+        self.text_matrix = Matrix::translate(advance, 0.0).then(self.text_matrix);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_keeps_a_point() {
+        let (x, y) = Matrix::IDENTITY.apply(Point::new(100, 200));
+        assert!((x - 100.0).abs() < 1e-9);
+        assert!((y - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn translation_is_applied_after_identity() {
+        let m = Matrix::IDENTITY.then(Matrix::translate(5.0, 7.0));
+        let (x, y) = m.apply(Point::new(1, 2));
+        assert!((x - 6.0).abs() < 1e-9);
+        assert!((y - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn advance_matches_the_spec_formula() {
+        let state = TextState {
+            font_size: 12.0,
+            char_spacing: 1.0,
+            word_spacing: 2.0,
+            h_scale: 0.5,
+            ..TextState::default()
+        };
+        // (0.6 * 12 + 1 + 2) * 0.5 = 5.1
+        assert!((state.advance_x(600.0, 0.001, 0.0) - 5.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tj_adjustment_is_thousandths_of_an_em() {
+        let state = TextState {
+            font_size: 12.0,
+            ..TextState::default()
+        };
+        // (0.6 * 12 - 100/1000 * 12) = 6.0
+        assert!((state.advance_x(600.0, 0.001, 100.0) - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn text_space_matrix_includes_rise() {
+        let state = TextState {
+            font_size: 10.0,
+            h_scale: 2.0,
+            rise: 3.0,
+            ..TextState::default()
+        };
+        let m = state.text_space_matrix();
+        assert_eq!(m.a, 20.0);
+        assert_eq!(m.d, 10.0);
+        assert_eq!(m.f, 3.0);
+    }
+
+    #[test]
+    fn record_glyph_advances_the_text_matrix() {
+        let mut interp = ContentInterpreter::new(LayoutPage::new(0, Default::default()));
+        interp.text_state.font_size = 12.0;
+        interp.record_glyph(GlyphInput {
+            text: "A".into(),
+            gid: 36,
+            font: "F1".into(),
+            w_glyph: 600.0,
+            font_matrix_a: 0.001,
+            tj: 0.0,
+            bbox_tight: Rect::ZERO,
+            bbox_loose: Rect::ZERO,
+        });
+        assert_eq!(interp.page.glyphs.len(), 1);
+        assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
+    }
+}
