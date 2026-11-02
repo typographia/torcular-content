@@ -15,6 +15,7 @@ use torcular_render::{
     ShadingData, ShadingKind,
 };
 use torcular_syntax::lopdf::content::Content;
+use torcular_syntax::lopdf::decode_text_string;
 use torcular_syntax::{Document, Object, ObjectId};
 
 use crate::font::Font;
@@ -59,6 +60,10 @@ struct FormData {
     matrix: Matrix,
     group_alpha: Option<f32>,
     group_blend: BlendMode,
+    fonts: BTreeMap<Vec<u8>, Font>,
+    images: BTreeMap<Vec<u8>, Arc<ImageData>>,
+    extgstates: BTreeMap<Vec<u8>, ExtGState>,
+    shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
 }
 
 struct Frame {
@@ -69,6 +74,15 @@ struct Frame {
     soft_mask: Option<Arc<DisplayList>>,
     soft_mask_luminosity: bool,
     ops: Vec<DrawOp>,
+}
+
+/// An `ActualText` replacement spanning one `BDC`/`EMC` pair.  The glyphs are
+/// kept until the span closes so the replacement replaces the whole run,
+/// including any glyphs emitted by nested text operators.
+struct MarkedSpan {
+    start: usize,
+    actual: String,
+    origin: Option<Point>,
 }
 
 pub struct Interpreter {
@@ -83,6 +97,7 @@ pub struct Interpreter {
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     forms: BTreeMap<Vec<u8>, FormData>,
     form_depth: usize,
+    marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
     pending_clip: Option<(Rect, Vec<PathSegment>)>,
     path: Vec<PathSegment>,
@@ -118,6 +133,7 @@ impl Interpreter {
             shadings,
             forms,
             form_depth: 0,
+            marked_stack: Vec::new(),
             frames: vec![Frame {
                 clip: None,
                 clip_segments: None,
@@ -197,6 +213,7 @@ impl Interpreter {
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
         let saved_form_depth = self.form_depth;
+        let saved_marked_stack = std::mem::take(&mut self.marked_stack);
 
         self.core.ctm = form.matrix.then(saved_ctm);
         let result = self
@@ -219,6 +236,7 @@ impl Interpreter {
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
         self.form_depth = saved_form_depth;
+        self.marked_stack = saved_marked_stack;
         result
     }
 
@@ -488,6 +506,17 @@ impl Interpreter {
                         if self.form_depth < 16 {
                             self.form_depth += 1;
                             let saved = self.core.ctm;
+                            let merged_fonts = merge_resources(&self.fonts, &form.fonts);
+                            let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
+                            let merged_images = merge_resources(&self.images, &form.images);
+                            let saved_images = std::mem::replace(&mut self.images, merged_images);
+                            let merged_extgstates =
+                                merge_resources(&self.extgstates, &form.extgstates);
+                            let saved_extgstates =
+                                std::mem::replace(&mut self.extgstates, merged_extgstates);
+                            let merged_shadings = merge_resources(&self.shadings, &form.shadings);
+                            let saved_shadings =
+                                std::mem::replace(&mut self.shadings, merged_shadings);
                             self.core.ctm = form.matrix.then(saved);
                             if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
                                 self.frames.push(Frame {
@@ -506,12 +535,36 @@ impl Interpreter {
                                 let _ = self.run(&form.content);
                             }
                             self.core.ctm = saved;
+                            self.fonts = saved_fonts;
+                            self.images = saved_images;
+                            self.extgstates = saved_extgstates;
+                            self.shadings = saved_shadings;
                             self.form_depth -= 1;
                         } else {
                             self.diagnostics
                                 .push("form XObject recursion limit reached".to_string());
                         }
                     }
+                }
+            }
+            "BDC" | "BMC" => {
+                let actual = operation
+                    .operands
+                    .iter()
+                    .rev()
+                    .find_map(|object| object.as_dict().ok())
+                    .and_then(|dict| dict.get(b"ActualText").ok())
+                    .and_then(|object| decode_text_string(object).ok())
+                    .filter(|text| !text.is_empty());
+                self.marked_stack.push(actual.map(|actual| MarkedSpan {
+                    start: self.core.page.glyphs.len(),
+                    actual,
+                    origin: None,
+                }));
+            }
+            "EMC" => {
+                if let Some(Some(span)) = self.marked_stack.pop() {
+                    self.apply_actual_text(span);
                 }
             }
             "BT" => {
@@ -532,9 +585,13 @@ impl Interpreter {
                     match self.fonts.get(name) {
                         Some(font) => self.current_font = Some(font.clone()),
                         None => {
-                            self.current_font = None;
+                            // Damaged files routinely reference a missing or
+                            // null font resource.  pdfium falls back to
+                            // Helvetica metrics; matching that keeps the text
+                            // layer usable instead of dropping the whole run.
+                            self.current_font = Some(helvetica_font());
                             self.diagnostics.push(format!(
-                                "font resource /{} is not in the page resources",
+                                "font resource /{} is not in the page resources; using Helvetica",
                                 String::from_utf8_lossy(name)
                             ));
                         }
@@ -542,10 +599,7 @@ impl Interpreter {
                 } else if self.current_font.is_none() {
                     self.diagnostics
                         .push("Tf without a font name; using Helvetica metrics".to_string());
-                    self.current_font = Some(Font {
-                        base_name: "Helvetica".to_string(),
-                        ..Font::default()
-                    });
+                    self.current_font = Some(helvetica_font());
                 }
             }
             "Tc" => {
@@ -719,6 +773,104 @@ impl Interpreter {
         self.subpath_start = None;
     }
 
+    /// Replaces the glyphs emitted inside an `ActualText` span with one
+    /// synthetic glyph per replacement character.  pdfium keeps every
+    /// replacement character at the span origin (its bidi pass may reorder
+    /// them), so per-character origins are intentionally not advanced.  The
+    /// last glyph carries the original run's total advance, which keeps the
+    /// following glyph in the same layout run without inventing a gap.
+    fn apply_actual_text(&mut self, span: MarkedSpan) {
+        let glyphs = &mut self.core.page.glyphs;
+        let end = glyphs.len();
+        if span.start >= end {
+            return;
+        }
+        let chars: Vec<char> = span.actual.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+
+        let first = glyphs[span.start].clone();
+        let origin = span.origin.unwrap_or(first.origin);
+        let total_dx: i64 = glyphs[span.start..end]
+            .iter()
+            .map(|glyph| glyph.advance.x)
+            .sum();
+        let total_dy: i64 = glyphs[span.start..end]
+            .iter()
+            .map(|glyph| glyph.advance.y)
+            .sum();
+        let count = chars.len() as i64;
+        let fallback = (first.font_size.unsigned_abs() / 2) as i64;
+        let step_x = if total_dx != 0 {
+            total_dx / count
+        } else {
+            fallback
+        };
+        let step_y = if total_dy != 0 { total_dy / count } else { 0 };
+        let base = base_direction(&span.actual);
+        let mut direction = base;
+
+        let mut synthetic = Vec::with_capacity(chars.len());
+        for (index, ch) in chars.iter().enumerate() {
+            let index = index as i64;
+            if is_rtl_char(*ch) {
+                direction = torcular_layout::TextDirection::Rtl;
+            } else if ch.is_alphabetic() {
+                direction = torcular_layout::TextDirection::Ltr;
+            }
+            let text = if base == torcular_layout::TextDirection::Rtl {
+                mirror_bracket(*ch)
+            } else {
+                *ch
+            };
+            let mut glyph = first.clone();
+            glyph.text = text.to_string();
+            glyph.gid = 0;
+            glyph.origin = origin;
+            glyph.dir = direction;
+            glyph.advance = if index + 1 == count {
+                Point::new(total_dx, total_dy)
+            } else {
+                Point::new(0, 0)
+            };
+
+            let left = origin.x + step_x * index;
+            let right = origin.x + step_x * (index + 1);
+            let bottom = origin.y + step_y * index;
+            let top = origin.y + step_y * (index + 1);
+            if first.vertical {
+                glyph.bbox_tight = Rect::new(
+                    first.bbox_tight.left,
+                    bottom.min(top),
+                    first.bbox_tight.right,
+                    bottom.max(top),
+                );
+                glyph.bbox_loose = Rect::new(
+                    first.bbox_loose.left,
+                    bottom.min(top),
+                    first.bbox_loose.right,
+                    bottom.max(top),
+                );
+            } else {
+                glyph.bbox_tight = Rect::new(
+                    left.min(right),
+                    first.bbox_tight.bottom,
+                    left.max(right),
+                    first.bbox_tight.top,
+                );
+                glyph.bbox_loose = Rect::new(
+                    left.min(right),
+                    first.bbox_loose.bottom,
+                    left.max(right),
+                    first.bbox_loose.top,
+                );
+            }
+            synthetic.push(glyph);
+        }
+        glyphs.splice(span.start..end, synthetic);
+    }
+
     fn show_array(&mut self, items: &[Object]) {
         for item in items {
             match item {
@@ -779,6 +931,14 @@ impl Interpreter {
                 w_vertical: font.vertical_width(code),
             });
 
+            // `ActualText` is positioned at the first glyph of the marked
+            // span.  Capture that origin before the text matrix advances.
+            if let Some(Some(span)) = self.marked_stack.last_mut() {
+                if span.origin.is_none() {
+                    span.origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
+                }
+            }
+
             if self.core.text_state.render_mode != 3 {
                 if has_outline && !pen.segments.is_empty() {
                     let bbox = path_bbox(&pen.segments);
@@ -801,6 +961,65 @@ impl Interpreter {
                 }
             }
         }
+    }
+}
+
+/// pdfium's fallback for a missing or null font resource.
+fn helvetica_font() -> Font {
+    Font {
+        base_name: "Helvetica".to_string(),
+        ..Font::default()
+    }
+}
+
+/// True for the scripts that are written right-to-left.  This is a script
+/// test, not a bidi level: neutrals inherit the previous strong direction in
+/// `apply_actual_text`.
+fn is_rtl_char(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0700..=0x074F
+            | 0x0750..=0x077F
+            | 0x0780..=0x07BF
+            | 0x07C0..=0x07FF
+            | 0x0800..=0x08FF
+            | 0xFB1D..=0xFB4F
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
+
+/// The paragraph direction used for bracket mirroring.  Digits and
+/// punctuation are neutral; the first letter with a strong direction wins.
+fn base_direction(text: &str) -> torcular_layout::TextDirection {
+    for ch in text.chars() {
+        if is_rtl_char(ch) {
+            return torcular_layout::TextDirection::Rtl;
+        }
+        if ch.is_alphabetic() {
+            return torcular_layout::TextDirection::Ltr;
+        }
+    }
+    torcular_layout::TextDirection::Ltr
+}
+
+/// Unicode bracket mirroring, applied when the paragraph resolves RTL.
+fn mirror_bracket(ch: char) -> char {
+    match ch {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        _ => ch,
     }
 }
 
@@ -835,111 +1054,135 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
 fn collect_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
     let mut fonts = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
-            continue;
-        };
-        for (name, value) in entries.iter() {
-            if fonts.contains_key(name) {
-                continue;
-            }
-            let dict = match value {
-                Object::Reference(id) => doc.get_dictionary(*id).ok(),
-                Object::Dictionary(dict) => Some(dict),
-                _ => None,
-            };
-            if let Some(dict) = dict {
-                fonts.insert(name.clone(), Font::from_dict(doc, dict));
-            }
-        }
+        extend_fonts(doc, resource, &mut fonts);
     }
     fonts
+}
+
+fn extend_fonts(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    fonts: &mut BTreeMap<Vec<u8>, Font>,
+) {
+    let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
+        return;
+    };
+    for (name, value) in entries.iter() {
+        if fonts.contains_key(name) {
+            continue;
+        }
+        let dict = match value {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        };
+        if let Some(dict) = dict {
+            fonts.insert(name.clone(), Font::from_dict(doc, dict));
+        }
+    }
 }
 
 fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
     let mut images = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        let Ok(xobjects) = resource
-            .get_deref(b"XObject", doc)
-            .and_then(Object::as_dict)
-        else {
-            continue;
-        };
-        for (name, value) in xobjects.iter() {
-            let stream = match value {
-                Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
-                Object::Stream(stream) => Some(stream),
-                _ => None,
-            };
-            let Some(stream) = stream else {
-                continue;
-            };
-            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
-                continue;
-            }
-            if let Some(image) = image_data(doc, stream) {
-                images.insert(name.clone(), Arc::new(image));
-            }
-        }
+        extend_images(doc, resource, &mut images);
     }
     images
+}
+
+fn extend_images(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    images: &mut BTreeMap<Vec<u8>, Arc<ImageData>>,
+) {
+    let Ok(xobjects) = resource
+        .get_deref(b"XObject", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in xobjects.iter() {
+        let stream = match value {
+            Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
+            Object::Stream(stream) => Some(stream),
+            _ => None,
+        };
+        let Some(stream) = stream else {
+            continue;
+        };
+        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
+            continue;
+        }
+        if let Some(image) = image_data(doc, stream) {
+            images.insert(name.clone(), Arc::new(image));
+        }
+    }
 }
 
 fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, ExtGState> {
     let mut states = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        let Ok(extgstates) = resource
-            .get_deref(b"ExtGState", doc)
-            .and_then(Object::as_dict)
-        else {
-            continue;
-        };
-        for (name, value) in extgstates.iter() {
-            let dict = match value {
-                Object::Reference(id) => doc.get_dictionary(*id).ok(),
-                Object::Dictionary(dict) => Some(dict),
-                _ => None,
-            };
-            let Some(dict) = dict else {
-                continue;
-            };
-            let fill_alpha = dict
-                .get_deref(b"ca", doc)
-                .and_then(Object::as_float)
-                .unwrap_or(1.0);
-            let stroke_alpha = dict
-                .get_deref(b"CA", doc)
-                .and_then(Object::as_float)
-                .unwrap_or(1.0);
-            let (soft_mask, soft_mask_luminosity) = dict
-                .get_deref(b"SMask", doc)
-                .and_then(Object::as_dict)
-                .ok()
-                .map(|mask| {
-                    let luminosity = mask
-                        .get_deref(b"S", doc)
-                        .and_then(Object::as_name)
-                        .map(|name| name == b"Luminosity")
-                        .unwrap_or(true);
-                    let form = mask
-                        .get_deref(b"G", doc)
-                        .and_then(Object::as_stream)
-                        .ok()
-                        .and_then(|stream| form_data(doc, stream));
-                    (form, luminosity)
-                })
-                .unwrap_or((None, true));
-            states.insert(
-                name.clone(),
-                ExtGState {
-                    fill_alpha: fill_alpha.clamp(0.0, 1.0),
-                    stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
-                    soft_mask,
-                    soft_mask_luminosity,
-                },
-            );
-        }
+        extend_extgstates(doc, resource, &mut states);
     }
     states
+}
+
+fn extend_extgstates(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    states: &mut BTreeMap<Vec<u8>, ExtGState>,
+) {
+    let Ok(extgstates) = resource
+        .get_deref(b"ExtGState", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in extgstates.iter() {
+        let dict = match value {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        };
+        let Some(dict) = dict else {
+            continue;
+        };
+        let fill_alpha = dict
+            .get_deref(b"ca", doc)
+            .and_then(Object::as_float)
+            .unwrap_or(1.0);
+        let stroke_alpha = dict
+            .get_deref(b"CA", doc)
+            .and_then(Object::as_float)
+            .unwrap_or(1.0);
+        let (soft_mask, soft_mask_luminosity) = dict
+            .get_deref(b"SMask", doc)
+            .and_then(Object::as_dict)
+            .ok()
+            .map(|mask| {
+                let luminosity = mask
+                    .get_deref(b"S", doc)
+                    .and_then(Object::as_name)
+                    .map(|name| name == b"Luminosity")
+                    .unwrap_or(true);
+                let form = mask
+                    .get_deref(b"G", doc)
+                    .and_then(Object::as_stream)
+                    .ok()
+                    .and_then(|stream| form_data(doc, stream));
+                (form, luminosity)
+            })
+            .unwrap_or((None, true));
+        states.insert(
+            name.clone(),
+            ExtGState {
+                fill_alpha: fill_alpha.clamp(0.0, 1.0),
+                stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
+                soft_mask,
+                soft_mask_luminosity,
+            },
+        );
+    }
 }
 
 fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, FormData> {
@@ -1025,38 +1268,80 @@ fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<
                 .map(BlendMode::from_pdf_name)
         })
         .unwrap_or_default();
+    let mut resources = ResourceMaps::default();
+    if let Ok(resource) = stream
+        .dict
+        .get_deref(b"Resources", doc)
+        .and_then(Object::as_dict)
+    {
+        extend_fonts(doc, resource, &mut resources.fonts);
+        extend_images(doc, resource, &mut resources.images);
+        extend_extgstates(doc, resource, &mut resources.extgstates);
+        extend_shadings(doc, resource, &mut resources.shadings);
+    }
     Some(FormData {
         content: Arc::new(content),
         matrix,
         group_alpha,
         group_blend,
+        fonts: resources.fonts,
+        images: resources.images,
+        extgstates: resources.extgstates,
+        shadings: resources.shadings,
     })
+}
+
+#[derive(Default)]
+struct ResourceMaps {
+    fonts: BTreeMap<Vec<u8>, Font>,
+    images: BTreeMap<Vec<u8>, Arc<ImageData>>,
+    extgstates: BTreeMap<Vec<u8>, ExtGState>,
+    shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
+}
+
+fn merge_resources<K: Ord + Clone, V: Clone>(
+    parent: &BTreeMap<K, V>,
+    child: &BTreeMap<K, V>,
+) -> BTreeMap<K, V> {
+    let mut merged = parent.clone();
+    for (name, value) in child {
+        merged.insert(name.clone(), value.clone());
+    }
+    merged
 }
 
 fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
     let mut shadings = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        let Ok(entries) = resource
-            .get_deref(b"Shading", doc)
-            .and_then(Object::as_dict)
-        else {
-            continue;
-        };
-        for (name, value) in entries.iter() {
-            let dict = match value {
-                Object::Reference(id) => doc.get_dictionary(*id).ok(),
-                Object::Dictionary(dict) => Some(dict),
-                _ => None,
-            };
-            let Some(dict) = dict else {
-                continue;
-            };
-            if let Some(shading) = parse_shading(doc, dict) {
-                shadings.insert(name.clone(), Arc::new(shading));
-            }
-        }
+        extend_shadings(doc, resource, &mut shadings);
     }
     shadings
+}
+
+fn extend_shadings(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    shadings: &mut BTreeMap<Vec<u8>, Arc<ShadingData>>,
+) {
+    let Ok(entries) = resource
+        .get_deref(b"Shading", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in entries.iter() {
+        let dict = match value {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        };
+        let Some(dict) = dict else {
+            continue;
+        };
+        if let Some(shading) = parse_shading(doc, dict) {
+            shadings.insert(name.clone(), Arc::new(shading));
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1820,6 +2105,36 @@ end
     }
 
     #[test]
+    fn actual_text_replaces_the_span_at_one_origin() {
+        let (doc, page_id) = page_with_text(
+            "BT /F1 12 Tf 20 200 Td (A) Tj \
+             /Span << /ActualText <FEFF05DD005B0029> >> BDC \
+             20 0 Td (AAAA) Tj EMC ET",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+
+        assert_eq!(page.glyphs.len(), 4);
+        let replaced = &page.glyphs[1..];
+        assert_eq!(
+            replaced
+                .iter()
+                .map(|glyph| glyph.text.as_str())
+                .collect::<Vec<_>>(),
+            ["ם", "]", "("]
+        );
+        for glyph in replaced {
+            assert_eq!(glyph.origin.x, 40_000_000);
+            assert_eq!(glyph.origin.y, 200_000_000);
+            assert_eq!(glyph.dir, torcular_layout::TextDirection::Rtl);
+        }
+        // The replacement consumes the original four-glyph advance.
+        let total: i64 = replaced.iter().map(|glyph| glyph.advance.x).sum();
+        assert_eq!(total, 28_800_000);
+    }
+
+    #[test]
     fn a_tj_adjustment_moves_the_next_glyph_left() {
         let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td [(A) 1000 (A)] TJ ET");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
@@ -1967,12 +2282,14 @@ end
     }
 
     #[test]
-    fn a_missing_font_is_a_diagnostic_not_a_panic() {
+    fn a_missing_font_falls_back_to_helvetica() {
         let (doc, page_id) = page_with_text("BT /Missing 12 Tf 100 200 Td (A) Tj ET");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let diagnostics = interpreter.diagnostics().to_vec();
-        assert!(interpreter.finish().glyphs.is_empty());
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs.len(), 1);
+        assert_eq!(page.glyphs[0].text, "A");
         assert!(diagnostics.iter().any(|line| line.contains("Missing")));
     }
 }

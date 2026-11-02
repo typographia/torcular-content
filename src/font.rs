@@ -783,17 +783,28 @@ const TIMES_WIDTHS: [f64; 95] = [
 ];
 
 fn standard_width(base_name: &str, code: u32) -> f64 {
-    if !(32..=126).contains(&code) {
-        return 0.0;
-    }
     let name = base_name.to_ascii_lowercase();
-    if name.contains("courier") {
-        return 600.0;
+    let courier = name.contains("courier");
+    let times = name.contains("times") || name.contains("serif");
+    // Positions that StandardEncoding leaves undefined are rendered by
+    // pdfium with the font's space advance, not a zero-width .notdef.
+    // This matters for control bytes that occur in wild PDFs.
+    if !(32..=126).contains(&code) {
+        return if courier {
+            600.0
+        } else if times {
+            250.0
+        } else {
+            278.0
+        };
     }
-    if name.contains("times") || name.contains("serif") {
-        return TIMES_WIDTHS[(code - 32) as usize];
+    if courier {
+        600.0
+    } else if times {
+        TIMES_WIDTHS[(code - 32) as usize]
+    } else {
+        HELVETICA_WIDTHS[(code - 32) as usize]
     }
-    HELVETICA_WIDTHS[(code - 32) as usize]
 }
 
 fn parse_cid_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64> {

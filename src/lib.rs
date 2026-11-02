@@ -14,6 +14,21 @@ pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 
 use torcular_layout::{Glyph, LayoutPage, Point, Rect};
 
+/// Text rendered below this effective size (after the text matrix and CTM)
+/// is invisible in practice and is not part of pdfium's text page.
+const MIN_TEXT_SIZE: f64 = 0.02;
+
+/// Zero-width format characters that do not contribute to the text layer.
+fn is_ignorable_text(text: &str) -> bool {
+    text.is_empty()
+        || text.chars().all(|ch| {
+            matches!(
+                ch,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
+        })
+}
+
 /// A 2D affine matrix in PDF's `[a b c d e f]` convention.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix {
@@ -220,27 +235,34 @@ impl ContentInterpreter {
         let text_to_user = self.text_matrix.then(self.ctm);
         let (base_x, base_y) = text_to_user.apply_xy(0.0, 0.0);
         let (next_x, next_y) = text_to_user.apply_xy(dx, dy);
-        self.page.glyphs.push(Glyph {
-            text: input.text,
-            gid: input.gid,
-            font: input.font,
-            font_size: (self.text_state.font_size * 1_000_000.0).round() as i64,
-            origin: Point::new(
-                (origin_x * 1_000_000.0).round() as i64,
-                (origin_y * 1_000_000.0).round() as i64,
-            ),
-            advance: Point::new(
-                ((next_x - base_x) * 1_000_000.0).round() as i64,
-                ((next_y - base_y) * 1_000_000.0).round() as i64,
-            ),
-            trm: trm.to_micro(),
-            bbox_tight: input.bbox_tight,
-            bbox_loose: input.bbox_loose,
-            render_mode: self.text_state.render_mode,
-            dir: torcular_layout::TextDirection::Ltr,
-            vertical: input.vertical,
-            flags: torcular_layout::GlyphFlags::default(),
-        });
+        // pdfium's text page omits sub-visible text and zero-width format
+        // characters.  The advance still has to be applied so the following
+        // visible glyphs stay in place.
+        let effective_size = trm.a.hypot(trm.b).min(trm.c.hypot(trm.d));
+        let visible = effective_size >= MIN_TEXT_SIZE && !is_ignorable_text(&input.text);
+        if visible {
+            self.page.glyphs.push(Glyph {
+                text: input.text,
+                gid: input.gid,
+                font: input.font,
+                font_size: (self.text_state.font_size * 1_000_000.0).round() as i64,
+                origin: Point::new(
+                    (origin_x * 1_000_000.0).round() as i64,
+                    (origin_y * 1_000_000.0).round() as i64,
+                ),
+                advance: Point::new(
+                    ((next_x - base_x) * 1_000_000.0).round() as i64,
+                    ((next_y - base_y) * 1_000_000.0).round() as i64,
+                ),
+                trm: trm.to_micro(),
+                bbox_tight: input.bbox_tight,
+                bbox_loose: input.bbox_loose,
+                render_mode: self.text_state.render_mode,
+                dir: torcular_layout::TextDirection::Ltr,
+                vertical: input.vertical,
+                flags: torcular_layout::GlyphFlags::default(),
+            });
+        }
         self.text_matrix = Matrix::translate(dx, dy).then(self.text_matrix);
     }
 }
