@@ -176,9 +176,17 @@ impl Font {
                     .iter()
                     .filter_map(|object| doc.dereference(object).ok())
                     .filter_map(|(_, object)| object.as_float().ok())
-                    // pdfium stores simple-font widths as integer glyph
-                    // units; fractional /Widths entries are truncated.
-                    .map(|value| f64::from(value).trunc())
+                    // pdfium stores non-Type3 simple-font widths as integer
+                    // glyph units; fractional /Widths entries are truncated.
+                    // Type3 keeps the exact value because the FontMatrix
+                    // scale is applied afterwards.
+                    .map(|value| {
+                        if font.type3 {
+                            f64::from(value)
+                        } else {
+                            f64::from(value).trunc()
+                        }
+                    })
                     .collect();
             }
         }
