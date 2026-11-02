@@ -55,10 +55,12 @@ struct ExtGState {
 struct FormData {
     content: Arc<Vec<u8>>,
     matrix: Matrix,
+    group_alpha: Option<f32>,
 }
 
 struct Frame {
     clip: Option<Rect>,
+    alpha: Option<f32>,
     ops: Vec<DrawOp>,
 }
 
@@ -116,6 +118,7 @@ impl Interpreter {
             form_depth: 0,
             frames: vec![Frame {
                 clip: None,
+                alpha: None,
                 ops: Vec::new(),
             }],
             pending_clip: None,
@@ -150,14 +153,7 @@ impl Interpreter {
         self.core.page.group();
         while self.frames.len() > 1 {
             let frame = self.frames.pop().expect("checked above");
-            let clip = frame.clip.unwrap_or(Rect::ZERO);
-            let op = DrawOp::Clip {
-                bbox: clip,
-                ops: frame.ops,
-            };
-            if let Some(parent) = self.frames.last_mut() {
-                parent.ops.push(op);
-            }
+            self.push_frame_to_parent(frame);
         }
         let frame = self.frames.pop().expect("a base frame always exists");
         (self.core.page, DisplayList { ops: frame.ops })
@@ -166,6 +162,28 @@ impl Interpreter {
     fn push_op(&mut self, op: DrawOp) {
         if let Some(frame) = self.frames.last_mut() {
             frame.ops.push(op);
+        }
+    }
+
+    fn push_frame_to_parent(&mut self, frame: Frame) {
+        let op = if let Some(alpha) = frame.alpha {
+            DrawOp::Group {
+                alpha,
+                ops: frame.ops,
+            }
+        } else if let Some(clip) = frame.clip {
+            DrawOp::Clip {
+                bbox: clip,
+                ops: frame.ops,
+            }
+        } else {
+            if let Some(parent) = self.frames.last_mut() {
+                parent.ops.extend(frame.ops);
+            }
+            return;
+        };
+        if let Some(parent) = self.frames.last_mut() {
+            parent.ops.push(op);
         }
     }
 
@@ -208,14 +226,7 @@ impl Interpreter {
                     self.line_width = state.line_width;
                     while self.frames.len() > state.frame_depth {
                         let frame = self.frames.pop().expect("checked above");
-                        let clip = frame.clip.unwrap_or(Rect::ZERO);
-                        let op = DrawOp::Clip {
-                            bbox: clip,
-                            ops: frame.ops,
-                        };
-                        if let Some(parent) = self.frames.last_mut() {
-                            parent.ops.push(op);
-                        }
+                        self.push_frame_to_parent(frame);
                     }
                 }
             }
@@ -352,6 +363,7 @@ impl Interpreter {
                 if let Some(clip) = self.pending_clip.take() {
                     self.frames.push(Frame {
                         clip: Some(clip),
+                        alpha: None,
                         ops: Vec::new(),
                     });
                 }
@@ -389,7 +401,18 @@ impl Interpreter {
                             self.form_depth += 1;
                             let saved = self.core.ctm;
                             self.core.ctm = form.matrix.then(saved);
-                            let _ = self.run(&form.content);
+                            if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
+                                self.frames.push(Frame {
+                                    clip: None,
+                                    alpha: Some(alpha),
+                                    ops: Vec::new(),
+                                });
+                                let _ = self.run(&form.content);
+                                let frame = self.frames.pop().expect("pushed above");
+                                self.push_frame_to_parent(frame);
+                            } else {
+                                let _ = self.run(&form.content);
+                            }
                             self.core.ctm = saved;
                             self.form_depth -= 1;
                         } else {
@@ -579,6 +602,7 @@ impl Interpreter {
         if let Some(clip) = self.pending_clip.take() {
             self.frames.push(Frame {
                 clip: Some(clip),
+                alpha: None,
                 ops: Vec::new(),
             });
         }
@@ -805,11 +829,25 @@ fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, FormDat
                     })
                 })
                 .unwrap_or(Matrix::IDENTITY);
+            let group_alpha = stream
+                .dict
+                .get_deref(b"Group", doc)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|group| {
+                    group
+                        .get_deref(b"ca", doc)
+                        .and_then(Object::as_float)
+                        .ok()
+                        .or_else(|| group.get_deref(b"CA", doc).and_then(Object::as_float).ok())
+                })
+                .filter(|value| *value < 0.999);
             forms.insert(
                 name.clone(),
                 FormData {
                     content: Arc::new(content),
                     matrix,
+                    group_alpha,
                 },
             );
         }
