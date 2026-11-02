@@ -37,6 +37,10 @@ pub struct Font {
     pub cid_widths: BTreeMap<u32, f64>,
     /// `/DW`, in 1/1000 em.
     pub default_width: f64,
+    /// Vertical widths from `/W2`, keyed by CID; values are normally negative.
+    pub vertical_widths: BTreeMap<u32, f64>,
+    /// The second element of `/DW2`, normally -1000.
+    pub default_vertical_width: f64,
     /// An owned ToUnicode map, shared by cloned font handles.
     pub to_unicode: Option<Arc<ToUnicodeCMap>>,
     /// The predefined `UniGB-UCS2-*` / `UniGB-UTF16-*` CMaps store UTF-16BE
@@ -62,6 +66,8 @@ impl Default for Font {
             code_len: 1,
             cid_widths: BTreeMap::new(),
             default_width: 1000.0,
+            vertical_widths: BTreeMap::new(),
+            default_vertical_width: -1000.0,
             to_unicode: None,
             unicode_utf16: false,
             simple_text: HashMap::new(),
@@ -154,6 +160,14 @@ impl Font {
         }
     }
 
+    /// The vertical displacement (`w1`) for a CID.
+    pub fn vertical_width(&self, code: u32) -> f64 {
+        self.vertical_widths
+            .get(&code)
+            .copied()
+            .unwrap_or(self.default_vertical_width)
+    }
+
     pub fn decode(&self, code: u32, code_len: u8) -> String {
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
@@ -205,6 +219,18 @@ impl Font {
 
         if let Ok(widths) = descendant.get_deref(b"W", doc).and_then(Object::as_array) {
             self.cid_widths = parse_cid_widths(doc, widths);
+        }
+        if let Ok(default) = descendant.get_deref(b"DW2", doc).and_then(Object::as_array) {
+            if let Some(value) = default
+                .get(1)
+                .and_then(|object| doc.dereference(object).ok())
+                .and_then(|(_, object)| object.as_float().ok())
+            {
+                self.default_vertical_width = f64::from(value);
+            }
+        }
+        if let Ok(widths) = descendant.get_deref(b"W2", doc).and_then(Object::as_array) {
+            self.vertical_widths = parse_vertical_widths(doc, widths);
         }
 
         if let Ok(descriptor) = descendant
@@ -331,6 +357,45 @@ fn parse_cid_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64> {
                 map.insert(cid, width);
             }
             index += 3;
+        } else {
+            break;
+        }
+    }
+    map
+}
+
+fn parse_vertical_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64> {
+    let mut map = BTreeMap::new();
+    let mut index = 0;
+    while index + 1 < widths.len() {
+        let Some(first) = numeric(doc, &widths[index]) else {
+            break;
+        };
+        let first = first as u32;
+        let Ok(next) = doc
+            .dereference(&widths[index + 1])
+            .map(|(_, object)| object)
+        else {
+            break;
+        };
+        if let Ok(list) = next.as_array() {
+            for (offset, chunk) in list.chunks(3).enumerate() {
+                if let Some(width) = chunk.first().and_then(|object| numeric(doc, object)) {
+                    map.insert(first + offset as u32, width);
+                }
+            }
+            index += 2;
+        } else if index + 3 < widths.len() {
+            let Some(last) = numeric(doc, &widths[index + 1]) else {
+                break;
+            };
+            let Some(width) = numeric(doc, &widths[index + 2]) else {
+                break;
+            };
+            for cid in first..=(last as u32) {
+                map.insert(cid, width);
+            }
+            index += 5;
         } else {
             break;
         }

@@ -272,6 +272,7 @@ impl Interpreter {
                 bbox_loose,
                 word_space: !font.composite && code == 32,
                 vertical: font.vertical,
+                w_vertical: font.vertical_width(code),
             });
         }
     }

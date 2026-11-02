@@ -120,6 +120,14 @@ impl TextState {
             * self.h_scale
     }
 
+    /// The vertical displacement used by writing mode 1 (`W2` metrics).
+    /// `w_vertical` is normally negative, so the text advances down the page.
+    pub fn advance_y(&self, w_vertical: f64, font_matrix_a: f64, tj: f64, word_space: bool) -> f64 {
+        let w_text = w_vertical * font_matrix_a;
+        let word_spacing = if word_space { self.word_spacing } else { 0.0 };
+        w_text * self.font_size + self.char_spacing + word_spacing - tj / 1000.0 * self.font_size
+    }
+
     /// `Tsm = [Tfs*Th, 0, 0, Tfs, 0, Ts]`.
     pub fn text_space_matrix(&self) -> Matrix {
         Matrix::new(
@@ -153,9 +161,10 @@ pub struct GlyphInput {
     /// True only for the single-byte code 32 in horizontal writing mode; the
     /// word-spacing parameter `Tw` applies to that code alone.
     pub word_space: bool,
-    /// Vertical writing mode.  The first slice records the flag and the
-    /// horizontal metrics; vertical advance/`W2` is the next slice.
+    /// Vertical writing mode.  `w_vertical` is the `W2` value; when it is
+    /// absent the caller falls back to zero and the glyph does not advance.
     pub vertical: bool,
+    pub w_vertical: f64,
 }
 
 /// The first slice of the content interpreter: text state, text matrix and the
@@ -182,12 +191,27 @@ impl ContentInterpreter {
     /// dictionary.  The caller supplies the tight and loose boxes; a later
     /// slice derives them from the font program.
     pub fn record_glyph(&mut self, input: GlyphInput) {
-        let advance = self.text_state.advance_x(
-            input.w_glyph,
-            input.font_matrix_a,
-            input.tj,
-            input.word_space,
-        );
+        let (dx, dy) = if input.vertical {
+            (
+                0.0,
+                self.text_state.advance_y(
+                    input.w_vertical,
+                    input.font_matrix_a,
+                    input.tj,
+                    input.word_space,
+                ),
+            )
+        } else {
+            (
+                self.text_state.advance_x(
+                    input.w_glyph,
+                    input.font_matrix_a,
+                    input.tj,
+                    input.word_space,
+                ),
+                0.0,
+            )
+        };
         let trm = self.text_state.rendering_matrix(self.text_matrix, self.ctm);
         let (origin_x, origin_y) = trm.apply_xy(0.0, 0.0);
         // The text-matrix translation is in user-space points; the text
@@ -195,7 +219,7 @@ impl ContentInterpreter {
         // applied to the already-scaled advance.
         let text_to_user = self.text_matrix.then(self.ctm);
         let (base_x, base_y) = text_to_user.apply_xy(0.0, 0.0);
-        let (next_x, next_y) = text_to_user.apply_xy(advance, 0.0);
+        let (next_x, next_y) = text_to_user.apply_xy(dx, dy);
         self.page.glyphs.push(Glyph {
             text: input.text,
             gid: input.gid,
@@ -217,7 +241,7 @@ impl ContentInterpreter {
             vertical: input.vertical,
             flags: torcular_layout::GlyphFlags::default(),
         });
-        self.text_matrix = Matrix::translate(advance, 0.0).then(self.text_matrix);
+        self.text_matrix = Matrix::translate(dx, dy).then(self.text_matrix);
     }
 }
 
@@ -292,6 +316,7 @@ mod tests {
             bbox_loose: Rect::ZERO,
             word_space: false,
             vertical: false,
+            w_vertical: 0.0,
         });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
