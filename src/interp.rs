@@ -520,7 +520,13 @@ impl Interpreter {
             }
             "ET" => {}
             "Tf" => {
-                let size = number(&operation.operands, 1).unwrap_or(0.0);
+                let size = number(&operation.operands, 1)
+                    .or_else(|| {
+                        (operation.operands.len() == 1)
+                            .then(|| number(&operation.operands, 0))
+                            .flatten()
+                    })
+                    .unwrap_or(0.0);
                 self.core.text_state.font_size = size;
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     match self.fonts.get(name) {
@@ -533,6 +539,13 @@ impl Interpreter {
                             ));
                         }
                     }
+                } else if self.current_font.is_none() {
+                    self.diagnostics
+                        .push("Tf without a font name; using Helvetica metrics".to_string());
+                    self.current_font = Some(Font {
+                        base_name: "Helvetica".to_string(),
+                        ..Font::default()
+                    });
                 }
             }
             "Tc" => {
