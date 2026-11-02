@@ -244,15 +244,12 @@ impl Interpreter {
         let Some(font) = self.current_font.clone() else {
             return;
         };
-        if font.composite {
-            self.diagnostics.push(format!(
-                "font /{} is Type0/CID; width resolution is not implemented yet",
-                font.base_name
-            ));
-            return;
-        }
-
-        for &code in bytes {
+        let code_len = usize::from(font.code_len.max(1));
+        for chunk in bytes.chunks(code_len) {
+            let code = chunk
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+            let actual_len = chunk.len() as u8;
             let w_glyph = font.width(code);
             let w_text = w_glyph * font.font_matrix_a;
             let trm = self
@@ -264,15 +261,16 @@ impl Interpreter {
             let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
 
             self.core.record_glyph(GlyphInput {
-                text: decode_simple_byte(code),
-                gid: u32::from(code),
+                text: font.decode(code, actual_len),
+                gid: code,
                 font: font.base_name.clone(),
                 w_glyph,
                 font_matrix_a: font.font_matrix_a,
                 tj: 0.0,
                 bbox_tight,
                 bbox_loose,
-                word_space: code == 32,
+                word_space: !font.composite && code == 32,
+                vertical: font.vertical,
             });
         }
     }
@@ -320,19 +318,83 @@ fn transform_bbox(matrix: Matrix, left: f64, bottom: f64, right: f64, top: f64) 
     )
 }
 
-/// Placeholder until the encoding/ToUnicode slice.  PDF StandardEncoding is
-/// not Latin-1; this only guarantees ASCII round-trips.
-fn decode_simple_byte(code: u8) -> String {
-    match code {
-        0 => "\u{FFFD}".to_string(),
-        _ => char::from(code).to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
+
+    fn page_with_type0_text(content: &str) -> (Document, ObjectId) {
+        let to_unicode = r#"
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfchar
+<0001> <4E2D>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+"#;
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let to_unicode_id =
+            doc.add_object(Stream::new(dictionary! {}, to_unicode.as_bytes().to_vec()));
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "TestCJK",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => "Adobe",
+                "Ordering" => "Identity",
+                "Supplement" => 0,
+            },
+            "DW" => 1000,
+            "W" => vec![
+                Object::Integer(1),
+                Object::Array(vec![Object::Integer(500)]),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "TestCJK",
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => to_unicode_id,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
 
     fn page_with_text(content: &str) -> (Document, ObjectId) {
         let mut doc = Document::new();
@@ -410,6 +472,20 @@ mod tests {
 
         assert_eq!(page.glyphs.len(), 2);
         assert_eq!(page.glyphs[1].origin.y, 186_000_000);
+    }
+
+    #[test]
+    fn type0_uses_cid_widths_and_to_unicode() {
+        let (doc, page_id) = page_with_type0_text("BT /F1 12 Tf 100 200 Td <0001> Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+
+        assert_eq!(page.glyphs.len(), 1);
+        let glyph = &page.glyphs[0];
+        assert_eq!(glyph.text, "中");
+        assert_eq!(glyph.gid, 1);
+        assert_eq!(glyph.advance.x, 6_000_000);
     }
 
     #[test]

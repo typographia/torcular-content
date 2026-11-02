@@ -1,11 +1,16 @@
-//! Simple-font metrics for the first text-layout slice.
+//! Font metrics for the text-layout slice.
 //!
-//! Only the parts that decide glyph advance are here: `/FirstChar`,
-//! `/Widths`, `/MissingWidth`, `/FontMatrix` and the ascent/descent used for
-//! the loose box.  Composite fonts, encoding and ToUnicode are later work; a
-//! composite font is flagged so the interpreter does not silently treat its
-//! bytes as one-byte codes.
+//! Simple fonts use `/FirstChar` + `/Widths`; Type0/CID fonts use the
+//! descendant font's `/W` + `/DW`.  Type0 byte strings are split into 2-byte
+//! codes (Identity-H/V and the common CJK CMaps), and text is decoded through
+//! `/ToUnicode` when it is present.  A Type0 font without a ToUnicode map is
+//! still positioned correctly, but its text is marked with U+FFFD rather than
+//! guessed.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
 #[derive(Clone, Debug)]
@@ -22,9 +27,23 @@ pub struct Font {
     pub bbox: [f64; 4],
     /// `FontMatrix[0]`; 0.001 for ordinary fonts, different for Type3.
     pub font_matrix_a: f64,
-    /// A Type0/CID font needs its CMap and descendant widths before its bytes
-    /// can be treated as character codes.
+    /// A Type0/CID font splits its string into multi-byte codes.
     pub composite: bool,
+    /// Vertical writing mode (Identity-V or a `-V` CMap).
+    pub vertical: bool,
+    /// 1 for simple fonts, 2 for the Identity/CMap families we handle.
+    pub code_len: u8,
+    /// Explicit CID widths from `/W`, keyed by CID.
+    pub cid_widths: BTreeMap<u32, f64>,
+    /// `/DW`, in 1/1000 em.
+    pub default_width: f64,
+    /// An owned ToUnicode map, shared by cloned font handles.
+    pub to_unicode: Option<Arc<ToUnicodeCMap>>,
+    /// The predefined `UniGB-UCS2-*` / `UniGB-UTF16-*` CMaps store UTF-16BE
+    /// code units directly, with no ToUnicode stream.
+    pub unicode_utf16: bool,
+    /// A simple-font code → text map built from its encoding.
+    pub simple_text: HashMap<u8, String>,
 }
 
 impl Default for Font {
@@ -39,6 +58,13 @@ impl Default for Font {
             bbox: [0.0, -0.2, 1.0, 0.8],
             font_matrix_a: 0.001,
             composite: false,
+            vertical: false,
+            code_len: 1,
+            cid_widths: BTreeMap::new(),
+            default_width: 1000.0,
+            to_unicode: None,
+            unicode_utf16: false,
+            simple_text: HashMap::new(),
         }
     }
 }
@@ -55,19 +81,29 @@ impl Font {
             font.composite = subtype == b"Type0";
         }
 
-        font.first_char = dict
-            .get_deref(b"FirstChar", doc)
-            .and_then(Object::as_i64)
-            .unwrap_or(0)
-            .clamp(0, u16::MAX as i64) as u16;
+        if font.composite {
+            font.code_len = 2;
+            font.vertical = dict
+                .get_deref(b"Encoding", doc)
+                .and_then(Object::as_name)
+                .map(|name| name.ends_with(b"-V"))
+                .unwrap_or(false);
+            font.read_descendant(doc, dict);
+        } else {
+            font.first_char = dict
+                .get_deref(b"FirstChar", doc)
+                .and_then(Object::as_i64)
+                .unwrap_or(0)
+                .clamp(0, u16::MAX as i64) as u16;
 
-        if let Ok(widths) = dict.get_deref(b"Widths", doc).and_then(Object::as_array) {
-            font.widths = widths
-                .iter()
-                .filter_map(|object| doc.dereference(object).ok())
-                .filter_map(|(_, object)| object.as_float().ok())
-                .map(f64::from)
-                .collect();
+            if let Ok(widths) = dict.get_deref(b"Widths", doc).and_then(Object::as_array) {
+                font.widths = widths
+                    .iter()
+                    .filter_map(|object| doc.dereference(object).ok())
+                    .filter_map(|(_, object)| object.as_float().ok())
+                    .map(f64::from)
+                    .collect();
+            }
         }
 
         if let Ok(matrix) = dict
@@ -85,46 +121,12 @@ impl Font {
             }
         }
 
+        font.read_encoding(doc, dict);
         if let Ok(descriptor) = dict
             .get_deref(b"FontDescriptor", doc)
             .and_then(Object::as_dict)
         {
-            font.missing_width = descriptor
-                .get_deref(b"MissingWidth", doc)
-                .and_then(Object::as_float)
-                .map(f64::from)
-                .unwrap_or(0.0);
-
-            if let Ok(ascent) = descriptor
-                .get_deref(b"Ascent", doc)
-                .and_then(Object::as_float)
-            {
-                font.ascent = f64::from(ascent) / 1000.0;
-            }
-            if let Ok(descent) = descriptor
-                .get_deref(b"Descent", doc)
-                .and_then(Object::as_float)
-            {
-                font.descent = f64::from(descent) / 1000.0;
-            }
-            if let Ok(bbox) = descriptor
-                .get_deref(b"FontBBox", doc)
-                .and_then(Object::as_array)
-            {
-                let mut values = [0.0; 4];
-                let mut found = 0;
-                for (slot, object) in values.iter_mut().zip(bbox.iter()) {
-                    if let Ok((_, object)) = doc.dereference(object) {
-                        if let Ok(value) = object.as_float() {
-                            *slot = f64::from(value) / 1000.0;
-                            found += 1;
-                        }
-                    }
-                }
-                if found == 4 {
-                    font.bbox = values;
-                }
-            }
+            font.read_descriptor(doc, descriptor);
         }
 
         // A font with no descriptor still needs a sensible ink box; use the
@@ -137,11 +139,192 @@ impl Font {
     }
 
     /// The glyph width in glyph space (1/1000 em for ordinary fonts).
-    pub fn width(&self, code: u8) -> f64 {
-        let index = (u16::from(code)).wrapping_sub(self.first_char) as usize;
-        self.widths
-            .get(index)
-            .copied()
-            .unwrap_or(self.missing_width)
+    pub fn width(&self, code: u32) -> f64 {
+        if self.composite {
+            self.cid_widths
+                .get(&code)
+                .copied()
+                .unwrap_or(self.default_width)
+        } else {
+            let index = (code as u16).wrapping_sub(self.first_char) as usize;
+            self.widths
+                .get(index)
+                .copied()
+                .unwrap_or(self.missing_width)
+        }
     }
+
+    pub fn decode(&self, code: u32, code_len: u8) -> String {
+        if let Some(map) = &self.to_unicode {
+            if let Some(units) = map.get(code, code_len) {
+                return String::from_utf16_lossy(&units);
+            }
+        }
+        if self.unicode_utf16 && code <= u32::from(u16::MAX) {
+            return char::decode_utf16([code as u16])
+                .next()
+                .map(|value| value.unwrap_or('\u{FFFD}').to_string())
+                .unwrap_or_else(|| "\u{FFFD}".to_string());
+        }
+        if !self.composite {
+            if let Some(text) = self.simple_text.get(&(code as u8)) {
+                return text.clone();
+            }
+        }
+        if self.composite {
+            "\u{FFFD}".to_string()
+        } else {
+            match code as u8 {
+                0 => "\u{FFFD}".to_string(),
+                byte => char::from(byte).to_string(),
+            }
+        }
+    }
+
+    fn read_descendant(&mut self, doc: &Document, dict: &Dictionary) {
+        let Ok(descendants) = dict
+            .get_deref(b"DescendantFonts", doc)
+            .and_then(Object::as_array)
+        else {
+            return;
+        };
+        let Some(first) = descendants.first() else {
+            return;
+        };
+        let Some(descendant) = doc
+            .dereference(first)
+            .ok()
+            .and_then(|(_, object)| object.as_dict().ok())
+        else {
+            return;
+        };
+
+        if let Ok(default) = descendant.get_deref(b"DW", doc).and_then(Object::as_float) {
+            self.default_width = f64::from(default);
+        }
+
+        if let Ok(widths) = descendant.get_deref(b"W", doc).and_then(Object::as_array) {
+            self.cid_widths = parse_cid_widths(doc, widths);
+        }
+
+        if let Ok(descriptor) = descendant
+            .get_deref(b"FontDescriptor", doc)
+            .and_then(Object::as_dict)
+        {
+            self.read_descriptor(doc, descriptor);
+        }
+    }
+
+    fn read_encoding(&mut self, doc: &Document, dict: &Dictionary) {
+        let Ok(encoding) = dict.get_font_encoding(doc) else {
+            return;
+        };
+        match encoding {
+            Encoding::UnicodeMapEncoding(map) => {
+                self.to_unicode = Some(Arc::new(map));
+            }
+            Encoding::SimpleEncoding(name)
+                if name.starts_with(b"UniGB-UCS2") || name.starts_with(b"UniGB-UTF16") =>
+            {
+                self.unicode_utf16 = true;
+            }
+            other => {
+                if self.composite {
+                    return;
+                }
+                for code in 0u8..=255 {
+                    if let Ok(text) = other.bytes_to_string(&[code]) {
+                        if !text.is_empty() {
+                            self.simple_text.insert(code, text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_descriptor(&mut self, doc: &Document, descriptor: &Dictionary) {
+        if let Ok(missing) = descriptor
+            .get_deref(b"MissingWidth", doc)
+            .and_then(Object::as_float)
+        {
+            self.missing_width = f64::from(missing);
+        }
+        if let Ok(ascent) = descriptor
+            .get_deref(b"Ascent", doc)
+            .and_then(Object::as_float)
+        {
+            self.ascent = f64::from(ascent) / 1000.0;
+        }
+        if let Ok(descent) = descriptor
+            .get_deref(b"Descent", doc)
+            .and_then(Object::as_float)
+        {
+            self.descent = f64::from(descent) / 1000.0;
+        }
+        if let Ok(bbox) = descriptor
+            .get_deref(b"FontBBox", doc)
+            .and_then(Object::as_array)
+        {
+            let mut values = [0.0; 4];
+            let mut found = 0;
+            for (slot, object) in values.iter_mut().zip(bbox.iter()) {
+                if let Ok((_, object)) = doc.dereference(object) {
+                    if let Ok(value) = object.as_float() {
+                        *slot = f64::from(value) / 1000.0;
+                        found += 1;
+                    }
+                }
+            }
+            if found == 4 {
+                self.bbox = values;
+            }
+        }
+    }
+}
+
+fn parse_cid_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64> {
+    let mut map = BTreeMap::new();
+    let mut index = 0;
+    while index + 1 < widths.len() {
+        let Some(first) = numeric(doc, &widths[index]) else {
+            break;
+        };
+        let first = first as u32;
+        let Ok(next) = doc
+            .dereference(&widths[index + 1])
+            .map(|(_, object)| object)
+        else {
+            break;
+        };
+        if let Ok(list) = next.as_array() {
+            for (offset, width) in list.iter().enumerate() {
+                if let Some(width) = numeric(doc, width) {
+                    map.insert(first + offset as u32, width);
+                }
+            }
+            index += 2;
+        } else if index + 2 < widths.len() {
+            let Some(last) = numeric(doc, &widths[index + 1]) else {
+                break;
+            };
+            let Some(width) = numeric(doc, &widths[index + 2]) else {
+                break;
+            };
+            for cid in first..=(last as u32) {
+                map.insert(cid, width);
+            }
+            index += 3;
+        } else {
+            break;
+        }
+    }
+    map
+}
+
+fn numeric(doc: &Document, object: &Object) -> Option<f64> {
+    doc.dereference(object)
+        .ok()
+        .and_then(|(_, object)| object.as_float().ok())
+        .map(f64::from)
 }

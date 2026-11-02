@@ -153,6 +153,9 @@ pub struct GlyphInput {
     /// True only for the single-byte code 32 in horizontal writing mode; the
     /// word-spacing parameter `Tw` applies to that code alone.
     pub word_space: bool,
+    /// Vertical writing mode.  The first slice records the flag and the
+    /// horizontal metrics; vertical advance/`W2` is the next slice.
+    pub vertical: bool,
 }
 
 /// The first slice of the content interpreter: text state, text matrix and the
@@ -211,7 +214,7 @@ impl ContentInterpreter {
             bbox_loose: input.bbox_loose,
             render_mode: self.text_state.render_mode,
             dir: torcular_layout::TextDirection::Ltr,
-            vertical: false,
+            vertical: input.vertical,
             flags: torcular_layout::GlyphFlags::default(),
         });
         self.text_matrix = Matrix::translate(advance, 0.0).then(self.text_matrix);
@@ -288,6 +291,7 @@ mod tests {
             bbox_tight: Rect::ZERO,
             bbox_loose: Rect::ZERO,
             word_space: false,
+            vertical: false,
         });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
