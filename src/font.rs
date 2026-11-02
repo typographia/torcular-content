@@ -456,6 +456,40 @@ impl Font {
     /// repertoire, which is the signal for a caller to fall back to an
     /// overlay with a substitute font.
     pub fn encode_text(&self, text: &str) -> Option<Vec<u8>> {
+        // A ToUnicode map is the authoritative character mapping for text
+        // extraction; prefer it so an in-place edit preserves the logical
+        // text even when the font's base encoding disagrees.
+        if let Some(map) = &self.to_unicode {
+            let mut bytes = Vec::with_capacity(text.len() * usize::from(self.code_len.max(1)));
+            let mut complete = true;
+            for ch in text.chars() {
+                let mut units = [0u16; 2];
+                let units = ch.encode_utf16(&mut units);
+                let Some(entries) = map.get_source_codes_for_unicode(units) else {
+                    complete = false;
+                    break;
+                };
+                let Some(entry) = entries
+                    .iter()
+                    .find(|entry| entry.code_len == self.code_len.max(1))
+                    .or_else(|| entries.first())
+                else {
+                    complete = false;
+                    break;
+                };
+                let len = usize::from(entry.code_len);
+                if len == 0 || len > 4 {
+                    complete = false;
+                    break;
+                }
+                let be = entry.source_code.to_be_bytes();
+                bytes.extend_from_slice(&be[4 - len..]);
+            }
+            if complete {
+                return Some(bytes);
+            }
+        }
+
         if !self.composite && !self.simple_text.is_empty() {
             let mut bytes = Vec::with_capacity(text.len());
             for ch in text.chars() {
@@ -495,24 +529,7 @@ impl Font {
             return Some(bytes);
         }
 
-        let map = self.to_unicode.as_ref()?;
-        let mut bytes = Vec::with_capacity(text.len() * usize::from(self.code_len.max(1)));
-        for ch in text.chars() {
-            let mut units = [0u16; 2];
-            let units = ch.encode_utf16(&mut units);
-            let entries = map.get_source_codes_for_unicode(units)?;
-            let entry = entries
-                .iter()
-                .find(|entry| entry.code_len == self.code_len)
-                .or_else(|| entries.first())?;
-            let len = usize::from(entry.code_len);
-            if len == 0 || len > 4 {
-                return None;
-            }
-            let be = entry.source_code.to_be_bytes();
-            bytes.extend_from_slice(&be[4 - len..]);
-        }
-        Some(bytes)
+        None
     }
 
     fn read_descendant(&mut self, doc: &Document, dict: &Dictionary) {
