@@ -936,8 +936,9 @@ impl Interpreter {
             );
             let has_outline =
                 font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+            let glyph_text = font.decode(code, actual_len);
             self.core.record_glyph(GlyphInput {
-                text: font.decode(code, actual_len),
+                text: glyph_text.clone(),
                 gid: code,
                 font: font.base_name.clone(),
                 w_glyph,
@@ -974,7 +975,7 @@ impl Interpreter {
                         font: glyph.font.clone(),
                         size: glyph.font_size as f64 / 1_000_000.0,
                         origin: glyph.origin,
-                        text: glyph.text.clone(),
+                        text: glyph_text,
                         bbox: glyph.bbox_tight,
                     });
                 }

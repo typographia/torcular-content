@@ -241,27 +241,42 @@ impl ContentInterpreter {
         let effective_size = trm.a.hypot(trm.b).min(trm.c.hypot(trm.d));
         let visible = effective_size >= MIN_TEXT_SIZE && !is_ignorable_text(&input.text);
         if visible {
-            self.page.glyphs.push(Glyph {
-                text: input.text,
-                gid: input.gid,
-                font: input.font,
-                font_size: (self.text_state.font_size * 1_000_000.0).round() as i64,
-                origin: Point::new(
-                    (origin_x * 1_000_000.0).round() as i64,
-                    (origin_y * 1_000_000.0).round() as i64,
-                ),
-                advance: Point::new(
-                    ((next_x - base_x) * 1_000_000.0).round() as i64,
-                    ((next_y - base_y) * 1_000_000.0).round() as i64,
-                ),
-                trm: trm.to_micro(),
-                bbox_tight: input.bbox_tight,
-                bbox_loose: input.bbox_loose,
-                render_mode: self.text_state.render_mode,
-                dir: torcular_layout::TextDirection::Ltr,
-                vertical: input.vertical,
-                flags: torcular_layout::GlyphFlags::default(),
-            });
+            let advance = Point::new(
+                ((next_x - base_x) * 1_000_000.0).round() as i64,
+                ((next_y - base_y) * 1_000_000.0).round() as i64,
+            );
+            let origin = Point::new(
+                (origin_x * 1_000_000.0).round() as i64,
+                (origin_y * 1_000_000.0).round() as i64,
+            );
+            // A single glyph can map to several Unicode characters (a
+            // ligature, or a multi-character ToUnicode destination).  pdfium
+            // emits one text-page character per code point at the same origin;
+            // keep the whole advance on the last one so the text matrix still
+            // moves by the ligature width.
+            let characters = input.text.chars().collect::<Vec<_>>();
+            let last = characters.len().saturating_sub(1);
+            for (index, ch) in characters.into_iter().enumerate() {
+                self.page.glyphs.push(Glyph {
+                    text: ch.to_string(),
+                    gid: input.gid,
+                    font: input.font.clone(),
+                    font_size: (self.text_state.font_size * 1_000_000.0).round() as i64,
+                    origin,
+                    advance: if index == last {
+                        advance
+                    } else {
+                        Point::new(0, 0)
+                    },
+                    trm: trm.to_micro(),
+                    bbox_tight: input.bbox_tight,
+                    bbox_loose: input.bbox_loose,
+                    render_mode: self.text_state.render_mode,
+                    dir: torcular_layout::TextDirection::Ltr,
+                    vertical: input.vertical,
+                    flags: torcular_layout::GlyphFlags::default(),
+                });
+            }
         }
         self.text_matrix = Matrix::translate(dx, dy).then(self.text_matrix);
     }
