@@ -216,12 +216,28 @@ impl Font {
     }
 
     fn read_encoding(&mut self, doc: &Document, dict: &Dictionary) {
+        // `/ToUnicode` is the authoritative text mapping, even when the font
+        // also has an `/Encoding` dictionary (Type3 and subset fonts commonly
+        // have both).
+        if let Ok(stream) = dict
+            .get_deref(b"ToUnicode", doc)
+            .and_then(Object::as_stream)
+        {
+            if let Ok(content) = stream.get_plain_content() {
+                if let Ok(map) = ToUnicodeCMap::parse(content) {
+                    self.to_unicode = Some(Arc::new(map));
+                }
+            }
+        }
+
         let Ok(encoding) = dict.get_font_encoding(doc) else {
             return;
         };
         match encoding {
             Encoding::UnicodeMapEncoding(map) => {
-                self.to_unicode = Some(Arc::new(map));
+                if self.to_unicode.is_none() {
+                    self.to_unicode = Some(Arc::new(map));
+                }
             }
             Encoding::SimpleEncoding(name)
                 if name.starts_with(b"UniGB-UCS2") || name.starts_with(b"UniGB-UTF16") =>
@@ -229,7 +245,7 @@ impl Font {
                 self.unicode_utf16 = true;
             }
             other => {
-                if self.composite {
+                if self.composite || self.to_unicode.is_some() {
                     return;
                 }
                 for code in 0u8..=255 {
