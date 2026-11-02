@@ -6,10 +6,11 @@
 //! space, ready for the pdfium/pdf.js diff harness.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
-use torcular_render::{DisplayList, DrawOp, PathSegment};
+use torcular_render::{DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment};
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::{Document, Object, ObjectId};
 
@@ -45,6 +46,7 @@ pub struct Interpreter {
     current_font: Option<Font>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
+    images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     display_list: DisplayList,
     path: Vec<PathSegment>,
     current_point: Option<Point>,
@@ -65,6 +67,8 @@ impl Interpreter {
             .map(|(name, dict)| (name, Font::from_dict(doc, dict)))
             .collect();
 
+        let images = collect_images(doc, page_id);
+
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
             line_matrix: Matrix::IDENTITY,
@@ -72,6 +76,7 @@ impl Interpreter {
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
+            images,
             display_list: DisplayList::default(),
             path: Vec::new(),
             current_point: None,
@@ -266,6 +271,14 @@ impl Interpreter {
                 self.path.clear();
                 self.current_point = None;
                 self.subpath_start = None;
+            }
+            "Do" => {
+                if let Some(Object::Name(name)) = operation.operands.first() {
+                    if let Some(image) = self.images.get(name).cloned() {
+                        let bbox = unit_square_bbox(self.core.ctm);
+                        self.display_list.push(DrawOp::Image { bbox, image });
+                    }
+                }
             }
             "BT" => {
                 self.core.text_matrix = Matrix::IDENTITY;
@@ -532,6 +545,159 @@ impl Interpreter {
             }
         }
     }
+}
+
+fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
+    let mut images = BTreeMap::new();
+    let Ok((resource_dict, resource_ids)) = doc.get_page_resources(page_id) else {
+        return images;
+    };
+
+    let mut resources = Vec::new();
+    if let Some(dict) = resource_dict {
+        resources.push(dict);
+    }
+    for id in resource_ids {
+        if let Ok(dict) = doc.get_dictionary(id) {
+            resources.push(dict);
+        }
+    }
+
+    for resource in resources {
+        let Ok(xobjects) = resource
+            .get_deref(b"XObject", doc)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (name, value) in xobjects.iter() {
+            let stream = match value {
+                Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
+                Object::Stream(stream) => Some(stream),
+                _ => None,
+            };
+            let Some(stream) = stream else {
+                continue;
+            };
+            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
+                continue;
+            }
+            if let Some(image) = image_data(doc, stream) {
+                images.insert(name.clone(), Arc::new(image));
+            }
+        }
+    }
+    images
+}
+
+fn image_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<ImageData> {
+    let width = stream
+        .dict
+        .get_deref(b"Width", doc)
+        .and_then(Object::as_i64)
+        .ok()?;
+    let height = stream
+        .dict
+        .get_deref(b"Height", doc)
+        .and_then(Object::as_i64)
+        .ok()?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+
+    let color_space = stream
+        .dict
+        .get_deref(b"ColorSpace", doc)
+        .ok()
+        .and_then(|object| match object {
+            Object::Name(name) => Some(name.clone()),
+            Object::Array(array) => array
+                .first()
+                .and_then(|first| first.as_name().ok())
+                .map(Vec::from),
+            _ => None,
+        })
+        .map(|name| {
+            if name == b"DeviceGray" {
+                ImageColorSpace::Gray
+            } else if name == b"DeviceCMYK" {
+                ImageColorSpace::Cmyk
+            } else {
+                ImageColorSpace::Rgb
+            }
+        })
+        .unwrap_or(ImageColorSpace::Rgb);
+
+    let bits_per_component = stream
+        .dict
+        .get_deref(b"BitsPerComponent", doc)
+        .and_then(Object::as_i64)
+        .unwrap_or(8)
+        .clamp(1, 16) as u8;
+
+    let filter = stream
+        .dict
+        .get_deref(b"Filter", doc)
+        .map(|object| match object {
+            Object::Name(name) => name == b"DCTDecode",
+            Object::Array(array) => array
+                .iter()
+                .any(|item| item.as_name().ok() == Some(b"DCTDecode")),
+            _ => false,
+        })
+        .unwrap_or(false);
+
+    let has_terminal_image_filter = stream.filters().is_ok_and(|filters| {
+        filters.iter().any(|filter| {
+            matches!(
+                *filter,
+                b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"
+            )
+        })
+    });
+    let data = if has_terminal_image_filter {
+        stream
+            .decompressed_before_image_filter()
+            .unwrap_or_else(|_| stream.content.clone())
+    } else {
+        stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone())
+    };
+
+    Some(ImageData {
+        width: width as u32,
+        height: height as u32,
+        bits_per_component,
+        color_space,
+        filter: if filter {
+            ImageFilter::Dct
+        } else {
+            ImageFilter::Raw
+        },
+        data: Arc::new(data),
+    })
+}
+
+fn unit_square_bbox(ctm: Matrix) -> Rect {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        let (px, py) = ctm.apply_xy(x, y);
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    Rect::new(
+        (min_x * 1_000_000.0).round() as i64,
+        (min_y * 1_000_000.0).round() as i64,
+        (max_x * 1_000_000.0).round() as i64,
+        (max_y * 1_000_000.0).round() as i64,
+    )
 }
 
 fn number(operands: &[Object], index: usize) -> Option<f64> {
