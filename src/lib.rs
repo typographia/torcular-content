@@ -4,6 +4,10 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
+pub mod page;
+
+pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
+
 use torcular_layout::{Glyph, LayoutPage, Point, Rect};
 
 /// A 2D affine matrix in PDF's `[a b c d e f]` convention.
