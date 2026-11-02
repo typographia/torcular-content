@@ -65,6 +65,7 @@ struct FormData {
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
+    forms: BTreeMap<Vec<u8>, Arc<FormData>>,
 }
 
 struct Frame {
@@ -97,7 +98,7 @@ pub struct Interpreter {
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
-    forms: BTreeMap<Vec<u8>, FormData>,
+    forms: BTreeMap<Vec<u8>, Arc<FormData>>,
     form_depth: usize,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
@@ -525,6 +526,8 @@ impl Interpreter {
                                 merge_resources(&self.properties, &form.properties);
                             let saved_properties =
                                 std::mem::replace(&mut self.properties, merged_properties);
+                            let merged_forms = merge_resources(&self.forms, &form.forms);
+                            let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
                             self.core.ctm = form.matrix.then(saved);
                             if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
                                 self.frames.push(Frame {
@@ -548,6 +551,7 @@ impl Interpreter {
                             self.extgstates = saved_extgstates;
                             self.shadings = saved_shadings;
                             self.properties = saved_properties;
+                            self.forms = saved_forms;
                             self.form_depth -= 1;
                         } else {
                             self.diagnostics
@@ -1218,7 +1222,7 @@ fn extend_extgstates(
                     .get_deref(b"G", doc)
                     .and_then(Object::as_stream)
                     .ok()
-                    .and_then(|stream| form_data(doc, stream));
+                    .and_then(|stream| form_data(doc, stream, 0));
                 (form, luminosity)
             })
             .unwrap_or((None, true));
@@ -1234,36 +1238,55 @@ fn extend_extgstates(
     }
 }
 
-fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, FormData> {
+fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<FormData>> {
     let mut forms = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        let Ok(xobjects) = resource
-            .get_deref(b"XObject", doc)
-            .and_then(Object::as_dict)
-        else {
-            continue;
-        };
-        for (name, value) in xobjects.iter() {
-            let stream = match value {
-                Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
-                Object::Stream(stream) => Some(stream),
-                _ => None,
-            };
-            let Some(stream) = stream else {
-                continue;
-            };
-            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
-                continue;
-            }
-            if let Some(form) = form_data(doc, stream) {
-                forms.insert(name.clone(), form);
-            }
-        }
+        extend_forms(doc, resource, &mut forms, 0);
     }
     forms
 }
 
-fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<FormData> {
+fn extend_forms(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    forms: &mut BTreeMap<Vec<u8>, Arc<FormData>>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(xobjects) = resource
+        .get_deref(b"XObject", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in xobjects.iter() {
+        if forms.contains_key(name) {
+            continue;
+        }
+        let stream = match value {
+            Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
+            Object::Stream(stream) => Some(stream),
+            _ => None,
+        };
+        let Some(stream) = stream else {
+            continue;
+        };
+        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+            continue;
+        }
+        if let Some(form) = form_data(doc, stream, depth) {
+            forms.insert(name.clone(), Arc::new(form));
+        }
+    }
+}
+
+fn form_data(
+    doc: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+    depth: usize,
+) -> Option<FormData> {
     let content = stream.get_plain_content().ok()?;
     let matrix = stream
         .dict
@@ -1328,6 +1351,7 @@ fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<
         extend_extgstates(doc, resource, &mut resources.extgstates);
         extend_shadings(doc, resource, &mut resources.shadings);
         extend_properties(doc, resource, &mut resources.properties);
+        extend_forms(doc, resource, &mut resources.forms, depth + 1);
     }
     Some(FormData {
         content: Arc::new(content),
@@ -1339,6 +1363,7 @@ fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<
         extgstates: resources.extgstates,
         shadings: resources.shadings,
         properties: resources.properties,
+        forms: resources.forms,
     })
 }
 
@@ -1349,6 +1374,7 @@ struct ResourceMaps {
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
+    forms: BTreeMap<Vec<u8>, Arc<FormData>>,
 }
 
 fn merge_resources<K: Ord + Clone, V: Clone>(
