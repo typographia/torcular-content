@@ -45,10 +45,11 @@ struct GraphicsState {
     frame_depth: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ExtGState {
     fill_alpha: f32,
     stroke_alpha: f32,
+    soft_mask: Option<FormData>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +63,7 @@ struct Frame {
     clip: Option<Rect>,
     clip_segments: Option<Vec<PathSegment>>,
     alpha: Option<f32>,
+    soft_mask: Option<Arc<DisplayList>>,
     ops: Vec<DrawOp>,
 }
 
@@ -121,6 +123,7 @@ impl Interpreter {
                 clip: None,
                 clip_segments: None,
                 alpha: None,
+                soft_mask: None,
                 ops: Vec::new(),
             }],
             pending_clip: None,
@@ -153,12 +156,67 @@ impl Interpreter {
 
     pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
         self.core.page.group();
+        let display_list = self.take_display_list();
+        (self.core.page, display_list)
+    }
+
+    fn take_display_list(&mut self) -> DisplayList {
         while self.frames.len() > 1 {
             let frame = self.frames.pop().expect("checked above");
             self.push_frame_to_parent(frame);
         }
         let frame = self.frames.pop().expect("a base frame always exists");
-        (self.core.page, DisplayList { ops: frame.ops })
+        DisplayList { ops: frame.ops }
+    }
+
+    fn build_form_display_list(&mut self, form: &FormData) -> Option<DisplayList> {
+        let saved_frames = std::mem::replace(
+            &mut self.frames,
+            vec![Frame {
+                clip: None,
+                clip_segments: None,
+                alpha: None,
+                soft_mask: None,
+                ops: Vec::new(),
+            }],
+        );
+        let saved_ctm = self.core.ctm;
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_font = self.current_font.clone();
+        let saved_path = std::mem::take(&mut self.path);
+        let saved_pending = self.pending_clip.take();
+        let saved_glyphs = self.core.page.glyphs.len();
+        let saved_text_matrix = self.core.text_matrix;
+        let saved_line_matrix = self.line_matrix;
+        let saved_fill = self.fill;
+        let saved_stroke = self.stroke;
+        let saved_fill_alpha = self.fill_alpha;
+        let saved_stroke_alpha = self.stroke_alpha;
+        let saved_line_width = self.line_width;
+        let saved_form_depth = self.form_depth;
+
+        self.core.ctm = form.matrix.then(saved_ctm);
+        let result = self
+            .run(&form.content)
+            .ok()
+            .map(|()| self.take_display_list());
+
+        self.frames = saved_frames;
+        self.core.ctm = saved_ctm;
+        self.stack = saved_stack;
+        self.current_font = saved_font;
+        self.path = saved_path;
+        self.pending_clip = saved_pending;
+        self.core.page.glyphs.truncate(saved_glyphs);
+        self.core.text_matrix = saved_text_matrix;
+        self.line_matrix = saved_line_matrix;
+        self.fill = saved_fill;
+        self.stroke = saved_stroke;
+        self.fill_alpha = saved_fill_alpha;
+        self.stroke_alpha = saved_stroke_alpha;
+        self.line_width = saved_line_width;
+        self.form_depth = saved_form_depth;
+        result
     }
 
     fn push_op(&mut self, op: DrawOp) {
@@ -168,7 +226,13 @@ impl Interpreter {
     }
 
     fn push_frame_to_parent(&mut self, frame: Frame) {
-        let op = if let Some(alpha) = frame.alpha {
+        let op = if let Some(mask) = frame.soft_mask {
+            DrawOp::SoftMask {
+                mask,
+                luminance: true,
+                ops: frame.ops,
+            }
+        } else if let Some(alpha) = frame.alpha {
             DrawOp::Group {
                 alpha,
                 ops: frame.ops,
@@ -245,9 +309,20 @@ impl Interpreter {
             }
             "gs" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
-                    if let Some(state) = self.extgstates.get(name).copied() {
+                    if let Some(state) = self.extgstates.get(name).cloned() {
                         self.fill_alpha = state.fill_alpha.clamp(0.0, 1.0);
                         self.stroke_alpha = state.stroke_alpha.clamp(0.0, 1.0);
+                        if let Some(mask) = state.soft_mask {
+                            if let Some(mask_list) = self.build_form_display_list(&mask) {
+                                self.frames.push(Frame {
+                                    clip: None,
+                                    clip_segments: None,
+                                    alpha: None,
+                                    soft_mask: Some(Arc::new(mask_list)),
+                                    ops: Vec::new(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -368,6 +443,7 @@ impl Interpreter {
                         clip: Some(clip),
                         clip_segments: Some(segments),
                         alpha: None,
+                        soft_mask: None,
                         ops: Vec::new(),
                     });
                 }
@@ -410,6 +486,7 @@ impl Interpreter {
                                     clip: None,
                                     clip_segments: None,
                                     alpha: Some(alpha),
+                                    soft_mask: None,
                                     ops: Vec::new(),
                                 });
                                 let _ = self.run(&form.content);
@@ -609,6 +686,7 @@ impl Interpreter {
                 clip: Some(clip),
                 clip_segments: Some(segments),
                 alpha: None,
+                soft_mask: None,
                 ops: Vec::new(),
             });
         }
@@ -773,11 +851,22 @@ fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Ex
                 .get_deref(b"CA", doc)
                 .and_then(Object::as_float)
                 .unwrap_or(1.0);
+            let soft_mask = dict
+                .get_deref(b"SMask", doc)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|mask| {
+                    mask.get_deref(b"G", doc)
+                        .and_then(Object::as_stream)
+                        .ok()
+                        .and_then(|stream| form_data(doc, stream))
+                });
             states.insert(
                 name.clone(),
                 ExtGState {
                     fill_alpha: fill_alpha.clamp(0.0, 1.0),
                     stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
+                    soft_mask,
                 },
             );
         }
@@ -806,59 +895,60 @@ fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, FormDat
             if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
                 continue;
             }
-            let Ok(content) = stream.get_plain_content() else {
-                continue;
-            };
-            let matrix = stream
-                .dict
-                .get_deref(b"Matrix", doc)
-                .and_then(Object::as_array)
-                .ok()
-                .and_then(|array| {
-                    let values = array
-                        .iter()
-                        .filter_map(|object| {
-                            doc.dereference(object)
-                                .ok()
-                                .and_then(|(_, object)| object.as_float().ok())
-                        })
-                        .collect::<Vec<_>>();
-                    (values.len() == 6).then(|| {
-                        Matrix::new(
-                            f64::from(values[0]),
-                            f64::from(values[1]),
-                            f64::from(values[2]),
-                            f64::from(values[3]),
-                            f64::from(values[4]),
-                            f64::from(values[5]),
-                        )
-                    })
-                })
-                .unwrap_or(Matrix::IDENTITY);
-            let group_alpha = stream
-                .dict
-                .get_deref(b"Group", doc)
-                .and_then(Object::as_dict)
-                .ok()
-                .and_then(|group| {
-                    group
-                        .get_deref(b"ca", doc)
-                        .and_then(Object::as_float)
-                        .ok()
-                        .or_else(|| group.get_deref(b"CA", doc).and_then(Object::as_float).ok())
-                })
-                .filter(|value| *value < 0.999);
-            forms.insert(
-                name.clone(),
-                FormData {
-                    content: Arc::new(content),
-                    matrix,
-                    group_alpha,
-                },
-            );
+            if let Some(form) = form_data(doc, stream) {
+                forms.insert(name.clone(), form);
+            }
         }
     }
     forms
+}
+
+fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<FormData> {
+    let content = stream.get_plain_content().ok()?;
+    let matrix = stream
+        .dict
+        .get_deref(b"Matrix", doc)
+        .and_then(Object::as_array)
+        .ok()
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 6).then(|| {
+                Matrix::new(
+                    f64::from(values[0]),
+                    f64::from(values[1]),
+                    f64::from(values[2]),
+                    f64::from(values[3]),
+                    f64::from(values[4]),
+                    f64::from(values[5]),
+                )
+            })
+        })
+        .unwrap_or(Matrix::IDENTITY);
+    let group_alpha = stream
+        .dict
+        .get_deref(b"Group", doc)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|group| {
+            group
+                .get_deref(b"ca", doc)
+                .and_then(Object::as_float)
+                .ok()
+                .or_else(|| group.get_deref(b"CA", doc).and_then(Object::as_float).ok())
+        })
+        .filter(|value| *value < 0.999);
+    Some(FormData {
+        content: Arc::new(content),
+        matrix,
+        group_alpha,
+    })
 }
 
 fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
@@ -1465,6 +1555,51 @@ end
         (doc, page_id)
     }
 
+    fn page_with_soft_mask(content: &str) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let mask_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"0 0 100 100 re 0.5 g f".to_vec(),
+        ));
+        let gs_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "SMask" => dictionary! {
+                "S" => "Alpha",
+                "G" => mask_form_id,
+            },
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "ExtGState" => dictionary! {
+                "GS1" => gs_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
     fn page_with_form(content: &str) -> (Document, ObjectId) {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -1653,6 +1788,19 @@ end
                 assert!(!even_odd);
             }
             other => panic!("expected a path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_extgstate_soft_mask_wraps_subsequent_ops() {
+        let (doc, page_id) = page_with_soft_mask("q /GS1 gs 0 0 100 100 re 1 0 0 rg f Q");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 1);
+        match &display_list.ops[0] {
+            DrawOp::SoftMask { ops, .. } => assert_eq!(ops.len(), 1),
+            other => panic!("expected a soft mask, got {other:?}"),
         }
     }
 
