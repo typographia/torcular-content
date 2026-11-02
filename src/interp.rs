@@ -847,6 +847,7 @@ impl Interpreter {
             glyph.text = text.to_string();
             glyph.gid = 0;
             glyph.origin = origin;
+            glyph.flags.actual_text = true;
             glyph.dir = direction;
             glyph.advance = if index + 1 == count {
                 Point::new(total_dx, total_dy)
