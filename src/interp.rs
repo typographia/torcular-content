@@ -51,6 +51,12 @@ struct ExtGState {
     stroke_alpha: f32,
 }
 
+#[derive(Clone, Debug)]
+struct FormData {
+    content: Arc<Vec<u8>>,
+    matrix: Matrix,
+}
+
 struct Frame {
     clip: Option<Rect>,
     ops: Vec<DrawOp>,
@@ -66,6 +72,8 @@ pub struct Interpreter {
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
+    forms: BTreeMap<Vec<u8>, FormData>,
+    form_depth: usize,
     frames: Vec<Frame>,
     pending_clip: Option<Rect>,
     path: Vec<PathSegment>,
@@ -92,6 +100,7 @@ impl Interpreter {
         let images = collect_images(doc, page_id);
         let extgstates = collect_extgstates(doc, page_id);
         let shadings = collect_shadings(doc, page_id);
+        let forms = collect_forms(doc, page_id);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -103,6 +112,8 @@ impl Interpreter {
             images,
             extgstates,
             shadings,
+            forms,
+            form_depth: 0,
             frames: vec![Frame {
                 clip: None,
                 ops: Vec::new(),
@@ -373,6 +384,18 @@ impl Interpreter {
                             image,
                             alpha: self.fill_alpha,
                         });
+                    } else if let Some(form) = self.forms.get(name).cloned() {
+                        if self.form_depth < 16 {
+                            self.form_depth += 1;
+                            let saved = self.core.ctm;
+                            self.core.ctm = form.matrix.then(saved);
+                            let _ = self.run(&form.content);
+                            self.core.ctm = saved;
+                            self.form_depth -= 1;
+                        } else {
+                            self.diagnostics
+                                .push("form XObject recursion limit reached".to_string());
+                        }
                     }
                 }
             }
@@ -730,6 +753,68 @@ fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Ex
         }
     }
     states
+}
+
+fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, FormData> {
+    let mut forms = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        let Ok(xobjects) = resource
+            .get_deref(b"XObject", doc)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (name, value) in xobjects.iter() {
+            let stream = match value {
+                Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
+                Object::Stream(stream) => Some(stream),
+                _ => None,
+            };
+            let Some(stream) = stream else {
+                continue;
+            };
+            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+                continue;
+            }
+            let Ok(content) = stream.get_plain_content() else {
+                continue;
+            };
+            let matrix = stream
+                .dict
+                .get_deref(b"Matrix", doc)
+                .and_then(Object::as_array)
+                .ok()
+                .and_then(|array| {
+                    let values = array
+                        .iter()
+                        .filter_map(|object| {
+                            doc.dereference(object)
+                                .ok()
+                                .and_then(|(_, object)| object.as_float().ok())
+                        })
+                        .collect::<Vec<_>>();
+                    (values.len() == 6).then(|| {
+                        Matrix::new(
+                            f64::from(values[0]),
+                            f64::from(values[1]),
+                            f64::from(values[2]),
+                            f64::from(values[3]),
+                            f64::from(values[4]),
+                            f64::from(values[5]),
+                        )
+                    })
+                })
+                .unwrap_or(Matrix::IDENTITY);
+            forms.insert(
+                name.clone(),
+                FormData {
+                    content: Arc::new(content),
+                    matrix,
+                },
+            );
+        }
+    }
+    forms
 }
 
 fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
@@ -1336,6 +1421,45 @@ end
         (doc, page_id)
     }
 
+    fn page_with_form(content: &str) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 10.into(), 20.into()],
+            },
+            b"0 0 10 10 re 1 0 0 rg f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Fm1" => form_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
     fn page_with_shading(content: &str) -> (Document, ObjectId) {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -1485,6 +1609,23 @@ end
                 assert!(!even_odd);
             }
             other => panic!("expected a path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_form_xobject_uses_its_matrix() {
+        let (doc, page_id) = page_with_form("q /Fm1 Do Q");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        match display_list.ops.first() {
+            Some(DrawOp::Path { bbox, .. }) => {
+                assert_eq!(
+                    *bbox,
+                    Rect::new(10_000_000, 20_000_000, 30_000_000, 40_000_000)
+                );
+            }
+            other => panic!("expected a form path, got {other:?}"),
         }
     }
 
