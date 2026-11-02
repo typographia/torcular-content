@@ -60,6 +60,7 @@ struct FormData {
 
 struct Frame {
     clip: Option<Rect>,
+    clip_segments: Option<Vec<PathSegment>>,
     alpha: Option<f32>,
     ops: Vec<DrawOp>,
 }
@@ -77,7 +78,7 @@ pub struct Interpreter {
     forms: BTreeMap<Vec<u8>, FormData>,
     form_depth: usize,
     frames: Vec<Frame>,
-    pending_clip: Option<Rect>,
+    pending_clip: Option<(Rect, Vec<PathSegment>)>,
     path: Vec<PathSegment>,
     current_point: Option<Point>,
     subpath_start: Option<Point>,
@@ -118,6 +119,7 @@ impl Interpreter {
             form_depth: 0,
             frames: vec![Frame {
                 clip: None,
+                clip_segments: None,
                 alpha: None,
                 ops: Vec::new(),
             }],
@@ -174,6 +176,7 @@ impl Interpreter {
         } else if let Some(clip) = frame.clip {
             DrawOp::Clip {
                 bbox: clip,
+                segments: frame.clip_segments.unwrap_or_default(),
                 ops: frame.ops,
             }
         } else {
@@ -360,9 +363,10 @@ impl Interpreter {
                 self.emit_path(true, true, true);
             }
             "n" => {
-                if let Some(clip) = self.pending_clip.take() {
+                if let Some((clip, segments)) = self.pending_clip.take() {
                     self.frames.push(Frame {
                         clip: Some(clip),
+                        clip_segments: Some(segments),
                         alpha: None,
                         ops: Vec::new(),
                     });
@@ -373,7 +377,7 @@ impl Interpreter {
             }
             "W" | "W*" => {
                 if !self.path.is_empty() {
-                    self.pending_clip = Some(path_bbox(&self.path));
+                    self.pending_clip = Some((path_bbox(&self.path), self.path.clone()));
                 }
             }
             "sh" => {
@@ -404,6 +408,7 @@ impl Interpreter {
                             if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
                                 self.frames.push(Frame {
                                     clip: None,
+                                    clip_segments: None,
                                     alpha: Some(alpha),
                                     ops: Vec::new(),
                                 });
@@ -599,9 +604,10 @@ impl Interpreter {
             width: self.line_width,
             even_odd,
         });
-        if let Some(clip) = self.pending_clip.take() {
+        if let Some((clip, segments)) = self.pending_clip.take() {
             self.frames.push(Frame {
                 clip: Some(clip),
+                clip_segments: Some(segments),
                 alpha: None,
                 ops: Vec::new(),
             });
@@ -1690,7 +1696,7 @@ end
         let (_layout, display_list) = interpreter.finish_page();
         assert_eq!(display_list.ops.len(), 1);
         match &display_list.ops[0] {
-            DrawOp::Clip { bbox, ops } => {
+            DrawOp::Clip { bbox, ops, .. } => {
                 assert_eq!(*bbox, Rect::new(0, 0, 10_000_000, 10_000_000));
                 assert_eq!(ops.len(), 1);
             }
