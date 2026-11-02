@@ -4,8 +4,12 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
+pub mod font;
+pub mod interp;
 pub mod page;
 
+pub use font::Font;
+pub use interp::{InterpretError, Interpreter};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 
 use torcular_layout::{Glyph, LayoutPage, Point, Rect};
@@ -109,10 +113,10 @@ impl TextState {
     /// `w_glyph` is in glyph space; `font_matrix_a` is usually 0.001.
     /// `tj` is the TJ number (0 for the `Tj` operator).  `word_spacing`
     /// applies only to single-byte code 32 in horizontal writing mode.
-    pub fn advance_x(&self, w_glyph: f64, font_matrix_a: f64, tj: f64) -> f64 {
+    pub fn advance_x(&self, w_glyph: f64, font_matrix_a: f64, tj: f64, word_space: bool) -> f64 {
         let w_text = w_glyph * font_matrix_a;
-        (w_text * self.font_size + self.char_spacing + self.word_spacing
-            - tj / 1000.0 * self.font_size)
+        let word_spacing = if word_space { self.word_spacing } else { 0.0 };
+        (w_text * self.font_size + self.char_spacing + word_spacing - tj / 1000.0 * self.font_size)
             * self.h_scale
     }
 
@@ -146,6 +150,9 @@ pub struct GlyphInput {
     pub tj: f64,
     pub bbox_tight: Rect,
     pub bbox_loose: Rect,
+    /// True only for the single-byte code 32 in horizontal writing mode; the
+    /// word-spacing parameter `Tw` applies to that code alone.
+    pub word_space: bool,
 }
 
 /// The first slice of the content interpreter: text state, text matrix and the
@@ -172,11 +179,20 @@ impl ContentInterpreter {
     /// dictionary.  The caller supplies the tight and loose boxes; a later
     /// slice derives them from the font program.
     pub fn record_glyph(&mut self, input: GlyphInput) {
-        let advance = self
-            .text_state
-            .advance_x(input.w_glyph, input.font_matrix_a, input.tj);
+        let advance = self.text_state.advance_x(
+            input.w_glyph,
+            input.font_matrix_a,
+            input.tj,
+            input.word_space,
+        );
         let trm = self.text_state.rendering_matrix(self.text_matrix, self.ctm);
         let (origin_x, origin_y) = trm.apply_xy(0.0, 0.0);
+        // The text-matrix translation is in user-space points; the text
+        // rendering matrix includes the font-size scale and must not be
+        // applied to the already-scaled advance.
+        let text_to_user = self.text_matrix.then(self.ctm);
+        let (base_x, base_y) = text_to_user.apply_xy(0.0, 0.0);
+        let (next_x, next_y) = text_to_user.apply_xy(advance, 0.0);
         self.page.glyphs.push(Glyph {
             text: input.text,
             gid: input.gid,
@@ -186,7 +202,10 @@ impl ContentInterpreter {
                 (origin_x * 1_000_000.0).round() as i64,
                 (origin_y * 1_000_000.0).round() as i64,
             ),
-            advance: Point::new((advance * 1_000_000.0).round() as i64, 0),
+            advance: Point::new(
+                ((next_x - base_x) * 1_000_000.0).round() as i64,
+                ((next_y - base_y) * 1_000_000.0).round() as i64,
+            ),
             trm: trm.to_micro(),
             bbox_tight: input.bbox_tight,
             bbox_loose: input.bbox_loose,
@@ -228,7 +247,7 @@ mod tests {
             ..TextState::default()
         };
         // (0.6 * 12 + 1 + 2) * 0.5 = 5.1
-        assert!((state.advance_x(600.0, 0.001, 0.0) - 5.1).abs() < 1e-9);
+        assert!((state.advance_x(600.0, 0.001, 0.0, true) - 5.1).abs() < 1e-9);
     }
 
     #[test]
@@ -238,7 +257,7 @@ mod tests {
             ..TextState::default()
         };
         // (0.6 * 12 - 100/1000 * 12) = 6.0
-        assert!((state.advance_x(600.0, 0.001, 100.0) - 6.0).abs() < 1e-9);
+        assert!((state.advance_x(600.0, 0.001, 100.0, false) - 6.0).abs() < 1e-9);
     }
 
     #[test]
@@ -268,6 +287,7 @@ mod tests {
             tj: 0.0,
             bbox_tight: Rect::ZERO,
             bbox_loose: Rect::ZERO,
+            word_space: false,
         });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
