@@ -12,11 +12,31 @@ pub use font::Font;
 pub use interp::{page_fonts, InterpretError, Interpreter};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 
-use torcular_layout::{Glyph, LayoutPage, Point, Rect};
+use torcular_layout::{Glyph, LayoutPage, Point, Rect, TextDirection};
 
 /// Text rendered below this effective size (after the text matrix and CTM)
 /// is invisible in practice and is not part of pdfium's text page.
 const MIN_TEXT_SIZE: f64 = 0.02;
+
+/// True for the scripts that are written right-to-left.
+pub(crate) fn is_rtl_char(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0700..=0x074F
+            | 0x0750..=0x077F
+            | 0x0780..=0x07BF
+            | 0x07C0..=0x07FF
+            | 0x0800..=0x08FF
+            | 0xFB1D..=0xFB4F
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
 
 /// Zero-width format characters that do not contribute to the text layer.
 fn is_ignorable_text(text: &str) -> bool {
@@ -272,7 +292,11 @@ impl ContentInterpreter {
                     bbox_tight: input.bbox_tight,
                     bbox_loose: input.bbox_loose,
                     render_mode: self.text_state.render_mode,
-                    dir: torcular_layout::TextDirection::Ltr,
+                    dir: if is_rtl_char(ch) {
+                        TextDirection::Rtl
+                    } else {
+                        TextDirection::Ltr
+                    },
                     vertical: input.vertical,
                     flags: torcular_layout::GlyphFlags::default(),
                 });

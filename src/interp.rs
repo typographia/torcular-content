@@ -19,7 +19,7 @@ use torcular_syntax::lopdf::decode_text_string;
 use torcular_syntax::{Document, Object, ObjectId};
 
 use crate::font::Font;
-use crate::{ContentInterpreter, GlyphInput, Matrix, TextState};
+use crate::{is_rtl_char, ContentInterpreter, GlyphInput, Matrix, TextState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterpretError {
@@ -987,28 +987,6 @@ impl Interpreter {
 /// pdfium's fallback for a missing or null font resource.
 fn helvetica_font() -> Font {
     Font::helvetica()
-}
-
-/// True for the scripts that are written right-to-left.  This is a script
-/// test, not a bidi level: neutrals inherit the previous strong direction in
-/// `apply_actual_text`.
-fn is_rtl_char(ch: char) -> bool {
-    let code = ch as u32;
-    matches!(
-        code,
-        0x0590..=0x05FF
-            | 0x0600..=0x06FF
-            | 0x0700..=0x074F
-            | 0x0750..=0x077F
-            | 0x0780..=0x07BF
-            | 0x07C0..=0x07FF
-            | 0x0800..=0x08FF
-            | 0xFB1D..=0xFB4F
-            | 0xFB50..=0xFDFF
-            | 0xFE70..=0xFEFF
-            | 0x10800..=0x10FFF
-            | 0x1E800..=0x1EFFF
-    )
 }
 
 /// The paragraph direction used for bracket mirroring.  Digits and
