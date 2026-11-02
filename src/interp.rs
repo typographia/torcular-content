@@ -99,12 +99,7 @@ impl Interpreter {
     /// Builds an interpreter for one page.  Font resources are resolved once,
     /// before the content stream runs, and stored as owned metrics.
     pub fn for_page(doc: &Document, page_id: ObjectId, page_index: u32, page_box: PageBox) -> Self {
-        let fonts = doc
-            .get_page_fonts(page_id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, dict)| (name, Font::from_dict(doc, dict)))
-            .collect();
+        let fonts = collect_fonts(doc, page_id);
 
         let images = collect_images(doc, page_id);
         let extgstates = collect_extgstates(doc, page_id);
@@ -797,20 +792,54 @@ impl Interpreter {
 }
 
 fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_syntax::Dictionary> {
-    let Ok((resource_dict, resource_ids)) = doc.get_page_resources(page_id) else {
-        return Vec::new();
-    };
-
     let mut resources = Vec::new();
-    if let Some(dict) = resource_dict {
-        resources.push(dict);
-    }
-    for id in resource_ids {
-        if let Ok(dict) = doc.get_dictionary(id) {
-            resources.push(dict);
+    let mut current = Some(page_id);
+    let mut depth = 0;
+    while let Some(id) = current {
+        if depth > 64 {
+            break;
         }
+        depth += 1;
+        let Ok(page) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(object) = page.get(b"Resources") {
+            match object {
+                Object::Dictionary(dict) => resources.push(dict),
+                Object::Reference(resource_id) => {
+                    if let Ok(dict) = doc.get_dictionary(*resource_id) {
+                        resources.push(dict);
+                    }
+                }
+                _ => {}
+            }
+        }
+        current = page.get(b"Parent").and_then(Object::as_reference).ok();
     }
     resources
+}
+
+fn collect_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
+    let mut fonts = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
+            continue;
+        };
+        for (name, value) in entries.iter() {
+            if fonts.contains_key(name) {
+                continue;
+            }
+            let dict = match value {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            if let Some(dict) = dict {
+                fonts.insert(name.clone(), Font::from_dict(doc, dict));
+            }
+        }
+    }
+    fonts
 }
 
 fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
