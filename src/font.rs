@@ -13,10 +13,15 @@ use std::sync::Arc;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
+use stet_fonts::cff_parser::CffFont;
+use stet_fonts::charstring::execute_charstring;
+use stet_fonts::type1_parser::Type1Font;
+use stet_fonts::type2_charstring::execute_type2_charstring;
+use stet_fonts::{PathSegment as StetSegment, PsPath};
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Font {
     pub base_name: String,
     pub first_char: u16,
@@ -55,6 +60,21 @@ pub struct Font {
     pub font_data: Option<Arc<Vec<u8>>>,
     /// CID → GID map; `None` means Identity.
     pub cid_to_gid: Option<Vec<u16>>,
+    /// Raw Type1 `/FontFile` program.
+    pub type1_data: Option<Arc<Vec<u8>>>,
+    /// Parsed bare CFF or Type1 program, used when skrifa cannot load it.
+    pub parsed_cff: Option<Arc<CffFont>>,
+    pub parsed_type1: Option<Arc<Type1Font>>,
+}
+
+impl std::fmt::Debug for Font {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Font")
+            .field("base_name", &self.base_name)
+            .field("composite", &self.composite)
+            .field("vertical", &self.vertical)
+            .finish()
+    }
 }
 
 impl Default for Font {
@@ -80,6 +100,9 @@ impl Default for Font {
             simple_text: HashMap::new(),
             font_data: None,
             cid_to_gid: None,
+            type1_data: None,
+            parsed_cff: None,
+            parsed_type1: None,
         }
     }
 }
@@ -150,6 +173,7 @@ impl Font {
             font.bbox = [0.0, font.descent, 1.0, font.ascent];
         }
 
+        font.parse_legacy_program();
         font
     }
 
@@ -187,20 +211,92 @@ impl Font {
         size: f64,
         pen: &mut impl OutlinePen,
     ) -> bool {
-        let Some(data) = &self.font_data else {
-            return false;
-        };
-        let Ok(font) = FontRef::new(data) else {
-            return false;
-        };
-        let Some(gid) = self.glyph_id(&font, code, code_len) else {
-            return false;
-        };
-        let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) else {
-            return false;
-        };
-        let settings = DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
-        glyph.draw(settings, pen).is_ok()
+        if let Some(data) = &self.font_data {
+            if let Ok(font) = FontRef::new(data) {
+                if let Some(gid) = self.glyph_id(&font, code, code_len) {
+                    if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
+                        let settings =
+                            DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+                        if glyph.draw(settings, pen).is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        self.stet_outline_to(code, size, pen)
+    }
+
+    fn parse_legacy_program(&mut self) {
+        if let Some(data) = &self.type1_data {
+            if let Ok(font) = stet_fonts::type1_parser::parse_type1(data) {
+                self.parsed_type1 = Some(Arc::new(font));
+            }
+        }
+        if let Some(data) = &self.font_data {
+            if let Ok(mut fonts) = stet_fonts::cff_parser::parse_cff(data) {
+                if !fonts.is_empty() {
+                    self.parsed_cff = Some(Arc::new(fonts.remove(0)));
+                }
+            }
+        }
+    }
+
+    fn stet_outline_to(&self, code: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
+        if let Some(font) = &self.parsed_type1 {
+            let Some(name) = font.encoding.get(code as usize) else {
+                return false;
+            };
+            let Some(charstring) = font.charstrings.get(name) else {
+                return false;
+            };
+            let Ok(result) = execute_charstring(charstring, &font.subrs, font.len_iv, false) else {
+                return false;
+            };
+            emit_stet_path(
+                &result.path,
+                font.font_matrix[0],
+                font.font_matrix[3],
+                size,
+                pen,
+            );
+            return true;
+        }
+        if let Some(font) = &self.parsed_cff {
+            let gid = if font.is_cid {
+                font.cid_to_gid.get(code as usize).copied()
+            } else {
+                font.encoding
+                    .get(code as usize)
+                    .copied()
+                    .filter(|gid| *gid != 0)
+            };
+            let Some(gid) = gid else {
+                return false;
+            };
+            let Some(charstring) = font.char_strings.get(gid as usize) else {
+                return false;
+            };
+            let Ok(result) = execute_type2_charstring(
+                charstring,
+                &font.local_subrs,
+                &font.global_subrs,
+                font.default_width_x,
+                font.nominal_width_x,
+                false,
+            ) else {
+                return false;
+            };
+            emit_stet_path(
+                &result.path,
+                font.font_matrix[0],
+                font.font_matrix[3],
+                size,
+                pen,
+            );
+            return true;
+        }
+        false
     }
 
     fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
@@ -343,6 +439,14 @@ impl Font {
     }
 
     fn read_descriptor(&mut self, doc: &Document, descriptor: &Dictionary) {
+        if let Ok(stream) = descriptor
+            .get_deref(b"FontFile", doc)
+            .and_then(Object::as_stream)
+        {
+            if let Ok(data) = stream.get_plain_content() {
+                self.type1_data = Some(Arc::new(data));
+            }
+        }
         for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
             if let Ok(stream) = descriptor.get_deref(key, doc).and_then(Object::as_stream) {
                 if let Ok(data) = stream.get_plain_content() {
@@ -386,6 +490,39 @@ impl Font {
             if found == 4 {
                 self.bbox = values;
             }
+        }
+    }
+}
+
+fn emit_stet_path(
+    path: &PsPath,
+    matrix_a: f64,
+    matrix_d: f64,
+    size: f64,
+    pen: &mut impl OutlinePen,
+) {
+    let sx = matrix_a * size;
+    let sy = matrix_d * size;
+    for segment in &path.segments {
+        match segment {
+            StetSegment::MoveTo(x, y) => pen.move_to((x * sx) as f32, (y * sy) as f32),
+            StetSegment::LineTo(x, y) => pen.line_to((x * sx) as f32, (y * sy) as f32),
+            StetSegment::CurveTo {
+                x1,
+                y1,
+                x2,
+                y2,
+                x3,
+                y3,
+            } => pen.curve_to(
+                (x1 * sx) as f32,
+                (y1 * sy) as f32,
+                (x2 * sx) as f32,
+                (y2 * sy) as f32,
+                (x3 * sx) as f32,
+                (y3 * sy) as f32,
+            ),
+            StetSegment::ClosePath => pen.close(),
         }
     }
 }

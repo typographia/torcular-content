@@ -609,7 +609,6 @@ impl Interpreter {
             );
             let has_outline =
                 font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
-
             self.core.record_glyph(GlyphInput {
                 text: font.decode(code, actual_len),
                 gid: code,

@@ -10,6 +10,7 @@ torcular-syntax = { path = "../torcular-syntax" }
 torcular-layout = { path = "../torcular-layout" }
 torcular-render = { path = "../torcular-render" }
 skrifa = "0.45"
+stet-fonts = "0.8"
 
 [lints]
 workspace = true
