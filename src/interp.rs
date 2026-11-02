@@ -37,6 +37,12 @@ struct GraphicsState {
     fill: [f32; 4],
     stroke: [f32; 4],
     line_width: f32,
+    frame_depth: usize,
+}
+
+struct Frame {
+    clip: Option<Rect>,
+    ops: Vec<DrawOp>,
 }
 
 pub struct Interpreter {
@@ -47,7 +53,8 @@ pub struct Interpreter {
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
-    display_list: DisplayList,
+    frames: Vec<Frame>,
+    pending_clip: Option<Rect>,
     path: Vec<PathSegment>,
     current_point: Option<Point>,
     subpath_start: Option<Point>,
@@ -77,7 +84,11 @@ impl Interpreter {
             stack: Vec::new(),
             diagnostics: Vec::new(),
             images,
-            display_list: DisplayList::default(),
+            frames: vec![Frame {
+                clip: None,
+                ops: Vec::new(),
+            }],
+            pending_clip: None,
             path: Vec::new(),
             current_point: None,
             subpath_start: None,
@@ -103,13 +114,27 @@ impl Interpreter {
         self.run(&content)
     }
 
-    pub fn display_list(&self) -> &DisplayList {
-        &self.display_list
-    }
-
     pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
         self.core.page.group();
-        (self.core.page, self.display_list)
+        while self.frames.len() > 1 {
+            let frame = self.frames.pop().expect("checked above");
+            let clip = frame.clip.unwrap_or(Rect::ZERO);
+            let op = DrawOp::Clip {
+                bbox: clip,
+                ops: frame.ops,
+            };
+            if let Some(parent) = self.frames.last_mut() {
+                parent.ops.push(op);
+            }
+        }
+        let frame = self.frames.pop().expect("a base frame always exists");
+        (self.core.page, DisplayList { ops: frame.ops })
+    }
+
+    fn push_op(&mut self, op: DrawOp) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.ops.push(op);
+        }
     }
 
     pub fn finish(self) -> LayoutPage {
@@ -135,6 +160,7 @@ impl Interpreter {
                 fill: self.fill,
                 stroke: self.stroke,
                 line_width: self.line_width,
+                frame_depth: self.frames.len(),
             }),
             "Q" => {
                 if let Some(state) = self.stack.pop() {
@@ -144,6 +170,17 @@ impl Interpreter {
                     self.fill = state.fill;
                     self.stroke = state.stroke;
                     self.line_width = state.line_width;
+                    while self.frames.len() > state.frame_depth {
+                        let frame = self.frames.pop().expect("checked above");
+                        let clip = frame.clip.unwrap_or(Rect::ZERO);
+                        let op = DrawOp::Clip {
+                            bbox: clip,
+                            ops: frame.ops,
+                        };
+                        if let Some(parent) = self.frames.last_mut() {
+                            parent.ops.push(op);
+                        }
+                    }
                 }
             }
             "cm" => {
@@ -268,15 +305,26 @@ impl Interpreter {
                 self.emit_path(true, true, true);
             }
             "n" => {
+                if let Some(clip) = self.pending_clip.take() {
+                    self.frames.push(Frame {
+                        clip: Some(clip),
+                        ops: Vec::new(),
+                    });
+                }
                 self.path.clear();
                 self.current_point = None;
                 self.subpath_start = None;
+            }
+            "W" | "W*" => {
+                if !self.path.is_empty() {
+                    self.pending_clip = Some(path_bbox(&self.path));
+                }
             }
             "Do" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     if let Some(image) = self.images.get(name).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
-                        self.display_list.push(DrawOp::Image { bbox, image });
+                        self.push_op(DrawOp::Image { bbox, image });
                     }
                 }
             }
@@ -449,7 +497,7 @@ impl Interpreter {
         }
         let segments = std::mem::take(&mut self.path);
         let bbox = path_bbox(&segments);
-        self.display_list.push(DrawOp::Path {
+        self.push_op(DrawOp::Path {
             segments,
             bbox,
             fill: fill.then_some(self.fill),
@@ -457,6 +505,12 @@ impl Interpreter {
             width: self.line_width,
             even_odd,
         });
+        if let Some(clip) = self.pending_clip.take() {
+            self.frames.push(Frame {
+                clip: Some(clip),
+                ops: Vec::new(),
+            });
+        }
         self.current_point = None;
         self.subpath_start = None;
     }
@@ -525,7 +579,7 @@ impl Interpreter {
             if self.core.text_state.render_mode != 3 {
                 if has_outline && !pen.segments.is_empty() {
                     let bbox = path_bbox(&pen.segments);
-                    self.display_list.push(DrawOp::Path {
+                    self.push_op(DrawOp::Path {
                         segments: pen.segments,
                         bbox,
                         fill: Some(self.fill),
@@ -534,7 +588,7 @@ impl Interpreter {
                         even_odd: false,
                     });
                 } else if let Some(glyph) = self.core.page.glyphs.last() {
-                    self.display_list.push(DrawOp::GlyphRun {
+                    self.push_op(DrawOp::GlyphRun {
                         font: glyph.font.clone(),
                         size: glyph.font_size as f64 / 1_000_000.0,
                         origin: glyph.origin,
@@ -1030,6 +1084,22 @@ end
                 assert!(!even_odd);
             }
             other => panic!("expected a path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_rectangular_clip_wraps_subsequent_ops() {
+        let (doc, page_id) = page_with_text("0 0 10 10 re W n 0 0 100 100 re 1 0 0 rg f");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 1);
+        match &display_list.ops[0] {
+            DrawOp::Clip { bbox, ops } => {
+                assert_eq!(*bbox, Rect::new(0, 0, 10_000_000, 10_000_000));
+                assert_eq!(ops.len(), 1);
+            }
+            other => panic!("expected a clip, got {other:?}"),
         }
     }
 
