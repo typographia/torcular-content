@@ -11,8 +11,8 @@ use std::sync::Arc;
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
-    DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment, ShadingData,
-    ShadingKind,
+    BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
+    ShadingData, ShadingKind,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::{Document, Object, ObjectId};
@@ -58,12 +58,14 @@ struct FormData {
     content: Arc<Vec<u8>>,
     matrix: Matrix,
     group_alpha: Option<f32>,
+    group_blend: BlendMode,
 }
 
 struct Frame {
     clip: Option<Rect>,
     clip_segments: Option<Vec<PathSegment>>,
     alpha: Option<f32>,
+    blend: BlendMode,
     soft_mask: Option<Arc<DisplayList>>,
     soft_mask_luminosity: bool,
     ops: Vec<DrawOp>,
@@ -125,6 +127,7 @@ impl Interpreter {
                 clip: None,
                 clip_segments: None,
                 alpha: None,
+                blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 ops: Vec::new(),
@@ -179,6 +182,7 @@ impl Interpreter {
                 clip: None,
                 clip_segments: None,
                 alpha: None,
+                blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 ops: Vec::new(),
@@ -239,6 +243,7 @@ impl Interpreter {
         } else if let Some(alpha) = frame.alpha {
             DrawOp::Group {
                 alpha,
+                blend: frame.blend,
                 ops: frame.ops,
             }
         } else if let Some(clip) = frame.clip {
@@ -322,6 +327,7 @@ impl Interpreter {
                                     clip: None,
                                     clip_segments: None,
                                     alpha: None,
+                                    blend: BlendMode::Normal,
                                     soft_mask: Some(Arc::new(mask_list)),
                                     soft_mask_luminosity: state.soft_mask_luminosity,
                                     ops: Vec::new(),
@@ -448,6 +454,7 @@ impl Interpreter {
                         clip: Some(clip),
                         clip_segments: Some(segments),
                         alpha: None,
+                        blend: BlendMode::Normal,
                         soft_mask: None,
                         soft_mask_luminosity: false,
                         ops: Vec::new(),
@@ -492,6 +499,7 @@ impl Interpreter {
                                     clip: None,
                                     clip_segments: None,
                                     alpha: Some(alpha),
+                                    blend: form.group_blend,
                                     soft_mask: None,
                                     soft_mask_luminosity: false,
                                     ops: Vec::new(),
@@ -693,6 +701,7 @@ impl Interpreter {
                 clip: Some(clip),
                 clip_segments: Some(segments),
                 alpha: None,
+                blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 ops: Vec::new(),
@@ -961,10 +970,24 @@ fn form_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<
                 .or_else(|| group.get_deref(b"CA", doc).and_then(Object::as_float).ok())
         })
         .filter(|value| *value < 0.999);
+    let group_blend = stream
+        .dict
+        .get_deref(b"Group", doc)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|group| {
+            group
+                .get_deref(b"BM", doc)
+                .and_then(Object::as_name)
+                .ok()
+                .map(BlendMode::from_pdf_name)
+        })
+        .unwrap_or_default();
     Some(FormData {
         content: Arc::new(content),
         matrix,
         group_alpha,
+        group_blend,
     })
 }
 
