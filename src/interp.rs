@@ -50,6 +50,7 @@ struct ExtGState {
     fill_alpha: f32,
     stroke_alpha: f32,
     soft_mask: Option<FormData>,
+    soft_mask_luminosity: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +65,7 @@ struct Frame {
     clip_segments: Option<Vec<PathSegment>>,
     alpha: Option<f32>,
     soft_mask: Option<Arc<DisplayList>>,
+    soft_mask_luminosity: bool,
     ops: Vec<DrawOp>,
 }
 
@@ -124,6 +126,7 @@ impl Interpreter {
                 clip_segments: None,
                 alpha: None,
                 soft_mask: None,
+                soft_mask_luminosity: false,
                 ops: Vec::new(),
             }],
             pending_clip: None,
@@ -177,6 +180,7 @@ impl Interpreter {
                 clip_segments: None,
                 alpha: None,
                 soft_mask: None,
+                soft_mask_luminosity: false,
                 ops: Vec::new(),
             }],
         );
@@ -229,7 +233,7 @@ impl Interpreter {
         let op = if let Some(mask) = frame.soft_mask {
             DrawOp::SoftMask {
                 mask,
-                luminance: true,
+                luminance: frame.soft_mask_luminosity,
                 ops: frame.ops,
             }
         } else if let Some(alpha) = frame.alpha {
@@ -319,6 +323,7 @@ impl Interpreter {
                                     clip_segments: None,
                                     alpha: None,
                                     soft_mask: Some(Arc::new(mask_list)),
+                                    soft_mask_luminosity: state.soft_mask_luminosity,
                                     ops: Vec::new(),
                                 });
                             }
@@ -444,6 +449,7 @@ impl Interpreter {
                         clip_segments: Some(segments),
                         alpha: None,
                         soft_mask: None,
+                        soft_mask_luminosity: false,
                         ops: Vec::new(),
                     });
                 }
@@ -487,6 +493,7 @@ impl Interpreter {
                                     clip_segments: None,
                                     alpha: Some(alpha),
                                     soft_mask: None,
+                                    soft_mask_luminosity: false,
                                     ops: Vec::new(),
                                 });
                                 let _ = self.run(&form.content);
@@ -687,6 +694,7 @@ impl Interpreter {
                 clip_segments: Some(segments),
                 alpha: None,
                 soft_mask: None,
+                soft_mask_luminosity: false,
                 ops: Vec::new(),
             });
         }
@@ -851,22 +859,31 @@ fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Ex
                 .get_deref(b"CA", doc)
                 .and_then(Object::as_float)
                 .unwrap_or(1.0);
-            let soft_mask = dict
+            let (soft_mask, soft_mask_luminosity) = dict
                 .get_deref(b"SMask", doc)
                 .and_then(Object::as_dict)
                 .ok()
-                .and_then(|mask| {
-                    mask.get_deref(b"G", doc)
+                .map(|mask| {
+                    let luminosity = mask
+                        .get_deref(b"S", doc)
+                        .and_then(Object::as_name)
+                        .map(|name| name == b"Luminosity")
+                        .unwrap_or(true);
+                    let form = mask
+                        .get_deref(b"G", doc)
                         .and_then(Object::as_stream)
                         .ok()
-                        .and_then(|stream| form_data(doc, stream))
-                });
+                        .and_then(|stream| form_data(doc, stream));
+                    (form, luminosity)
+                })
+                .unwrap_or((None, true));
             states.insert(
                 name.clone(),
                 ExtGState {
                     fill_alpha: fill_alpha.clamp(0.0, 1.0),
                     stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
                     soft_mask,
+                    soft_mask_luminosity,
                 },
             );
         }
