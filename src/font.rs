@@ -122,6 +122,15 @@ impl Default for Font {
 }
 
 impl Font {
+    /// The standard Helvetica fallback used when a file references a missing
+    /// or null font resource.
+    pub fn helvetica() -> Self {
+        Self {
+            base_name: "Helvetica".to_string(),
+            ..Self::default()
+        }
+    }
+
     pub fn from_dict(doc: &Document, dict: &Dictionary) -> Self {
         let mut font = Self::default();
 
@@ -419,6 +428,60 @@ impl Font {
                 byte => char::from(byte).to_string(),
             }
         }
+    }
+
+    /// Encodes `text` back into this font's character codes.  Simple fonts
+    /// use their code-to-text map; composite fonts use the reverse ToUnicode
+    /// map.  Returns `None` when any character is outside the font's existing
+    /// repertoire, which is the signal for a caller to fall back to an
+    /// overlay with a substitute font.
+    pub fn encode_text(&self, text: &str) -> Option<Vec<u8>> {
+        if !self.composite && !self.simple_text.is_empty() {
+            let mut bytes = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                let mut encoded = None;
+                for code in 0u8..=255 {
+                    if self
+                        .simple_text
+                        .get(&code)
+                        .is_some_and(|mapped| mapped == &ch.to_string())
+                    {
+                        encoded = Some(code);
+                        break;
+                    }
+                }
+                bytes.push(encoded?);
+            }
+            return Some(bytes);
+        }
+
+        if !self.composite && self.simple_text.is_empty() && self.to_unicode.is_none() {
+            // A missing font resource falls back to Helvetica metrics with no
+            // parsed encoding table.  ASCII maps directly for that case.
+            if text.is_ascii() {
+                return Some(text.bytes().collect());
+            }
+            return None;
+        }
+
+        let map = self.to_unicode.as_ref()?;
+        let mut bytes = Vec::with_capacity(text.len() * usize::from(self.code_len.max(1)));
+        for ch in text.chars() {
+            let mut units = [0u16; 2];
+            let units = ch.encode_utf16(&mut units);
+            let entries = map.get_source_codes_for_unicode(units)?;
+            let entry = entries
+                .iter()
+                .find(|entry| entry.code_len == self.code_len)
+                .or_else(|| entries.first())?;
+            let len = usize::from(entry.code_len);
+            if len == 0 || len > 4 {
+                return None;
+            }
+            let be = entry.source_code.to_be_bytes();
+            bytes.extend_from_slice(&be[4 - len..]);
+        }
+        Some(bytes)
     }
 
     fn read_descendant(&mut self, doc: &Document, dict: &Dictionary) {

@@ -114,7 +114,7 @@ impl Interpreter {
     /// Builds an interpreter for one page.  Font resources are resolved once,
     /// before the content stream runs, and stored as owned metrics.
     pub fn for_page(doc: &Document, page_id: ObjectId, page_index: u32, page_box: PageBox) -> Self {
-        let fonts = collect_fonts(doc, page_id);
+        let fonts = page_fonts(doc, page_id);
 
         let images = collect_images(doc, page_id);
         let extgstates = collect_extgstates(doc, page_id);
@@ -966,10 +966,7 @@ impl Interpreter {
 
 /// pdfium's fallback for a missing or null font resource.
 fn helvetica_font() -> Font {
-    Font {
-        base_name: "Helvetica".to_string(),
-        ..Font::default()
-    }
+    Font::helvetica()
 }
 
 /// True for the scripts that are written right-to-left.  This is a script
@@ -1051,7 +1048,7 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
     resources
 }
 
-fn collect_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
+pub fn page_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
     let mut fonts = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
         extend_fonts(doc, resource, &mut fonts);

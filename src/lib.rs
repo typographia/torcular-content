@@ -9,7 +9,7 @@ pub mod interp;
 pub mod page;
 
 pub use font::Font;
-pub use interp::{InterpretError, Interpreter};
+pub use interp::{page_fonts, InterpretError, Interpreter};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 
 use torcular_layout::{Glyph, LayoutPage, Point, Rect};
