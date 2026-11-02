@@ -984,6 +984,17 @@ fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
 }
 
 fn image_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<ImageData> {
+    image_data_depth(doc, stream, 0)
+}
+
+fn image_data_depth(
+    doc: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+    depth: usize,
+) -> Option<ImageData> {
+    if depth > 4 {
+        return None;
+    }
     let width = stream
         .dict
         .get_deref(b"Width", doc)
@@ -1069,6 +1080,13 @@ fn image_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option
             ImageFilter::Raw
         },
         data: Arc::new(data),
+        smask: stream
+            .dict
+            .get_deref(b"SMask", doc)
+            .ok()
+            .and_then(|object| object.as_stream().ok())
+            .and_then(|smask| image_data_depth(doc, smask, depth + 1))
+            .map(Arc::new),
     })
 }
 
