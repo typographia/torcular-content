@@ -24,6 +24,7 @@ use torcular_syntax::lopdf::encodings::Glyph;
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
+use crate::standard_font_cid::unicode_for_cid;
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::{cmap, Matrix};
 
@@ -97,6 +98,9 @@ pub struct Font {
     pub type3_charprocs: BTreeMap<String, Arc<Vec<u8>>>,
     /// A non-embedded font resolved to an installed or bundled program.
     pub substitute: Option<Arc<SubstituteFont>>,
+    /// An Identity-H standard-font Type0 font without a font program or
+    /// `/ToUnicode`; CIDs are standard-font glyph indices.
+    pub standard_font_cid: bool,
     /// Whether the font dictionary has a `/FontDescriptor`.
     pub has_descriptor: bool,
     /// The descriptor flags, or 0 when there is no `/FontDescriptor`.
@@ -154,6 +158,7 @@ impl Default for Font {
             type3_encoding: Vec::new(),
             type3_charprocs: BTreeMap::new(),
             substitute: None,
+            standard_font_cid: false,
             has_descriptor: false,
             flags: 0,
             font_weight: None,
@@ -279,6 +284,11 @@ impl Font {
             font.bbox = [0.0, font.descent, 1.0, font.ascent];
         }
 
+        font.standard_font_cid = font.composite
+            && font.identity_encoding
+            && font.to_unicode.is_none()
+            && !font.is_embedded()
+            && is_standard_base_name(&font.base_name);
         font.parse_legacy_program();
         font.apply_builtin_encoding(dict);
         font.resolve_substitute(search);
@@ -612,6 +622,11 @@ impl Font {
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
                 return String::from_utf16_lossy(&units);
+            }
+        }
+        if self.standard_font_cid {
+            if let Some(ch) = unicode_for_cid(code) {
+                return ch.to_string();
             }
         }
         if (self.unicode_utf16 || self.identity_encoding) && code <= u32::from(u16::MAX) {

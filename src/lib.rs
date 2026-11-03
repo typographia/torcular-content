@@ -8,6 +8,7 @@ pub mod cmap;
 pub mod font;
 pub mod interp;
 pub mod page;
+pub mod standard_font_cid;
 pub mod substitute;
 
 pub use font::Font;
@@ -287,7 +288,11 @@ impl ContentInterpreter {
                     text: ch.to_string(),
                     gid: input.gid,
                     font: input.font.clone(),
-                    font_size: (self.text_state.font_size * 1_000_000.0).round() as i64,
+                    // The effective size after the text matrix and CTM.  Text
+                    // outside a scaled page (for example annotation
+                    // appearances) otherwise looks one-point high to run and
+                    // line grouping.
+                    font_size: (effective_size * 1_000_000.0).round() as i64,
                     origin,
                     advance: if index == last {
                         advance
@@ -366,6 +371,28 @@ mod tests {
         assert_eq!(m.a, 20.0);
         assert_eq!(m.d, 10.0);
         assert_eq!(m.f, 3.0);
+    }
+
+    #[test]
+    fn recorded_glyph_size_includes_the_ctm_scale() {
+        let mut interp = ContentInterpreter::new(LayoutPage::new(0, Default::default()));
+        interp.text_state.font_size = 1.0;
+        interp.ctm = Matrix::new(12.0, 0.0, 0.0, 12.0, 0.0, 0.0);
+        interp.record_glyph(GlyphInput {
+            text: "A".into(),
+            gid: 36,
+            font: "F1".into(),
+            w_glyph: 600.0,
+            font_matrix_a: 0.001,
+            tj: 0.0,
+            bbox_tight: Rect::ZERO,
+            bbox_loose: Rect::ZERO,
+            origin_offset: (0.0, 0.0),
+            word_space: false,
+            vertical: false,
+            w_vertical: 0.0,
+        });
+        assert_eq!(interp.page.glyphs[0].font_size, 12_000_000);
     }
 
     #[test]
