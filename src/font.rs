@@ -20,6 +20,7 @@ use stet_fonts::type2_charstring::execute_type2_charstring;
 use stet_fonts::{PathSegment as StetSegment, PsPath};
 
 use torcular_syntax::lopdf::content::Content;
+use torcular_syntax::lopdf::encodings::Glyph;
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
@@ -251,6 +252,7 @@ impl Font {
         }
 
         font.parse_legacy_program();
+        font.apply_builtin_encoding(dict);
         font
     }
 
@@ -639,6 +641,55 @@ impl Font {
         }
 
         None
+    }
+
+    /// A Type1 font without `/Encoding` uses its font program's built-in
+    /// encoding.  Prefer those glyph names over the StandardEncoding fallback.
+    fn apply_builtin_encoding(&mut self, dict: &Dictionary) {
+        if dict.get(b"Encoding").is_ok() {
+            return;
+        }
+        if let Some(font) = &self.parsed_type1 {
+            for (code, name) in font.encoding.iter().enumerate() {
+                if name.is_empty() {
+                    continue;
+                }
+                let Some(glyph) = Glyph::from_name(name.as_bytes()) else {
+                    continue;
+                };
+                let Some(ch) = char::decode_utf16([glyph.utf16_code_unit()])
+                    .next()
+                    .and_then(Result::ok)
+                else {
+                    continue;
+                };
+                self.simple_text.insert(code as u8, ch.to_string());
+            }
+            return;
+        }
+        if let Some(font) = &self.parsed_cff {
+            if font.is_cid {
+                return;
+            }
+            for code in 0..=255usize {
+                let Some(gid) = font.encoding.get(code).copied().map(usize::from) else {
+                    continue;
+                };
+                let Some(name) = font.charset.get(gid) else {
+                    continue;
+                };
+                let Some(glyph) = Glyph::from_name(name.as_bytes()) else {
+                    continue;
+                };
+                let Some(ch) = char::decode_utf16([glyph.utf16_code_unit()])
+                    .next()
+                    .and_then(Result::ok)
+                else {
+                    continue;
+                };
+                self.simple_text.insert(code as u8, ch.to_string());
+            }
+        }
     }
 
     fn read_descendant(&mut self, doc: &Document, dict: &Dictionary) {
