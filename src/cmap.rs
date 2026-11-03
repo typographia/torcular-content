@@ -207,21 +207,23 @@ pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u16>>) -> Option<BT
             4 => {
                 let mut character = reader.hex(1)?;
                 let mut code = reader.hex(size)?;
-                let _ = (character, code);
+                insert(&mut mapping, character, code);
                 for _ in 1..count {
                     character = increment(character, 1);
                     if !sequence {
                         character = add(character, reader.hex_number(1)?, 1);
                     }
-                    code = add(code, 1, size);
+                    code = increment(code, size);
                     code = add(code, reader.hex_signed(size)? as u32, size);
+                    insert(&mut mapping, character, code);
                 }
             }
             5 => {
                 let mut start = reader.hex(1)?;
                 let mut end = reader.hex_number(1)?;
                 end = add(end, start, 1);
-                let _code = reader.hex(size)?;
+                let mut code = reader.hex(size)?;
+                insert_range(&mut mapping, start, end, code);
                 for _ in 1..count {
                     end = increment(end, 1);
                     if !sequence {
@@ -231,7 +233,8 @@ pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u16>>) -> Option<BT
                     }
                     end = reader.hex_number(1)?;
                     end = add(end, start, 1);
-                    let _code = reader.hex(size)?;
+                    code = reader.hex(size)?;
+                    insert_range(&mut mapping, start, end, code);
                 }
             }
             _ => return None,
@@ -285,6 +288,66 @@ pub(crate) fn rksj_h() -> Option<CidMap> {
     )
 }
 
+pub(crate) fn rksj_90pv_h() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/90pv-RKSJ-H.bcmap"),
+        None,
+    )
+}
+
+pub(crate) fn rksj_90pv_v() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    if let Some(mapping) = CELL.get() {
+        return mapping.clone();
+    }
+    let horizontal = rksj_90pv_h();
+    let parsed = parse(
+        include_bytes!("../data/cmaps/90pv-RKSJ-V.bcmap"),
+        horizontal.as_deref(),
+    )
+    .map(Arc::new)
+    .or(horizontal);
+    CELL.get_or_init(|| parsed).clone()
+}
+
+pub(crate) fn adobe_japan1_ucs2() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/Adobe-Japan1-UCS2.bcmap"),
+        None,
+    )
+}
+
+pub(crate) fn adobe_gb1_ucs2() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/Adobe-GB1-UCS2.bcmap"),
+        None,
+    )
+}
+
+pub(crate) fn adobe_cns1_ucs2() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/Adobe-CNS1-UCS2.bcmap"),
+        None,
+    )
+}
+
+pub(crate) fn adobe_korea1_ucs2() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/Adobe-Korea1-UCS2.bcmap"),
+        None,
+    )
+}
+
 pub(crate) fn gbk_euc_h() -> Option<CidMap> {
     static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
     cached(&CELL, include_bytes!("../data/cmaps/GBK-EUC-H.bcmap"), None)
@@ -333,6 +396,24 @@ mod tests {
         .expect("UniGB-UTF16-V.bcmap");
         assert_eq!(vertical.get(&u32::from(b'H')), Some(&41));
         assert_eq!(vertical.get(&0x2014), Some(&598));
+    }
+
+    #[test]
+    fn adobe_japan1_cid_unicode() {
+        let mapping = parse(
+            include_bytes!("../data/cmaps/Adobe-Japan1-UCS2.bcmap"),
+            None,
+        )
+        .expect("Adobe-Japan1-UCS2.bcmap");
+        assert_eq!(mapping.get(&7891), Some(&12540));
+        assert_eq!(mapping.get(&982), Some(&12506));
+    }
+
+    #[test]
+    fn rksj_90pv_maps_extended_codes() {
+        let mapping = parse(include_bytes!("../data/cmaps/90pv-RKSJ-H.bcmap"), None)
+            .expect("90pv-RKSJ-H.bcmap");
+        assert_eq!(mapping.get(&0xEB5B), Some(&7891));
     }
 
     #[test]

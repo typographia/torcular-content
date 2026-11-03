@@ -58,6 +58,9 @@ pub struct Font {
     /// Source code → CID mapping for a predefined CMap (`UniGB-UTF16-H/V`,
     /// `90ms-RKSJ-H`).
     pub cid_from_code: Option<Arc<BTreeMap<u32, u16>>>,
+    /// CID → Unicode mapping for an Adobe character collection.  Used when a
+    /// composite font has no `/ToUnicode` map.
+    pub cid_unicode: Option<Arc<BTreeMap<u32, u16>>>,
     /// Shift-JIS variable-length source codes.  The CMap maps the byte codes
     /// to CIDs; text extraction decodes the same bytes as Shift-JIS.
     pub shift_jis: bool,
@@ -139,6 +142,7 @@ impl Default for Font {
             code_len: 1,
             cid_widths: BTreeMap::new(),
             cid_from_code: None,
+            cid_unicode: None,
             shift_jis: false,
             gbk: false,
             default_width: 1000.0,
@@ -213,11 +217,21 @@ impl Font {
                 Some(b"UniGB-UTF16-V") => cmap::unigb_utf16_v(),
                 Some(b"90ms-RKSJ-H")
                 | Some(b"90msp-RKSJ-H")
+                | Some(b"90pv-RKSJ-H")
+                | Some(b"Add-RKSJ-H")
                 | Some(b"78ms-RKSJ-H")
                 | Some(b"78-RKSJ-H")
                 | Some(b"RKSJ-H") => {
                     font.shift_jis = true;
-                    cmap::rksj_h()
+                    if encoding == Some(b"90pv-RKSJ-H") {
+                        cmap::rksj_90pv_h()
+                    } else {
+                        cmap::rksj_h()
+                    }
+                }
+                Some(b"90pv-RKSJ-V") => {
+                    font.shift_jis = true;
+                    cmap::rksj_90pv_v()
                 }
                 Some(b"GBK-EUC-H") | Some(b"GBKp-EUC-H") => {
                     font.gbk = true;
@@ -614,15 +628,24 @@ impl Font {
     }
 
     pub fn decode(&self, code: u32, code_len: u8) -> String {
-        if (self.shift_jis || self.gbk) && code_len > 0 {
-            let bytes = code.to_be_bytes();
-            let start = 4usize.saturating_sub(usize::from(code_len));
-            return self.decode_legacy(&bytes[start..]);
-        }
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
                 return String::from_utf16_lossy(&units);
             }
+        }
+        if !self.unicode_utf16 {
+            if let Some(map) = &self.cid_unicode {
+                if let Some(unicode) = map.get(&self.cid(code)) {
+                    if let Some(ch) = char::from_u32(u32::from(*unicode)) {
+                        return ch.to_string();
+                    }
+                }
+            }
+        }
+        if (self.shift_jis || self.gbk) && code_len > 0 {
+            let bytes = code.to_be_bytes();
+            let start = 4usize.saturating_sub(usize::from(code_len));
+            return self.decode_legacy(&bytes[start..]);
         }
         if self.standard_font_cid {
             if let Some(ch) = unicode_for_cid(code) {
@@ -810,6 +833,31 @@ impl Font {
         else {
             return;
         };
+
+        if let Ok(info) = descendant
+            .get_deref(b"CIDSystemInfo", doc)
+            .and_then(Object::as_dict)
+        {
+            let registry = info
+                .get_deref(b"Registry", doc)
+                .ok()
+                .and_then(|object| object.as_name().or_else(|_| object.as_str()).ok())
+                .unwrap_or_default();
+            let ordering = info
+                .get_deref(b"Ordering", doc)
+                .ok()
+                .and_then(|object| object.as_name().or_else(|_| object.as_str()).ok())
+                .unwrap_or_default();
+            if registry == b"Adobe" || registry.is_empty() {
+                self.cid_unicode = match ordering {
+                    b"Japan1" => cmap::adobe_japan1_ucs2(),
+                    b"GB1" => cmap::adobe_gb1_ucs2(),
+                    b"CNS1" => cmap::adobe_cns1_ucs2(),
+                    b"Korea1" => cmap::adobe_korea1_ucs2(),
+                    _ => None,
+                };
+            }
+        }
 
         if let Ok(default) = descendant.get_deref(b"DW", doc).and_then(Object::as_float) {
             self.default_width = f64::from(default);
