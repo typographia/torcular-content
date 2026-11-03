@@ -1,0 +1,295 @@
+//! Minimal reader for Adobe binary CMaps (`.bcmap`).
+//!
+//! Torcular only needs the source-code → CID mapping from predefined CMaps.
+//! Unicode mappings stored in the same file (bfchar/bfrange) are skipped.
+
+use std::collections::BTreeMap;
+
+struct Reader<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.position)?;
+        self.position += 1;
+        Some(byte)
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        loop {
+            let byte = self.byte()?;
+            value = value.checked_shl(7)? | u32::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+    }
+
+    fn signed(&mut self) -> Option<i64> {
+        let value = i64::from(self.number()?);
+        Some(if value & 1 != 0 {
+            !(value >> 1)
+        } else {
+            value >> 1
+        })
+    }
+
+    fn hex(&mut self, size: usize) -> Option<u32> {
+        let end = self.position.checked_add(size + 1)?;
+        let bytes = self.data.get(self.position..end)?;
+        self.position = end;
+        Some(
+            bytes
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte)),
+        )
+    }
+
+    fn hex_number(&mut self, size: usize) -> Option<u32> {
+        let mut stack = Vec::new();
+        loop {
+            let byte = self.byte()?;
+            stack.push(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut output = vec![0u8; size + 1];
+        let mut buffer = 0u32;
+        let mut bits = 0u32;
+        for index in (0..=size).rev() {
+            while bits < 8 {
+                let Some(value) = stack.pop() else {
+                    break;
+                };
+                buffer |= u32::from(value) << bits;
+                bits += 7;
+            }
+            output[index] = (buffer & 0xff) as u8;
+            buffer >>= 8;
+            bits = bits.saturating_sub(8);
+        }
+        Some(
+            output
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte)),
+        )
+    }
+
+    fn hex_signed(&mut self, size: usize) -> Option<i64> {
+        let value = self.hex_number(size)?;
+        let bytes = value.to_be_bytes();
+        let start = 4usize.saturating_sub(size + 1);
+        let sign = if bytes[3] & 1 != 0 { 0xff } else { 0 };
+        let mut carry = 0u16;
+        let mut output = 0i64;
+        for byte in &bytes[start..] {
+            carry = ((carry & 1) << 8) | u16::from(*byte);
+            output = (output << 8) | i64::from(((carry >> 1) as u8) ^ sign);
+        }
+        Some(output)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let length = self.number()? as usize;
+        let mut output = String::new();
+        for _ in 0..length {
+            output.push(char::from_u32(self.number()?)?);
+        }
+        Some(output)
+    }
+}
+
+fn add(value: u32, delta: u32, size: usize) -> u32 {
+    let mask = if size + 1 >= 4 {
+        u32::MAX
+    } else {
+        (1u32 << (8 * (size + 1))) - 1
+    };
+    value.wrapping_add(delta) & mask
+}
+
+fn increment(value: u32, size: usize) -> u32 {
+    add(value, 1, size)
+}
+
+/// Parses a binary CMap into `source code → CID`.  `base` supplies the
+/// mappings inherited through `usecmap`.
+pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u16>>) -> Option<BTreeMap<u32, u16>> {
+    let mut reader = Reader::new(data);
+    let _header = reader.byte()?;
+    let mut mapping = base.cloned().unwrap_or_default();
+
+    while let Some(tag) = reader.byte() {
+        let kind = tag >> 5;
+        if kind == 7 {
+            match tag & 0x1f {
+                0 => {
+                    reader.string()?;
+                }
+                1 => {
+                    reader.string()?;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let sequence = tag & 0x10 != 0;
+        let size = usize::from(tag & 0x0f);
+        let count = reader.number()?;
+        match kind {
+            0 => {
+                let mut start = reader.hex(size)?;
+                let mut end = reader.hex_number(size)?;
+                end = add(end, start, size);
+                for _ in 1..count {
+                    end = increment(end, size);
+                    start = reader.hex_number(size)?;
+                    start = add(start, end, size);
+                    end = reader.hex_number(size)?;
+                    end = add(end, start, size);
+                }
+            }
+            1 => {
+                let mut start = reader.hex(size)?;
+                let mut end = reader.hex_number(size)?;
+                end = add(end, start, size);
+                reader.number()?;
+                for _ in 1..count {
+                    end = increment(end, size);
+                    start = reader.hex_number(size)?;
+                    start = add(start, end, size);
+                    end = reader.hex_number(size)?;
+                    end = add(end, start, size);
+                    reader.number()?;
+                }
+            }
+            2 => {
+                let mut character = reader.hex(size)?;
+                let mut code = reader.number()?;
+                insert(&mut mapping, character, code);
+                for _ in 1..count {
+                    character = increment(character, size);
+                    if !sequence {
+                        character = add(character, reader.hex_number(size)?, size);
+                    }
+                    code = (reader.signed()? + i64::from(code) + 1) as u32;
+                    insert(&mut mapping, character, code);
+                }
+            }
+            3 => {
+                let mut start = reader.hex(size)?;
+                let mut end = reader.hex_number(size)?;
+                end = add(end, start, size);
+                let mut code = reader.number()?;
+                insert_range(&mut mapping, start, end, code);
+                for _ in 1..count {
+                    end = increment(end, size);
+                    if !sequence {
+                        start = add(reader.hex_number(size)?, end, size);
+                    } else {
+                        start = end;
+                    }
+                    end = reader.hex_number(size)?;
+                    end = add(end, start, size);
+                    code = reader.number()?;
+                    insert_range(&mut mapping, start, end, code);
+                }
+            }
+            4 => {
+                let mut character = reader.hex(1)?;
+                let mut code = reader.hex(size)?;
+                let _ = (character, code);
+                for _ in 1..count {
+                    character = increment(character, 1);
+                    if !sequence {
+                        character = add(character, reader.hex_number(1)?, 1);
+                    }
+                    code = add(code, 1, size);
+                    code = add(code, reader.hex_signed(size)? as u32, size);
+                }
+            }
+            5 => {
+                let mut start = reader.hex(1)?;
+                let mut end = reader.hex_number(1)?;
+                end = add(end, start, 1);
+                let _code = reader.hex(size)?;
+                for _ in 1..count {
+                    end = increment(end, 1);
+                    if !sequence {
+                        start = add(reader.hex_number(1)?, end, 1);
+                    } else {
+                        start = end;
+                    }
+                    end = reader.hex_number(1)?;
+                    end = add(end, start, 1);
+                    let _code = reader.hex(size)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    Some(mapping)
+}
+
+fn insert(mapping: &mut BTreeMap<u32, u16>, character: u32, code: u32) {
+    if let Ok(code) = u16::try_from(code) {
+        mapping.insert(character, code);
+    }
+}
+
+fn insert_range(mapping: &mut BTreeMap<u32, u16>, start: u32, end: u32, code: u32) {
+    if end < start {
+        return;
+    }
+    // CMaps in the wild can cover the whole BMP; cap obvious corruption.
+    if end - start > 0x1_0000 {
+        return;
+    }
+    for offset in 0..=end - start {
+        insert(mapping, start + offset, code + offset);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unigb_utf16_maps_ascii_and_cjk() {
+        let mapping = parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None)
+            .expect("UniGB-UTF16-H.bcmap");
+        assert_eq!(mapping.get(&u32::from(b'H')), Some(&41));
+        assert_eq!(mapping.get(&u32::from(b' ')), Some(&1));
+        assert_eq!(mapping.get(&0x2014), Some(&105));
+    }
+
+    #[test]
+    fn vertical_cmap_layers_on_the_horizontal_one() {
+        let horizontal = parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None)
+            .expect("UniGB-UTF16-H.bcmap");
+        let vertical = parse(
+            include_bytes!("../data/cmaps/UniGB-UTF16-V.bcmap"),
+            Some(&horizontal),
+        )
+        .expect("UniGB-UTF16-V.bcmap");
+        assert_eq!(vertical.get(&u32::from(b'H')), Some(&41));
+        assert_eq!(vertical.get(&0x2014), Some(&598));
+    }
+
+    #[test]
+    fn rksj_maps_ascii_codes() {
+        let mapping = parse(include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"), None)
+            .expect("90ms-RKSJ-H.bcmap");
+        assert_eq!(mapping.get(&u32::from(b'C')), Some(&266));
+        assert_eq!(mapping.get(&u32::from(b' ')), Some(&231));
+    }
+}

@@ -4,6 +4,7 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
+pub mod cmap;
 pub mod font;
 pub mod interp;
 pub mod page;
@@ -193,6 +194,9 @@ pub struct GlyphInput {
     pub tj: f64,
     pub bbox_tight: Rect,
     pub bbox_loose: Rect,
+    /// Vertical-glyph origin offset in text space em units.  `/W2` stores
+    /// `v1x` and `v1y` in 1/1000 em; the caller converts them to this form.
+    pub origin_offset: (f64, f64),
     /// True only for the single-byte code 32 in horizontal writing mode; the
     /// word-spacing parameter `Tw` applies to that code alone.
     pub word_space: bool,
@@ -248,7 +252,7 @@ impl ContentInterpreter {
             )
         };
         let trm = self.text_state.rendering_matrix(self.text_matrix, self.ctm);
-        let (origin_x, origin_y) = trm.apply_xy(0.0, 0.0);
+        let (origin_x, origin_y) = trm.apply_xy(input.origin_offset.0, input.origin_offset.1);
         // The text-matrix translation is in user-space points; the text
         // rendering matrix includes the font-size scale and must not be
         // applied to the already-scaled advance.
@@ -375,6 +379,7 @@ mod tests {
             tj: 0.0,
             bbox_tight: Rect::ZERO,
             bbox_loose: Rect::ZERO,
+            origin_offset: (0.0, 0.0),
             word_space: false,
             vertical: false,
             w_vertical: 0.0,

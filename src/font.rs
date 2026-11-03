@@ -23,7 +23,7 @@ use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
-use crate::Matrix;
+use crate::{cmap, Matrix};
 
 #[derive(Clone)]
 pub struct Font {
@@ -49,10 +49,17 @@ pub struct Font {
     pub code_len: u8,
     /// Explicit CID widths from `/W`, keyed by CID.
     pub cid_widths: BTreeMap<u32, f64>,
+    /// Source code → CID mapping for a predefined CMap (`UniGB-UTF16-H/V`,
+    /// `90ms-RKSJ-H`).
+    pub cid_from_code: Option<Arc<BTreeMap<u32, u16>>>,
+    /// Shift-JIS variable-length source codes.  The CMap maps the byte codes
+    /// to CIDs; text extraction decodes the same bytes as Shift-JIS.
+    pub shift_jis: bool,
     /// `/DW`, in 1/1000 em.
     pub default_width: f64,
-    /// Vertical widths from `/W2`, keyed by CID; values are normally negative.
-    pub vertical_widths: BTreeMap<u32, f64>,
+    /// Vertical metrics from `/W2`, keyed by CID.  Each entry is
+    /// `(w1, v1x, v1y)`; `w1` is normally negative.
+    pub vertical_widths: BTreeMap<u32, (f64, f64, f64)>,
     /// The second element of `/DW2`, normally -1000.
     pub default_vertical_width: f64,
     /// An owned ToUnicode map, shared by cloned font handles.
@@ -109,6 +116,8 @@ impl Default for Font {
             vertical: false,
             code_len: 1,
             cid_widths: BTreeMap::new(),
+            cid_from_code: None,
+            shift_jis: false,
             default_width: 1000.0,
             vertical_widths: BTreeMap::new(),
             default_vertical_width: -1000.0,
@@ -163,6 +172,32 @@ impl Font {
                 .ok();
             font.vertical = encoding.is_some_and(|name| name.ends_with(b"-V"));
             font.identity_encoding = encoding.is_some_and(|name| name.starts_with(b"Identity"));
+            font.cid_from_code = match encoding {
+                Some(b"UniGB-UTF16-H") => {
+                    cmap::parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None)
+                        .map(Arc::new)
+                }
+                Some(b"UniGB-UTF16-V") => {
+                    let inherited =
+                        cmap::parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None);
+                    cmap::parse(
+                        include_bytes!("../data/cmaps/UniGB-UTF16-V.bcmap"),
+                        inherited.as_ref(),
+                    )
+                    .or(inherited)
+                    .map(Arc::new)
+                }
+                Some(b"90ms-RKSJ-H")
+                | Some(b"90msp-RKSJ-H")
+                | Some(b"78ms-RKSJ-H")
+                | Some(b"78-RKSJ-H")
+                | Some(b"RKSJ-H") => {
+                    font.shift_jis = true;
+                    cmap::parse(include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"), None)
+                        .map(Arc::new)
+                }
+                _ => None,
+            };
             font.read_descendant(doc, dict);
         } else {
             font.first_char = dict
@@ -232,7 +267,7 @@ impl Font {
         }
         if self.composite {
             self.cid_widths
-                .get(&code)
+                .get(&self.cid(code))
                 .copied()
                 .unwrap_or(self.default_width)
         } else {
@@ -247,9 +282,61 @@ impl Font {
     /// The vertical displacement (`w1`) for a CID.
     pub fn vertical_width(&self, code: u32) -> f64 {
         self.vertical_widths
-            .get(&code)
-            .copied()
+            .get(&self.cid(code))
+            .map(|metrics| metrics.0)
             .unwrap_or(self.default_vertical_width)
+    }
+
+    /// `(v1x, v1y)` from `/W2` for a vertical glyph origin, in 1/1000 em.
+    pub fn vertical_origin(&self, code: u32) -> Option<(f64, f64)> {
+        self.vertical_widths
+            .get(&self.cid(code))
+            .map(|metrics| (metrics.1, metrics.2))
+    }
+
+    /// Split a PDF string into source-code sized chunks.  Shift-JIS uses
+    /// variable-length codes; every other supported composite font uses a
+    /// fixed two-byte code.
+    pub fn code_chunks<'a>(&self, bytes: &'a [u8]) -> Vec<&'a [u8]> {
+        if !self.shift_jis {
+            let code_len = usize::from(self.code_len.max(1));
+            return bytes.chunks(code_len).collect();
+        }
+        let mut chunks = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            let length = if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
+                2
+            } else {
+                1
+            };
+            let end = (index + length).min(bytes.len());
+            chunks.push(&bytes[index..end]);
+            index = end;
+        }
+        chunks
+    }
+
+    /// Decode one source-code chunk as Shift-JIS.
+    pub fn decode_shift_jis(&self, chunk: &[u8]) -> String {
+        encoding_rs::SHIFT_JIS.decode(chunk).0.into_owned()
+    }
+
+    /// True when a font program is present, either as TrueType/OpenType or
+    /// as a Type1/CFF program.
+    pub fn is_embedded(&self) -> bool {
+        self.font_data.is_some() || self.type1_data.is_some() || self.parsed_cff.is_some()
+    }
+
+    /// The CID for a character code.  Identity encodings and ordinary
+    /// composite fonts use the code itself; predefined Unicode CMaps map it.
+    pub fn cid(&self, code: u32) -> u32 {
+        self.cid_from_code
+            .as_ref()
+            .and_then(|mapping| mapping.get(&code).copied())
+            .map(u32::from)
+            .unwrap_or(code)
     }
 
     /// Draws one glyph outline into `pen`, scaled to `size` points, with the
@@ -375,13 +462,11 @@ impl Font {
             return true;
         }
         if let Some(font) = &self.parsed_cff {
+            let cid = self.cid(code) as usize;
             let gid = if font.is_cid {
-                font.cid_to_gid.get(code as usize).copied()
+                font.cid_to_gid.get(cid).copied()
             } else {
-                font.encoding
-                    .get(code as usize)
-                    .copied()
-                    .filter(|gid| *gid != 0)
+                font.encoding.get(cid).copied().filter(|gid| *gid != 0)
             };
             let Some(gid) = gid else {
                 return false;
@@ -413,9 +498,10 @@ impl Font {
 
     fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
         if self.composite {
+            let cid = self.cid(code);
             return match &self.cid_to_gid {
-                Some(map) => map.get(code as usize).copied().map(u32::from),
-                None => Some(code),
+                Some(map) => map.get(cid as usize).copied().map(u32::from),
+                None => Some(cid),
             };
         }
         let text = self.decode(code, code_len);
@@ -424,6 +510,11 @@ impl Font {
     }
 
     pub fn decode(&self, code: u32, code_len: u8) -> String {
+        if self.shift_jis && code_len > 0 {
+            let bytes = code.to_be_bytes();
+            let start = 4usize.saturating_sub(usize::from(code_len));
+            return self.decode_shift_jis(&bytes[start..]);
+        }
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
                 return String::from_utf16_lossy(&units);
@@ -518,7 +609,15 @@ impl Font {
             return None;
         }
 
-        if self.composite && self.identity_encoding && self.to_unicode.is_none() {
+        if self.shift_jis {
+            let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode(text);
+            if had_errors {
+                return None;
+            }
+            return Some(bytes.into_owned());
+        }
+
+        if self.composite && (self.identity_encoding || self.unicode_utf16) {
             let mut bytes = Vec::with_capacity(text.len() * 2);
             for ch in text.chars() {
                 let mut units = [0u16; 2];
@@ -1267,7 +1366,7 @@ fn parse_cid_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64> {
     map
 }
 
-fn parse_vertical_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64> {
+fn parse_vertical_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, (f64, f64, f64)> {
     let mut map = BTreeMap::new();
     let mut index = 0;
     while index + 1 < widths.len() {
@@ -1283,20 +1382,34 @@ fn parse_vertical_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, f64
         };
         if let Ok(list) = next.as_array() {
             for (offset, chunk) in list.chunks(3).enumerate() {
-                if let Some(width) = chunk.first().and_then(|object| numeric(doc, object)) {
-                    map.insert(first + offset as u32, width);
+                if chunk.len() != 3 {
+                    break;
+                }
+                let values = [
+                    numeric(doc, &chunk[0]),
+                    numeric(doc, &chunk[1]),
+                    numeric(doc, &chunk[2]),
+                ];
+                if let [Some(w1), Some(v1x), Some(v1y)] = values {
+                    map.insert(first + offset as u32, (w1, v1x, v1y));
                 }
             }
             index += 2;
-        } else if index + 3 < widths.len() {
+        } else if index + 4 < widths.len() {
             let Some(last) = numeric(doc, &widths[index + 1]) else {
                 break;
             };
-            let Some(width) = numeric(doc, &widths[index + 2]) else {
+            let Some(w1) = numeric(doc, &widths[index + 2]) else {
+                break;
+            };
+            let Some(v1x) = numeric(doc, &widths[index + 3]) else {
+                break;
+            };
+            let Some(v1y) = numeric(doc, &widths[index + 4]) else {
                 break;
             };
             for cid in first..=(last as u32) {
-                map.insert(cid, width);
+                map.insert(cid, (w1, v1x, v1y));
             }
             index += 5;
         } else {

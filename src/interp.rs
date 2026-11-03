@@ -671,7 +671,8 @@ impl Interpreter {
             "T*" => self.next_line(),
             "Tj" => {
                 if let Some(Object::String(bytes, _)) = operation.operands.first() {
-                    self.show_string(bytes);
+                    let suppress = self.suppress_single_text(self.text_code_count(bytes));
+                    self.show_string(bytes, suppress);
                 }
             }
             "TJ" => {
@@ -682,7 +683,8 @@ impl Interpreter {
             "'" => {
                 self.next_line();
                 if let Some(Object::String(bytes, _)) = operation.operands.first() {
-                    self.show_string(bytes);
+                    let suppress = self.suppress_single_text(self.text_code_count(bytes));
+                    self.show_string(bytes, suppress);
                 }
             }
             "\"" => {
@@ -694,7 +696,8 @@ impl Interpreter {
                 }
                 self.next_line();
                 if let Some(Object::String(bytes, _)) = operation.operands.get(2) {
-                    self.show_string(bytes);
+                    let suppress = self.suppress_single_text(self.text_code_count(bytes));
+                    self.show_string(bytes, suppress);
                 }
             }
             _ => {}
@@ -892,16 +895,32 @@ impl Interpreter {
     }
 
     fn show_array(&mut self, items: &[Object]) {
+        let total_codes: usize = items
+            .iter()
+            .filter_map(|item| match item {
+                Object::String(bytes, _) => Some(self.text_code_count(bytes)),
+                _ => None,
+            })
+            .sum();
+        let suppress = self.suppress_single_text(total_codes);
         for item in items {
             match item {
-                Object::String(bytes, _) => self.show_string(bytes),
+                Object::String(bytes, _) => self.show_string(bytes, suppress),
                 Object::Integer(_) | Object::Real(_) => {
                     if let Ok(value) = item.as_float() {
-                        let dx = -f64::from(value) / 1000.0
-                            * self.core.text_state.font_size
-                            * self.core.text_state.h_scale;
-                        self.core.text_matrix =
-                            Matrix::translate(dx, 0.0).then(self.core.text_matrix);
+                        if self.current_font.as_ref().is_some_and(|font| font.vertical) {
+                            // In vertical writing a TJ number moves the
+                            // text matrix down, not left.
+                            let dy = -f64::from(value) / 1000.0 * self.core.text_state.font_size;
+                            self.core.text_matrix =
+                                Matrix::translate(0.0, dy).then(self.core.text_matrix);
+                        } else {
+                            let dx = -f64::from(value) / 1000.0
+                                * self.core.text_state.font_size
+                                * self.core.text_state.h_scale;
+                            self.core.text_matrix =
+                                Matrix::translate(dx, 0.0).then(self.core.text_matrix);
+                        }
                     }
                 }
                 _ => {}
@@ -909,12 +928,28 @@ impl Interpreter {
         }
     }
 
-    fn show_string(&mut self, bytes: &[u8]) {
+    fn text_code_count(&self, bytes: &[u8]) -> usize {
+        self.current_font
+            .as_ref()
+            .map(|font| font.code_chunks(bytes).len())
+            .unwrap_or(0)
+    }
+
+    fn suppress_single_text(&self, total_codes: usize) -> bool {
+        total_codes == 1
+            && self.current_font.as_ref().is_some_and(|font| {
+                font.composite
+                    && font.identity_encoding
+                    && font.to_unicode.is_none()
+                    && !font.is_embedded()
+            })
+    }
+
+    fn show_string(&mut self, bytes: &[u8], suppress_single: bool) {
         let Some(font) = self.current_font.clone() else {
             return;
         };
-        let code_len = usize::from(font.code_len.max(1));
-        for chunk in bytes.chunks(code_len) {
+        for chunk in font.code_chunks(bytes) {
             let code = chunk
                 .iter()
                 .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
@@ -929,6 +964,13 @@ impl Interpreter {
             let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
             let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
 
+            let origin_offset = if font.vertical {
+                font.vertical_origin(code)
+                    .map(|(v1x, v1y)| (-v1x / 1000.0, -v1y / 1000.0))
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                (0.0, 0.0)
+            };
             let text_to_user = self.core.text_matrix.then(self.core.ctm);
             let mut pen = GlyphPen::new(
                 text_to_user,
@@ -937,7 +979,12 @@ impl Interpreter {
             );
             let has_outline =
                 font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
-            let glyph_text = font.decode(code, actual_len);
+            let glyph_text = if font.shift_jis {
+                font.decode_shift_jis(chunk)
+            } else {
+                font.decode(code, actual_len)
+            };
+            let glyph_start = self.core.page.glyphs.len();
             self.core.record_glyph(GlyphInput {
                 text: glyph_text.clone(),
                 gid: code,
@@ -947,10 +994,14 @@ impl Interpreter {
                 tj: 0.0,
                 bbox_tight,
                 bbox_loose,
+                origin_offset,
                 word_space: !font.composite && code == 32,
                 vertical: font.vertical,
                 w_vertical: font.vertical_width(code),
             });
+            if suppress_single {
+                self.core.page.glyphs.truncate(glyph_start);
+            }
 
             // `ActualText` is positioned at the first glyph of the marked
             // span.  Capture that origin before the text matrix advances.
