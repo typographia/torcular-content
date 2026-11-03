@@ -288,6 +288,21 @@ pub(crate) fn rksj_h() -> Option<CidMap> {
     )
 }
 
+pub(crate) fn rksj_v() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    if let Some(mapping) = CELL.get() {
+        return mapping.clone();
+    }
+    let horizontal = rksj_h();
+    let parsed = parse(
+        include_bytes!("../data/cmaps/90ms-RKSJ-V.bcmap"),
+        horizontal.as_deref(),
+    )
+    .map(Arc::new)
+    .or(horizontal);
+    CELL.get_or_init(|| parsed).clone()
+}
+
 pub(crate) fn rksj_90pv_h() -> Option<CidMap> {
     static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
     cached(
@@ -407,6 +422,16 @@ mod tests {
         .expect("Adobe-Japan1-UCS2.bcmap");
         assert_eq!(mapping.get(&7891), Some(&12540));
         assert_eq!(mapping.get(&982), Some(&12506));
+    }
+
+    #[test]
+    fn rksj_vertical_uses_horizontal_base() {
+        let mapping = parse(
+            include_bytes!("../data/cmaps/90ms-RKSJ-V.bcmap"),
+            parse(include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"), None).as_ref(),
+        )
+        .expect("90ms-RKSJ-V.bcmap");
+        assert_eq!(mapping.get(&0x815B), Some(&7891));
     }
 
     #[test]

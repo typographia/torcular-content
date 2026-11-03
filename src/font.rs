@@ -229,6 +229,14 @@ impl Font {
                         cmap::rksj_h()
                     }
                 }
+                Some(b"90ms-RKSJ-V")
+                | Some(b"90msp-RKSJ-V")
+                | Some(b"78ms-RKSJ-V")
+                | Some(b"78-RKSJ-V")
+                | Some(b"RKSJ-V") => {
+                    font.shift_jis = true;
+                    cmap::rksj_v()
+                }
                 Some(b"90pv-RKSJ-V") => {
                     font.shift_jis = true;
                     cmap::rksj_90pv_v()
