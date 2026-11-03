@@ -8,10 +8,12 @@ pub mod cmap;
 pub mod font;
 pub mod interp;
 pub mod page;
+pub mod substitute;
 
 pub use font::Font;
-pub use interp::{page_fonts, InterpretError, Interpreter};
+pub use interp::{page_fonts, page_fonts_with_search, InterpretError, Interpreter};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
+pub use substitute::{FontRequest, FontSearch, SubstituteFont};
 
 use torcular_layout::{Glyph, LayoutPage, Point, Rect, TextDirection};
 

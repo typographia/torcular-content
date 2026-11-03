@@ -1,0 +1,25 @@
+# Bundled substitute fonts
+
+These are the unmodified Liberation Sans, Serif and Mono families, version
+2.1.5, used when a PDF references a font but does not embed it and no matching
+installed font is found.
+
+They are metric-compatible with Arial, Times New Roman and Courier New.  That
+covers the common `Helvetica`, `Times` and `Courier` aliases without relying on
+the host's font configuration.
+
+Source: the pinned Hayro test assets under
+`refs/rust/hayro/hayro-tests/assets/` (Apache-2.0 OR MIT project; the font
+files themselves carry the SIL Open Font License 1.1).  `LICENSE_LIBERATION`
+is copied from that directory.
+
+The engine does not use these fonts for the standard-14 metrics: those remain
+the specification-defined PDF widths.  The files are used for glyph outlines
+and for the advance widths of non-standard, non-embedded fonts such as Calibri
+when no real Calibri/Carlito installation is available.
+
+Search order is documented in `crates/torcular-content/src/substitute.rs`:
+explicit `--font-dir`/`TORCULAR_FONT_DIRS` directories, installed system
+fonts, then these bundled files.  Set `TORCULAR_SYSTEM_FONTS=0` for a
+deterministic bundled-only run, or `TORCULAR_BUNDLED_FONTS=0` to require a
+real installed font.

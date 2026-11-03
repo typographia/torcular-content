@@ -24,6 +24,7 @@ use torcular_syntax::lopdf::encodings::Glyph;
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
+use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::{cmap, Matrix};
 
 #[derive(Clone)]
@@ -31,6 +32,9 @@ pub struct Font {
     pub base_name: String,
     pub first_char: u16,
     pub widths: Vec<f64>,
+    /// `/Widths` was present, even if it was empty.  A missing `/Widths`
+    /// permits a substitute font to supply the advances.
+    pub has_widths: bool,
     pub missing_width: f64,
     /// Ascent in em units (1.0 = one em).
     pub ascent: f64,
@@ -91,6 +95,16 @@ pub struct Font {
     pub type3: bool,
     pub type3_encoding: Vec<String>,
     pub type3_charprocs: BTreeMap<String, Arc<Vec<u8>>>,
+    /// A non-embedded font resolved to an installed or bundled program.
+    pub substitute: Option<Arc<SubstituteFont>>,
+    /// Whether the font dictionary has a `/FontDescriptor`.
+    pub has_descriptor: bool,
+    /// The descriptor flags, or 0 when there is no `/FontDescriptor`.
+    pub flags: u32,
+    /// `/FontWeight` from the descriptor, if present.
+    pub font_weight: Option<f64>,
+    /// `/ItalicAngle` from the descriptor, if present.
+    pub italic_angle: Option<f64>,
 }
 
 impl std::fmt::Debug for Font {
@@ -109,6 +123,7 @@ impl Default for Font {
             base_name: String::new(),
             first_char: 0,
             widths: Vec::new(),
+            has_widths: false,
             missing_width: 0.0,
             ascent: 0.8,
             descent: -0.2,
@@ -138,6 +153,11 @@ impl Default for Font {
             type3: false,
             type3_encoding: Vec::new(),
             type3_charprocs: BTreeMap::new(),
+            substitute: None,
+            has_descriptor: false,
+            flags: 0,
+            font_weight: None,
+            italic_angle: None,
         }
     }
 }
@@ -153,6 +173,13 @@ impl Font {
     }
 
     pub fn from_dict(doc: &Document, dict: &Dictionary) -> Self {
+        Self::from_dict_with_search(doc, dict, &FontSearch::bundled())
+    }
+
+    /// Like [`Font::from_dict`], but with an explicit font search
+    /// configuration.  A [`FontSearch`] is cheap to clone and shares its scan
+    /// and font caches.
+    pub fn from_dict_with_search(doc: &Document, dict: &Dictionary, search: &FontSearch) -> Self {
         let mut font = Self::default();
 
         if let Ok(name) = dict.get_deref(b"BaseFont", doc).and_then(Object::as_name) {
@@ -202,6 +229,7 @@ impl Font {
                 .clamp(0, u16::MAX as i64) as u16;
 
             if let Ok(widths) = dict.get_deref(b"Widths", doc).and_then(Object::as_array) {
+                font.has_widths = true;
                 font.widths = widths
                     .iter()
                     .filter_map(|object| doc.dereference(object).ok())
@@ -253,11 +281,51 @@ impl Font {
 
         font.parse_legacy_program();
         font.apply_builtin_encoding(dict);
+        font.resolve_substitute(search);
         font
+    }
+
+    /// Resolve a non-embedded font to a bundled or installed substitute.
+    /// Embedded programs always win; Type3 glyphs are procedures, not fonts.
+    fn resolve_substitute(&mut self, search: &FontSearch) {
+        if self.type3 || self.is_embedded() {
+            return;
+        }
+        let request = self.font_request();
+        let Some(substitute) = search.resolve(&request) else {
+            return;
+        };
+        if !self.has_descriptor {
+            self.ascent = substitute.ascent;
+            self.descent = substitute.descent;
+            self.bbox = substitute.bbox;
+        }
+        self.substitute = Some(substitute);
+    }
+
+    fn font_request(&self) -> FontRequest {
+        let mut request = FontRequest::from_base_font(&self.base_name);
+        request.bold |=
+            self.font_weight.is_some_and(|weight| weight >= 600.0) || self.flags & (1 << 18) != 0;
+        request.italic |=
+            self.italic_angle.is_some_and(|angle| angle != 0.0) || self.flags & 0x40 != 0;
+        request.serif |= self.flags & 0x2 != 0;
+        request.monospace |= self.flags & 0x1 != 0;
+        request
     }
 
     /// The glyph width in glyph space (1/1000 em for ordinary fonts).
     pub fn width(&self, code: u32) -> f64 {
+        if !self.has_widths && !self.composite && !is_standard_base_name(&self.base_name) {
+            if let Some(substitute) = &self.substitute {
+                let text = self.decode(code, self.code_len);
+                if let Some(ch) = text.chars().next() {
+                    if let Some(width) = substitute.width(ch) {
+                        return width;
+                    }
+                }
+            }
+        }
         if self.widths.is_empty() && !self.composite {
             return standard_width(&self.base_name, code, self.win_ansi);
         }
@@ -359,6 +427,19 @@ impl Font {
     ) -> bool {
         if let Some(data) = &self.font_data {
             if let Ok(font) = FontRef::new(data) {
+                if let Some(gid) = self.glyph_id(&font, code, code_len) {
+                    if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
+                        let settings =
+                            DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+                        if glyph.draw(settings, pen).is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(substitute) = &self.substitute {
+            if let Some(font) = substitute.font_ref() {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
                     if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
                         let settings =
@@ -506,6 +587,11 @@ impl Font {
 
     fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
         if self.composite {
+            if self.substitute.is_some() {
+                let text = self.decode(code, code_len);
+                let ch = text.chars().next()?;
+                return font.charmap().map(ch).map(|gid| gid.to_u32());
+            }
             let cid = self.cid(code);
             return match &self.cid_to_gid {
                 Some(map) => map.get(cid as usize).copied().map(u32::from),
@@ -793,6 +879,22 @@ impl Font {
     }
 
     fn read_descriptor(&mut self, doc: &Document, descriptor: &Dictionary) {
+        self.has_descriptor = true;
+        if let Ok(flags) = descriptor.get_deref(b"Flags", doc).and_then(Object::as_i64) {
+            self.flags = flags.clamp(0, i64::from(u32::MAX)) as u32;
+        }
+        if let Ok(weight) = descriptor
+            .get_deref(b"FontWeight", doc)
+            .and_then(Object::as_float)
+        {
+            self.font_weight = Some(f64::from(weight));
+        }
+        if let Ok(angle) = descriptor
+            .get_deref(b"ItalicAngle", doc)
+            .and_then(Object::as_float)
+        {
+            self.italic_angle = Some(f64::from(angle));
+        }
         if let Ok(stream) = descriptor
             .get_deref(b"FontFile", doc)
             .and_then(Object::as_stream)
@@ -1310,6 +1412,23 @@ fn uses_win_ansi(doc: &Document, dict: &Dictionary) -> bool {
             .is_ok_and(|name| name == b"WinAnsiEncoding"),
         _ => false,
     }
+}
+
+/// True for the standard-14 families and their common aliases.  These fonts
+/// have specification-defined metrics, and pdf.js builds its default metrics
+/// from those names; a substitute program must not replace the advances.
+fn is_standard_base_name(base_name: &str) -> bool {
+    let name = base_name
+        .split_once('+')
+        .map_or(base_name, |(_, rest)| rest)
+        .to_ascii_lowercase();
+    let name = name.replace([' ', ',', '-', '_'], "");
+    name.starts_with("helvetica")
+        || name.starts_with("arial")
+        || name.starts_with("times")
+        || name.starts_with("courier")
+        || name.starts_with("symbol")
+        || name.starts_with("zapfdingbats")
 }
 
 fn standard_width(base_name: &str, code: u32, win_ansi: bool) -> f64 {

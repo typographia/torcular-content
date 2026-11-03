@@ -1,0 +1,923 @@
+//! Substitute fonts for documents that do not embed a font program.
+//!
+//! A PDF may reference a font by name without embedding it.  The bytes of that
+//! font are then unavailable, so glyph outlines and often the advance widths
+//! have to come from somewhere else.  This module keeps a small, deterministic
+//! bundled family (Liberation Sans/Serif/Mono) and can additionally scan font
+//! directories for the real family named by the document.
+//!
+//! Search order is deliberately conservative:
+//!
+//! 1. an explicitly configured directory,
+//! 2. an installed system font,
+//! 3. the bundled Liberation family.
+//!
+//! Within each group the document's own family is preferred over aliases, and
+//! the requested bold/italic face is preferred over a synthetic fallback.
+//! The bundled fonts are metric-compatible with Arial, Times New Roman and
+//! Courier New, so they also make the common `Helvetica`/`Times`/`Courier`
+//! substitutions stable on machines without those commercial fonts.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use skrifa::attribute::Style;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider};
+
+/// One face of a substitute font.
+#[derive(Clone, Debug)]
+pub struct SubstituteFont {
+    data: Arc<Vec<u8>>,
+    face_index: u32,
+    /// The family name for diagnostics and tests.
+    pub family: String,
+    /// Where this face came from.
+    pub source: SubstituteSource,
+    /// True when the document asked for bold and the selected face is not.
+    pub synthetic_bold: bool,
+    /// True when the document asked for italic and the selected face is not.
+    pub synthetic_italic: bool,
+    /// Ascent in em units.
+    pub ascent: f64,
+    /// Descent in em units, normally negative.
+    pub descent: f64,
+    /// Bounding box in em units: `[left, bottom, right, top]`.
+    pub bbox: [f64; 4],
+    /// Unicode scalar value → advance width in 1/1000 em.
+    widths: HashMap<char, f64>,
+}
+
+struct FaceSpec {
+    data: Arc<Vec<u8>>,
+    index: u32,
+    family: String,
+    source: SubstituteSource,
+    bold: bool,
+    italic: bool,
+}
+
+impl SubstituteFont {
+    fn read(spec: FaceSpec, request_bold: bool, request_italic: bool) -> Option<Self> {
+        let font = FontRef::from_index(&spec.data, spec.index).ok()?;
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        let units_per_em = f32::from(metrics.units_per_em);
+        if units_per_em <= 0.0 {
+            return None;
+        }
+        let scale = f64::from(units_per_em);
+        let ascent = f64::from(metrics.ascent) / scale;
+        let descent = f64::from(metrics.descent) / scale;
+        let bbox = metrics
+            .bounds
+            .map_or([0.0, descent, 1.0, ascent], |bounds| {
+                [
+                    f64::from(bounds.x_min) / scale,
+                    f64::from(bounds.y_min) / scale,
+                    f64::from(bounds.x_max) / scale,
+                    f64::from(bounds.y_max) / scale,
+                ]
+            });
+
+        let charmap = font.charmap();
+        let glyph_metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let mut widths = HashMap::new();
+        for (code_point, glyph_id) in charmap.mappings() {
+            let Some(ch) = char::from_u32(code_point) else {
+                continue;
+            };
+            let Some(advance) = glyph_metrics.advance_width(glyph_id) else {
+                continue;
+            };
+            widths.insert(ch, f64::from(advance) / scale * 1000.0);
+        }
+
+        Some(Self {
+            data: spec.data,
+            face_index: spec.index,
+            family: spec.family,
+            source: spec.source,
+            synthetic_bold: request_bold && !spec.bold,
+            synthetic_italic: request_italic && !spec.italic,
+            ascent,
+            descent,
+            bbox,
+            widths,
+        })
+    }
+
+    /// The advance width of `ch` in 1/1000 em, or `None` when the substitute
+    /// font has no mapping for it.
+    pub fn width(&self, ch: char) -> Option<f64> {
+        self.widths.get(&ch).copied()
+    }
+
+    /// A fresh `FontRef` over the substitute program.  Used for outlines.
+    pub fn font_ref(&self) -> Option<FontRef<'_>> {
+        FontRef::from_index(&self.data, self.face_index).ok()
+    }
+}
+
+/// The family a document asked for, plus its style and broad classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontRequest {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub serif: bool,
+    pub monospace: bool,
+}
+
+impl FontRequest {
+    /// Builds a request from a PDF `/BaseFont` name.  Subset prefixes such as
+    /// `ABCDEE+` and style suffixes (`Bold`, `Italic`, `BoldItalic`, `MT`) are
+    /// removed from the family name.
+    pub fn from_base_font(base_name: &str) -> Self {
+        let name = base_name
+            .split_once('+')
+            .map_or(base_name, |(_, rest)| rest);
+        let lower = name.to_ascii_lowercase();
+        let italic = lower.contains("italic") || lower.contains("oblique");
+        // "Bold" inside a family name is unusual, but treating it as a style
+        // is the same heuristic pdf.js uses for non-standard names.
+        let bold = lower.contains("bold")
+            || lower.contains("black")
+            || lower.contains("heavy")
+            || lower.contains("demi");
+        let mut family = name
+            .split([',', '-', ';'])
+            .next()
+            .unwrap_or(name)
+            .trim()
+            .to_string();
+        for suffix in ["PSMT", "MT", "Regular", "Roman"] {
+            if family.len() > suffix.len()
+                && family
+                    .get(family.len() - suffix.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            {
+                family.truncate(family.len() - suffix.len());
+            }
+        }
+        let family = family.trim().to_string();
+        let serif = !lower.contains("sans")
+            && (lower.contains("serif")
+                || lower.contains("times")
+                || lower.contains("roman")
+                || lower.contains("georgia")
+                || lower.contains("cambria")
+                || lower.contains("garamond")
+                || lower.contains("palatino")
+                || lower.contains("bookman")
+                || lower.contains("schoolbook"));
+        let monospace = lower.contains("courier")
+            || lower.contains("mono")
+            || lower.contains("consol")
+            || lower.contains("menlo")
+            || lower.contains("monaco")
+            || lower.contains("code");
+        Self {
+            family: if family.is_empty() {
+                name.to_string()
+            } else {
+                family
+            },
+            bold,
+            italic,
+            serif,
+            monospace,
+        }
+    }
+
+    /// Family names to try, most specific first.
+    fn candidates(&self) -> Vec<String> {
+        let key = normalize_name(&self.family);
+        let mut candidates = match key.as_str() {
+            "calibri" => vec!["Calibri", "Carlito"],
+            "cambria" => vec!["Cambria", "Caladea"],
+            "arial" | "helvetica" | "helveticaneue" | "arialunicodems" | "arialmt" => {
+                vec![
+                    "Helvetica",
+                    "Arial",
+                    "Helvetica Neue",
+                    "Liberation Sans",
+                    "Arimo",
+                ]
+            }
+            "arialnarrow" => vec![
+                "Arial Narrow",
+                "Liberation Sans Narrow",
+                "Nimbus Sans Narrow",
+                "Helvetica Condensed",
+                "Liberation Sans",
+            ],
+            "times" | "timesnewroman" | "timesroman" => vec![
+                "Times New Roman",
+                "Times",
+                "Liberation Serif",
+                "Nimbus Roman",
+                "Tinos",
+            ],
+            "courier" | "couriernew" => vec![
+                "Courier New",
+                "Courier",
+                "Liberation Mono",
+                "Nimbus Mono",
+                "Cousine",
+            ],
+            "verdana" => vec!["Verdana", "DejaVu Sans", "Liberation Sans"],
+            "tahoma" => vec!["Tahoma", "DejaVu Sans", "Liberation Sans"],
+            "trebuchet" | "trebuchetms" => {
+                vec![
+                    "Trebuchet MS",
+                    "Trebuchet",
+                    "DejaVu Sans",
+                    "Liberation Sans",
+                ]
+            }
+            "georgia" => vec!["Georgia", "Gelasio", "Liberation Serif", "DejaVu Serif"],
+            "garamond" | "adobegaramond" => {
+                vec![
+                    "Garamond",
+                    "EB Garamond",
+                    "Liberation Serif",
+                    "DejaVu Serif",
+                ]
+            }
+            "palatino" | "palatinolinotype" => vec![
+                "Palatino Linotype",
+                "Palatino",
+                "URW Palladio L",
+                "Liberation Serif",
+                "DejaVu Serif",
+            ],
+            "bookman" | "bookmanoldstyle" => {
+                vec![
+                    "Bookman Old Style",
+                    "URW Bookman",
+                    "Liberation Serif",
+                    "DejaVu Serif",
+                ]
+            }
+            "consolas" => vec![
+                "Consolas",
+                "Inconsolata",
+                "Liberation Mono",
+                "DejaVu Sans Mono",
+            ],
+            "segoeui" => vec!["Segoe UI", "Liberation Sans", "DejaVu Sans"],
+            "microsoftsansserif" => vec!["Microsoft Sans Serif", "Liberation Sans", "DejaVu Sans"],
+            _ => Vec::new(),
+        };
+        candidates.push(self.family.as_str());
+        let generic: &[&str] = if self.monospace {
+            &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"]
+        } else if self.serif {
+            &["Liberation Serif", "DejaVu Serif", "Noto Serif"]
+        } else {
+            &["Liberation Sans", "DejaVu Sans", "Noto Sans"]
+        };
+        candidates.extend_from_slice(generic);
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in candidates {
+            if candidate.is_empty() || !seen.insert(normalize_name(candidate)) {
+                continue;
+            }
+            unique.push(candidate.to_string());
+        }
+        unique
+    }
+}
+
+/// How a substitute font was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubstituteSource {
+    ConfigDirectory(PathBuf),
+    System(PathBuf),
+    Bundled,
+}
+
+struct BundledFont {
+    family: &'static str,
+    data: &'static [u8],
+    bold: bool,
+    italic: bool,
+    serif: bool,
+    monospace: bool,
+}
+
+const BUNDLED_FONTS: &[BundledFont] = &[
+    BundledFont {
+        family: "Liberation Sans",
+        data: include_bytes!("../data/fonts/LiberationSans-Regular.ttf"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Sans",
+        data: include_bytes!("../data/fonts/LiberationSans-Bold.ttf"),
+        bold: true,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Sans",
+        data: include_bytes!("../data/fonts/LiberationSans-Italic.ttf"),
+        bold: false,
+        italic: true,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Sans",
+        data: include_bytes!("../data/fonts/LiberationSans-BoldItalic.ttf"),
+        bold: true,
+        italic: true,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Serif",
+        data: include_bytes!("../data/fonts/LiberationSerif-Regular.ttf"),
+        bold: false,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Serif",
+        data: include_bytes!("../data/fonts/LiberationSerif-Bold.ttf"),
+        bold: true,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Serif",
+        data: include_bytes!("../data/fonts/LiberationSerif-Italic.ttf"),
+        bold: false,
+        italic: true,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Serif",
+        data: include_bytes!("../data/fonts/LiberationSerif-BoldItalic.ttf"),
+        bold: true,
+        italic: true,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Liberation Mono",
+        data: include_bytes!("../data/fonts/LiberationMono-Regular.ttf"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Liberation Mono",
+        data: include_bytes!("../data/fonts/LiberationMono-Bold.ttf"),
+        bold: true,
+        italic: false,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Liberation Mono",
+        data: include_bytes!("../data/fonts/LiberationMono-Italic.ttf"),
+        bold: false,
+        italic: true,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Liberation Mono",
+        data: include_bytes!("../data/fonts/LiberationMono-BoldItalic.ttf"),
+        bold: true,
+        italic: true,
+        serif: false,
+        monospace: true,
+    },
+];
+
+#[derive(Clone)]
+enum EntryData {
+    Bundled(&'static [u8]),
+    File(PathBuf),
+}
+
+#[derive(Clone)]
+struct FontEntry {
+    data: EntryData,
+    index: u32,
+    family: String,
+    normalized: String,
+    bold: bool,
+    italic: bool,
+    serif: bool,
+    monospace: bool,
+    source: SubstituteSource,
+}
+
+impl FontEntry {
+    fn cache_key(&self) -> String {
+        match &self.data {
+            EntryData::Bundled(data) => {
+                format!("bundled:{}:{}:{}", self.family, self.bold, self.italic)
+                    + &format!(":{:p}", data)
+            }
+            EntryData::File(path) => format!("file:{}:{}", path.display(), self.index),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SearchState {
+    scanned: bool,
+    entries: Vec<FontEntry>,
+    cache: HashMap<String, Arc<SubstituteFont>>,
+}
+
+struct SearchInner {
+    directories: Vec<PathBuf>,
+    system: bool,
+    bundled: bool,
+    state: Mutex<SearchState>,
+}
+
+/// A reusable font search configuration and cache.
+///
+/// Cloning shares the scan and font caches.  The default is the deterministic
+/// bundled-only configuration; call [`FontSearch::from_environment`] for the
+/// CLI behaviour that also scans installed fonts.
+#[derive(Clone)]
+pub struct FontSearch {
+    inner: Arc<SearchInner>,
+}
+
+impl Default for FontSearch {
+    fn default() -> Self {
+        Self::bundled()
+    }
+}
+
+impl FontSearch {
+    /// Bundled Liberation fonts only, shared by all callers in the process.
+    pub fn bundled() -> Self {
+        static GLOBAL: OnceLock<FontSearch> = OnceLock::new();
+        GLOBAL
+            .get_or_init(|| Self::new(Vec::new(), false, true))
+            .clone()
+    }
+
+    /// Builds a search over explicit directories, the platform font
+    /// directories, and/or the bundled fonts.
+    pub fn new(directories: Vec<PathBuf>, system: bool, bundled: bool) -> Self {
+        Self {
+            inner: Arc::new(SearchInner {
+                directories,
+                system,
+                bundled,
+                state: Mutex::new(SearchState::default()),
+            }),
+        }
+    }
+
+    /// Reads `TORCULAR_FONT_DIRS`, `TORCULAR_SYSTEM_FONTS` and
+    /// `TORCULAR_BUNDLED_FONTS`.  `TORCULAR_FONT_DIRS` uses the platform path
+    /// separator, like `PATH`.
+    ///
+    /// The result is cached for the process, so the font directories are
+    /// scanned at most once.
+    pub fn from_environment() -> Self {
+        static GLOBAL: OnceLock<FontSearch> = OnceLock::new();
+        GLOBAL
+            .get_or_init(|| {
+                let (directories, system, bundled) = environment_config();
+                Self::new(directories, system, bundled)
+            })
+            .clone()
+    }
+
+    /// Like [`FontSearch::from_environment`], but appends explicit CLI font
+    /// directories.  The returned search is not the process-wide singleton,
+    /// because its directory list can differ between commands.
+    pub fn from_environment_with(directories: Vec<PathBuf>) -> Self {
+        if directories.is_empty() {
+            return Self::from_environment();
+        }
+        let (mut configured, system, bundled) = environment_config();
+        configured.extend(directories);
+        Self::new(configured, system, bundled)
+    }
+
+    /// Resolves a document font to a substitute program.
+    pub fn resolve(&self, request: &FontRequest) -> Option<Arc<SubstituteFont>> {
+        let candidates: Vec<String> = request
+            .candidates()
+            .iter()
+            .map(|candidate| normalize_name(candidate))
+            .collect();
+        let mut state = self.inner.state.lock().ok()?;
+        if !state.scanned {
+            state.entries = self.scan_entries();
+            state.scanned = true;
+        }
+
+        let mut best: Option<(usize, u8, u32, usize)> = None;
+        for (entry_index, entry) in state.entries.iter().enumerate() {
+            let Some(rank) = candidates
+                .iter()
+                .position(|candidate| *candidate == entry.normalized)
+            else {
+                continue;
+            };
+            let source_rank = match &entry.source {
+                SubstituteSource::ConfigDirectory(_) => 0,
+                SubstituteSource::System(_) => 1,
+                SubstituteSource::Bundled => 2,
+            };
+            let style = style_penalty(entry, request);
+            let key = (rank, source_rank, style, entry_index);
+            if best.is_none_or(|current| key < current) {
+                best = Some(key);
+            }
+        }
+        let (_, _, _, index) = best?;
+        let entry = state.entries[index].clone();
+        let key = entry.cache_key();
+        if let Some(font) = state.cache.get(&key) {
+            return Some(font.clone());
+        }
+
+        let data = match &entry.data {
+            EntryData::Bundled(bytes) => Arc::new(bytes.to_vec()),
+            EntryData::File(path) => Arc::new(std::fs::read(path).ok()?),
+        };
+        let font = SubstituteFont::read(
+            FaceSpec {
+                data,
+                index: entry.index,
+                family: entry.family.clone(),
+                source: entry.source.clone(),
+                bold: entry.bold,
+                italic: entry.italic,
+            },
+            request.bold,
+            request.italic,
+        )?;
+        let font = Arc::new(font);
+        state.cache.insert(key, font.clone());
+        Some(font)
+    }
+
+    fn scan_entries(&self) -> Vec<FontEntry> {
+        let mut entries = Vec::new();
+        if self.inner.bundled {
+            for font in BUNDLED_FONTS {
+                entries.push(FontEntry {
+                    data: EntryData::Bundled(font.data),
+                    index: 0,
+                    family: font.family.to_string(),
+                    normalized: normalize_name(font.family),
+                    bold: font.bold,
+                    italic: font.italic,
+                    serif: font.serif,
+                    monospace: font.monospace,
+                    source: SubstituteSource::Bundled,
+                });
+            }
+        }
+
+        let mut directories: Vec<(PathBuf, bool)> = self
+            .inner
+            .directories
+            .iter()
+            .map(|path| (path.clone(), true))
+            .collect();
+        if self.inner.system {
+            directories.extend(
+                system_font_directories()
+                    .into_iter()
+                    .map(|path| (path, false)),
+            );
+        }
+        let mut seen = HashSet::new();
+        for (directory, configured) in directories {
+            let canonical = std::fs::canonicalize(&directory).unwrap_or(directory);
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            scan_directory(&canonical, configured, &mut entries);
+        }
+        entries
+    }
+}
+
+fn style_penalty(entry: &FontEntry, request: &FontRequest) -> u32 {
+    let mut penalty = 0;
+    if entry.bold != request.bold {
+        penalty += if request.bold { 1 } else { 2 };
+    }
+    if entry.italic != request.italic {
+        penalty += if request.italic { 1 } else { 2 };
+    }
+    if entry.monospace != request.monospace && (entry.monospace || request.monospace) {
+        penalty += 6;
+    }
+    if entry.serif != request.serif && (entry.serif || request.serif) {
+        penalty += 4;
+    }
+    penalty
+}
+
+fn scan_directory(directory: &Path, configured: bool, entries: &mut Vec<FontEntry>) {
+    let mut stack = vec![directory.to_path_buf()];
+    let mut visited = HashSet::new();
+    while let Some(directory) = stack.pop() {
+        let Ok(canonical) = std::fs::canonicalize(&directory) else {
+            continue;
+        };
+        if !visited.insert(canonical) {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            if file_type.is_dir()
+                || (file_type.is_symlink()
+                    && std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()))
+            {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file()
+                && !(file_type.is_symlink()
+                    && std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()))
+            {
+                continue;
+            }
+            let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let extension = extension.to_ascii_lowercase();
+            if !matches!(extension.as_str(), "ttf" | "otf" | "ttc") {
+                continue;
+            }
+            read_font_entries(&path, configured, entries);
+        }
+    }
+}
+
+fn read_font_entries(path: &Path, configured: bool, entries: &mut Vec<FontEntry>) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    // A broken or enormous collection must not hold up the whole scan.
+    if metadata.len() > 64 * 1024 * 1024 {
+        return;
+    }
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+    let collection = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("ttc"));
+    let limit = if collection { 64 } else { 1 };
+    for index in 0..limit {
+        let Ok(font) = FontRef::from_index(&data, index) else {
+            break;
+        };
+        let mut families = Vec::new();
+        for id in [
+            StringId::FAMILY_NAME,
+            StringId::TYPOGRAPHIC_FAMILY_NAME,
+            StringId::WWS_FAMILY_NAME,
+        ] {
+            for name in font.localized_strings(id) {
+                let name = name.to_string();
+                if !name.trim().is_empty() {
+                    families.push(name);
+                }
+            }
+        }
+        let Some(family) = families.first().cloned() else {
+            continue;
+        };
+        let attributes = font.attributes();
+        let subfamily = font
+            .localized_strings(StringId::SUBFAMILY_NAME)
+            .next()
+            .map(|name| name.to_string().to_ascii_lowercase())
+            .unwrap_or_default();
+        let bold = attributes.weight.value() >= 600.0 || subfamily.contains("bold");
+        let italic = !matches!(attributes.style, Style::Normal)
+            || subfamily.contains("italic")
+            || subfamily.contains("oblique");
+        let normalized_family = normalize_name(&family);
+        let (serif, monospace) = if normalized_family.contains("mono")
+            || normalized_family.contains("courier")
+            || normalized_family.contains("consol")
+            || normalized_family.contains("menlo")
+            || normalized_family.contains("monaco")
+        {
+            (false, true)
+        } else if normalized_family.contains("serif")
+            || normalized_family.contains("times")
+            || normalized_family.contains("roman")
+            || normalized_family.contains("georgia")
+            || normalized_family.contains("cambria")
+            || normalized_family.contains("garamond")
+            || normalized_family.contains("palatino")
+            || normalized_family.contains("bookman")
+        {
+            (true, false)
+        } else {
+            (false, false)
+        };
+        let source = if configured {
+            SubstituteSource::ConfigDirectory(path.to_path_buf())
+        } else {
+            SubstituteSource::System(path.to_path_buf())
+        };
+        let normalized = normalize_name(&family);
+        entries.push(FontEntry {
+            data: EntryData::File(path.to_path_buf()),
+            index,
+            family,
+            normalized,
+            bold,
+            italic,
+            serif,
+            monospace,
+            source,
+        });
+    }
+}
+
+fn normalize_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn environment_config() -> (Vec<PathBuf>, bool, bool) {
+    let directories = std::env::var_os("TORCULAR_FONT_DIRS")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+    let system = std::env::var("TORCULAR_SYSTEM_FONTS")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let bundled = std::env::var("TORCULAR_BUNDLED_FONTS")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    (directories, system, bundled)
+}
+
+fn system_font_directories() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        paths.push(PathBuf::from("/usr/share/fonts"));
+        paths.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(PathBuf::from(&home).join(".fonts"));
+            paths.push(PathBuf::from(&home).join(".local/share/fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        paths.push(PathBuf::from("/System/Library/Fonts"));
+        paths.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(root) = std::env::var_os("WINDIR") {
+            paths.push(PathBuf::from(root).join("Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join("Microsoft/Windows/Fonts"));
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_font_parses_subset_style_and_family() {
+        let request = FontRequest::from_base_font("ABCDEE+Calibri,Italic");
+        assert_eq!(request.family, "Calibri");
+        assert!(request.italic);
+        assert!(!request.bold);
+        assert!(!request.serif);
+
+        let request = FontRequest::from_base_font("TimesNewRomanPS-BoldMT");
+        assert_eq!(request.family, "TimesNewRomanPS");
+        assert!(request.bold);
+        assert!(request.serif);
+
+        let request = FontRequest::from_base_font("LiberationMono-BoldItalic");
+        assert!(request.bold);
+        assert!(request.italic);
+        assert!(request.monospace);
+    }
+
+    #[test]
+    fn bundled_sans_matches_arial_metrics() {
+        let search = FontSearch::bundled();
+        let request = FontRequest::from_base_font("Calibri,Italic");
+        let font = search.resolve(&request).expect("bundled substitute");
+        assert_eq!(font.family, "Liberation Sans");
+        assert!(!font.synthetic_italic);
+        // Liberation Sans Italic is metric-compatible with Helvetica Italic.
+        let f = font.width('f').expect("f width");
+        let i = font.width('i').expect("i width");
+        assert!((f - 277.832).abs() < 0.01, "f={f}");
+        assert!((i - 222.168).abs() < 0.01, "i={i}");
+    }
+
+    #[test]
+    fn substitute_supplies_advances_when_widths_are_absent() {
+        let search = FontSearch::bundled();
+        let substitute = search
+            .resolve(&FontRequest::from_base_font("Calibri,Italic"))
+            .expect("substitute");
+        let font = crate::Font {
+            base_name: "Calibri,Italic".to_string(),
+            simple_text: HashMap::from([(b'f', "f".to_string()), (b'i', "i".to_string())]),
+            substitute: Some(substitute),
+            ..crate::Font::default()
+        };
+        assert!((font.width(u32::from(b'f')) - 277.832).abs() < 0.01);
+        assert!((font.width(u32::from(b'i')) - 222.168).abs() < 0.01);
+    }
+
+    #[test]
+    fn configured_directory_is_searched_before_bundled_fonts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let directory = std::env::temp_dir().join(format!(
+            "torcular-font-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp font directory");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("data/fonts/LiberationSerif-Italic.ttf");
+        let target = directory.join("LiberationSerif-Italic.ttf");
+        std::fs::copy(source, &target).expect("copy font");
+
+        let search = FontSearch::new(vec![directory.clone()], false, true);
+        let font = search
+            .resolve(&FontRequest::from_base_font("Liberation Serif-Italic"))
+            .expect("configured font");
+        assert!(matches!(font.source, SubstituteSource::ConfigDirectory(_)));
+        assert_eq!(font.family, "Liberation Serif");
+        assert!(!font.synthetic_italic);
+
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn bundled_selection_respects_style_and_family() {
+        let search = FontSearch::bundled();
+        let sans = search
+            .resolve(&FontRequest::from_base_font("Arial-Bold"))
+            .expect("sans");
+        assert_eq!(sans.family, "Liberation Sans");
+        assert!(!sans.synthetic_bold);
+
+        let serif = search
+            .resolve(&FontRequest::from_base_font("Times-Italic"))
+            .expect("serif");
+        assert_eq!(serif.family, "Liberation Serif");
+        assert!(!serif.synthetic_italic);
+
+        let mono = search
+            .resolve(&FontRequest::from_base_font("Courier"))
+            .expect("mono");
+        assert_eq!(mono.family, "Liberation Mono");
+    }
+}

@@ -117,13 +117,31 @@ impl Interpreter {
     /// Builds an interpreter for one page.  Font resources are resolved once,
     /// before the content stream runs, and stored as owned metrics.
     pub fn for_page(doc: &Document, page_id: ObjectId, page_index: u32, page_box: PageBox) -> Self {
-        let fonts = page_fonts(doc, page_id);
+        Self::for_page_with_search(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            &crate::substitute::FontSearch::default(),
+        )
+    }
+
+    /// Builds an interpreter with an explicit substitute-font search
+    /// configuration.
+    pub fn for_page_with_search(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+    ) -> Self {
+        let fonts = page_fonts_with_search(doc, page_id, search);
         let properties = collect_properties(doc, page_id);
 
         let images = collect_images(doc, page_id);
-        let extgstates = collect_extgstates(doc, page_id);
+        let extgstates = collect_extgstates(doc, page_id, search);
         let shadings = collect_shadings(doc, page_id);
-        let forms = collect_forms(doc, page_id);
+        let forms = collect_forms(doc, page_id, search);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -1103,9 +1121,19 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
 }
 
 pub fn page_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
+    page_fonts_with_search(doc, page_id, &crate::substitute::FontSearch::default())
+}
+
+/// Resolves a page's font resources with an explicit substitute-font search
+/// configuration.
+pub fn page_fonts_with_search(
+    doc: &Document,
+    page_id: ObjectId,
+    search: &crate::substitute::FontSearch,
+) -> BTreeMap<Vec<u8>, Font> {
     let mut fonts = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_fonts(doc, resource, &mut fonts);
+        extend_fonts(doc, resource, search, &mut fonts);
     }
     fonts
 }
@@ -1113,6 +1141,7 @@ pub fn page_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> 
 fn extend_fonts(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
     fonts: &mut BTreeMap<Vec<u8>, Font>,
 ) {
     let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
@@ -1128,7 +1157,7 @@ fn extend_fonts(
             _ => None,
         };
         if let Some(dict) = dict {
-            fonts.insert(name.clone(), Font::from_dict(doc, dict));
+            fonts.insert(name.clone(), Font::from_dict_with_search(doc, dict, search));
         }
     }
 }
@@ -1170,10 +1199,14 @@ fn extend_images(
     }
 }
 
-fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, ExtGState> {
+fn collect_extgstates(
+    doc: &Document,
+    page_id: ObjectId,
+    search: &crate::substitute::FontSearch,
+) -> BTreeMap<Vec<u8>, ExtGState> {
     let mut states = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_extgstates(doc, resource, &mut states);
+        extend_extgstates(doc, resource, search, &mut states);
     }
     states
 }
@@ -1181,6 +1214,7 @@ fn collect_extgstates(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Ex
 fn extend_extgstates(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
     states: &mut BTreeMap<Vec<u8>, ExtGState>,
 ) {
     let Ok(extgstates) = resource
@@ -1220,7 +1254,7 @@ fn extend_extgstates(
                     .get_deref(b"G", doc)
                     .and_then(Object::as_stream)
                     .ok()
-                    .and_then(|stream| form_data(doc, stream, 0));
+                    .and_then(|stream| form_data(doc, stream, 0, search));
                 (form, luminosity)
             })
             .unwrap_or((None, true));
@@ -1236,10 +1270,14 @@ fn extend_extgstates(
     }
 }
 
-fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<FormData>> {
+fn collect_forms(
+    doc: &Document,
+    page_id: ObjectId,
+    search: &crate::substitute::FontSearch,
+) -> BTreeMap<Vec<u8>, Arc<FormData>> {
     let mut forms = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_forms(doc, resource, &mut forms, 0);
+        extend_forms(doc, resource, search, &mut forms, 0);
     }
     forms
 }
@@ -1247,6 +1285,7 @@ fn collect_forms(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<For
 fn extend_forms(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
     forms: &mut BTreeMap<Vec<u8>, Arc<FormData>>,
     depth: usize,
 ) {
@@ -1274,7 +1313,7 @@ fn extend_forms(
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
             continue;
         }
-        if let Some(form) = form_data(doc, stream, depth) {
+        if let Some(form) = form_data(doc, stream, depth, search) {
             forms.insert(name.clone(), Arc::new(form));
         }
     }
@@ -1284,6 +1323,7 @@ fn form_data(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
     depth: usize,
+    search: &crate::substitute::FontSearch,
 ) -> Option<FormData> {
     let content = stream.get_plain_content().ok()?;
     let matrix = stream
@@ -1344,12 +1384,12 @@ fn form_data(
         .get_deref(b"Resources", doc)
         .and_then(Object::as_dict)
     {
-        extend_fonts(doc, resource, &mut resources.fonts);
+        extend_fonts(doc, resource, search, &mut resources.fonts);
         extend_images(doc, resource, &mut resources.images);
-        extend_extgstates(doc, resource, &mut resources.extgstates);
+        extend_extgstates(doc, resource, search, &mut resources.extgstates);
         extend_shadings(doc, resource, &mut resources.shadings);
         extend_properties(doc, resource, &mut resources.properties);
-        extend_forms(doc, resource, &mut resources.forms, depth + 1);
+        extend_forms(doc, resource, search, &mut resources.forms, depth + 1);
     }
     Some(FormData {
         content: Arc::new(content),
