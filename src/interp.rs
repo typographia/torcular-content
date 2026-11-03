@@ -951,8 +951,8 @@ impl Interpreter {
             );
             let has_outline =
                 font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
-            let glyph_text = if font.shift_jis {
-                font.decode_shift_jis(chunk)
+            let glyph_text = if font.shift_jis || font.gbk {
+                font.decode_legacy(chunk)
             } else {
                 font.decode(code, actual_len)
             };

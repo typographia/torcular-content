@@ -286,6 +286,14 @@ mod tests {
     }
 
     #[test]
+    fn gbk_maps_ascii_and_two_byte_codes() {
+        let mapping =
+            parse(include_bytes!("../data/cmaps/GBK-EUC-H.bcmap"), None).expect("GBK-EUC-H.bcmap");
+        assert_eq!(mapping.get(&u32::from(b'C')), Some(&848));
+        assert_eq!(mapping.get(&0xB9FA), Some(&1875));
+    }
+
+    #[test]
     fn rksj_maps_ascii_codes() {
         let mapping = parse(include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"), None)
             .expect("90ms-RKSJ-H.bcmap");

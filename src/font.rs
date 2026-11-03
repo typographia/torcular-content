@@ -55,6 +55,8 @@ pub struct Font {
     /// Shift-JIS variable-length source codes.  The CMap maps the byte codes
     /// to CIDs; text extraction decodes the same bytes as Shift-JIS.
     pub shift_jis: bool,
+    /// GBK/GB18030 variable-length source codes.
+    pub gbk: bool,
     /// `/DW`, in 1/1000 em.
     pub default_width: f64,
     /// Vertical metrics from `/W2`, keyed by CID.  Each entry is
@@ -118,6 +120,7 @@ impl Default for Font {
             cid_widths: BTreeMap::new(),
             cid_from_code: None,
             shift_jis: false,
+            gbk: false,
             default_width: 1000.0,
             vertical_widths: BTreeMap::new(),
             default_vertical_width: -1000.0,
@@ -195,6 +198,10 @@ impl Font {
                     font.shift_jis = true;
                     cmap::parse(include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"), None)
                         .map(Arc::new)
+                }
+                Some(b"GBK-EUC-H") | Some(b"GBKp-EUC-H") => {
+                    font.gbk = true;
+                    cmap::parse(include_bytes!("../data/cmaps/GBK-EUC-H.bcmap"), None).map(Arc::new)
                 }
                 _ => None,
             };
@@ -298,7 +305,7 @@ impl Font {
     /// variable-length codes; every other supported composite font uses a
     /// fixed two-byte code.
     pub fn code_chunks<'a>(&self, bytes: &'a [u8]) -> Vec<&'a [u8]> {
-        if !self.shift_jis {
+        if !self.shift_jis && !self.gbk {
             let code_len = usize::from(self.code_len.max(1));
             return bytes.chunks(code_len).collect();
         }
@@ -306,7 +313,13 @@ impl Font {
         let mut index = 0;
         while index < bytes.len() {
             let byte = bytes[index];
-            let length = if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
+            let length = if self.shift_jis {
+                if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
+                    2
+                } else {
+                    1
+                }
+            } else if (0x81..=0xfe).contains(&byte) {
                 2
             } else {
                 1
@@ -318,9 +331,15 @@ impl Font {
         chunks
     }
 
-    /// Decode one source-code chunk as Shift-JIS.
-    pub fn decode_shift_jis(&self, chunk: &[u8]) -> String {
-        encoding_rs::SHIFT_JIS.decode(chunk).0.into_owned()
+    /// Decode one source-code chunk using the font's legacy encoding.
+    pub fn decode_legacy(&self, chunk: &[u8]) -> String {
+        if self.shift_jis {
+            encoding_rs::SHIFT_JIS.decode(chunk).0.into_owned()
+        } else if self.gbk {
+            encoding_rs::GBK.decode(chunk).0.into_owned()
+        } else {
+            String::new()
+        }
     }
 
     /// True when a font program is present, either as TrueType/OpenType or
@@ -510,10 +529,10 @@ impl Font {
     }
 
     pub fn decode(&self, code: u32, code_len: u8) -> String {
-        if self.shift_jis && code_len > 0 {
+        if (self.shift_jis || self.gbk) && code_len > 0 {
             let bytes = code.to_be_bytes();
             let start = 4usize.saturating_sub(usize::from(code_len));
-            return self.decode_shift_jis(&bytes[start..]);
+            return self.decode_legacy(&bytes[start..]);
         }
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
@@ -609,8 +628,12 @@ impl Font {
             return None;
         }
 
-        if self.shift_jis {
-            let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode(text);
+        if self.shift_jis || self.gbk {
+            let (bytes, _, had_errors) = if self.shift_jis {
+                encoding_rs::SHIFT_JIS.encode(text)
+            } else {
+                encoding_rs::GBK.encode(text)
+            };
             if had_errors {
                 return None;
             }
