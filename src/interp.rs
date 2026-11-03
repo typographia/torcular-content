@@ -671,8 +671,7 @@ impl Interpreter {
             "T*" => self.next_line(),
             "Tj" => {
                 if let Some(Object::String(bytes, _)) = operation.operands.first() {
-                    let suppress = self.suppress_single_text(self.text_code_count(bytes));
-                    self.show_string(bytes, suppress);
+                    self.show_string(bytes);
                 }
             }
             "TJ" => {
@@ -683,8 +682,7 @@ impl Interpreter {
             "'" => {
                 self.next_line();
                 if let Some(Object::String(bytes, _)) = operation.operands.first() {
-                    let suppress = self.suppress_single_text(self.text_code_count(bytes));
-                    self.show_string(bytes, suppress);
+                    self.show_string(bytes);
                 }
             }
             "\"" => {
@@ -696,8 +694,7 @@ impl Interpreter {
                 }
                 self.next_line();
                 if let Some(Object::String(bytes, _)) = operation.operands.get(2) {
-                    let suppress = self.suppress_single_text(self.text_code_count(bytes));
-                    self.show_string(bytes, suppress);
+                    self.show_string(bytes);
                 }
             }
             _ => {}
@@ -895,17 +892,9 @@ impl Interpreter {
     }
 
     fn show_array(&mut self, items: &[Object]) {
-        let total_codes: usize = items
-            .iter()
-            .filter_map(|item| match item {
-                Object::String(bytes, _) => Some(self.text_code_count(bytes)),
-                _ => None,
-            })
-            .sum();
-        let suppress = self.suppress_single_text(total_codes);
         for item in items {
             match item {
-                Object::String(bytes, _) => self.show_string(bytes, suppress),
+                Object::String(bytes, _) => self.show_string(bytes),
                 Object::Integer(_) | Object::Real(_) => {
                     if let Ok(value) = item.as_float() {
                         if self.current_font.as_ref().is_some_and(|font| font.vertical) {
@@ -928,24 +917,7 @@ impl Interpreter {
         }
     }
 
-    fn text_code_count(&self, bytes: &[u8]) -> usize {
-        self.current_font
-            .as_ref()
-            .map(|font| font.code_chunks(bytes).len())
-            .unwrap_or(0)
-    }
-
-    fn suppress_single_text(&self, total_codes: usize) -> bool {
-        total_codes == 1
-            && self.current_font.as_ref().is_some_and(|font| {
-                font.composite
-                    && font.identity_encoding
-                    && font.to_unicode.is_none()
-                    && !font.is_embedded()
-            })
-    }
-
-    fn show_string(&mut self, bytes: &[u8], suppress_single: bool) {
+    fn show_string(&mut self, bytes: &[u8]) {
         let Some(font) = self.current_font.clone() else {
             return;
         };
@@ -984,7 +956,6 @@ impl Interpreter {
             } else {
                 font.decode(code, actual_len)
             };
-            let glyph_start = self.core.page.glyphs.len();
             self.core.record_glyph(GlyphInput {
                 text: glyph_text.clone(),
                 gid: code,
@@ -999,10 +970,6 @@ impl Interpreter {
                 vertical: font.vertical,
                 w_vertical: font.vertical_width(code),
             });
-            if suppress_single {
-                self.core.page.glyphs.truncate(glyph_start);
-            }
-
             // `ActualText` is positioned at the first glyph of the marked
             // span.  Capture that origin before the text matrix advances.
             if let Some(Some(span)) = self.marked_stack.last_mut() {
