@@ -4,6 +4,7 @@
 //! Unicode mappings stored in the same file (bfchar/bfrange) are skipped.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 struct Reader<'a> {
     data: &'a [u8],
@@ -238,6 +239,55 @@ pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u16>>) -> Option<BT
     }
 
     Some(mapping)
+}
+
+/// Parsed predefined CMaps are shared by every font that uses them.
+pub(crate) type CidMap = Arc<BTreeMap<u32, u16>>;
+
+fn cached(
+    slot: &'static OnceLock<Option<CidMap>>,
+    data: &'static [u8],
+    base: Option<&BTreeMap<u32, u16>>,
+) -> Option<CidMap> {
+    slot.get_or_init(|| parse(data, base).map(Arc::new)).clone()
+}
+
+pub(crate) fn unigb_utf16_h() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"),
+        None,
+    )
+}
+
+pub(crate) fn unigb_utf16_v() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    if let Some(mapping) = CELL.get() {
+        return mapping.clone();
+    }
+    let horizontal = unigb_utf16_h();
+    let parsed = parse(
+        include_bytes!("../data/cmaps/UniGB-UTF16-V.bcmap"),
+        horizontal.as_deref(),
+    )
+    .map(Arc::new)
+    .or(horizontal);
+    CELL.get_or_init(|| parsed).clone()
+}
+
+pub(crate) fn rksj_h() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(
+        &CELL,
+        include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"),
+        None,
+    )
+}
+
+pub(crate) fn gbk_euc_h() -> Option<CidMap> {
+    static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+    cached(&CELL, include_bytes!("../data/cmaps/GBK-EUC-H.bcmap"), None)
 }
 
 fn insert(mapping: &mut BTreeMap<u32, u16>, character: u32, code: u32) {

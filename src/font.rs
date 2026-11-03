@@ -176,32 +176,19 @@ impl Font {
             font.vertical = encoding.is_some_and(|name| name.ends_with(b"-V"));
             font.identity_encoding = encoding.is_some_and(|name| name.starts_with(b"Identity"));
             font.cid_from_code = match encoding {
-                Some(b"UniGB-UTF16-H") => {
-                    cmap::parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None)
-                        .map(Arc::new)
-                }
-                Some(b"UniGB-UTF16-V") => {
-                    let inherited =
-                        cmap::parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None);
-                    cmap::parse(
-                        include_bytes!("../data/cmaps/UniGB-UTF16-V.bcmap"),
-                        inherited.as_ref(),
-                    )
-                    .or(inherited)
-                    .map(Arc::new)
-                }
+                Some(b"UniGB-UTF16-H") => cmap::unigb_utf16_h(),
+                Some(b"UniGB-UTF16-V") => cmap::unigb_utf16_v(),
                 Some(b"90ms-RKSJ-H")
                 | Some(b"90msp-RKSJ-H")
                 | Some(b"78ms-RKSJ-H")
                 | Some(b"78-RKSJ-H")
                 | Some(b"RKSJ-H") => {
                     font.shift_jis = true;
-                    cmap::parse(include_bytes!("../data/cmaps/90ms-RKSJ-H.bcmap"), None)
-                        .map(Arc::new)
+                    cmap::rksj_h()
                 }
                 Some(b"GBK-EUC-H") | Some(b"GBKp-EUC-H") => {
                     font.gbk = true;
-                    cmap::parse(include_bytes!("../data/cmaps/GBK-EUC-H.bcmap"), None).map(Arc::new)
+                    cmap::gbk_euc_h()
                 }
                 _ => None,
             };
