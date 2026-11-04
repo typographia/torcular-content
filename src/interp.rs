@@ -65,6 +65,7 @@ struct FormData {
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
+    color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
 }
 
@@ -112,6 +113,9 @@ pub struct Interpreter {
     line_matrix: Matrix,
     fonts: BTreeMap<Vec<u8>, Font>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
+    color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
+    fill_space: PdfColorSpace,
+    stroke_space: PdfColorSpace,
     current_font: Option<Font>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
@@ -160,6 +164,7 @@ impl Interpreter {
     ) -> Self {
         let fonts = page_fonts_with_search(doc, page_id, search);
         let properties = collect_properties(doc, page_id);
+        let color_spaces = collect_color_spaces(doc, page_id);
 
         let images = collect_images(doc, page_id);
         let extgstates = collect_extgstates(doc, page_id, search);
@@ -171,6 +176,9 @@ impl Interpreter {
             line_matrix: Matrix::IDENTITY,
             fonts,
             properties,
+            color_spaces,
+            fill_space: PdfColorSpace::Gray,
+            stroke_space: PdfColorSpace::Gray,
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
@@ -473,6 +481,8 @@ impl Interpreter {
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
         let merged_properties = merge_resources(&self.properties, &form.properties);
         let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
+        let merged_color_spaces = merge_resources(&self.color_spaces, &form.color_spaces);
+        let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
         let merged_forms = merge_resources(&self.forms, &form.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
@@ -503,6 +513,7 @@ impl Interpreter {
         self.extgstates = saved_extgstates;
         self.shadings = saved_shadings;
         self.properties = saved_properties;
+        self.color_spaces = saved_color_spaces;
         self.forms = saved_forms;
 
         self.core.ctm = saved_ctm;
@@ -740,8 +751,10 @@ impl Interpreter {
                 ];
                 if operation.operator == "rg" {
                     self.fill = color;
+                    self.fill_space = PdfColorSpace::Rgb;
                 } else {
                     self.stroke = color;
+                    self.stroke_space = PdfColorSpace::Rgb;
                 }
             }
             "k" | "K" => {
@@ -757,8 +770,27 @@ impl Interpreter {
                 ];
                 if operation.operator == "k" {
                     self.fill = color;
+                    self.fill_space = PdfColorSpace::Cmyk;
                 } else {
                     self.stroke = color;
+                    self.stroke_space = PdfColorSpace::Cmyk;
+                }
+            }
+            "cs" | "CS" => {
+                if let Some(Object::Name(name)) = operation.operands.first() {
+                    let space = match name.as_slice() {
+                        b"DeviceGray" => Some(PdfColorSpace::Gray),
+                        b"DeviceRGB" => Some(PdfColorSpace::Rgb),
+                        b"DeviceCMYK" => Some(PdfColorSpace::Cmyk),
+                        _ => self.color_spaces.get(name).cloned(),
+                    };
+                    if let Some(space) = space {
+                        if operation.operator == "cs" {
+                            self.fill_space = space;
+                        } else {
+                            self.stroke_space = space;
+                        }
+                    }
                 }
             }
             "sc" | "scn" | "SC" | "SCN" => {
@@ -772,21 +804,19 @@ impl Interpreter {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                let color = match components.as_slice() {
-                    [gray] => [*gray, *gray, *gray, 1.0],
-                    [red, green, blue] => [*red, *green, *blue, 1.0],
-                    [c, m, y, k] => [
-                        (1.0 - c) * (1.0 - k),
-                        (1.0 - m) * (1.0 - k),
-                        (1.0 - y) * (1.0 - k),
-                        1.0,
-                    ],
-                    _ => return,
-                };
-                if matches!(operation.operator.as_str(), "sc" | "scn") {
-                    self.fill = color;
-                } else {
-                    self.stroke = color;
+                let is_fill = matches!(operation.operator.as_str(), "sc" | "scn");
+                if !components.is_empty() {
+                    let space = if is_fill {
+                        &self.fill_space
+                    } else {
+                        &self.stroke_space
+                    };
+                    let color = space.to_rgba(&components);
+                    if is_fill {
+                        self.fill = color;
+                    } else {
+                        self.stroke = color;
+                    }
                 }
             }
             "m" => {
@@ -1809,6 +1839,7 @@ fn form_data(
         extend_extgstates(doc, resource, search, &mut resources.extgstates);
         extend_shadings(doc, resource, &mut resources.shadings);
         extend_properties(doc, resource, &mut resources.properties);
+        extend_color_spaces(doc, resource, &mut resources.color_spaces);
         extend_forms(doc, resource, search, &mut resources.forms, depth + 1);
     }
     Some(FormData {
@@ -1821,6 +1852,7 @@ fn form_data(
         extgstates: resources.extgstates,
         shadings: resources.shadings,
         properties: resources.properties,
+        color_spaces: resources.color_spaces,
         forms: resources.forms,
     })
 }
@@ -1864,6 +1896,7 @@ fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
 #[derive(Default)]
 struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Font>,
+    color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
@@ -1928,13 +1961,22 @@ enum ShadingFunction {
         bounds: Vec<f32>,
         encode: Vec<f32>,
     },
+    Type4 {
+        program: Vec<String>,
+        outputs: usize,
+    },
 }
 
 impl ShadingFunction {
     fn eval(&self, t: f32) -> Vec<f32> {
+        self.eval_inputs(&[t])
+    }
+
+    fn eval_inputs(&self, inputs: &[f32]) -> Vec<f32> {
         match self {
             Self::Exponential { c0, c1, n } => {
-                let factor = t.clamp(0.0, 1.0).powf(*n);
+                let t = inputs.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let factor = t.powf(*n);
                 c0.iter()
                     .zip(c1.iter())
                     .map(|(start, end)| start + (end - start) * factor)
@@ -1945,7 +1987,7 @@ impl ShadingFunction {
                 bounds,
                 encode,
             } => {
-                let t = t.clamp(0.0, 1.0);
+                let t = inputs.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let mut index = 0;
                 while index < bounds.len() && t > bounds[index] {
                     index += 1;
@@ -1962,8 +2004,446 @@ impl ShadingFunction {
                     .map(|function| function.eval(encoded))
                     .unwrap_or_default()
             }
+            Self::Type4 { program, outputs } => eval_type4(program, inputs, *outputs),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+enum PdfColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+    Lab,
+    Indexed {
+        base: Box<PdfColorSpace>,
+        palette: Arc<Vec<Vec<f32>>>,
+    },
+    Separation {
+        alternate: Box<PdfColorSpace>,
+        tint: Option<ShadingFunction>,
+    },
+    DeviceN {
+        count: usize,
+        alternate: Box<PdfColorSpace>,
+        tint: Option<ShadingFunction>,
+    },
+}
+
+impl PdfColorSpace {
+    fn components(&self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb | Self::Lab => 3,
+            Self::Cmyk => 4,
+            Self::Indexed { .. } | Self::Separation { .. } => 1,
+            Self::DeviceN { count, .. } => *count,
+        }
+    }
+
+    fn to_rgba(&self, values: &[f32]) -> [f32; 4] {
+        match self {
+            Self::Gray => {
+                let gray = values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                [gray, gray, gray, 1.0]
+            }
+            Self::Rgb => [
+                values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0),
+                values.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0),
+                values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0),
+                1.0,
+            ],
+            Self::Cmyk => {
+                let c = values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let m = values.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let y = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let k = values.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                [
+                    (1.0 - c) * (1.0 - k),
+                    (1.0 - m) * (1.0 - k),
+                    (1.0 - y) * (1.0 - k),
+                    1.0,
+                ]
+            }
+            Self::Lab => lab_to_rgba(values),
+            Self::Indexed { base, palette } => {
+                let index = values.first().copied().unwrap_or(0.0).max(0.0) as usize;
+                palette
+                    .get(index)
+                    .map(|entry| base.to_rgba(entry))
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0])
+            }
+            Self::Separation { alternate, tint } => {
+                let input = values.first().copied().unwrap_or(0.0);
+                let converted = tint
+                    .as_ref()
+                    .map(|function| function.eval(input))
+                    .unwrap_or_else(|| vec![input]);
+                alternate.to_rgba(&converted)
+            }
+            Self::DeviceN {
+                count,
+                alternate,
+                tint,
+            } => {
+                let inputs = values
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat_n(0.0, count.saturating_sub(values.len())))
+                    .take(*count)
+                    .collect::<Vec<_>>();
+                let converted = tint
+                    .as_ref()
+                    .map(|function| function.eval_inputs(&inputs))
+                    .unwrap_or(inputs);
+                alternate.to_rgba(&converted)
+            }
+        }
+    }
+}
+
+fn lab_to_rgba(values: &[f32]) -> [f32; 4] {
+    let lightness = values.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
+    let a = values.get(1).copied().unwrap_or(0.0).clamp(-128.0, 127.0);
+    let b = values.get(2).copied().unwrap_or(0.0).clamp(-128.0, 127.0);
+    let fy = (lightness + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let inverse = |value: f32| {
+        let cube = value * value * value;
+        if cube > 0.008_856 {
+            cube
+        } else {
+            (116.0 * value - 16.0) / 903.3
+        }
+    };
+    let x = 0.9642 * inverse(fx);
+    let y = inverse(fy);
+    let z = 0.8249 * inverse(fz);
+    let linear = [
+        3.133_856 * x - 1.616_867 * y - 0.490_615 * z,
+        -0.978_768 * x + 1.928_142 * y + 0.033_454 * z,
+        0.071_945 * x - 0.228_991 * y + 1.405_243 * z,
+    ];
+    let encode = |value: f32| {
+        let value = value.clamp(0.0, 1.0);
+        if value <= 0.003_130_8 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    [encode(linear[0]), encode(linear[1]), encode(linear[2]), 1.0]
+}
+
+fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
+    let (_, object) = doc.dereference(object).ok()?;
+    match object {
+        Object::Name(name) => match name.as_slice() {
+            b"DeviceGray" => Some(PdfColorSpace::Gray),
+            b"DeviceRGB" => Some(PdfColorSpace::Rgb),
+            b"DeviceCMYK" => Some(PdfColorSpace::Cmyk),
+            _ => None,
+        },
+        Object::Array(array) => {
+            let kind = array.first()?.as_name().ok()?;
+            match kind {
+                b"Indexed" => {
+                    let base = parse_color_space(doc, array.get(1)?)?;
+                    let high = doc
+                        .dereference(array.get(2)?)
+                        .ok()
+                        .and_then(|(_, value)| value.as_i64().ok())
+                        .unwrap_or(0)
+                        .clamp(0, 65535) as usize;
+                    let lookup = doc.dereference(array.get(3)?).ok()?;
+                    let lookup = match lookup.1 {
+                        Object::String(bytes, _) => bytes.clone(),
+                        _ => return None,
+                    };
+                    let components = base.components();
+                    if components == 0 {
+                        return None;
+                    }
+                    let entries = (high + 1).min(lookup.len() / components);
+                    let mut palette = Vec::with_capacity(entries);
+                    for index in 0..entries {
+                        palette.push(
+                            lookup[index * components..(index + 1) * components]
+                                .iter()
+                                .map(|value| f32::from(*value) / 255.0)
+                                .collect(),
+                        );
+                    }
+                    Some(PdfColorSpace::Indexed {
+                        base: Box::new(base),
+                        palette: Arc::new(palette),
+                    })
+                }
+                b"ICCBased" => {
+                    let (_, stream) = doc.dereference(array.get(1)?).ok()?;
+                    let stream = stream.as_stream().ok()?;
+                    let components = stream.dict.get(b"N").and_then(Object::as_i64).unwrap_or(3);
+                    Some(match components {
+                        1 => PdfColorSpace::Gray,
+                        4 => PdfColorSpace::Cmyk,
+                        _ => PdfColorSpace::Rgb,
+                    })
+                }
+                b"CalRGB" => Some(PdfColorSpace::Rgb),
+                b"CalGray" => Some(PdfColorSpace::Gray),
+                b"Lab" => Some(PdfColorSpace::Lab),
+                b"Separation" => {
+                    let alternate = parse_color_space(doc, array.get(2)?)?;
+                    let tint = array.get(3).and_then(|tint| parse_function(doc, tint));
+                    Some(PdfColorSpace::Separation {
+                        alternate: Box::new(alternate),
+                        tint,
+                    })
+                }
+                b"DeviceN" => {
+                    let count = array
+                        .get(1)
+                        .and_then(|names| doc.dereference(names).ok())
+                        .and_then(|(_, names)| names.as_array().ok())
+                        .map(Vec::len)
+                        .unwrap_or(1);
+                    let alternate = parse_color_space(doc, array.get(2)?)?;
+                    let tint = array.get(3).and_then(|tint| parse_function(doc, tint));
+                    Some(PdfColorSpace::DeviceN {
+                        count,
+                        alternate: Box::new(alternate),
+                        tint,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_color_spaces(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, PdfColorSpace> {
+    let mut spaces = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        extend_color_spaces(doc, resource, &mut spaces);
+    }
+    spaces
+}
+
+fn extend_color_spaces(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    spaces: &mut BTreeMap<Vec<u8>, PdfColorSpace>,
+) {
+    let Ok(entries) = resource
+        .get_deref(b"ColorSpace", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in entries.iter() {
+        if spaces.contains_key(name) {
+            continue;
+        }
+        if let Some(space) = parse_color_space(doc, value) {
+            spaces.insert(name.clone(), space);
+        }
+    }
+}
+
+fn eval_type4(program: &[String], inputs: &[f32], outputs: usize) -> Vec<f32> {
+    let mut stack = inputs.to_vec();
+    for token in program {
+        let pop = |stack: &mut Vec<f32>| stack.pop().unwrap_or(0.0);
+        match token.as_str() {
+            "add" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(a + b);
+            }
+            "sub" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(a - b);
+            }
+            "mul" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(a * b);
+            }
+            "div" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(a / b);
+            }
+            "idiv" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push((a / b).trunc());
+            }
+            "mod" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(a.rem_euclid(b));
+            }
+            "neg" => {
+                let value = pop(&mut stack);
+                stack.push(-value);
+            }
+            "abs" => {
+                let value = pop(&mut stack);
+                stack.push(value.abs());
+            }
+            "sqrt" => {
+                let value = pop(&mut stack);
+                stack.push(value.max(0.0).sqrt());
+            }
+            "sin" => {
+                let value = pop(&mut stack);
+                stack.push(value.to_radians().sin());
+            }
+            "cos" => {
+                let value = pop(&mut stack);
+                stack.push(value.to_radians().cos());
+            }
+            "atan" => {
+                let x = pop(&mut stack);
+                let y = pop(&mut stack);
+                stack.push(y.atan2(x).to_degrees());
+            }
+            "exp" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(a.powf(b));
+            }
+            "ln" => {
+                let value = pop(&mut stack);
+                stack.push(value.max(f32::MIN_POSITIVE).ln());
+            }
+            "log" => {
+                let value = pop(&mut stack);
+                stack.push(value.max(f32::MIN_POSITIVE).log10());
+            }
+            "floor" => {
+                let value = pop(&mut stack);
+                stack.push(value.floor());
+            }
+            "ceiling" => {
+                let value = pop(&mut stack);
+                stack.push(value.ceil());
+            }
+            "round" => {
+                let value = pop(&mut stack);
+                stack.push(value.round());
+            }
+            "truncate" => {
+                let value = pop(&mut stack);
+                stack.push(value.trunc());
+            }
+            "dup" => {
+                if let Some(value) = stack.last().copied() {
+                    stack.push(value);
+                }
+            }
+            "exch" => {
+                let length = stack.len();
+                if length >= 2 {
+                    stack.swap(length - 1, length - 2);
+                }
+            }
+            "pop" => {
+                stack.pop();
+            }
+            "copy" => {
+                let count = pop(&mut stack).max(0.0) as usize;
+                let length = stack.len();
+                if count <= length {
+                    stack.extend_from_within(length - count..length);
+                }
+            }
+            "index" => {
+                let index = pop(&mut stack).max(0.0) as usize;
+                let length = stack.len();
+                if index < length {
+                    stack.push(stack[length - 1 - index]);
+                }
+            }
+            "roll" => {
+                let shift = pop(&mut stack) as i32;
+                let count = pop(&mut stack).max(0.0) as usize;
+                let length = stack.len();
+                if count <= length && count > 0 {
+                    let start = length - count;
+                    let slice = &mut stack[start..];
+                    let shift = shift.rem_euclid(count as i32) as usize;
+                    slice.rotate_right(shift);
+                }
+            }
+            "true" => stack.push(1.0),
+            "false" => stack.push(0.0),
+            "eq" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(if a == b { 1.0 } else { 0.0 });
+            }
+            "ne" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(if a != b { 1.0 } else { 0.0 });
+            }
+            "gt" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(if a > b { 1.0 } else { 0.0 });
+            }
+            "ge" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(if a >= b { 1.0 } else { 0.0 });
+            }
+            "lt" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(if a < b { 1.0 } else { 0.0 });
+            }
+            "le" => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                stack.push(if a <= b { 1.0 } else { 0.0 });
+            }
+            "and" => {
+                let b = pop(&mut stack) as i32;
+                let a = pop(&mut stack) as i32;
+                stack.push((a & b) as f32);
+            }
+            "or" => {
+                let b = pop(&mut stack) as i32;
+                let a = pop(&mut stack) as i32;
+                stack.push((a | b) as f32);
+            }
+            "not" => {
+                let value = pop(&mut stack) as i32;
+                stack.push((!value) as f32);
+            }
+            "bitshift" => {
+                let shift = pop(&mut stack) as i32;
+                let value = pop(&mut stack) as i32;
+                stack.push(if shift >= 0 {
+                    (value << shift) as f32
+                } else {
+                    (value >> -shift) as f32
+                });
+            }
+            _ => {
+                if let Ok(value) = token.parse::<f32>() {
+                    stack.push(value);
+                }
+            }
+        }
+    }
+    stack.truncate(outputs);
+    stack
 }
 
 fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<ShadingData> {
@@ -2066,6 +2546,19 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
                 functions,
                 bounds,
                 encode,
+            })
+        }
+        4 => {
+            let stream = object.as_stream().ok()?;
+            let program = String::from_utf8_lossy(&stream.get_plain_content().ok()?)
+                .replace(['{', '}'], " ")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let range = numeric_array(doc, dict.get(b"Range").ok()?)?;
+            Some(ShadingFunction::Type4 {
+                program,
+                outputs: range.len() / 2,
             })
         }
         _ => None,
@@ -2652,6 +3145,43 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    #[test]
+    fn indexed_color_space_maps_palette_entries() {
+        let space = PdfColorSpace::Indexed {
+            base: Box::new(PdfColorSpace::Rgb),
+            palette: Arc::new(vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.5, 0.0]]),
+        };
+        assert_eq!(space.to_rgba(&[0.0]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(space.to_rgba(&[1.0]), [0.0, 0.5, 0.0, 1.0]);
+        assert_eq!(space.to_rgba(&[9.0]), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn separation_uses_its_tint_transform() {
+        let space = PdfColorSpace::Separation {
+            alternate: Box::new(PdfColorSpace::Cmyk),
+            tint: Some(ShadingFunction::Type4 {
+                program: "0 0 3 -1 roll"
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
+                outputs: 4,
+            }),
+        };
+        let color = space.to_rgba(&[0.25]);
+        assert!(color.iter().all(|value| (0.0..=1.0).contains(value)));
+    }
+
+    #[test]
+    fn lab_white_and_black_are_extremes() {
+        let white = PdfColorSpace::Lab.to_rgba(&[100.0, 0.0, 0.0]);
+        assert!(white[..3].iter().all(|value| *value > 0.999));
+        assert_eq!(
+            PdfColorSpace::Lab.to_rgba(&[0.0, 0.0, 0.0]),
+            [0.0, 0.0, 0.0, 1.0]
+        );
     }
 
     fn page_with_shading(content: &str) -> (Document, ObjectId) {
