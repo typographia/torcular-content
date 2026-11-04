@@ -650,6 +650,7 @@ impl Interpreter {
                 }
             }
             "BT" => {
+                self.core.text_object = self.core.text_object.wrapping_add(1);
                 self.core.text_matrix = Matrix::IDENTITY;
                 self.line_matrix = Matrix::IDENTITY;
             }

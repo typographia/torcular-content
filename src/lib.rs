@@ -216,6 +216,7 @@ pub struct ContentInterpreter {
     pub text_state: TextState,
     pub text_matrix: Matrix,
     pub ctm: Matrix,
+    pub text_object: u32,
     pub page: LayoutPage,
 }
 
@@ -225,6 +226,7 @@ impl ContentInterpreter {
             text_state: TextState::default(),
             text_matrix: Matrix::IDENTITY,
             ctm: Matrix::IDENTITY,
+            text_object: 0,
             page,
         }
     }
@@ -287,6 +289,7 @@ impl ContentInterpreter {
                 self.page.glyphs.push(Glyph {
                     text: ch.to_string(),
                     gid: input.gid,
+                    text_object: self.text_object,
                     font: input.font.clone(),
                     // The effective size after the text matrix and CTM.  Text
                     // outside a scaled page (for example annotation
