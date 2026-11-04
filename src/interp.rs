@@ -69,6 +69,14 @@ struct FormData {
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
 }
 
+#[derive(Clone, Debug)]
+struct PatternData {
+    form: Arc<FormData>,
+    bbox: [f64; 4],
+    x_step: f64,
+    y_step: f64,
+}
+
 struct Frame {
     clip: Option<Rect>,
     clip_segments: Option<Vec<PathSegment>>,
@@ -114,6 +122,9 @@ pub struct Interpreter {
     fonts: BTreeMap<Vec<u8>, Font>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
+    patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
+    fill_pattern: Option<Arc<PatternData>>,
+    stroke_pattern: Option<Arc<PatternData>>,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
     current_font: Option<Font>,
@@ -170,6 +181,7 @@ impl Interpreter {
         let extgstates = collect_extgstates(doc, page_id, search);
         let shadings = collect_shadings(doc, page_id);
         let forms = collect_forms(doc, page_id, search);
+        let patterns = collect_patterns(doc, page_id, search);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -177,6 +189,9 @@ impl Interpreter {
             fonts,
             properties,
             color_spaces,
+            patterns,
+            fill_pattern: None,
+            stroke_pattern: None,
             fill_space: PdfColorSpace::Gray,
             stroke_space: PdfColorSpace::Gray,
             current_font: None,
@@ -752,9 +767,11 @@ impl Interpreter {
                 if operation.operator == "rg" {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Rgb;
+                    self.fill_pattern = None;
                 } else {
                     self.stroke = color;
                     self.stroke_space = PdfColorSpace::Rgb;
+                    self.stroke_pattern = None;
                 }
             }
             "k" | "K" => {
@@ -771,9 +788,11 @@ impl Interpreter {
                 if operation.operator == "k" {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Cmyk;
+                    self.fill_pattern = None;
                 } else {
                     self.stroke = color;
                     self.stroke_space = PdfColorSpace::Cmyk;
+                    self.stroke_pattern = None;
                 }
             }
             "cs" | "CS" => {
@@ -816,6 +835,25 @@ impl Interpreter {
                         self.fill = color;
                     } else {
                         self.stroke = color;
+                    }
+                }
+                let pattern = operation
+                    .operands
+                    .iter()
+                    .rev()
+                    .find_map(|object| object.as_name().ok())
+                    .and_then(|name| self.patterns.get(name).cloned());
+                if let Some(pattern) = pattern {
+                    if is_fill {
+                        self.fill_pattern = Some(pattern);
+                    } else {
+                        self.stroke_pattern = Some(pattern);
+                    }
+                } else if !components.is_empty() {
+                    if is_fill {
+                        self.fill_pattern = None;
+                    } else {
+                        self.stroke_pattern = None;
                     }
                 }
             }
@@ -1162,14 +1200,29 @@ impl Interpreter {
         }
         let segments = std::mem::take(&mut self.path);
         let bbox = path_bbox(&segments);
-        self.push_op(DrawOp::Path {
-            segments,
-            bbox,
-            fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
-            stroke: stroke.then_some(with_alpha(self.stroke, self.stroke_alpha)),
-            width: self.line_width,
-            even_odd,
-        });
+        let pattern = fill.then(|| self.fill_pattern.clone()).flatten();
+        if let Some(pattern) = pattern {
+            self.emit_tiling_pattern(&pattern, &segments, bbox);
+            if stroke {
+                self.push_op(DrawOp::Path {
+                    segments: segments.clone(),
+                    bbox,
+                    fill: None,
+                    stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                    width: self.line_width,
+                    even_odd,
+                });
+            }
+        } else {
+            self.push_op(DrawOp::Path {
+                segments,
+                bbox,
+                fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
+                stroke: stroke.then_some(with_alpha(self.stroke, self.stroke_alpha)),
+                width: self.line_width,
+                even_odd,
+            });
+        }
         if let Some((clip, segments)) = self.pending_clip.take() {
             self.frames.push(Frame {
                 clip: Some(clip),
@@ -1183,6 +1236,69 @@ impl Interpreter {
         }
         self.current_point = None;
         self.subpath_start = None;
+    }
+
+    fn emit_tiling_pattern(&mut self, pattern: &PatternData, segments: &[PathSegment], bbox: Rect) {
+        let paint_ctm = self.core.ctm;
+        let pattern_to_page = pattern.form.matrix.then(paint_ctm);
+        let Some(inverse) = pattern_to_page.inverse() else {
+            return;
+        };
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in [
+            (bbox.left, bbox.bottom),
+            (bbox.left, bbox.top),
+            (bbox.right, bbox.bottom),
+            (bbox.right, bbox.top),
+        ] {
+            let (px, py) = inverse.apply_xy(x as f64 / 1_000_000.0, y as f64 / 1_000_000.0);
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        let [left, bottom, right, top] = pattern.bbox;
+        let first_x = ((min_x - right) / pattern.x_step).floor() as i64;
+        let last_x = ((max_x - left) / pattern.x_step).ceil() as i64;
+        let first_y = ((min_y - top) / pattern.y_step).floor() as i64;
+        let last_y = ((max_y - bottom) / pattern.y_step).ceil() as i64;
+        let tiles = (last_x - first_x + 1).saturating_mul(last_y - first_y + 1);
+        if tiles <= 0 || tiles > 10_000 {
+            return;
+        }
+
+        let saved_fill_pattern = self.fill_pattern.take();
+        let saved_stroke_pattern = self.stroke_pattern.take();
+        let saved_glyphs = self.core.page.glyphs.len();
+        self.frames.push(Frame {
+            clip: Some(bbox),
+            clip_segments: Some(segments.to_vec()),
+            alpha: None,
+            blend: BlendMode::Normal,
+            soft_mask: None,
+            soft_mask_luminosity: false,
+            ops: Vec::new(),
+        });
+        for tile_y in first_y..=last_y {
+            for tile_x in first_x..=last_x {
+                let offset = Matrix::translate(
+                    tile_x as f64 * pattern.x_step,
+                    tile_y as f64 * pattern.y_step,
+                );
+                let saved_ctm = self.core.ctm;
+                self.core.ctm = Matrix::IDENTITY;
+                self.run_form_with_matrix(&pattern.form, offset.then(saved_ctm));
+                self.core.ctm = saved_ctm;
+            }
+        }
+        self.core.page.glyphs.truncate(saved_glyphs);
+        self.fill_pattern = saved_fill_pattern;
+        self.stroke_pattern = saved_stroke_pattern;
+        let frame = self.frames.pop().expect("pushed above");
+        self.push_frame_to_parent(frame);
     }
 
     /// Replaces the glyphs emitted inside an `ActualText` span with one
@@ -1716,6 +1832,101 @@ fn extend_extgstates(
                 soft_mask,
                 soft_mask_luminosity,
             },
+        );
+    }
+}
+
+fn collect_patterns(
+    doc: &Document,
+    page_id: ObjectId,
+    search: &crate::substitute::FontSearch,
+) -> BTreeMap<Vec<u8>, Arc<PatternData>> {
+    let mut patterns = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        extend_patterns(doc, resource, search, &mut patterns);
+    }
+    patterns
+}
+
+fn extend_patterns(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
+    patterns: &mut BTreeMap<Vec<u8>, Arc<PatternData>>,
+) {
+    let Ok(entries) = resource
+        .get_deref(b"Pattern", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    for (name, value) in entries.iter() {
+        if patterns.contains_key(name) {
+            continue;
+        }
+        let Some(stream) = dereference_stream(doc, value) else {
+            continue;
+        };
+        if stream
+            .dict
+            .get(b"PatternType")
+            .and_then(Object::as_i64)
+            .ok()
+            != Some(1)
+        {
+            continue;
+        }
+        let Some(bbox) = stream
+            .dict
+            .get_deref(b"BBox", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .and_then(|array| {
+                let values = array
+                    .iter()
+                    .filter_map(|value| {
+                        doc.dereference(value)
+                            .ok()
+                            .and_then(|(_, value)| value.as_float().ok())
+                    })
+                    .collect::<Vec<_>>();
+                (values.len() == 4).then(|| {
+                    [
+                        f64::from(values[0]),
+                        f64::from(values[1]),
+                        f64::from(values[2]),
+                        f64::from(values[3]),
+                    ]
+                })
+            })
+        else {
+            continue;
+        };
+        let step = |key: &[u8]| -> Option<f64> {
+            stream
+                .dict
+                .get_deref(key, doc)
+                .and_then(Object::as_float)
+                .ok()
+                .map(f64::from)
+        };
+        let (Some(x_step), Some(y_step)) = (step(b"XStep"), step(b"YStep")) else {
+            continue;
+        };
+        if x_step == 0.0 || y_step == 0.0 {
+            continue;
+        }
+        let Some(form) = form_data(doc, stream, 0, search) else {
+            continue;
+        };
+        patterns.insert(
+            name.clone(),
+            Arc::new(PatternData {
+                form: Arc::new(form),
+                bbox,
+                x_step,
+                y_step,
+            }),
         );
     }
 }

@@ -95,6 +95,22 @@ impl Matrix {
 
     /// Matrix product, with PDF's row-vector convention: `self` is applied
     /// first, then `rhs`.
+    pub fn inverse(self) -> Option<Self> {
+        let determinant = self.a * self.d - self.b * self.c;
+        if determinant.abs() <= f64::EPSILON {
+            return None;
+        }
+        let inverse = 1.0 / determinant;
+        Some(Self {
+            a: self.d * inverse,
+            b: -self.b * inverse,
+            c: -self.c * inverse,
+            d: self.a * inverse,
+            e: (self.c * self.f - self.d * self.e) * inverse,
+            f: (self.b * self.e - self.a * self.f) * inverse,
+        })
+    }
+
     pub fn then(self, rhs: Self) -> Self {
         Self {
             a: self.a * rhs.a + self.b * rhs.c,

@@ -951,6 +951,39 @@ impl Font {
                 }
             }
         }
+        if self.base_name.to_ascii_lowercase().contains("zapfdingbats") {
+            self.read_dingbat_differences(doc, dict);
+        }
+    }
+
+    fn read_dingbat_differences(&mut self, doc: &Document, dict: &Dictionary) {
+        let Ok(encoding) = dict.get_deref(b"Encoding", doc).and_then(Object::as_dict) else {
+            return;
+        };
+        let Ok(differences) = encoding
+            .get_deref(b"Differences", doc)
+            .and_then(Object::as_array)
+        else {
+            return;
+        };
+        let mut code = 0u8;
+        for item in differences {
+            if let Ok(value) = item.as_i64() {
+                code = value.clamp(0, 255) as u8;
+            } else if let Ok(name) = item.as_name() {
+                let character = match name {
+                    b"a109" => Some('\u{2660}'),
+                    b"a110" => Some('\u{2665}'),
+                    b"a111" => Some('\u{2666}'),
+                    b"a112" => Some('\u{2663}'),
+                    _ => None,
+                };
+                if let Some(character) = character {
+                    self.simple_text.insert(code, character.to_string());
+                }
+                code = code.wrapping_add(1);
+            }
+        }
     }
 
     fn read_descriptor(&mut self, doc: &Document, descriptor: &Dictionary) {
