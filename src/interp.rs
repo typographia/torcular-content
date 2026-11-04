@@ -5,7 +5,7 @@
 //! flagged rather than guessed at.  The output is a [`LayoutPage`] in PDF user
 //! space, ready for the pdfium/pdf.js diff harness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
@@ -87,6 +87,26 @@ struct MarkedSpan {
     origin: Option<Point>,
 }
 
+struct HiddenState {
+    stack: Vec<GraphicsState>,
+    ctm: Matrix,
+    text_state: TextState,
+    text_matrix: Matrix,
+    line_matrix: Matrix,
+    font: Option<Font>,
+    path: Vec<PathSegment>,
+    pending_clip: Option<(Rect, Vec<PathSegment>)>,
+    current_point: Option<Point>,
+    subpath_start: Option<Point>,
+    fill: [f32; 4],
+    stroke: [f32; 4],
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    line_width: f32,
+    frame_depth: usize,
+    marked_stack: Vec<Option<MarkedSpan>>,
+}
+
 pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
@@ -99,6 +119,9 @@ pub struct Interpreter {
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
+    hidden_ocgs: BTreeSet<Vec<u8>>,
+    hidden_depth: usize,
+    hidden_state: Option<HiddenState>,
     form_depth: usize,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
@@ -155,6 +178,9 @@ impl Interpreter {
             extgstates,
             shadings,
             forms,
+            hidden_ocgs: hidden_ocg_names(doc),
+            hidden_depth: 0,
+            hidden_state: None,
             form_depth: 0,
             marked_stack: Vec::new(),
             frames: vec![Frame {
@@ -187,6 +213,150 @@ impl Interpreter {
             message: format!("content stream decode failed: {err}"),
         })?;
         self.run_operations(&content.operations)
+    }
+
+    /// Paints annotation appearance streams on top of page content.
+    ///
+    /// Text extraction deliberately excludes these appearances; rendering and
+    /// viewers include them.  `layout dump` therefore does not call this.
+    pub fn run_annotations(
+        &mut self,
+        doc: &Document,
+        page_id: ObjectId,
+        search: &crate::substitute::FontSearch,
+    ) -> Result<(), InterpretError> {
+        let page = doc.get_dictionary(page_id).map_err(|err| InterpretError {
+            message: format!("page dictionary read failed: {err}"),
+        })?;
+        let Ok(annots) = page.get_deref(b"Annots", doc).and_then(Object::as_array) else {
+            return Ok(());
+        };
+        for object in annots {
+            let annotation = match object {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            let Some(annotation) = annotation else {
+                continue;
+            };
+            let flags = annotation.get(b"F").and_then(Object::as_i64).unwrap_or(0);
+            // Invisible, hidden and NoView annotations do not paint on screen.
+            if flags & 0x23 != 0 {
+                continue;
+            }
+            let Some(rect) = annotation.get_deref(b"Rect", doc).ok().and_then(|object| {
+                let array = object.as_array().ok()?;
+                let values = array
+                    .iter()
+                    .filter_map(|value| {
+                        doc.dereference(value)
+                            .ok()
+                            .and_then(|(_, value)| value.as_float().ok())
+                    })
+                    .collect::<Vec<_>>();
+                (values.len() == 4).then(|| {
+                    Rect::new(
+                        (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                        (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                        (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                        (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                    )
+                })
+            }) else {
+                continue;
+            };
+            let Some(appearance) = annotation
+                .get_deref(b"AP", doc)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+            else {
+                continue;
+            };
+            let Ok(normal) = appearance.get_deref(b"N", doc) else {
+                continue;
+            };
+            let stream = match normal {
+                Object::Dictionary(states) => annotation
+                    .get(b"AS")
+                    .and_then(Object::as_name)
+                    .ok()
+                    .and_then(|state| states.get(state).ok())
+                    .and_then(|value| dereference_stream(doc, value))
+                    .or_else(|| {
+                        states
+                            .get(b"Off")
+                            .ok()
+                            .and_then(|value| dereference_stream(doc, value))
+                    })
+                    .or_else(|| {
+                        states
+                            .iter()
+                            .find_map(|(_, value)| dereference_stream(doc, value))
+                    }),
+                _ => dereference_stream(doc, normal),
+            };
+            let Some(stream) = stream else {
+                continue;
+            };
+            let Some(form) = form_data(doc, stream, 0, search) else {
+                continue;
+            };
+            let bbox = stream
+                .dict
+                .get_deref(b"BBox", doc)
+                .ok()
+                .and_then(|object| object.as_array().ok())
+                .and_then(|array| {
+                    let values = array
+                        .iter()
+                        .filter_map(|value| {
+                            doc.dereference(value)
+                                .ok()
+                                .and_then(|(_, value)| value.as_float().ok())
+                        })
+                        .collect::<Vec<_>>();
+                    (values.len() == 4).then(|| {
+                        Rect::new(
+                            (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                            (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                            (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                            (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                        )
+                    })
+                });
+            let Some(bbox) = bbox else {
+                continue;
+            };
+            let transformed = transformed_bbox(bbox, form.matrix);
+            if transformed.width() <= 0 || transformed.height() <= 0 {
+                continue;
+            }
+            let scale_x = rect.width() as f64 / transformed.width() as f64;
+            let scale_y = rect.height() as f64 / transformed.height() as f64;
+            let extra = Matrix::new(
+                scale_x,
+                0.0,
+                0.0,
+                scale_y,
+                rect.left as f64 / 1_000_000.0 - transformed.left as f64 / 1_000_000.0 * scale_x,
+                rect.bottom as f64 / 1_000_000.0
+                    - transformed.bottom as f64 / 1_000_000.0 * scale_y,
+            );
+            self.frames.push(Frame {
+                clip: Some(rect),
+                clip_segments: None,
+                alpha: None,
+                blend: BlendMode::Normal,
+                soft_mask: None,
+                soft_mask_luminosity: false,
+                ops: Vec::new(),
+            });
+            self.run_form_with_matrix(&form, extra);
+            let frame = self.frames.pop().expect("pushed above");
+            self.push_frame_to_parent(frame);
+        }
+        Ok(())
     }
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
@@ -271,6 +441,10 @@ impl Interpreter {
     /// stack; otherwise a later `Q` pops the wrong state and the form's CTM
     /// leaks into the rest of the page.
     fn run_form(&mut self, form: &FormData) {
+        self.run_form_with_matrix(form, Matrix::IDENTITY);
+    }
+
+    fn run_form_with_matrix(&mut self, form: &FormData, extra: Matrix) {
         let saved_ctm = self.core.ctm;
         let saved_stack = std::mem::take(&mut self.stack);
         let saved_text_matrix = self.core.text_matrix;
@@ -302,7 +476,7 @@ impl Interpreter {
         let merged_forms = merge_resources(&self.forms, &form.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
-        self.core.ctm = form.matrix.then(saved_ctm);
+        self.core.ctm = form.matrix.then(extra).then(saved_ctm);
         if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
             self.frames.push(Frame {
                 clip: None,
@@ -349,13 +523,88 @@ impl Interpreter {
         self.marked_stack = saved_marked_stack;
     }
 
+    fn enter_hidden(&mut self) {
+        if self.hidden_depth > 0 {
+            self.hidden_depth += 1;
+            return;
+        }
+        self.hidden_state = Some(HiddenState {
+            stack: std::mem::take(&mut self.stack),
+            ctm: self.core.ctm,
+            text_state: self.core.text_state,
+            text_matrix: self.core.text_matrix,
+            line_matrix: self.line_matrix,
+            font: self.current_font.clone(),
+            path: std::mem::take(&mut self.path),
+            pending_clip: self.pending_clip.take(),
+            current_point: self.current_point,
+            subpath_start: self.subpath_start,
+            fill: self.fill,
+            stroke: self.stroke,
+            fill_alpha: self.fill_alpha,
+            stroke_alpha: self.stroke_alpha,
+            line_width: self.line_width,
+            frame_depth: self.frames.len(),
+            marked_stack: std::mem::take(&mut self.marked_stack),
+        });
+        self.hidden_depth = 1;
+    }
+
+    fn leave_hidden(&mut self) {
+        if self.hidden_depth == 0 {
+            return;
+        }
+        self.hidden_depth -= 1;
+        if self.hidden_depth > 0 {
+            return;
+        }
+        if let Some(state) = self.hidden_state.take() {
+            self.frames.truncate(state.frame_depth);
+            self.stack = state.stack;
+            self.core.ctm = state.ctm;
+            self.core.text_state = state.text_state;
+            self.core.text_matrix = state.text_matrix;
+            self.line_matrix = state.line_matrix;
+            self.current_font = state.font;
+            self.path = state.path;
+            self.pending_clip = state.pending_clip;
+            self.current_point = state.current_point;
+            self.subpath_start = state.subpath_start;
+            self.fill = state.fill;
+            self.stroke = state.stroke;
+            self.fill_alpha = state.fill_alpha;
+            self.stroke_alpha = state.stroke_alpha;
+            self.line_width = state.line_width;
+            self.marked_stack = state.marked_stack;
+        }
+    }
+
+    fn optional_content_is_hidden(&self, dict: &torcular_syntax::Dictionary) -> bool {
+        let is_ocg = dict
+            .get(b"Type")
+            .and_then(Object::as_name)
+            .is_ok_and(|name| name == b"OCG");
+        if !is_ocg {
+            return false;
+        }
+        dict.get(b"Name")
+            .and_then(Object::as_str)
+            .is_ok_and(|name| self.hidden_ocgs.contains(name))
+    }
+
     fn push_op(&mut self, op: DrawOp) {
+        if self.hidden_depth > 0 {
+            return;
+        }
         if let Some(frame) = self.frames.last_mut() {
             frame.ops.push(op);
         }
     }
 
     fn push_frame_to_parent(&mut self, frame: Frame) {
+        if self.hidden_depth > 0 {
+            return;
+        }
         let op = if let Some(mask) = frame.soft_mask {
             DrawOp::SoftMask {
                 mask,
@@ -400,6 +649,19 @@ impl Interpreter {
     }
 
     fn run_operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
+        if self.hidden_depth > 0 {
+            match operation.operator.as_str() {
+                "BDC" | "BMC" => {
+                    self.hidden_depth += 1;
+                    return;
+                }
+                "EMC" => {
+                    self.leave_hidden();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match operation.operator.as_str() {
             "q" => self.stack.push(GraphicsState {
                 ctm: self.core.ctm,
@@ -494,6 +756,34 @@ impl Interpreter {
                     1.0,
                 ];
                 if operation.operator == "k" {
+                    self.fill = color;
+                } else {
+                    self.stroke = color;
+                }
+            }
+            "sc" | "scn" | "SC" | "SCN" => {
+                let components = operation
+                    .operands
+                    .iter()
+                    .take_while(|object| !matches!(object, Object::Name(_)))
+                    .filter_map(|object| match object {
+                        Object::Integer(value) => Some(*value as f32),
+                        Object::Real(value) => Some(*value),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let color = match components.as_slice() {
+                    [gray] => [*gray, *gray, *gray, 1.0],
+                    [red, green, blue] => [*red, *green, *blue, 1.0],
+                    [c, m, y, k] => [
+                        (1.0 - c) * (1.0 - k),
+                        (1.0 - m) * (1.0 - k),
+                        (1.0 - y) * (1.0 - k),
+                        1.0,
+                    ],
+                    _ => return,
+                };
+                if matches!(operation.operator.as_str(), "sc" | "scn") {
                     self.fill = color;
                 } else {
                     self.stroke = color;
@@ -624,6 +914,15 @@ impl Interpreter {
                 }
             }
             "BDC" | "BMC" => {
+                let property = operation.operands.get(1).and_then(|object| match object {
+                    Object::Dictionary(dict) => Some(dict),
+                    Object::Name(name) => self.properties.get(name),
+                    _ => None,
+                });
+                if property.is_some_and(|dict| self.optional_content_is_hidden(dict)) {
+                    self.enter_hidden();
+                    return;
+                }
                 let actual = operation
                     .operands
                     .iter()
@@ -1097,6 +1396,85 @@ fn mirror_bracket(ch: char) -> char {
     }
 }
 
+fn hidden_ocg_names(doc: &Document) -> BTreeSet<Vec<u8>> {
+    let Some(catalog) = doc
+        .trailer
+        .get_deref(b"Root", doc)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return BTreeSet::new();
+    };
+    let Some(properties) = catalog
+        .get_deref(b"OCProperties", doc)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return BTreeSet::new();
+    };
+    let Some(default) = properties
+        .get_deref(b"D", doc)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return BTreeSet::new();
+    };
+    let names = |key: &[u8]| -> Vec<Vec<u8>> {
+        default
+            .get_deref(key, doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(|object| match object {
+                        Object::Reference(id) => doc
+                            .get_dictionary(*id)
+                            .ok()
+                            .and_then(|dict| dict.get(b"Name").ok())
+                            .and_then(|name| name.as_str().ok())
+                            .map(Vec::from),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut hidden = if default
+        .get(b"BaseState")
+        .and_then(Object::as_name)
+        .is_ok_and(|state| state == b"OFF")
+    {
+        let all = properties
+            .get_deref(b"OCGs", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(|object| match object {
+                        Object::Reference(id) => doc
+                            .get_dictionary(*id)
+                            .ok()
+                            .and_then(|dict| dict.get(b"Name").ok())
+                            .and_then(|name| name.as_str().ok())
+                            .map(Vec::from),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        all
+    } else {
+        BTreeSet::new()
+    };
+    hidden.extend(names(b"OFF"));
+    for name in names(b"ON") {
+        hidden.remove(&name);
+    }
+    hidden
+}
+
 fn collect_properties(
     doc: &Document,
     page_id: ObjectId,
@@ -1447,6 +1825,42 @@ fn form_data(
     })
 }
 
+fn dereference_stream<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> Option<&'a torcular_syntax::lopdf::Stream> {
+    match object {
+        Object::Stream(stream) => Some(stream),
+        Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
+        _ => None,
+    }
+}
+
+fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
+    let corners = [
+        matrix.apply(Point::new(bbox.left, bbox.bottom)),
+        matrix.apply(Point::new(bbox.left, bbox.top)),
+        matrix.apply(Point::new(bbox.right, bbox.bottom)),
+        matrix.apply(Point::new(bbox.right, bbox.top)),
+    ];
+    let mut left = f64::INFINITY;
+    let mut bottom = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut top = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        left = left.min(x);
+        bottom = bottom.min(y);
+        right = right.max(x);
+        top = top.max(y);
+    }
+    Rect::new(
+        left.round() as i64,
+        bottom.round() as i64,
+        right.round() as i64,
+        top.round() as i64,
+    )
+}
+
 #[derive(Default)]
 struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Font>,
@@ -1753,28 +2167,85 @@ fn image_data_depth(
         return None;
     }
 
-    let color_space = stream
-        .dict
-        .get_deref(b"ColorSpace", doc)
-        .ok()
-        .and_then(|object| match object {
-            Object::Name(name) => Some(name.clone()),
-            Object::Array(array) => array
-                .first()
-                .and_then(|first| first.as_name().ok())
-                .map(Vec::from),
+    let color_object = stream.dict.get_deref(b"ColorSpace", doc).ok();
+    let color_name = color_object.and_then(|object| match object {
+        Object::Name(name) => Some(name.clone()),
+        Object::Array(array) => array
+            .first()
+            .and_then(|first| first.as_name().ok())
+            .map(Vec::from),
+        _ => None,
+    });
+    let mut palette = None;
+    let color_space = if color_name.as_deref() == Some(b"Indexed") {
+        let array = color_object.and_then(|object| object.as_array().ok())?;
+        let base_components = array
+            .get(1)
+            .and_then(|object| object.as_name().ok())
+            .map(|name| {
+                if name == b"DeviceGray" {
+                    1
+                } else if name == b"DeviceCMYK" {
+                    4
+                } else {
+                    3
+                }
+            })
+            .unwrap_or(3);
+        let high = array
+            .get(2)
+            .and_then(|object| object.as_i64().ok())
+            .unwrap_or(0)
+            .clamp(0, 65535) as usize;
+        let lookup = array.get(3).and_then(|object| match object {
+            Object::String(data, _) => Some(data.as_slice()),
+            Object::Reference(id) => doc
+                .get_object(*id)
+                .ok()
+                .and_then(|object| object.as_str().ok()),
             _ => None,
-        })
-        .map(|name| {
-            if name == b"DeviceGray" {
-                ImageColorSpace::Gray
-            } else if name == b"DeviceCMYK" {
-                ImageColorSpace::Cmyk
-            } else {
-                ImageColorSpace::Rgb
+        });
+        if let Some(lookup) = lookup {
+            let entries = (high + 1).min(lookup.len() / base_components);
+            let mut colors = Vec::with_capacity(entries);
+            for index in 0..entries {
+                let offset = index * base_components;
+                let color = match base_components {
+                    1 => {
+                        let gray = lookup[offset];
+                        [gray, gray, gray]
+                    }
+                    4 => {
+                        let c = lookup[offset] as u16;
+                        let m = lookup[offset + 1] as u16;
+                        let y = lookup[offset + 2] as u16;
+                        let k = lookup[offset + 3] as u16;
+                        [
+                            ((255 - c) * (255 - k) / 255) as u8,
+                            ((255 - m) * (255 - k) / 255) as u8,
+                            ((255 - y) * (255 - k) / 255) as u8,
+                        ]
+                    }
+                    _ => [lookup[offset], lookup[offset + 1], lookup[offset + 2]],
+                };
+                colors.push(color);
             }
-        })
-        .unwrap_or(ImageColorSpace::Rgb);
+            palette = Some(Arc::new(colors));
+        }
+        ImageColorSpace::Indexed
+    } else {
+        color_name
+            .map(|name| {
+                if name == b"DeviceGray" {
+                    ImageColorSpace::Gray
+                } else if name == b"DeviceCMYK" {
+                    ImageColorSpace::Cmyk
+                } else {
+                    ImageColorSpace::Rgb
+                }
+            })
+            .unwrap_or(ImageColorSpace::Rgb)
+    };
 
     let bits_per_component = stream
         .dict
@@ -1824,6 +2295,25 @@ fn image_data_depth(
             ImageFilter::Raw
         },
         data: Arc::new(data),
+        palette,
+        mask_ranges: stream
+            .dict
+            .get_deref(b"Mask", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| {
+                Arc::new(
+                    array
+                        .iter()
+                        .filter_map(|object| match object {
+                            Object::Integer(value) => Some(*value),
+                            Object::Real(value) => Some(*value as i64),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .filter(|ranges: &Arc<Vec<i64>>| !ranges.is_empty()),
         smask: stream
             .dict
             .get_deref(b"SMask", doc)
