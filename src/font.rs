@@ -930,7 +930,11 @@ impl Font {
                 }
             }
             Encoding::SimpleEncoding(name)
-                if name.starts_with(b"UniGB-UCS2") || name.starts_with(b"UniGB-UTF16") =>
+                if name.starts_with(b"UniGB-UCS2")
+                    || name.starts_with(b"UniGB-UTF16")
+                    || name.starts_with(b"UniJIS-UTF16")
+                    || name.starts_with(b"UniCNS-UTF16")
+                    || name.starts_with(b"UniKR-UTF16") =>
             {
                 self.unicode_utf16 = true;
             }
