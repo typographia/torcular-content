@@ -263,6 +263,92 @@ impl Interpreter {
         result
     }
 
+    /// Execute a form XObject in its own graphics state.
+    ///
+    /// ISO 32000-1 §8.10.1 saves the graphics state before a form runs and
+    /// restores it afterwards.  A form is allowed to leave `q`/`Q` unbalanced
+    /// (damaged writers do), so its internal stack must not become the caller's
+    /// stack; otherwise a later `Q` pops the wrong state and the form's CTM
+    /// leaks into the rest of the page.
+    fn run_form(&mut self, form: &FormData) {
+        let saved_ctm = self.core.ctm;
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_text_matrix = self.core.text_matrix;
+        let saved_line_matrix = self.line_matrix;
+        let saved_text_state = self.core.text_state;
+        let saved_font = self.current_font.clone();
+        let saved_path = std::mem::take(&mut self.path);
+        let saved_pending_clip = self.pending_clip.take();
+        let saved_current_point = self.current_point;
+        let saved_subpath_start = self.subpath_start;
+        let saved_fill = self.fill;
+        let saved_stroke = self.stroke;
+        let saved_fill_alpha = self.fill_alpha;
+        let saved_stroke_alpha = self.stroke_alpha;
+        let saved_line_width = self.line_width;
+        let saved_frame_depth = self.frames.len();
+        let saved_marked_stack = std::mem::take(&mut self.marked_stack);
+
+        let merged_fonts = merge_resources(&self.fonts, &form.fonts);
+        let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
+        let merged_images = merge_resources(&self.images, &form.images);
+        let saved_images = std::mem::replace(&mut self.images, merged_images);
+        let merged_extgstates = merge_resources(&self.extgstates, &form.extgstates);
+        let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
+        let merged_shadings = merge_resources(&self.shadings, &form.shadings);
+        let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
+        let merged_properties = merge_resources(&self.properties, &form.properties);
+        let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
+        let merged_forms = merge_resources(&self.forms, &form.forms);
+        let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
+
+        self.core.ctm = form.matrix.then(saved_ctm);
+        if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
+            self.frames.push(Frame {
+                clip: None,
+                clip_segments: None,
+                alpha: Some(alpha),
+                blend: form.group_blend,
+                soft_mask: None,
+                soft_mask_luminosity: false,
+                ops: Vec::new(),
+            });
+            let _ = self.run(&form.content);
+            let frame = self.frames.pop().expect("pushed above");
+            self.push_frame_to_parent(frame);
+        } else {
+            let _ = self.run(&form.content);
+        }
+        while self.frames.len() > saved_frame_depth {
+            let frame = self.frames.pop().expect("checked above");
+            self.push_frame_to_parent(frame);
+        }
+
+        self.fonts = saved_fonts;
+        self.images = saved_images;
+        self.extgstates = saved_extgstates;
+        self.shadings = saved_shadings;
+        self.properties = saved_properties;
+        self.forms = saved_forms;
+
+        self.core.ctm = saved_ctm;
+        self.stack = saved_stack;
+        self.core.text_matrix = saved_text_matrix;
+        self.line_matrix = saved_line_matrix;
+        self.core.text_state = saved_text_state;
+        self.current_font = saved_font;
+        self.path = saved_path;
+        self.pending_clip = saved_pending_clip;
+        self.current_point = saved_current_point;
+        self.subpath_start = saved_subpath_start;
+        self.fill = saved_fill;
+        self.stroke = saved_stroke;
+        self.fill_alpha = saved_fill_alpha;
+        self.stroke_alpha = saved_stroke_alpha;
+        self.line_width = saved_line_width;
+        self.marked_stack = saved_marked_stack;
+    }
+
     fn push_op(&mut self, op: DrawOp) {
         if let Some(frame) = self.frames.last_mut() {
             frame.ops.push(op);
@@ -528,48 +614,7 @@ impl Interpreter {
                     } else if let Some(form) = self.forms.get(name).cloned() {
                         if self.form_depth < 16 {
                             self.form_depth += 1;
-                            let saved = self.core.ctm;
-                            let merged_fonts = merge_resources(&self.fonts, &form.fonts);
-                            let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
-                            let merged_images = merge_resources(&self.images, &form.images);
-                            let saved_images = std::mem::replace(&mut self.images, merged_images);
-                            let merged_extgstates =
-                                merge_resources(&self.extgstates, &form.extgstates);
-                            let saved_extgstates =
-                                std::mem::replace(&mut self.extgstates, merged_extgstates);
-                            let merged_shadings = merge_resources(&self.shadings, &form.shadings);
-                            let saved_shadings =
-                                std::mem::replace(&mut self.shadings, merged_shadings);
-                            let merged_properties =
-                                merge_resources(&self.properties, &form.properties);
-                            let saved_properties =
-                                std::mem::replace(&mut self.properties, merged_properties);
-                            let merged_forms = merge_resources(&self.forms, &form.forms);
-                            let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
-                            self.core.ctm = form.matrix.then(saved);
-                            if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
-                                self.frames.push(Frame {
-                                    clip: None,
-                                    clip_segments: None,
-                                    alpha: Some(alpha),
-                                    blend: form.group_blend,
-                                    soft_mask: None,
-                                    soft_mask_luminosity: false,
-                                    ops: Vec::new(),
-                                });
-                                let _ = self.run(&form.content);
-                                let frame = self.frames.pop().expect("pushed above");
-                                self.push_frame_to_parent(frame);
-                            } else {
-                                let _ = self.run(&form.content);
-                            }
-                            self.core.ctm = saved;
-                            self.fonts = saved_fonts;
-                            self.images = saved_images;
-                            self.extgstates = saved_extgstates;
-                            self.shadings = saved_shadings;
-                            self.properties = saved_properties;
-                            self.forms = saved_forms;
+                            self.run_form(&form);
                             self.form_depth -= 1;
                         } else {
                             self.diagnostics
@@ -2079,7 +2124,7 @@ end
         (doc, page_id)
     }
 
-    fn page_with_form(content: &str) -> (Document, ObjectId) {
+    fn page_with_form(form_content: &str, content: &str) -> (Document, ObjectId) {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let form_id = doc.add_object(Stream::new(
@@ -2089,7 +2134,7 @@ end
                 "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
                 "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 10.into(), 20.into()],
             },
-            b"0 0 10 10 re 1 0 0 rg f".to_vec(),
+            form_content.as_bytes().to_vec(),
         ));
         let resources_id = doc.add_object(dictionary! {
             "XObject" => dictionary! {
@@ -2315,7 +2360,7 @@ end
 
     #[test]
     fn a_form_xobject_uses_its_matrix() {
-        let (doc, page_id) = page_with_form("q /Fm1 Do Q");
+        let (doc, page_id) = page_with_form("0 0 10 10 re 1 0 0 rg f", "q /Fm1 Do Q");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, display_list) = interpreter.finish_page();
@@ -2327,6 +2372,23 @@ end
                 );
             }
             other => panic!("expected a form path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn form_state_does_not_leak_through_its_page_q() {
+        let (doc, page_id) = page_with_form(
+            "q 1 0 0 1 50 0 cm 0 0 10 10 re f",
+            "q /Fm1 Do Q 0 0 10 10 re f",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        match display_list.ops.last() {
+            Some(DrawOp::Path { bbox, .. }) => {
+                assert_eq!(*bbox, Rect::new(0, 0, 10_000_000, 10_000_000));
+            }
+            other => panic!("expected the page path, got {other:?}"),
         }
     }
 
