@@ -952,11 +952,70 @@ impl Interpreter {
             "sh" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     if let Some(shading) = self.shadings.get(name).cloned() {
+                        let (bbox, clip, background) = match &shading.kind {
+                            ShadingKind::Sampled {
+                                bounds,
+                                clip,
+                                background,
+                                ..
+                            } => (
+                                transform_bbox(
+                                    self.core.ctm,
+                                    bounds.left as f64 / 1_000_000.0,
+                                    bounds.bottom as f64 / 1_000_000.0,
+                                    bounds.right as f64 / 1_000_000.0,
+                                    bounds.top as f64 / 1_000_000.0,
+                                ),
+                                clip.as_ref().map(|clip| {
+                                    transform_bbox(
+                                        self.core.ctm,
+                                        clip.left as f64 / 1_000_000.0,
+                                        clip.bottom as f64 / 1_000_000.0,
+                                        clip.right as f64 / 1_000_000.0,
+                                        clip.top as f64 / 1_000_000.0,
+                                    )
+                                }),
+                                *background,
+                            ),
+                            _ => (self.core.page.page_box.crop, None, None),
+                        };
+                        if let Some(background) = background {
+                            let rect = self.core.page.page_box.crop;
+                            self.push_op(DrawOp::Path {
+                                segments: vec![
+                                    PathSegment::MoveTo(Point::new(rect.left, rect.bottom)),
+                                    PathSegment::LineTo(Point::new(rect.right, rect.bottom)),
+                                    PathSegment::LineTo(Point::new(rect.right, rect.top)),
+                                    PathSegment::LineTo(Point::new(rect.left, rect.top)),
+                                    PathSegment::Close,
+                                ],
+                                bbox: rect,
+                                fill: Some(with_alpha(background, self.fill_alpha)),
+                                stroke: None,
+                                width: 0.0,
+                                even_odd: false,
+                            });
+                        }
+                        if let Some(clip) = clip {
+                            self.frames.push(Frame {
+                                clip: Some(clip),
+                                clip_segments: None,
+                                alpha: None,
+                                blend: BlendMode::Normal,
+                                soft_mask: None,
+                                soft_mask_luminosity: false,
+                                ops: Vec::new(),
+                            });
+                        }
                         self.push_op(DrawOp::Shading {
-                            bbox: self.core.page.page_box.crop,
+                            bbox,
                             shading,
                             alpha: self.fill_alpha,
                         });
+                        if clip.is_some() {
+                            let frame = self.frames.pop().expect("pushed above");
+                            self.push_frame_to_parent(frame);
+                        }
                     }
                 }
             }
@@ -2662,6 +2721,9 @@ fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<S
         .get_deref(b"ShadingType", doc)
         .and_then(Object::as_i64)
         .ok()?;
+    if shading_type == 1 {
+        return parse_sampled_shading(doc, dict);
+    }
     if shading_type != 2 && shading_type != 3 {
         return None;
     }
@@ -2730,9 +2792,155 @@ fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<S
     })
 }
 
+fn parse_sampled_shading(
+    doc: &Document,
+    dict: &torcular_syntax::Dictionary,
+) -> Option<ShadingData> {
+    let domain = dict
+        .get(b"Domain")
+        .ok()
+        .and_then(|object| numeric_array(doc, object))
+        .unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
+    if domain.len() < 4 {
+        return None;
+    }
+    let matrix = dict
+        .get(b"Matrix")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 6).then(|| {
+                Matrix::new(
+                    f64::from(values[0]),
+                    f64::from(values[1]),
+                    f64::from(values[2]),
+                    f64::from(values[3]),
+                    f64::from(values[4]),
+                    f64::from(values[5]),
+                )
+            })
+        })
+        .unwrap_or(Matrix::IDENTITY);
+    let bounds = transform_bbox(
+        matrix,
+        domain[0] as f64,
+        domain[2] as f64,
+        domain[1] as f64,
+        domain[3] as f64,
+    );
+    let clip = dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 4).then(|| {
+                Rect::new(
+                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                )
+            })
+        });
+    let functions = match dict.get(b"Function").ok()? {
+        Object::Array(array) => array
+            .iter()
+            .filter_map(|function| parse_function(doc, function))
+            .collect::<Vec<_>>(),
+        function => vec![parse_function(doc, function)?],
+    };
+    if functions.is_empty() {
+        return None;
+    }
+    let color_space = dict
+        .get(b"ColorSpace")
+        .ok()
+        .and_then(|object| parse_color_space(doc, object))
+        .unwrap_or(PdfColorSpace::Rgb);
+    let steps_x = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
+    let steps_y = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
+    let width = steps_x + 1;
+    let height = steps_y + 1;
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        let y =
+            domain[2] as f64 + (domain[3] as f64 - domain[2] as f64) * row as f64 / steps_y as f64;
+        for column in 0..width {
+            let x = domain[0] as f64
+                + (domain[1] as f64 - domain[0] as f64) * column as f64 / steps_x as f64;
+            let components = if functions.len() == 1 {
+                functions[0].eval_inputs(&[x as f32, y as f32])
+            } else {
+                let mut components = Vec::new();
+                for function in &functions {
+                    components.extend(function.eval_inputs(&[x as f32, y as f32]));
+                }
+                components
+            };
+            let color = color_space.to_rgba(&components);
+            pixels.extend_from_slice(&[
+                (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                255,
+            ]);
+        }
+    }
+    let background = dict
+        .get(b"Background")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>()
+        })
+        .map(|components| color_space.to_rgba(&components));
+    Some(ShadingData {
+        kind: ShadingKind::Sampled {
+            bounds,
+            clip,
+            background,
+            width: width as u32,
+            height: height as u32,
+            pixels: Arc::new(pixels),
+        },
+        stops: Vec::new(),
+        extend: [false, false],
+    })
+}
+
 fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
     let (_, object) = doc.dereference(object).ok()?;
-    let dict = object.as_dict().ok()?;
+    let (dict, function_stream) = match object {
+        Object::Dictionary(dict) => (dict, None),
+        Object::Stream(stream) => (&stream.dict, Some(stream)),
+        _ => return None,
+    };
     match dict.get(b"FunctionType").and_then(Object::as_i64).ok()? {
         2 => {
             let c0 = components(doc, dict.get(b"C0").ok());
@@ -2760,7 +2968,7 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
             })
         }
         4 => {
-            let stream = object.as_stream().ok()?;
+            let stream = function_stream?;
             let program = String::from_utf8_lossy(&stream.get_plain_content().ok()?)
                 .replace(['{', '}'], " ")
                 .split_whitespace()
