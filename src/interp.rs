@@ -1552,6 +1552,8 @@ impl Interpreter {
         segments: &[PathSegment],
         bbox: Rect,
     ) -> bool {
+        // The shading pattern matrix maps pattern space to default user space;
+        // apply it before the current transformation matrix.
         let combined = pattern.matrix.then(self.core.ctm);
         let (shading, gradient_bbox, sampled_background, sampled_clip) = match &pattern.shading.kind
         {
@@ -3378,9 +3380,12 @@ fn parse_shading(
         })
         .unwrap_or([false, false]);
 
-    let mut stops = Vec::with_capacity(33);
-    for index in 0..=32 {
-        let t = index as f32 / 32.0;
+    // pdfium samples axial/radial functions at 256 positions; a coarser
+    // raster aliases stitching functions whose segments are narrower than
+    // the sample step.
+    let mut stops = Vec::with_capacity(2048);
+    for index in 0..=2047 {
+        let t = index as f32 / 2047.0;
         let components = function.eval(t);
         stops.push((t, color_space.to_rgba(&components)));
     }
