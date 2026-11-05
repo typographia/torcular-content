@@ -77,6 +77,17 @@ struct PatternData {
     y_step: f64,
 }
 
+#[derive(Clone, Debug)]
+struct ShadingPatternData {
+    shading: Arc<ShadingData>,
+    matrix: Matrix,
+}
+
+type PatternMaps = (
+    BTreeMap<Vec<u8>, Arc<PatternData>>,
+    BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
+);
+
 struct Frame {
     clip: Option<Rect>,
     clip_segments: Option<Vec<PathSegment>>,
@@ -123,8 +134,11 @@ pub struct Interpreter {
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
+    shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
     fill_pattern: Option<Arc<PatternData>>,
     stroke_pattern: Option<Arc<PatternData>>,
+    fill_shading_pattern: Option<Arc<ShadingPatternData>>,
+    stroke_shading_pattern: Option<Arc<ShadingPatternData>>,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
     current_font: Option<Font>,
@@ -181,7 +195,7 @@ impl Interpreter {
         let extgstates = collect_extgstates(doc, page_id, search);
         let shadings = collect_shadings(doc, page_id);
         let forms = collect_forms(doc, page_id, search);
-        let patterns = collect_patterns(doc, page_id, search);
+        let (patterns, shading_patterns) = collect_patterns(doc, page_id, search);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -190,8 +204,11 @@ impl Interpreter {
             properties,
             color_spaces,
             patterns,
+            shading_patterns,
             fill_pattern: None,
             stroke_pattern: None,
+            fill_shading_pattern: None,
+            stroke_shading_pattern: None,
             fill_space: PdfColorSpace::Gray,
             stroke_space: PdfColorSpace::Gray,
             current_font: None,
@@ -768,10 +785,12 @@ impl Interpreter {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Rgb;
                     self.fill_pattern = None;
+                    self.fill_shading_pattern = None;
                 } else {
                     self.stroke = color;
                     self.stroke_space = PdfColorSpace::Rgb;
                     self.stroke_pattern = None;
+                    self.stroke_shading_pattern = None;
                 }
             }
             "k" | "K" => {
@@ -789,10 +808,12 @@ impl Interpreter {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Cmyk;
                     self.fill_pattern = None;
+                    self.fill_shading_pattern = None;
                 } else {
                     self.stroke = color;
                     self.stroke_space = PdfColorSpace::Cmyk;
                     self.stroke_pattern = None;
+                    self.stroke_shading_pattern = None;
                 }
             }
             "cs" | "CS" => {
@@ -837,23 +858,39 @@ impl Interpreter {
                         self.stroke = color;
                     }
                 }
-                let pattern = operation
+                let name = operation
                     .operands
                     .iter()
                     .rev()
-                    .find_map(|object| object.as_name().ok())
-                    .and_then(|name| self.patterns.get(name).cloned());
+                    .find_map(|object| object.as_name().ok());
+                let pattern = name.and_then(|name| self.patterns.get(name).cloned());
+                let shading_pattern =
+                    name.and_then(|name| self.shading_patterns.get(name).cloned());
                 if let Some(pattern) = pattern {
                     if is_fill {
                         self.fill_pattern = Some(pattern);
+                        self.fill_shading_pattern = None;
                     } else {
                         self.stroke_pattern = Some(pattern);
+                        self.stroke_shading_pattern = None;
+                    }
+                } else if let Some(pattern) = shading_pattern {
+                    if is_fill {
+                        self.fill_shading_pattern = Some(pattern);
+                        self.fill_pattern = None;
+                    } else {
+                        self.stroke_shading_pattern = Some(pattern);
+                        self.stroke_pattern = None;
                     }
                 } else if !components.is_empty() {
                     if is_fill {
                         self.fill_pattern = None;
+                        self.fill_shading_pattern = None;
+                        self.fill_shading_pattern = None;
                     } else {
                         self.stroke_pattern = None;
+                        self.stroke_shading_pattern = None;
+                        self.stroke_shading_pattern = None;
                     }
                 }
             }
@@ -1259,8 +1296,23 @@ impl Interpreter {
         }
         let segments = std::mem::take(&mut self.path);
         let bbox = path_bbox(&segments);
+        let shading_pattern = fill.then(|| self.fill_shading_pattern.clone()).flatten();
         let pattern = fill.then(|| self.fill_pattern.clone()).flatten();
-        if let Some(pattern) = pattern {
+        let shading_drawn = shading_pattern.as_ref().is_some_and(|shading_pattern| {
+            self.emit_shading_pattern(shading_pattern, &segments, bbox)
+        });
+        if shading_drawn {
+            if stroke {
+                self.push_op(DrawOp::Path {
+                    segments: segments.clone(),
+                    bbox,
+                    fill: None,
+                    stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                    width: self.line_width,
+                    even_odd,
+                });
+            }
+        } else if let Some(pattern) = pattern {
             self.emit_tiling_pattern(&pattern, &segments, bbox);
             if stroke {
                 self.push_op(DrawOp::Path {
@@ -1295,6 +1347,42 @@ impl Interpreter {
         }
         self.current_point = None;
         self.subpath_start = None;
+    }
+
+    fn emit_shading_pattern(
+        &mut self,
+        pattern: &ShadingPatternData,
+        segments: &[PathSegment],
+        bbox: Rect,
+    ) -> bool {
+        let ShadingKind::Sampled { bounds, .. } = &pattern.shading.kind else {
+            return false;
+        };
+        let combined = pattern.matrix.then(self.core.ctm);
+        let shading_bbox = transform_bbox(
+            combined,
+            bounds.left as f64 / 1_000_000.0,
+            bounds.bottom as f64 / 1_000_000.0,
+            bounds.right as f64 / 1_000_000.0,
+            bounds.top as f64 / 1_000_000.0,
+        );
+        self.frames.push(Frame {
+            clip: Some(bbox),
+            clip_segments: Some(segments.to_vec()),
+            alpha: None,
+            blend: BlendMode::Normal,
+            soft_mask: None,
+            soft_mask_luminosity: false,
+            ops: Vec::new(),
+        });
+        self.push_op(DrawOp::Shading {
+            bbox: shading_bbox,
+            shading: pattern.shading.clone(),
+            alpha: self.fill_alpha,
+        });
+        let frame = self.frames.pop().expect("pushed above");
+        self.push_frame_to_parent(frame);
+        true
     }
 
     fn emit_tiling_pattern(&mut self, pattern: &PatternData, segments: &[PathSegment], bbox: Rect) {
@@ -1899,12 +1987,13 @@ fn collect_patterns(
     doc: &Document,
     page_id: ObjectId,
     search: &crate::substitute::FontSearch,
-) -> BTreeMap<Vec<u8>, Arc<PatternData>> {
+) -> PatternMaps {
     let mut patterns = BTreeMap::new();
+    let mut shading_patterns = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_patterns(doc, resource, search, &mut patterns);
+        extend_patterns(doc, resource, search, &mut patterns, &mut shading_patterns);
     }
-    patterns
+    (patterns, shading_patterns)
 }
 
 fn extend_patterns(
@@ -1912,6 +2001,7 @@ fn extend_patterns(
     resource: &torcular_syntax::Dictionary,
     search: &crate::substitute::FontSearch,
     patterns: &mut BTreeMap<Vec<u8>, Arc<PatternData>>,
+    shading_patterns: &mut BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
 ) {
     let Ok(entries) = resource
         .get_deref(b"Pattern", doc)
@@ -1923,20 +2013,69 @@ fn extend_patterns(
         if patterns.contains_key(name) {
             continue;
         }
-        let Some(stream) = dereference_stream(doc, value) else {
+        let object = match value {
+            Object::Reference(id) => doc.get_object(*id).ok(),
+            object => Some(object),
+        };
+        let Some(object) = object else {
             continue;
         };
-        if stream
-            .dict
-            .get(b"PatternType")
-            .and_then(Object::as_i64)
-            .ok()
-            != Some(1)
-        {
+        let dict = match object {
+            Object::Dictionary(dict) => dict,
+            Object::Stream(stream) => &stream.dict,
+            _ => continue,
+        };
+        let pattern_type = dict.get(b"PatternType").and_then(Object::as_i64).ok();
+        if pattern_type == Some(2) {
+            let Some(shading) = dict
+                .get_deref(b"Shading", doc)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|shading| parse_shading(doc, shading))
+            else {
+                continue;
+            };
+            let matrix = dict
+                .get_deref(b"Matrix", doc)
+                .ok()
+                .and_then(|object| object.as_array().ok())
+                .and_then(|array| {
+                    let values = array
+                        .iter()
+                        .filter_map(|object| {
+                            doc.dereference(object)
+                                .ok()
+                                .and_then(|(_, object)| object.as_float().ok())
+                        })
+                        .collect::<Vec<_>>();
+                    (values.len() == 6).then(|| {
+                        Matrix::new(
+                            f64::from(values[0]),
+                            f64::from(values[1]),
+                            f64::from(values[2]),
+                            f64::from(values[3]),
+                            f64::from(values[4]),
+                            f64::from(values[5]),
+                        )
+                    })
+                })
+                .unwrap_or(Matrix::IDENTITY);
+            shading_patterns.insert(
+                name.clone(),
+                Arc::new(ShadingPatternData {
+                    shading: Arc::new(shading),
+                    matrix,
+                }),
+            );
             continue;
         }
-        let Some(bbox) = stream
-            .dict
+        if pattern_type != Some(1) {
+            continue;
+        }
+        let Some(stream) = object.as_stream().ok() else {
+            continue;
+        };
+        let Some(bbox) = dict
             .get_deref(b"BBox", doc)
             .ok()
             .and_then(|object| object.as_array().ok())
@@ -1962,9 +2101,7 @@ fn extend_patterns(
             continue;
         };
         let step = |key: &[u8]| -> Option<f64> {
-            stream
-                .dict
-                .get_deref(key, doc)
+            dict.get_deref(key, doc)
                 .and_then(Object::as_float)
                 .ok()
                 .map(f64::from)
