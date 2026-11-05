@@ -4375,6 +4375,20 @@ fn image_data_depth(
             .unwrap_or_else(|_| stream.content.clone())
     };
 
+    let icc = color_object
+        .and_then(|object| object.as_array().ok())
+        .filter(|array| array.first().and_then(|object| object.as_name().ok()) == Some(b"ICCBased"))
+        .and_then(|array| {
+            let (_, object) = doc.dereference(array.get(1)?).ok()?;
+            let stream = object.as_stream().ok()?;
+            let components = stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
+            if components != 3 {
+                return None;
+            }
+            let data = stream.get_plain_content().ok()?;
+            torcular_render::icc::IccTransform::parse(&data).map(Arc::new)
+        });
+
     Some(ImageData {
         width: width as u32,
         height: height as u32,
@@ -4408,6 +4422,7 @@ fn image_data_depth(
             .and_then(|object| object.as_stream().ok())
             .and_then(|smask| image_data_depth(doc, smask, depth + 1))
             .map(Arc::new),
+        icc,
     })
 }
 
