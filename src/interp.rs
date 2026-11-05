@@ -44,6 +44,7 @@ struct GraphicsState {
     stroke_alpha: f32,
     line_width: f32,
     frame_depth: usize,
+    blend: BlendMode,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +161,7 @@ pub struct Interpreter {
     form_depth: usize,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
+    blend: BlendMode,
     pending_clip: Option<(Rect, Vec<PathSegment>)>,
     text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
@@ -240,6 +242,7 @@ impl Interpreter {
                 soft_mask_transfer: None,
                 ops: Vec::new(),
             }],
+            blend: BlendMode::Normal,
             pending_clip: None,
             text_clip: Vec::new(),
             path: Vec::new(),
@@ -456,6 +459,7 @@ impl Interpreter {
         let saved_fill_alpha = self.fill_alpha;
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
+        let saved_blend = self.blend;
         let saved_form_depth = self.form_depth;
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
         let merged_fonts = merge_resources(&self.fonts, &form.fonts);
@@ -508,6 +512,7 @@ impl Interpreter {
         self.fill_alpha = saved_fill_alpha;
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
+        self.blend = saved_blend;
         self.form_depth = saved_form_depth;
         self.marked_stack = saved_marked_stack;
         result
@@ -545,6 +550,7 @@ impl Interpreter {
         let saved_fill_alpha = self.fill_alpha;
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
+        let saved_blend = self.blend;
         let saved_frame_depth = self.frames.len();
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
 
@@ -594,7 +600,11 @@ impl Interpreter {
                 clip: None,
                 clip_segments: None,
                 alpha: Some(alpha),
-                blend: form.group_blend,
+                blend: if form.group_blend != BlendMode::Normal {
+                    form.group_blend
+                } else {
+                    self.blend
+                },
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
@@ -636,6 +646,7 @@ impl Interpreter {
         self.fill_alpha = saved_fill_alpha;
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
+        self.blend = saved_blend;
         self.marked_stack = saved_marked_stack;
     }
 
@@ -790,6 +801,7 @@ impl Interpreter {
                 stroke_alpha: self.stroke_alpha,
                 line_width: self.line_width,
                 frame_depth: self.frames.len(),
+                blend: self.blend,
             }),
             "Q" => {
                 if let Some(state) = self.stack.pop() {
@@ -801,6 +813,7 @@ impl Interpreter {
                     self.fill_alpha = state.fill_alpha;
                     self.stroke_alpha = state.stroke_alpha;
                     self.line_width = state.line_width;
+                    self.blend = state.blend;
                     while self.frames.len() > state.frame_depth {
                         let frame = self.frames.pop().expect("checked above");
                         self.push_frame_to_parent(frame);
@@ -827,28 +840,12 @@ impl Interpreter {
                         if let Some(frame) = self.frames.pop_if(|frame| frame.soft_mask.is_some()) {
                             self.push_frame_to_parent(frame);
                         }
-                        // Blend modes are represented as single-operation
-                        // transparency groups: close the previous group and
-                        // start a new one when the mode changes.
-                        if let Some(frame) = self.frames.pop_if(|frame| {
-                            frame.alpha.is_some()
-                                && frame.soft_mask.is_none()
-                                && frame.blend != BlendMode::Normal
-                        }) {
-                            self.push_frame_to_parent(frame);
-                        }
-                        if state.blend != BlendMode::Normal {
-                            self.frames.push(Frame {
-                                clip: None,
-                                clip_segments: None,
-                                alpha: Some(1.0),
-                                blend: state.blend,
-                                soft_mask: None,
-                                soft_mask_luminosity: false,
-                                soft_mask_transfer: None,
-                                ops: Vec::new(),
-                            });
-                        }
+                        // Per ISO 32000 the blend mode is a graphics-state
+                        // parameter: each following marking operation blends
+                        // against the current backdrop directly, so it is
+                        // carried on the emitted ops instead of forcing the
+                        // content into an isolated group.
+                        self.blend = state.blend;
                         if let Some(mask) = state.soft_mask {
                             if let Some(mask_list) = self.build_form_display_list(&mask) {
                                 let transfer = state.soft_mask_transfer.as_ref().map(|function| {
@@ -1186,6 +1183,7 @@ impl Interpreter {
                             self.push_op(fill_rect_op(
                                 rect,
                                 with_alpha(background, self.fill_alpha),
+                                self.blend,
                             ));
                         }
                         let mut depth = 0usize;
@@ -1223,6 +1221,7 @@ impl Interpreter {
                             shading,
                             alpha: self.fill_alpha,
                             flip_y: ctm.d < 0.0,
+                            blend: self.blend,
                         });
                         for _ in 0..depth {
                             let frame = self.frames.pop().expect("pushed above");
@@ -1239,6 +1238,7 @@ impl Interpreter {
                             bbox,
                             image,
                             alpha: self.fill_alpha,
+                            blend: self.blend,
                         });
                     } else if let Some(form) = self.forms.get(name).cloned() {
                         if self.form_depth < 16 {
@@ -1501,6 +1501,7 @@ impl Interpreter {
                     width: self.line_width,
                     even_odd,
                     glyph_origin: None,
+                    blend: self.blend,
                 });
             }
         } else if let Some(pattern) = pattern {
@@ -1514,6 +1515,7 @@ impl Interpreter {
                     width: self.line_width,
                     even_odd,
                     glyph_origin: None,
+                    blend: self.blend,
                 });
             }
         } else {
@@ -1525,6 +1527,7 @@ impl Interpreter {
                 width: self.line_width,
                 even_odd,
                 glyph_origin: None,
+                blend: self.blend,
             });
         }
         if let Some((clip, segments)) = self.pending_clip.take() {
@@ -1647,7 +1650,11 @@ impl Interpreter {
         }
         if let Some(background) = background {
             let rect = shading_clip.unwrap_or(bbox);
-            self.push_op(fill_rect_op(rect, with_alpha(background, self.fill_alpha)));
+            self.push_op(fill_rect_op(
+                rect,
+                with_alpha(background, self.fill_alpha),
+                self.blend,
+            ));
         }
         if pattern.shading.extend == [false, false] {
             if let Some(segments) = shading_domain_segments(&pattern.shading.kind, combined) {
@@ -1670,6 +1677,7 @@ impl Interpreter {
             shading,
             alpha: self.fill_alpha,
             flip_y: combined.d < 0.0,
+            blend: self.blend,
         });
         for _ in 0..depth {
             let frame = self.frames.pop().expect("pushed above");
@@ -1715,6 +1723,23 @@ impl Interpreter {
         let saved_fill_pattern = self.fill_pattern.take();
         let saved_stroke_pattern = self.stroke_pattern.take();
         let saved_glyphs = self.core.page.glyphs.len();
+        // pdfium renders the tile once and composites the pattern fill as a
+        // single marking operation: the graphics-state blend mode and fill
+        // alpha apply to the whole tiled result, not to the tile contents.
+        // Wrap the tile expansion in a group when either is active so the
+        // composite happens against the true backdrop.
+        if self.blend != BlendMode::Normal || self.fill_alpha < 0.999 {
+            self.frames.push(Frame {
+                clip: None,
+                clip_segments: None,
+                alpha: Some(self.fill_alpha),
+                blend: self.blend,
+                soft_mask: None,
+                soft_mask_luminosity: false,
+                soft_mask_transfer: None,
+                ops: Vec::new(),
+            });
+        }
         self.frames.push(Frame {
             clip: Some(bbox),
             clip_segments: Some(segments.to_vec()),
@@ -1952,6 +1977,7 @@ impl Interpreter {
                                     width: 0.0,
                                     even_odd: false,
                                     glyph_origin,
+                                    blend: self.blend,
                                 });
                             }
                         }
@@ -1965,6 +1991,7 @@ impl Interpreter {
                             width: self.line_width,
                             even_odd: false,
                             glyph_origin,
+                            blend: self.blend,
                         });
                     }
                 } else if matches!(mode, 0..=2) && !glyph_text.trim().is_empty() {
@@ -1975,6 +2002,7 @@ impl Interpreter {
                             origin: glyph.origin,
                             text: glyph_text,
                             bbox: glyph.bbox_tight,
+                            blend: self.blend,
                         });
                     }
                 }
@@ -4588,7 +4616,7 @@ fn shading_domain_segments(kind: &ShadingKind, matrix: Matrix) -> Option<Vec<Pat
     }
 }
 
-fn fill_rect_op(rect: Rect, color: [f32; 4]) -> DrawOp {
+fn fill_rect_op(rect: Rect, color: [f32; 4], blend: BlendMode) -> DrawOp {
     DrawOp::Path {
         segments: vec![
             PathSegment::MoveTo(Point::new(rect.left, rect.bottom)),
@@ -4603,6 +4631,7 @@ fn fill_rect_op(rect: Rect, color: [f32; 4]) -> DrawOp {
         width: 0.0,
         even_odd: false,
         glyph_origin: None,
+        blend,
     }
 }
 
