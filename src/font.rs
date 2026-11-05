@@ -280,14 +280,24 @@ impl Font {
             .get_deref(b"FontMatrix", doc)
             .and_then(Object::as_array)
         {
-            if let Some(value) = matrix
-                .first()
-                .and_then(|object| doc.dereference(object).ok())
-                .and_then(|(_, object)| object.as_float().ok())
-            {
-                if value.is_finite() && value != 0.0 {
-                    font.font_matrix_a = f64::from(value);
-                }
+            let values = matrix
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            if values.len() == 6 && values[0].is_finite() && values[0] != 0.0 {
+                font.font_matrix = [
+                    f64::from(values[0]),
+                    f64::from(values[1]),
+                    f64::from(values[2]),
+                    f64::from(values[3]),
+                    f64::from(values[4]),
+                    f64::from(values[5]),
+                ];
+                font.font_matrix_a = f64::from(values[0]);
             }
         }
 
@@ -348,12 +358,20 @@ impl Font {
 
     /// The glyph width in glyph space (1/1000 em for ordinary fonts).
     pub fn width(&self, code: u32) -> f64 {
-        if !self.has_widths && !self.composite && !is_standard_base_name(&self.base_name) {
+        if !self.has_widths && !self.composite {
             if let Some(substitute) = &self.substitute {
-                let text = self.decode(code, self.code_len);
-                if let Some(ch) = text.chars().next() {
-                    if let Some(width) = substitute.width(ch) {
+                let name = self.base_name.to_ascii_lowercase();
+                if name.contains("zapfdingbats") || name.contains("symbol") {
+                    if let Some(width) = substitute.cff_code_width(code) {
                         return width;
+                    }
+                }
+                if !is_standard_base_name(&self.base_name) {
+                    let text = self.decode(code, self.code_len);
+                    if let Some(ch) = text.chars().next() {
+                        if let Some(width) = substitute.width(ch) {
+                            return width;
+                        }
                     }
                 }
             }
@@ -477,6 +495,31 @@ impl Font {
                         let settings =
                             DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
                         if glyph.draw(settings, pen).is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some(font) = substitute.cff_font() {
+                let text = self.decode(code, code_len);
+                let ch = text.chars().next();
+                if let Some(gid) = substitute.cff_gid(ch, code) {
+                    if let Some(charstring) = font.char_strings.get(gid as usize) {
+                        if let Ok(result) = execute_type2_charstring(
+                            charstring,
+                            &font.local_subrs,
+                            &font.global_subrs,
+                            font.default_width_x,
+                            font.nominal_width_x,
+                            false,
+                        ) {
+                            emit_stet_path(
+                                &result.path,
+                                font.font_matrix[0],
+                                font.font_matrix[3],
+                                size,
+                                pen,
+                            );
                             return true;
                         }
                     }

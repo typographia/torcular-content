@@ -26,6 +26,78 @@ use skrifa::attribute::Style;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
+use stet_fonts::cff_parser::{self, CffFont};
+use stet_fonts::type2_charstring::execute_type2_charstring;
+use torcular_syntax::lopdf::encodings::Glyph;
+
+/// A substitute program stored as bare CFF (the Foxit standard-14 fonts that
+/// pdfium embeds).  `skrifa` cannot open bare CFF, so the Type 2 charstrings
+/// are rendered through `stet-fonts` instead.
+#[derive(Clone)]
+pub struct CffFace {
+    font: Arc<CffFont>,
+    chars: HashMap<char, u16>,
+    widths: HashMap<char, f64>,
+    gid_widths: Vec<f64>,
+}
+
+impl std::fmt::Debug for CffFace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CffFace")
+            .field("name", &self.font.name)
+            .field("glyphs", &self.font.char_strings.len())
+            .finish()
+    }
+}
+
+impl CffFace {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let mut fonts = cff_parser::parse_cff(data).ok()?;
+        let font = Arc::new(fonts.drain(..).next()?);
+        let mut chars = HashMap::new();
+        let mut widths = HashMap::new();
+        let mut gid_widths = Vec::with_capacity(font.char_strings.len());
+        for (gid, name) in font.charset.iter().enumerate() {
+            let character = match name.as_str() {
+                "a109" => Some('\u{2660}'),
+                "a110" => Some('\u{2665}'),
+                "a111" => Some('\u{2666}'),
+                "a112" => Some('\u{2663}'),
+                _ => Glyph::from_name(name.as_bytes()).and_then(|glyph| {
+                    char::decode_utf16([glyph.utf16_code_unit()])
+                        .next()
+                        .and_then(Result::ok)
+                }),
+            };
+            let Some(charstring) = font.char_strings.get(gid) else {
+                gid_widths.push(0.0);
+                continue;
+            };
+            let width = execute_type2_charstring(
+                charstring,
+                &font.local_subrs,
+                &font.global_subrs,
+                font.default_width_x,
+                font.nominal_width_x,
+                false,
+            )
+            .map(|result| result.width_x * font.font_matrix[0] * 1000.0)
+            .unwrap_or(0.0);
+            gid_widths.push(width);
+            if let Some(character) = character {
+                chars.entry(character).or_insert(gid as u16);
+                widths.entry(character).or_insert(width);
+            }
+        }
+        Some(Self {
+            font,
+            chars,
+            widths,
+            gid_widths,
+        })
+    }
+}
 
 /// One face of a substitute font.
 #[derive(Clone, Debug)]
@@ -48,6 +120,8 @@ pub struct SubstituteFont {
     pub bbox: [f64; 4],
     /// Unicode scalar value → advance width in 1/1000 em.
     widths: HashMap<char, f64>,
+    /// Bare-CFF substitute program, when this face is not OpenType.
+    cff: Option<Arc<CffFace>>,
 }
 
 struct FaceSpec {
@@ -61,39 +135,67 @@ struct FaceSpec {
 
 impl SubstituteFont {
     fn read(spec: FaceSpec, request_bold: bool, request_italic: bool) -> Option<Self> {
-        let font = FontRef::from_index(&spec.data, spec.index).ok()?;
-        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
-        let units_per_em = f32::from(metrics.units_per_em);
-        if units_per_em <= 0.0 {
-            return None;
-        }
-        let scale = f64::from(units_per_em);
-        let ascent = f64::from(metrics.ascent) / scale;
-        let descent = f64::from(metrics.descent) / scale;
-        let bbox = metrics
-            .bounds
-            .map_or([0.0, descent, 1.0, ascent], |bounds| {
-                [
-                    f64::from(bounds.x_min) / scale,
-                    f64::from(bounds.y_min) / scale,
-                    f64::from(bounds.x_max) / scale,
-                    f64::from(bounds.y_max) / scale,
-                ]
+        let sfnt = FontRef::from_index(&spec.data, spec.index)
+            .ok()
+            .map(|font| {
+                let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+                let units_per_em = f32::from(metrics.units_per_em);
+                if units_per_em <= 0.0 {
+                    return None;
+                }
+                let scale = f64::from(units_per_em);
+                let ascent = f64::from(metrics.ascent) / scale;
+                let descent = f64::from(metrics.descent) / scale;
+                let bbox = metrics
+                    .bounds
+                    .map_or([0.0, descent, 1.0, ascent], |bounds| {
+                        [
+                            f64::from(bounds.x_min) / scale,
+                            f64::from(bounds.y_min) / scale,
+                            f64::from(bounds.x_max) / scale,
+                            f64::from(bounds.y_max) / scale,
+                        ]
+                    });
+                let charmap = font.charmap();
+                let glyph_metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+                let mut widths = HashMap::new();
+                for (code_point, glyph_id) in charmap.mappings() {
+                    let Some(ch) = char::from_u32(code_point) else {
+                        continue;
+                    };
+                    let Some(advance) = glyph_metrics.advance_width(glyph_id) else {
+                        continue;
+                    };
+                    widths.insert(ch, f64::from(advance) / scale * 1000.0);
+                }
+                Some((ascent, descent, bbox, widths))
             });
-
-        let charmap = font.charmap();
-        let glyph_metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
-        let mut widths = HashMap::new();
-        for (code_point, glyph_id) in charmap.mappings() {
-            let Some(ch) = char::from_u32(code_point) else {
-                continue;
-            };
-            let Some(advance) = glyph_metrics.advance_width(glyph_id) else {
-                continue;
-            };
-            widths.insert(ch, f64::from(advance) / scale * 1000.0);
+        if let Some(Some((ascent, descent, bbox, widths))) = sfnt {
+            return Some(Self {
+                data: spec.data,
+                face_index: spec.index,
+                family: spec.family,
+                source: spec.source,
+                synthetic_bold: request_bold && !spec.bold,
+                synthetic_italic: request_italic && !spec.italic,
+                ascent,
+                descent,
+                bbox,
+                widths,
+                cff: None,
+            });
         }
 
+        let cff = CffFace::parse(&spec.data)?;
+        let ascent = cff.font.font_bbox[3] * cff.font.font_matrix[3];
+        let descent = cff.font.font_bbox[1] * cff.font.font_matrix[3];
+        let bbox = [
+            cff.font.font_bbox[0] * cff.font.font_matrix[0],
+            descent,
+            cff.font.font_bbox[2] * cff.font.font_matrix[0],
+            ascent,
+        ];
+        let widths = cff.widths.clone();
         Some(Self {
             data: spec.data,
             face_index: spec.index,
@@ -105,6 +207,7 @@ impl SubstituteFont {
             descent,
             bbox,
             widths,
+            cff: Some(Arc::new(cff)),
         })
     }
 
@@ -117,6 +220,39 @@ impl SubstituteFont {
     /// A fresh `FontRef` over the substitute program.  Used for outlines.
     pub fn font_ref(&self) -> Option<FontRef<'_>> {
         FontRef::from_index(&self.data, self.face_index).ok()
+    }
+
+    /// The parsed bare-CFF program, when this is a Type 2 substitute.
+    pub fn cff_font(&self) -> Option<&CffFont> {
+        self.cff.as_ref().map(|face| face.font.as_ref())
+    }
+
+    /// Resolve a Unicode character (or the original code) to a CFF glyph id.
+    pub fn cff_gid(&self, unicode: Option<char>, code: u32) -> Option<u16> {
+        let face = self.cff.as_ref()?;
+        unicode
+            .and_then(|ch| face.chars.get(&ch).copied())
+            .or_else(|| {
+                face.font
+                    .encoding
+                    .get(code as usize)
+                    .copied()
+                    .filter(|gid| *gid != 0)
+            })
+    }
+
+    /// Advance width for a CFF glyph id, in 1/1000 em.
+    pub fn cff_gid_width(&self, gid: u16) -> Option<f64> {
+        self.cff
+            .as_ref()
+            .and_then(|face| face.gid_widths.get(gid as usize).copied())
+    }
+
+    /// Advance width selected by the CFF program's built-in encoding.
+    pub fn cff_code_width(&self, code: u32) -> Option<f64> {
+        let face = self.cff.as_ref()?;
+        let gid = face.font.encoding.get(code as usize).copied()?;
+        face.gid_widths.get(gid as usize).copied()
     }
 }
 
@@ -310,6 +446,121 @@ struct BundledFont {
 }
 
 const BUNDLED_FONTS: &[BundledFont] = &[
+    // The same Foxit CFF fonts pdfium embeds for the standard-14 PDF fonts.
+    // Using the identical outlines makes rasterised text and Dingbats match
+    // the pdfium oracle.  See data/fonts/LICENSE_FOXIT.
+    BundledFont {
+        family: "Helvetica",
+        data: include_bytes!("../data/fonts/FoxitSans.cff"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Helvetica",
+        data: include_bytes!("../data/fonts/FoxitSansBold.cff"),
+        bold: true,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Helvetica",
+        data: include_bytes!("../data/fonts/FoxitSansItalic.cff"),
+        bold: false,
+        italic: true,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Helvetica",
+        data: include_bytes!("../data/fonts/FoxitSansBoldItalic.cff"),
+        bold: true,
+        italic: true,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Times",
+        data: include_bytes!("../data/fonts/FoxitSerif.cff"),
+        bold: false,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Times",
+        data: include_bytes!("../data/fonts/FoxitSerifBold.cff"),
+        bold: true,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Times",
+        data: include_bytes!("../data/fonts/FoxitSerifItalic.cff"),
+        bold: false,
+        italic: true,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Times",
+        data: include_bytes!("../data/fonts/FoxitSerifBoldItalic.cff"),
+        bold: true,
+        italic: true,
+        serif: true,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Courier",
+        data: include_bytes!("../data/fonts/FoxitFixed.cff"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Courier",
+        data: include_bytes!("../data/fonts/FoxitFixedBold.cff"),
+        bold: true,
+        italic: false,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Courier",
+        data: include_bytes!("../data/fonts/FoxitFixedItalic.cff"),
+        bold: false,
+        italic: true,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Courier",
+        data: include_bytes!("../data/fonts/FoxitFixedBoldItalic.cff"),
+        bold: true,
+        italic: true,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Symbol",
+        data: include_bytes!("../data/fonts/FoxitSymbol.cff"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "ZapfDingbats",
+        data: include_bytes!("../data/fonts/FoxitDingbats.cff"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
     BundledFont {
         family: "Liberation Sans",
         data: include_bytes!("../data/fonts/LiberationSans-Regular.ttf"),
@@ -906,18 +1157,19 @@ mod tests {
         let sans = search
             .resolve(&FontRequest::from_base_font("Arial-Bold"))
             .expect("sans");
-        assert_eq!(sans.family, "Liberation Sans");
+        assert_eq!(sans.family, "Helvetica");
         assert!(!sans.synthetic_bold);
+        assert!(sans.cff_font().is_some());
 
         let serif = search
             .resolve(&FontRequest::from_base_font("Times-Italic"))
             .expect("serif");
-        assert_eq!(serif.family, "Liberation Serif");
+        assert_eq!(serif.family, "Times");
         assert!(!serif.synthetic_italic);
 
         let mono = search
             .resolve(&FontRequest::from_base_font("Courier"))
             .expect("mono");
-        assert_eq!(mono.family, "Liberation Mono");
+        assert_eq!(mono.family, "Courier");
     }
 }

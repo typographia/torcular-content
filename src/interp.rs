@@ -50,20 +50,25 @@ struct GraphicsState {
 struct ExtGState {
     fill_alpha: f32,
     stroke_alpha: f32,
+    blend: BlendMode,
     soft_mask: Option<FormData>,
     soft_mask_luminosity: bool,
+    soft_mask_transfer: Option<ShadingFunction>,
 }
 
 #[derive(Clone, Debug)]
 struct FormData {
     content: Arc<Vec<u8>>,
     matrix: Matrix,
+    bbox: Option<Rect>,
     group_alpha: Option<f32>,
     group_blend: BlendMode,
     fonts: BTreeMap<Vec<u8>, Font>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
+    patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
+    shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
@@ -95,6 +100,7 @@ struct Frame {
     blend: BlendMode,
     soft_mask: Option<Arc<DisplayList>>,
     soft_mask_luminosity: bool,
+    soft_mask_transfer: Option<Arc<[u8; 256]>>,
     ops: Vec<DrawOp>,
 }
 
@@ -155,6 +161,7 @@ pub struct Interpreter {
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
     pending_clip: Option<(Rect, Vec<PathSegment>)>,
+    text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
     current_point: Option<Point>,
     subpath_start: Option<Point>,
@@ -230,9 +237,11 @@ impl Interpreter {
                 blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
+                soft_mask_transfer: None,
                 ops: Vec::new(),
             }],
             pending_clip: None,
+            text_clip: Vec::new(),
             path: Vec::new(),
             current_point: None,
             subpath_start: None,
@@ -390,6 +399,7 @@ impl Interpreter {
                 blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
+                soft_mask_transfer: None,
                 ops: Vec::new(),
             });
             self.run_form_with_matrix(&form, extra);
@@ -429,6 +439,7 @@ impl Interpreter {
                 blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
+                soft_mask_transfer: None,
                 ops: Vec::new(),
             }],
         );
@@ -447,6 +458,26 @@ impl Interpreter {
         let saved_line_width = self.line_width;
         let saved_form_depth = self.form_depth;
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
+        let merged_fonts = merge_resources(&self.fonts, &form.fonts);
+        let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
+        let merged_images = merge_resources(&self.images, &form.images);
+        let saved_images = std::mem::replace(&mut self.images, merged_images);
+        let merged_extgstates = merge_resources(&self.extgstates, &form.extgstates);
+        let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
+        let merged_shadings = merge_resources(&self.shadings, &form.shadings);
+        let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
+        let merged_patterns = merge_resources(&self.patterns, &form.patterns);
+        let saved_patterns = std::mem::replace(&mut self.patterns, merged_patterns);
+        let merged_shading_patterns =
+            merge_resources(&self.shading_patterns, &form.shading_patterns);
+        let saved_shading_patterns =
+            std::mem::replace(&mut self.shading_patterns, merged_shading_patterns);
+        let merged_properties = merge_resources(&self.properties, &form.properties);
+        let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
+        let merged_color_spaces = merge_resources(&self.color_spaces, &form.color_spaces);
+        let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
+        let merged_forms = merge_resources(&self.forms, &form.forms);
+        let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.core.ctm = form.matrix.then(saved_ctm);
         let result = self
@@ -454,6 +485,15 @@ impl Interpreter {
             .ok()
             .map(|()| self.take_display_list());
 
+        self.fonts = saved_fonts;
+        self.images = saved_images;
+        self.extgstates = saved_extgstates;
+        self.shadings = saved_shadings;
+        self.patterns = saved_patterns;
+        self.shading_patterns = saved_shading_patterns;
+        self.properties = saved_properties;
+        self.color_spaces = saved_color_spaces;
+        self.forms = saved_forms;
         self.frames = saved_frames;
         self.core.ctm = saved_ctm;
         self.stack = saved_stack;
@@ -485,6 +525,11 @@ impl Interpreter {
     }
 
     fn run_form_with_matrix(&mut self, form: &FormData, extra: Matrix) {
+        let ctm = form.matrix.then(extra).then(self.core.ctm);
+        self.run_form_with_ctm(form, ctm);
+    }
+
+    fn run_form_with_ctm(&mut self, form: &FormData, ctm: Matrix) {
         let saved_ctm = self.core.ctm;
         let saved_stack = std::mem::take(&mut self.stack);
         let saved_text_matrix = self.core.text_matrix;
@@ -511,6 +556,12 @@ impl Interpreter {
         let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
         let merged_shadings = merge_resources(&self.shadings, &form.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
+        let merged_patterns = merge_resources(&self.patterns, &form.patterns);
+        let saved_patterns = std::mem::replace(&mut self.patterns, merged_patterns);
+        let merged_shading_patterns =
+            merge_resources(&self.shading_patterns, &form.shading_patterns);
+        let saved_shading_patterns =
+            std::mem::replace(&mut self.shading_patterns, merged_shading_patterns);
         let merged_properties = merge_resources(&self.properties, &form.properties);
         let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
         let merged_color_spaces = merge_resources(&self.color_spaces, &form.color_spaces);
@@ -518,7 +569,26 @@ impl Interpreter {
         let merged_forms = merge_resources(&self.forms, &form.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
-        self.core.ctm = form.matrix.then(extra).then(saved_ctm);
+        self.core.ctm = ctm;
+        if let Some(bbox) = form.bbox {
+            let clip = transform_bbox(
+                self.core.ctm,
+                bbox.left as f64 / 1_000_000.0,
+                bbox.bottom as f64 / 1_000_000.0,
+                bbox.right as f64 / 1_000_000.0,
+                bbox.top as f64 / 1_000_000.0,
+            );
+            self.frames.push(Frame {
+                clip: Some(clip),
+                clip_segments: None,
+                alpha: None,
+                blend: BlendMode::Normal,
+                soft_mask: None,
+                soft_mask_luminosity: false,
+                soft_mask_transfer: None,
+                ops: Vec::new(),
+            });
+        }
         if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
             self.frames.push(Frame {
                 clip: None,
@@ -527,6 +597,7 @@ impl Interpreter {
                 blend: form.group_blend,
                 soft_mask: None,
                 soft_mask_luminosity: false,
+                soft_mask_transfer: None,
                 ops: Vec::new(),
             });
             let _ = self.run(&form.content);
@@ -544,6 +615,8 @@ impl Interpreter {
         self.images = saved_images;
         self.extgstates = saved_extgstates;
         self.shadings = saved_shadings;
+        self.patterns = saved_patterns;
+        self.shading_patterns = saved_shading_patterns;
         self.properties = saved_properties;
         self.color_spaces = saved_color_spaces;
         self.forms = saved_forms;
@@ -652,6 +725,7 @@ impl Interpreter {
             DrawOp::SoftMask {
                 mask,
                 luminance: frame.soft_mask_luminosity,
+                transfer: frame.soft_mask_transfer,
                 ops: frame.ops,
             }
         } else if let Some(alpha) = frame.alpha {
@@ -748,8 +822,47 @@ impl Interpreter {
                     if let Some(state) = self.extgstates.get(name).cloned() {
                         self.fill_alpha = state.fill_alpha.clamp(0.0, 1.0);
                         self.stroke_alpha = state.stroke_alpha.clamp(0.0, 1.0);
+                        // A later `gs` replaces the current soft mask rather
+                        // than nesting another mask frame.
+                        if let Some(frame) = self.frames.pop_if(|frame| frame.soft_mask.is_some()) {
+                            self.push_frame_to_parent(frame);
+                        }
+                        // Blend modes are represented as single-operation
+                        // transparency groups: close the previous group and
+                        // start a new one when the mode changes.
+                        if let Some(frame) = self.frames.pop_if(|frame| {
+                            frame.alpha.is_some()
+                                && frame.soft_mask.is_none()
+                                && frame.blend != BlendMode::Normal
+                        }) {
+                            self.push_frame_to_parent(frame);
+                        }
+                        if state.blend != BlendMode::Normal {
+                            self.frames.push(Frame {
+                                clip: None,
+                                clip_segments: None,
+                                alpha: Some(1.0),
+                                blend: state.blend,
+                                soft_mask: None,
+                                soft_mask_luminosity: false,
+                                soft_mask_transfer: None,
+                                ops: Vec::new(),
+                            });
+                        }
                         if let Some(mask) = state.soft_mask {
                             if let Some(mask_list) = self.build_form_display_list(&mask) {
+                                let transfer = state.soft_mask_transfer.as_ref().map(|function| {
+                                    let mut table = [0u8; 256];
+                                    for (index, slot) in table.iter_mut().enumerate() {
+                                        let value = function.eval(index as f32 / 255.0);
+                                        *slot =
+                                            (value.first().copied().unwrap_or(0.0).clamp(0.0, 1.0)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                    }
+                                    Arc::new(table)
+                                });
                                 self.frames.push(Frame {
                                     clip: None,
                                     clip_segments: None,
@@ -757,6 +870,7 @@ impl Interpreter {
                                     blend: BlendMode::Normal,
                                     soft_mask: Some(Arc::new(mask_list)),
                                     soft_mask_luminosity: state.soft_mask_luminosity,
+                                    soft_mask_transfer: transfer,
                                     ops: Vec::new(),
                                 });
                             }
@@ -798,10 +912,11 @@ impl Interpreter {
                 let m = number(&operation.operands, 1).unwrap_or(0.0) as f32;
                 let y = number(&operation.operands, 2).unwrap_or(0.0) as f32;
                 let k = number(&operation.operands, 3).unwrap_or(0.0) as f32;
+                let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
                 let color = [
-                    (1.0 - c) * (1.0 - k),
-                    (1.0 - m) * (1.0 - k),
-                    (1.0 - y) * (1.0 - k),
+                    f32::from(rgb[0]) / 255.0,
+                    f32::from(rgb[1]) / 255.0,
+                    f32::from(rgb[2]) / 255.0,
                     1.0,
                 ];
                 if operation.operator == "k" {
@@ -974,6 +1089,7 @@ impl Interpreter {
                         blend: BlendMode::Normal,
                         soft_mask: None,
                         soft_mask_luminosity: false,
+                        soft_mask_transfer: None,
                         ops: Vec::new(),
                     });
                 }
@@ -989,7 +1105,9 @@ impl Interpreter {
             "sh" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     if let Some(shading) = self.shadings.get(name).cloned() {
-                        let (bbox, clip, background) = match &shading.kind {
+                        let page = self.core.page.page_box.crop;
+                        let ctm = self.core.ctm;
+                        let (bbox, sampled_background, sampled_clip) = match &shading.kind {
                             ShadingKind::Sampled {
                                 bounds,
                                 clip,
@@ -997,43 +1115,46 @@ impl Interpreter {
                                 ..
                             } => (
                                 transform_bbox(
-                                    self.core.ctm,
+                                    ctm,
                                     bounds.left as f64 / 1_000_000.0,
                                     bounds.bottom as f64 / 1_000_000.0,
                                     bounds.right as f64 / 1_000_000.0,
                                     bounds.top as f64 / 1_000_000.0,
                                 ),
+                                *background,
                                 clip.as_ref().map(|clip| {
                                     transform_bbox(
-                                        self.core.ctm,
+                                        ctm,
                                         clip.left as f64 / 1_000_000.0,
                                         clip.bottom as f64 / 1_000_000.0,
                                         clip.right as f64 / 1_000_000.0,
                                         clip.top as f64 / 1_000_000.0,
                                     )
                                 }),
-                                *background,
                             ),
-                            _ => (self.core.page.page_box.crop, None, None),
+                            _ => (page, None, None),
                         };
+                        let background = sampled_background.or(shading.background);
+                        let shading_clip = sampled_clip.or_else(|| {
+                            shading.bbox.map(|rect| {
+                                transform_bbox(
+                                    ctm,
+                                    rect.left as f64 / 1_000_000.0,
+                                    rect.bottom as f64 / 1_000_000.0,
+                                    rect.right as f64 / 1_000_000.0,
+                                    rect.top as f64 / 1_000_000.0,
+                                )
+                            })
+                        });
                         if let Some(background) = background {
-                            let rect = self.core.page.page_box.crop;
-                            self.push_op(DrawOp::Path {
-                                segments: vec![
-                                    PathSegment::MoveTo(Point::new(rect.left, rect.bottom)),
-                                    PathSegment::LineTo(Point::new(rect.right, rect.bottom)),
-                                    PathSegment::LineTo(Point::new(rect.right, rect.top)),
-                                    PathSegment::LineTo(Point::new(rect.left, rect.top)),
-                                    PathSegment::Close,
-                                ],
-                                bbox: rect,
-                                fill: Some(with_alpha(background, self.fill_alpha)),
-                                stroke: None,
-                                width: 0.0,
-                                even_odd: false,
-                            });
+                            let rect = shading_clip.unwrap_or(page);
+                            self.push_op(fill_rect_op(
+                                rect,
+                                with_alpha(background, self.fill_alpha),
+                            ));
                         }
-                        if let Some(clip) = clip {
+                        let mut depth = 0usize;
+                        if let Some(clip) = shading_clip {
                             self.frames.push(Frame {
                                 clip: Some(clip),
                                 clip_segments: None,
@@ -1041,15 +1162,34 @@ impl Interpreter {
                                 blend: BlendMode::Normal,
                                 soft_mask: None,
                                 soft_mask_luminosity: false,
+                                soft_mask_transfer: None,
                                 ops: Vec::new(),
                             });
+                            depth += 1;
+                        }
+                        if shading.extend == [false, false] {
+                            if let Some(segments) = shading_domain_segments(&shading.kind, ctm) {
+                                let clip = path_bbox(&segments);
+                                self.frames.push(Frame {
+                                    clip: Some(clip),
+                                    clip_segments: Some(segments),
+                                    alpha: None,
+                                    blend: BlendMode::Normal,
+                                    soft_mask: None,
+                                    soft_mask_luminosity: false,
+                                    soft_mask_transfer: None,
+                                    ops: Vec::new(),
+                                });
+                                depth += 1;
+                            }
                         }
                         self.push_op(DrawOp::Shading {
                             bbox,
                             shading,
                             alpha: self.fill_alpha,
+                            flip_y: ctm.d < 0.0,
                         });
-                        if clip.is_some() {
+                        for _ in 0..depth {
                             let frame = self.frames.pop().expect("pushed above");
                             self.push_frame_to_parent(frame);
                         }
@@ -1117,7 +1257,22 @@ impl Interpreter {
                 self.core.text_matrix = Matrix::IDENTITY;
                 self.line_matrix = Matrix::IDENTITY;
             }
-            "ET" => {}
+            "ET" => {
+                if !self.text_clip.is_empty() {
+                    let segments = std::mem::take(&mut self.text_clip);
+                    let clip = path_bbox(&segments);
+                    self.frames.push(Frame {
+                        clip: Some(clip),
+                        clip_segments: Some(segments),
+                        alpha: None,
+                        blend: BlendMode::Normal,
+                        soft_mask: None,
+                        soft_mask_luminosity: false,
+                        soft_mask_transfer: None,
+                        ops: Vec::new(),
+                    });
+                }
+            }
             "Tf" => {
                 let size = number(&operation.operands, 1)
                     .or_else(|| {
@@ -1342,6 +1497,7 @@ impl Interpreter {
                 blend: BlendMode::Normal,
                 soft_mask: None,
                 soft_mask_luminosity: false,
+                soft_mask_transfer: None,
                 ops: Vec::new(),
             });
         }
@@ -1355,17 +1511,78 @@ impl Interpreter {
         segments: &[PathSegment],
         bbox: Rect,
     ) -> bool {
-        let ShadingKind::Sampled { bounds, .. } = &pattern.shading.kind else {
-            return false;
-        };
         let combined = pattern.matrix.then(self.core.ctm);
-        let shading_bbox = transform_bbox(
-            combined,
-            bounds.left as f64 / 1_000_000.0,
-            bounds.bottom as f64 / 1_000_000.0,
-            bounds.right as f64 / 1_000_000.0,
-            bounds.top as f64 / 1_000_000.0,
-        );
+        let (shading, gradient_bbox, sampled_background, sampled_clip) = match &pattern.shading.kind
+        {
+            ShadingKind::Sampled {
+                bounds,
+                clip,
+                background,
+                ..
+            } => (
+                pattern.shading.clone(),
+                transform_bbox(
+                    combined,
+                    bounds.left as f64 / 1_000_000.0,
+                    bounds.bottom as f64 / 1_000_000.0,
+                    bounds.right as f64 / 1_000_000.0,
+                    bounds.top as f64 / 1_000_000.0,
+                ),
+                *background,
+                clip.as_ref().map(|clip| {
+                    transform_bbox(
+                        combined,
+                        clip.left as f64 / 1_000_000.0,
+                        clip.bottom as f64 / 1_000_000.0,
+                        clip.right as f64 / 1_000_000.0,
+                        clip.top as f64 / 1_000_000.0,
+                    )
+                }),
+            ),
+            ShadingKind::Axial { start, end } => {
+                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
+                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
+                let mut shading = (*pattern.shading).clone();
+                shading.kind = ShadingKind::Axial {
+                    start: [sx as f32, sy as f32],
+                    end: [ex as f32, ey as f32],
+                };
+                (Arc::new(shading), bbox, None, None)
+            }
+            ShadingKind::Radial {
+                start,
+                start_radius,
+                end,
+                end_radius,
+            } => {
+                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
+                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
+                let (ox, oy) = combined.apply_xy(0.0, 0.0);
+                let (ux, uy) = combined.apply_xy(1.0, 0.0);
+                let (vx, vy) = combined.apply_xy(0.0, 1.0);
+                let scale = (((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy)) / 2.0) as f32;
+                let mut shading = (*pattern.shading).clone();
+                shading.kind = ShadingKind::Radial {
+                    start: [sx as f32, sy as f32],
+                    start_radius: start_radius * scale,
+                    end: [ex as f32, ey as f32],
+                    end_radius: end_radius * scale,
+                };
+                (Arc::new(shading), bbox, None, None)
+            }
+        };
+        let background = sampled_background.or(pattern.shading.background);
+        let shading_clip = sampled_clip.or_else(|| {
+            pattern.shading.bbox.map(|rect| {
+                transform_bbox(
+                    combined,
+                    rect.left as f64 / 1_000_000.0,
+                    rect.bottom as f64 / 1_000_000.0,
+                    rect.right as f64 / 1_000_000.0,
+                    rect.top as f64 / 1_000_000.0,
+                )
+            })
+        });
         self.frames.push(Frame {
             clip: Some(bbox),
             clip_segments: Some(segments.to_vec()),
@@ -1373,13 +1590,53 @@ impl Interpreter {
             blend: BlendMode::Normal,
             soft_mask: None,
             soft_mask_luminosity: false,
+            soft_mask_transfer: None,
             ops: Vec::new(),
         });
+        let mut depth = 0usize;
+        if let Some(clip) = shading_clip {
+            self.frames.push(Frame {
+                clip: Some(clip),
+                clip_segments: None,
+                alpha: None,
+                blend: BlendMode::Normal,
+                soft_mask: None,
+                soft_mask_luminosity: false,
+                soft_mask_transfer: None,
+                ops: Vec::new(),
+            });
+            depth += 1;
+        }
+        if let Some(background) = background {
+            let rect = shading_clip.unwrap_or(bbox);
+            self.push_op(fill_rect_op(rect, with_alpha(background, self.fill_alpha)));
+        }
+        if pattern.shading.extend == [false, false] {
+            if let Some(segments) = shading_domain_segments(&pattern.shading.kind, combined) {
+                let clip = path_bbox(&segments);
+                self.frames.push(Frame {
+                    clip: Some(clip),
+                    clip_segments: Some(segments),
+                    alpha: None,
+                    blend: BlendMode::Normal,
+                    soft_mask: None,
+                    soft_mask_luminosity: false,
+                    soft_mask_transfer: None,
+                    ops: Vec::new(),
+                });
+                depth += 1;
+            }
+        }
         self.push_op(DrawOp::Shading {
-            bbox: shading_bbox,
-            shading: pattern.shading.clone(),
+            bbox: gradient_bbox,
+            shading,
             alpha: self.fill_alpha,
+            flip_y: combined.d < 0.0,
         });
+        for _ in 0..depth {
+            let frame = self.frames.pop().expect("pushed above");
+            self.push_frame_to_parent(frame);
+        }
         let frame = self.frames.pop().expect("pushed above");
         self.push_frame_to_parent(frame);
         true
@@ -1427,6 +1684,7 @@ impl Interpreter {
             blend: BlendMode::Normal,
             soft_mask: None,
             soft_mask_luminosity: false,
+            soft_mask_transfer: None,
             ops: Vec::new(),
         });
         for tile_y in first_y..=last_y {
@@ -1436,8 +1694,8 @@ impl Interpreter {
                     tile_y as f64 * pattern.y_step,
                 );
                 let saved_ctm = self.core.ctm;
-                self.core.ctm = Matrix::IDENTITY;
-                self.run_form_with_matrix(&pattern.form, offset.then(saved_ctm));
+                let tile_ctm = offset.then(pattern.form.matrix).then(saved_ctm);
+                self.run_form_with_ctm(&pattern.form, tile_ctm);
                 self.core.ctm = saved_ctm;
             }
         }
@@ -1630,25 +1888,54 @@ impl Interpreter {
                 }
             }
 
-            if self.core.text_state.render_mode != 3 {
+            let mode = self.core.text_state.render_mode;
+            if mode != 3 {
                 if has_outline && !pen.segments.is_empty() {
                     let bbox = path_bbox(&pen.segments);
-                    self.push_op(DrawOp::Path {
-                        segments: pen.segments,
-                        bbox,
-                        fill: Some(with_alpha(self.fill, self.fill_alpha)),
-                        stroke: None,
-                        width: 0.0,
-                        even_odd: false,
-                    });
-                } else if let Some(glyph) = self.core.page.glyphs.last() {
-                    self.push_op(DrawOp::GlyphRun {
-                        font: glyph.font.clone(),
-                        size: glyph.font_size as f64 / 1_000_000.0,
-                        origin: glyph.origin,
-                        text: glyph_text,
-                        bbox: glyph.bbox_tight,
-                    });
+                    if (4..=7).contains(&mode) {
+                        self.text_clip.extend_from_slice(&pen.segments);
+                    }
+                    if matches!(mode, 0 | 2 | 4 | 6) {
+                        let shading_pattern = self.fill_shading_pattern.clone();
+                        let pattern = self.fill_pattern.clone();
+                        let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
+                            self.emit_shading_pattern(shading, &pen.segments, bbox)
+                        });
+                        if !shading_drawn {
+                            if let Some(pattern) = pattern {
+                                self.emit_tiling_pattern(&pattern, &pen.segments, bbox);
+                            } else {
+                                self.push_op(DrawOp::Path {
+                                    segments: pen.segments.clone(),
+                                    bbox,
+                                    fill: Some(with_alpha(self.fill, self.fill_alpha)),
+                                    stroke: None,
+                                    width: 0.0,
+                                    even_odd: false,
+                                });
+                            }
+                        }
+                    }
+                    if matches!(mode, 1 | 2 | 5 | 6) {
+                        self.push_op(DrawOp::Path {
+                            segments: pen.segments,
+                            bbox,
+                            fill: None,
+                            stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                            width: self.line_width,
+                            even_odd: false,
+                        });
+                    }
+                } else if matches!(mode, 0..=2) && !glyph_text.trim().is_empty() {
+                    if let Some(glyph) = self.core.page.glyphs.last() {
+                        self.push_op(DrawOp::GlyphRun {
+                            font: glyph.font.clone(),
+                            size: glyph.font_size as f64 / 1_000_000.0,
+                            origin: glyph.origin,
+                            text: glyph_text,
+                            bbox: glyph.bbox_tight,
+                        });
+                    }
                 }
             }
         }
@@ -1953,7 +2240,12 @@ fn extend_extgstates(
             .get_deref(b"CA", doc)
             .and_then(Object::as_float)
             .unwrap_or(1.0);
-        let (soft_mask, soft_mask_luminosity) = dict
+        let blend = dict
+            .get_deref(b"BM", doc)
+            .and_then(Object::as_name)
+            .map(BlendMode::from_pdf_name)
+            .unwrap_or_default();
+        let (soft_mask, soft_mask_luminosity, soft_mask_transfer) = dict
             .get_deref(b"SMask", doc)
             .and_then(Object::as_dict)
             .ok()
@@ -1968,16 +2260,22 @@ fn extend_extgstates(
                     .and_then(Object::as_stream)
                     .ok()
                     .and_then(|stream| form_data(doc, stream, 0, search));
-                (form, luminosity)
+                let transfer = mask
+                    .get(b"TR")
+                    .ok()
+                    .and_then(|object| parse_function(doc, object));
+                (form, luminosity, transfer)
             })
-            .unwrap_or((None, true));
+            .unwrap_or((None, true, None));
         states.insert(
             name.clone(),
             ExtGState {
                 fill_alpha: fill_alpha.clamp(0.0, 1.0),
                 stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
+                blend,
                 soft_mask,
                 soft_mask_luminosity,
+                soft_mask_transfer,
             },
         );
     }
@@ -2027,12 +2325,15 @@ fn extend_patterns(
         };
         let pattern_type = dict.get(b"PatternType").and_then(Object::as_i64).ok();
         if pattern_type == Some(2) {
-            let Some(shading) = dict
-                .get_deref(b"Shading", doc)
-                .ok()
-                .and_then(|object| object.as_dict().ok())
-                .and_then(|shading| parse_shading(doc, shading))
-            else {
+            let Some(shading_object) = dict.get_deref(b"Shading", doc).ok() else {
+                continue;
+            };
+            let (shading_dict, shading_stream) = match shading_object {
+                Object::Dictionary(shading) => (shading, None),
+                Object::Stream(stream) => (&stream.dict, Some(stream)),
+                _ => continue,
+            };
+            let Some(shading) = parse_shading(doc, shading_dict, shading_stream) else {
                 continue;
             };
             let matrix = dict
@@ -2235,6 +2536,29 @@ fn form_data(
                 .map(BlendMode::from_pdf_name)
         })
         .unwrap_or_default();
+    let bbox = stream
+        .dict
+        .get_deref(b"BBox", doc)
+        .and_then(Object::as_array)
+        .ok()
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 4).then(|| {
+                Rect::new(
+                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                )
+            })
+        });
     let mut resources = ResourceMaps::default();
     if let Ok(resource) = stream
         .dict
@@ -2245,6 +2569,13 @@ fn form_data(
         extend_images(doc, resource, &mut resources.images);
         extend_extgstates(doc, resource, search, &mut resources.extgstates);
         extend_shadings(doc, resource, &mut resources.shadings);
+        extend_patterns(
+            doc,
+            resource,
+            search,
+            &mut resources.patterns,
+            &mut resources.shading_patterns,
+        );
         extend_properties(doc, resource, &mut resources.properties);
         extend_color_spaces(doc, resource, &mut resources.color_spaces);
         extend_forms(doc, resource, search, &mut resources.forms, depth + 1);
@@ -2252,12 +2583,15 @@ fn form_data(
     Some(FormData {
         content: Arc::new(content),
         matrix,
+        bbox,
         group_alpha,
         group_blend,
         fonts: resources.fonts,
         images: resources.images,
         extgstates: resources.extgstates,
         shadings: resources.shadings,
+        patterns: resources.patterns,
+        shading_patterns: resources.shading_patterns,
         properties: resources.properties,
         color_spaces: resources.color_spaces,
         forms: resources.forms,
@@ -2307,6 +2641,8 @@ struct ResourceMaps {
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
+    patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
+    shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
 }
@@ -2342,15 +2678,19 @@ fn extend_shadings(
         return;
     };
     for (name, value) in entries.iter() {
-        let dict = match value {
-            Object::Reference(id) => doc.get_dictionary(*id).ok(),
-            Object::Dictionary(dict) => Some(dict),
-            _ => None,
+        let object = match value {
+            Object::Reference(id) => doc.get_object(*id).ok(),
+            object => Some(object),
         };
-        let Some(dict) = dict else {
+        let Some(object) = object else {
             continue;
         };
-        if let Some(shading) = parse_shading(doc, dict) {
+        let (dict, stream) = match object {
+            Object::Dictionary(dict) => (dict, None),
+            Object::Stream(stream) => (&stream.dict, Some(stream)),
+            _ => continue,
+        };
+        if let Some(shading) = parse_shading(doc, dict, stream) {
             shadings.insert(name.clone(), Arc::new(shading));
         }
     }
@@ -2369,7 +2709,7 @@ enum ShadingFunction {
         encode: Vec<f32>,
     },
     Type4 {
-        program: Vec<String>,
+        program: Vec<PsToken>,
         outputs: usize,
     },
 }
@@ -2465,10 +2805,11 @@ impl PdfColorSpace {
                 let m = values.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let y = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let k = values.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
                 [
-                    (1.0 - c) * (1.0 - k),
-                    (1.0 - m) * (1.0 - k),
-                    (1.0 - y) * (1.0 - k),
+                    f32::from(rgb[0]) / 255.0,
+                    f32::from(rgb[1]) / 255.0,
+                    f32::from(rgb[2]) / 255.0,
                     1.0,
                 ]
             }
@@ -2659,205 +3000,278 @@ fn extend_color_spaces(
     }
 }
 
-fn eval_type4(program: &[String], inputs: &[f32], outputs: usize) -> Vec<f32> {
-    let mut stack = inputs.to_vec();
-    for token in program {
-        let pop = |stack: &mut Vec<f32>| stack.pop().unwrap_or(0.0);
-        match token.as_str() {
-            "add" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(a + b);
+#[derive(Clone, Debug)]
+enum PsToken {
+    Number(f32),
+    Op(String),
+    Proc(Vec<PsToken>),
+}
+
+#[derive(Clone, Debug)]
+enum PsValue {
+    Number(f32),
+    Proc(Vec<PsToken>),
+}
+
+fn parse_postscript(source: &str) -> Vec<PsToken> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in source.chars() {
+        if ch == '{' || ch == '}' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
             }
-            "sub" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(a - b);
+            words.push(ch.to_string());
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
             }
-            "mul" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(a * b);
-            }
-            "div" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(a / b);
-            }
-            "idiv" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push((a / b).trunc());
-            }
-            "mod" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(a.rem_euclid(b));
-            }
-            "neg" => {
-                let value = pop(&mut stack);
-                stack.push(-value);
-            }
-            "abs" => {
-                let value = pop(&mut stack);
-                stack.push(value.abs());
-            }
-            "sqrt" => {
-                let value = pop(&mut stack);
-                stack.push(value.max(0.0).sqrt());
-            }
-            "sin" => {
-                let value = pop(&mut stack);
-                stack.push(value.to_radians().sin());
-            }
-            "cos" => {
-                let value = pop(&mut stack);
-                stack.push(value.to_radians().cos());
-            }
-            "atan" => {
-                let x = pop(&mut stack);
-                let y = pop(&mut stack);
-                stack.push(y.atan2(x).to_degrees());
-            }
-            "exp" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(a.powf(b));
-            }
-            "ln" => {
-                let value = pop(&mut stack);
-                stack.push(value.max(f32::MIN_POSITIVE).ln());
-            }
-            "log" => {
-                let value = pop(&mut stack);
-                stack.push(value.max(f32::MIN_POSITIVE).log10());
-            }
-            "floor" => {
-                let value = pop(&mut stack);
-                stack.push(value.floor());
-            }
-            "ceiling" => {
-                let value = pop(&mut stack);
-                stack.push(value.ceil());
-            }
-            "round" => {
-                let value = pop(&mut stack);
-                stack.push(value.round());
-            }
-            "truncate" => {
-                let value = pop(&mut stack);
-                stack.push(value.trunc());
-            }
-            "dup" => {
-                if let Some(value) = stack.last().copied() {
-                    stack.push(value);
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    fn sequence(words: &[String], index: &mut usize, nested: bool) -> Vec<PsToken> {
+        let mut tokens = Vec::new();
+        while *index < words.len() {
+            match words[*index].as_str() {
+                "{" => {
+                    *index += 1;
+                    tokens.push(PsToken::Proc(sequence(words, index, true)));
                 }
-            }
-            "exch" => {
-                let length = stack.len();
-                if length >= 2 {
-                    stack.swap(length - 1, length - 2);
+                "}" if nested => {
+                    *index += 1;
+                    break;
                 }
-            }
-            "pop" => {
-                stack.pop();
-            }
-            "copy" => {
-                let count = pop(&mut stack).max(0.0) as usize;
-                let length = stack.len();
-                if count <= length {
-                    stack.extend_from_within(length - count..length);
-                }
-            }
-            "index" => {
-                let index = pop(&mut stack).max(0.0) as usize;
-                let length = stack.len();
-                if index < length {
-                    stack.push(stack[length - 1 - index]);
-                }
-            }
-            "roll" => {
-                let shift = pop(&mut stack) as i32;
-                let count = pop(&mut stack).max(0.0) as usize;
-                let length = stack.len();
-                if count <= length && count > 0 {
-                    let start = length - count;
-                    let slice = &mut stack[start..];
-                    let shift = shift.rem_euclid(count as i32) as usize;
-                    slice.rotate_right(shift);
-                }
-            }
-            "true" => stack.push(1.0),
-            "false" => stack.push(0.0),
-            "eq" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(if a == b { 1.0 } else { 0.0 });
-            }
-            "ne" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(if a != b { 1.0 } else { 0.0 });
-            }
-            "gt" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(if a > b { 1.0 } else { 0.0 });
-            }
-            "ge" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(if a >= b { 1.0 } else { 0.0 });
-            }
-            "lt" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(if a < b { 1.0 } else { 0.0 });
-            }
-            "le" => {
-                let b = pop(&mut stack);
-                let a = pop(&mut stack);
-                stack.push(if a <= b { 1.0 } else { 0.0 });
-            }
-            "and" => {
-                let b = pop(&mut stack) as i32;
-                let a = pop(&mut stack) as i32;
-                stack.push((a & b) as f32);
-            }
-            "or" => {
-                let b = pop(&mut stack) as i32;
-                let a = pop(&mut stack) as i32;
-                stack.push((a | b) as f32);
-            }
-            "not" => {
-                let value = pop(&mut stack) as i32;
-                stack.push((!value) as f32);
-            }
-            "bitshift" => {
-                let shift = pop(&mut stack) as i32;
-                let value = pop(&mut stack) as i32;
-                stack.push(if shift >= 0 {
-                    (value << shift) as f32
-                } else {
-                    (value >> -shift) as f32
-                });
-            }
-            _ => {
-                if let Ok(value) = token.parse::<f32>() {
-                    stack.push(value);
+                "}" => *index += 1,
+                word => {
+                    *index += 1;
+                    if let Ok(value) = word.parse::<f32>() {
+                        tokens.push(PsToken::Number(value));
+                    } else {
+                        tokens.push(PsToken::Op(word.to_string()));
+                    }
                 }
             }
         }
+        tokens
     }
-    stack.truncate(outputs);
-    stack
+    let tokens = sequence(&words, &mut 0, false);
+    // A Type 4 function body is conventionally wrapped in braces.  The outer
+    // braces delimit the function itself, so execute their contents directly.
+    if let [PsToken::Proc(inner)] = tokens.as_slice() {
+        return inner.clone();
+    }
+    tokens
 }
 
-fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<ShadingData> {
+fn pop_number(stack: &mut Vec<PsValue>) -> f32 {
+    match stack.pop() {
+        Some(PsValue::Number(value)) => value,
+        _ => 0.0,
+    }
+}
+
+fn pop_proc(stack: &mut Vec<PsValue>) -> Vec<PsToken> {
+    match stack.pop() {
+        Some(PsValue::Proc(proc)) => proc,
+        _ => Vec::new(),
+    }
+}
+
+fn eval_postscript(tokens: &[PsToken], stack: &mut Vec<PsValue>, budget: &mut usize) {
+    for token in tokens {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        match token {
+            PsToken::Number(value) => stack.push(PsValue::Number(*value)),
+            PsToken::Proc(proc) => stack.push(PsValue::Proc(proc.clone())),
+            PsToken::Op(operator) => eval_postscript_op(operator, stack, budget),
+        }
+    }
+}
+
+fn eval_postscript_op(operator: &str, stack: &mut Vec<PsValue>, budget: &mut usize) {
+    match operator {
+        "add" | "sub" | "mul" | "div" | "idiv" | "mod" | "exp" => {
+            let b = pop_number(stack);
+            let a = pop_number(stack);
+            stack.push(PsValue::Number(match operator {
+                "add" => a + b,
+                "sub" => a - b,
+                "mul" => a * b,
+                "div" => a / b,
+                "idiv" => (a / b).trunc(),
+                "mod" => a.rem_euclid(b),
+                _ => a.powf(b),
+            }));
+        }
+        "neg" | "abs" | "sqrt" | "sin" | "cos" | "ln" | "log" | "floor" | "ceiling" | "round"
+        | "truncate" => {
+            let value = pop_number(stack);
+            stack.push(PsValue::Number(match operator {
+                "neg" => -value,
+                "abs" => value.abs(),
+                "sqrt" => value.max(0.0).sqrt(),
+                "sin" => value.to_radians().sin(),
+                "cos" => value.to_radians().cos(),
+                "ln" => value.max(f32::MIN_POSITIVE).ln(),
+                "log" => value.max(f32::MIN_POSITIVE).log10(),
+                "floor" => value.floor(),
+                "ceiling" => value.ceil(),
+                "round" => value.round(),
+                _ => value.trunc(),
+            }));
+        }
+        "atan" => {
+            let x = pop_number(stack);
+            let y = pop_number(stack);
+            let mut degrees = y.atan2(x).to_degrees();
+            if degrees < 0.0 {
+                degrees += 360.0;
+            }
+            stack.push(PsValue::Number(degrees));
+        }
+        "dup" => {
+            if let Some(value) = stack.last().cloned() {
+                stack.push(value);
+            }
+        }
+        "exch" => {
+            let length = stack.len();
+            if length >= 2 {
+                stack.swap(length - 1, length - 2);
+            }
+        }
+        "pop" => {
+            stack.pop();
+        }
+        "copy" => {
+            let count = pop_number(stack).max(0.0) as usize;
+            let length = stack.len();
+            if count <= length {
+                stack.extend_from_within(length - count..length);
+            }
+        }
+        "index" => {
+            let index = pop_number(stack).max(0.0) as usize;
+            let length = stack.len();
+            if index < length {
+                let value = stack[length - 1 - index].clone();
+                stack.push(value);
+            }
+        }
+        "roll" => {
+            let shift = pop_number(stack) as i32;
+            let count = pop_number(stack).max(0.0) as usize;
+            let length = stack.len();
+            if count <= length && count > 0 {
+                let start = length - count;
+                let slice = &mut stack[start..];
+                let shift = shift.rem_euclid(count as i32) as usize;
+                slice.rotate_right(shift);
+            }
+        }
+        "true" => stack.push(PsValue::Number(1.0)),
+        "false" => stack.push(PsValue::Number(0.0)),
+        "eq" | "ne" | "gt" | "ge" | "lt" | "le" | "and" | "or" | "bitshift" => {
+            let b = pop_number(stack);
+            let a = pop_number(stack);
+            let value = match operator {
+                "eq" => a == b,
+                "ne" => a != b,
+                "gt" => a > b,
+                "ge" => a >= b,
+                "lt" => a < b,
+                "le" => a <= b,
+                "and" => ((a as i32) & (b as i32)) != 0,
+                "or" => ((a as i32) | (b as i32)) != 0,
+                _ => {
+                    let shift = b as i32;
+                    if shift >= 0 {
+                        (a as i32) << shift != 0
+                    } else {
+                        (a as i32) >> -shift != 0
+                    }
+                }
+            };
+            stack.push(PsValue::Number(if value { 1.0 } else { 0.0 }));
+        }
+        "not" => {
+            let value = pop_number(stack);
+            stack.push(PsValue::Number(if (value as i32) == 0 { 1.0 } else { 0.0 }));
+        }
+        "if" => {
+            let proc = pop_proc(stack);
+            let condition = pop_number(stack);
+            if condition != 0.0 {
+                eval_postscript(&proc, stack, budget);
+            }
+        }
+        "ifelse" => {
+            let alternate = pop_proc(stack);
+            let consequent = pop_proc(stack);
+            let condition = pop_number(stack);
+            let proc = if condition != 0.0 {
+                consequent
+            } else {
+                alternate
+            };
+            eval_postscript(&proc, stack, budget);
+        }
+        "exec" => {
+            let proc = pop_proc(stack);
+            eval_postscript(&proc, stack, budget);
+        }
+        "repeat" => {
+            let count = pop_number(stack).max(0.0) as usize;
+            let proc = pop_proc(stack);
+            for _ in 0..count.min(10_000) {
+                eval_postscript(&proc, stack, budget);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_type4(program: &[PsToken], inputs: &[f32], outputs: usize) -> Vec<f32> {
+    let mut stack = inputs
+        .iter()
+        .copied()
+        .map(PsValue::Number)
+        .collect::<Vec<_>>();
+    let mut budget = 100_000usize;
+    eval_postscript(program, &mut stack, &mut budget);
+    let mut values = stack
+        .into_iter()
+        .filter_map(|value| match value {
+            PsValue::Number(number) => Some(number),
+            PsValue::Proc(_) => None,
+        })
+        .collect::<Vec<_>>();
+    if values.len() > outputs {
+        values = values.split_off(values.len() - outputs);
+    }
+    values.resize(outputs, 0.0);
+    values
+}
+
+fn parse_shading(
+    doc: &Document,
+    dict: &torcular_syntax::Dictionary,
+    stream: Option<&torcular_syntax::lopdf::Stream>,
+) -> Option<ShadingData> {
     let shading_type = dict
         .get_deref(b"ShadingType", doc)
         .and_then(Object::as_i64)
         .ok()?;
+    if matches!(shading_type, 4..=7) {
+        return parse_mesh_shading(doc, dict, stream?, shading_type);
+    }
     if shading_type == 1 {
         return parse_sampled_shading(doc, dict);
     }
@@ -2922,10 +3336,576 @@ fn parse_shading(doc: &Document, dict: &torcular_syntax::Dictionary) -> Option<S
             end: [values[2], values[3]],
         }
     };
+    let background = dict
+        .get(b"Background")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .map(|array| {
+            let components = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            shading_color(&components, &color_space)
+        });
+    let bbox = dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 4).then(|| {
+                Rect::new(
+                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                )
+            })
+        });
     Some(ShadingData {
         kind,
         stops,
         extend,
+        background,
+        bbox,
+    })
+}
+
+struct MeshBits<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> MeshBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit: 0 }
+    }
+
+    fn read(&mut self, count: usize) -> Option<u32> {
+        if count == 0 {
+            return Some(0);
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = *self.data.get(self.bit / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - self.bit % 8)) & 1);
+            self.bit += 1;
+        }
+        Some(value)
+    }
+
+    fn align(&mut self) {
+        self.bit = (self.bit + 7) & !7;
+    }
+
+    fn has_data(&self) -> bool {
+        self.bit < self.data.len() * 8
+    }
+}
+
+struct MeshVertex {
+    x: f32,
+    y: f32,
+    color: [f32; 4],
+}
+
+struct MeshPatch {
+    grid: [[[f32; 2]; 4]; 4],
+    colors: [[f32; 4]; 4],
+}
+
+// Coons interior control points (ISO 32000-2 8.7.4.5.8), matching pdfium's
+// `DrawCoonPatchMeshes` expression:
+//   (-4*p0 + 6*(p1+p2) - 2*(p3+p4) + 3*(p5+p6) - p7) / 9
+#[allow(clippy::too_many_arguments)]
+fn coons_point(
+    neg4: [f32; 2],
+    plus6_a: [f32; 2],
+    plus6_b: [f32; 2],
+    neg2_a: [f32; 2],
+    neg2_b: [f32; 2],
+    plus3_a: [f32; 2],
+    plus3_b: [f32; 2],
+    neg1: [f32; 2],
+) -> [f32; 2] {
+    [
+        (-4.0 * neg4[0] + 6.0 * (plus6_a[0] + plus6_b[0]) - 2.0 * (neg2_a[0] + neg2_b[0])
+            + 3.0 * (plus3_a[0] + plus3_b[0])
+            - neg1[0])
+            / 9.0,
+        (-4.0 * neg4[1] + 6.0 * (plus6_a[1] + plus6_b[1]) - 2.0 * (neg2_a[1] + neg2_b[1])
+            + 3.0 * (plus3_a[1] + plus3_b[1])
+            - neg1[1])
+            / 9.0,
+    ]
+}
+
+fn bezier_weights(t: f32) -> [f32; 4] {
+    let s = 1.0 - t;
+    [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t]
+}
+
+fn parse_mesh_shading(
+    doc: &Document,
+    dict: &torcular_syntax::Dictionary,
+    stream: &torcular_syntax::lopdf::Stream,
+    shading_type: i64,
+) -> Option<ShadingData> {
+    let data = stream.get_plain_content().ok()?;
+    let bits_per_coordinate = dict
+        .get_deref(b"BitsPerCoordinate", doc)
+        .and_then(Object::as_i64)
+        .ok()? as usize;
+    let bits_per_component = dict
+        .get_deref(b"BitsPerComponent", doc)
+        .and_then(Object::as_i64)
+        .ok()? as usize;
+    let bits_per_flag = dict
+        .get_deref(b"BitsPerFlag", doc)
+        .and_then(Object::as_i64)
+        .ok()
+        .unwrap_or(8) as usize;
+    if bits_per_coordinate == 0
+        || bits_per_coordinate > 32
+        || bits_per_component == 0
+        || bits_per_component > 32
+        || bits_per_flag == 0
+        || bits_per_flag > 8
+    {
+        return None;
+    }
+    let color_space = dict
+        .get(b"ColorSpace")
+        .ok()
+        .and_then(|object| parse_color_space(doc, object))
+        .unwrap_or(PdfColorSpace::Rgb);
+    let function = dict
+        .get(b"Function")
+        .ok()
+        .and_then(|object| parse_function(doc, object));
+    let color_components = if function.is_some() {
+        1
+    } else {
+        color_space.components()
+    };
+    let decode = numeric_array(doc, dict.get(b"Decode").ok()?)?;
+    if decode.len() < 4 + color_components * 2 {
+        return None;
+    }
+    let scaled = |raw: u32, bits: usize, low: f32, high: f32| -> f32 {
+        let maximum = if bits >= 32 {
+            u32::MAX as f64
+        } else {
+            ((1u64 << bits) - 1) as f64
+        };
+        if maximum <= 0.0 {
+            low
+        } else {
+            low + (raw as f64 / maximum) as f32 * (high - low)
+        }
+    };
+    let read_coordinates = |reader: &mut MeshBits<'_>| -> Option<(f32, f32)> {
+        let x = scaled(
+            reader.read(bits_per_coordinate)?,
+            bits_per_coordinate,
+            decode[0],
+            decode[1],
+        );
+        let y = scaled(
+            reader.read(bits_per_coordinate)?,
+            bits_per_coordinate,
+            decode[2],
+            decode[3],
+        );
+        Some((x, y))
+    };
+    let read_color = |reader: &mut MeshBits<'_>| -> Option<[f32; 4]> {
+        let mut components = Vec::with_capacity(color_components);
+        for index in 0..color_components {
+            components.push(scaled(
+                reader.read(bits_per_component)?,
+                bits_per_component,
+                decode[4 + index * 2],
+                decode[5 + index * 2],
+            ));
+        }
+        Some(if let Some(function) = &function {
+            let result = function.eval_inputs(&components);
+            color_space.to_rgba(&result)
+        } else {
+            color_space.to_rgba(&components)
+        })
+    };
+    let read_vertex = |reader: &mut MeshBits<'_>, with_flag: bool| -> Option<(u8, MeshVertex)> {
+        let flag = if with_flag {
+            reader.read(bits_per_flag)? as u8
+        } else {
+            0
+        };
+        let (x, y) = read_coordinates(reader)?;
+        let color = read_color(reader)?;
+        Some((flag, MeshVertex { x, y, color }))
+    };
+
+    let mut reader = MeshBits::new(&data);
+    let mut vertices = Vec::new();
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    let mut patches: Vec<MeshPatch> = Vec::new();
+    if matches!(shading_type, 6 | 7) {
+        // Patch meshes carry one flag per patch, then either 12 (Coons) or
+        // 16 (tensor-product) coordinate pairs and 2 or 4 corner colours.
+        let point_count = if shading_type == 7 { 16 } else { 12 };
+        let mut boundary = [[0.0f32; 2]; 16];
+        let mut corners = [[0.0f32; 4]; 4];
+        let mut have_patch = false;
+        while reader.has_data() && patches.len() < 1024 {
+            let Some(raw_flag) = reader.read(bits_per_flag) else {
+                break;
+            };
+            let flag = (raw_flag & 3) as usize;
+            if flag != 0 {
+                if !have_patch {
+                    break;
+                }
+                let old_boundary = boundary;
+                let old_corners = corners;
+                for index in 0..4 {
+                    boundary[index] = old_boundary[(flag * 3 + index) % 12];
+                }
+                corners[0] = old_corners[flag];
+                corners[1] = old_corners[(flag + 1) % 4];
+            }
+            let mut complete = true;
+            let first_point = if flag == 0 { 0 } else { 4 };
+            for point in boundary.iter_mut().take(point_count).skip(first_point) {
+                match read_coordinates(&mut reader) {
+                    Some((x, y)) => *point = [x, y],
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                break;
+            }
+            let first_color = if flag == 0 { 0 } else { 2 };
+            for color in corners.iter_mut().skip(first_color) {
+                match read_color(&mut reader) {
+                    Some(value) => *color = value,
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                break;
+            }
+            // rows run bottom-to-top, columns left-to-right.
+            let mut grid = [[[0.0f32; 2]; 4]; 4];
+            grid[0][0] = boundary[0];
+            grid[1][0] = boundary[1];
+            grid[2][0] = boundary[2];
+            grid[3][0] = boundary[3];
+            grid[3][1] = boundary[4];
+            grid[3][2] = boundary[5];
+            grid[3][3] = boundary[6];
+            grid[2][3] = boundary[7];
+            grid[1][3] = boundary[8];
+            grid[0][3] = boundary[9];
+            grid[0][2] = boundary[10];
+            grid[0][1] = boundary[11];
+            if shading_type == 7 {
+                grid[1][1] = boundary[12];
+                grid[2][1] = boundary[13];
+                grid[2][2] = boundary[14];
+                grid[1][2] = boundary[15];
+            } else {
+                grid[1][1] = coons_point(
+                    grid[0][0], grid[1][0], grid[0][1], grid[3][0], grid[0][3], grid[1][3],
+                    grid[3][1], grid[3][3],
+                );
+                grid[2][1] = coons_point(
+                    grid[3][0], grid[2][0], grid[3][1], grid[0][0], grid[3][3], grid[2][3],
+                    grid[0][1], grid[0][3],
+                );
+                grid[1][2] = coons_point(
+                    grid[0][3], grid[1][3], grid[0][2], grid[3][3], grid[0][0], grid[1][0],
+                    grid[3][2], grid[3][0],
+                );
+                grid[2][2] = coons_point(
+                    grid[3][3], grid[2][3], grid[3][2], grid[0][3], grid[3][0], grid[0][2],
+                    grid[2][0], grid[0][0],
+                );
+            }
+            for row in &grid {
+                for point in row {
+                    vertices.push(MeshVertex {
+                        x: point[0],
+                        y: point[1],
+                        color: corners[0],
+                    });
+                }
+            }
+            patches.push(MeshPatch {
+                grid,
+                colors: corners,
+            });
+            have_patch = true;
+        }
+    } else if shading_type == 4 {
+        let mut indices: Vec<usize> = Vec::new();
+        let mut vertices_left = 0usize;
+        while reader.has_data() && vertices.len() < 200_000 {
+            let Some((flag, vertex)) = read_vertex(&mut reader, true) else {
+                break;
+            };
+            if vertices_left == 0 {
+                match flag {
+                    0 => vertices_left = 3,
+                    1 if indices.len() >= 2 => {
+                        let length = indices.len();
+                        let a = indices[length - 2];
+                        let b = indices[length - 1];
+                        indices.push(a);
+                        indices.push(b);
+                        vertices_left = 1;
+                    }
+                    2 if indices.len() >= 3 => {
+                        let length = indices.len();
+                        let a = indices[length - 3];
+                        let b = indices[length - 1];
+                        indices.push(a);
+                        indices.push(b);
+                        vertices_left = 1;
+                    }
+                    _ => break,
+                }
+            }
+            indices.push(vertices.len());
+            vertices.push(vertex);
+            vertices_left = vertices_left.saturating_sub(1);
+            reader.align();
+        }
+        for triangle in indices.as_chunks::<3>().0 {
+            triangles.push([triangle[0], triangle[1], triangle[2]]);
+        }
+    } else {
+        let vertices_per_row = dict
+            .get_deref(b"VerticesPerRow", doc)
+            .and_then(Object::as_i64)
+            .ok()
+            .unwrap_or(0) as usize;
+        if vertices_per_row < 2 {
+            return None;
+        }
+        while reader.has_data() && vertices.len() < 200_000 {
+            let Some((_, vertex)) = read_vertex(&mut reader, false) else {
+                break;
+            };
+            vertices.push(vertex);
+        }
+        let rows = vertices.len() / vertices_per_row;
+        for row in 0..rows.saturating_sub(1) {
+            for column in 0..vertices_per_row.saturating_sub(1) {
+                let base = row * vertices_per_row + column;
+                triangles.push([base, base + 1, base + vertices_per_row]);
+                triangles.push([
+                    base + 1,
+                    base + vertices_per_row + 1,
+                    base + vertices_per_row,
+                ]);
+            }
+        }
+    }
+    if vertices.is_empty() || (triangles.is_empty() && patches.is_empty()) {
+        return None;
+    }
+    let bbox = dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 4).then(|| {
+                Rect::new(
+                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                )
+            })
+        });
+    let bounds = bbox.unwrap_or_else(|| {
+        let mut low_x = f32::INFINITY;
+        let mut low_y = f32::INFINITY;
+        let mut high_x = f32::NEG_INFINITY;
+        let mut high_y = f32::NEG_INFINITY;
+        for vertex in &vertices {
+            low_x = low_x.min(vertex.x);
+            low_y = low_y.min(vertex.y);
+            high_x = high_x.max(vertex.x);
+            high_y = high_y.max(vertex.y);
+        }
+        Rect::new(
+            (f64::from(low_x) * 1_000_000.0).round() as i64,
+            (f64::from(low_y) * 1_000_000.0).round() as i64,
+            (f64::from(high_x) * 1_000_000.0).round() as i64,
+            (f64::from(high_y) * 1_000_000.0).round() as i64,
+        )
+    });
+    if bounds.width() <= 0 || bounds.height() <= 0 {
+        return None;
+    }
+    let width = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
+    let height = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
+    if !patches.is_empty() {
+        let steps = (width.max(height) / 16).clamp(4, 24);
+        for patch in &patches {
+            if vertices.len() + (steps + 1) * (steps + 1) > 200_000 {
+                break;
+            }
+            let base = vertices.len();
+            for row in 0..=steps {
+                let v = row as f32 / steps as f32;
+                let bv = bezier_weights(v);
+                for column in 0..=steps {
+                    let u = column as f32 / steps as f32;
+                    let bu = bezier_weights(u);
+                    let mut x = 0.0f32;
+                    let mut y = 0.0f32;
+                    for (row_index, row_weight) in bv.iter().enumerate() {
+                        for (column_index, column_weight) in bu.iter().enumerate() {
+                            let weight = row_weight * column_weight;
+                            x += weight * patch.grid[row_index][column_index][0];
+                            y += weight * patch.grid[row_index][column_index][1];
+                        }
+                    }
+                    let mut color = [0.0f32; 4];
+                    for (channel, value) in color.iter_mut().enumerate() {
+                        let bottom =
+                            (1.0 - v) * patch.colors[0][channel] + v * patch.colors[1][channel];
+                        let top =
+                            (1.0 - v) * patch.colors[3][channel] + v * patch.colors[2][channel];
+                        *value = (1.0 - u) * bottom + u * top;
+                    }
+                    vertices.push(MeshVertex { x, y, color });
+                }
+            }
+            let per_row = steps + 1;
+            for row in 0..steps {
+                for column in 0..steps {
+                    let a = base + row * per_row + column;
+                    let b = a + 1;
+                    let c = a + per_row;
+                    let d = c + 1;
+                    triangles.push([a, b, c]);
+                    triangles.push([b, d, c]);
+                }
+            }
+        }
+    }
+    let mut pixels = vec![0u8; width * height * 4];
+    let background = dict
+        .get(b"Background")
+        .ok()
+        .and_then(|object| doc.dereference(object).ok())
+        .and_then(|(_, object)| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>()
+        })
+        .map(|components| color_space.to_rgba(&components));
+    if let Some(background) = background {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[0] = (background[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[1] = (background[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[2] = (background[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[3] = 255;
+        }
+    }
+    let to_pixel = |vertex: &MeshVertex| -> (f32, f32) {
+        (
+            (vertex.x - bounds.left as f32 / 1_000_000.0) / (bounds.width() as f32 / 1_000_000.0)
+                * width as f32,
+            (bounds.top as f32 / 1_000_000.0 - vertex.y) / (bounds.height() as f32 / 1_000_000.0)
+                * height as f32,
+        )
+    };
+    for [a, b, c] in triangles {
+        let (ax, ay) = to_pixel(&vertices[a]);
+        let (bx, by) = to_pixel(&vertices[b]);
+        let (cx, cy) = to_pixel(&vertices[c]);
+        let denominator = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        if denominator.abs() < 1e-9 {
+            continue;
+        }
+        let min_x = ax.min(bx).min(cx).floor().max(0.0) as usize;
+        let max_x = ax.max(bx).max(cx).ceil().min(width as f32 - 1.0) as usize;
+        let min_y = ay.min(by).min(cy).floor().max(0.0) as usize;
+        let max_y = ay.max(by).max(cy).ceil().min(height as f32 - 1.0) as usize;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let wa = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denominator;
+                let wb = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denominator;
+                let wc = 1.0 - wa - wb;
+                if wa < -0.001 || wb < -0.001 || wc < -0.001 {
+                    continue;
+                }
+                let index = (y * width + x) * 4;
+                for channel in 0..3 {
+                    let value = wa * vertices[a].color[channel]
+                        + wb * vertices[b].color[channel]
+                        + wc * vertices[c].color[channel];
+                    pixels[index + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+                pixels[index + 3] = 255;
+            }
+        }
+    }
+    Some(ShadingData {
+        kind: ShadingKind::Sampled {
+            bounds,
+            clip: bbox,
+            background,
+            width: width as u32,
+            height: height as u32,
+            pixels: Arc::new(pixels),
+        },
+        stops: Vec::new(),
+        extend: [false, false],
+        background: None,
+        bbox: None,
     })
 }
 
@@ -3068,6 +4048,8 @@ fn parse_sampled_shading(
         },
         stops: Vec::new(),
         extend: [false, false],
+        background: None,
+        bbox: None,
     })
 }
 
@@ -3106,11 +4088,8 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
         }
         4 => {
             let stream = function_stream?;
-            let program = String::from_utf8_lossy(&stream.get_plain_content().ok()?)
-                .replace(['{', '}'], " ")
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
+            let program =
+                parse_postscript(&String::from_utf8_lossy(&stream.get_plain_content().ok()?));
             let range = numeric_array(doc, dict.get(b"Range").ok()?)?;
             Some(ShadingFunction::Type4 {
                 program,
@@ -3165,10 +4144,11 @@ fn shading_color(components: &[f32], color_space: &[u8]) -> [f32; 4] {
             let m = components.get(1).copied().unwrap_or(0.0);
             let y = components.get(2).copied().unwrap_or(0.0);
             let k = components.get(3).copied().unwrap_or(0.0);
+            let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
             [
-                (1.0 - c) * (1.0 - k),
-                (1.0 - m) * (1.0 - k),
-                (1.0 - y) * (1.0 - k),
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
                 1.0,
             ]
         }
@@ -3192,6 +4172,23 @@ fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
 
 fn image_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<ImageData> {
     image_data_depth(doc, stream, 0)
+}
+
+fn jbig2_globals(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<Arc<Vec<u8>>> {
+    let parms = stream.dict.get_deref(b"DecodeParms", doc).ok()?;
+    let dict = match parms {
+        Object::Dictionary(dict) => dict,
+        Object::Array(array) => array.iter().find_map(|object| {
+            let (_, object) = doc.dereference(object).ok()?;
+            let dict = object.as_dict().ok()?;
+            dict.get(b"JBIG2Globals").ok()?;
+            Some(dict)
+        })?,
+        _ => return None,
+    };
+    let globals = dict.get_deref(b"JBIG2Globals", doc).ok()?;
+    let globals = globals.as_stream().ok()?;
+    globals.decompressed_content().ok().map(Arc::new)
 }
 
 fn image_data_depth(
@@ -3303,25 +4300,24 @@ fn image_data_depth(
         .unwrap_or(8)
         .clamp(1, 16) as u8;
 
-    let filter = stream
-        .dict
-        .get_deref(b"Filter", doc)
-        .map(|object| match object {
-            Object::Name(name) => name == b"DCTDecode",
-            Object::Array(array) => array
-                .iter()
-                .any(|item| item.as_name().ok() == Some(b"DCTDecode")),
-            _ => false,
-        })
-        .unwrap_or(false);
+    let filters = stream.filters().unwrap_or_default();
+    let filter = if filters.iter().any(|name| *name == b"JBIG2Decode") {
+        ImageFilter::Jbig2 {
+            globals: jbig2_globals(doc, stream),
+        }
+    } else if filters.iter().any(|name| *name == b"DCTDecode") {
+        ImageFilter::Dct
+    } else if filters.iter().any(|name| *name == b"JPXDecode") {
+        ImageFilter::Jpx
+    } else {
+        ImageFilter::Raw
+    };
 
-    let has_terminal_image_filter = stream.filters().is_ok_and(|filters| {
-        filters.iter().any(|filter| {
-            matches!(
-                *filter,
-                b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"
-            )
-        })
+    let has_terminal_image_filter = filters.iter().any(|filter| {
+        matches!(
+            *filter,
+            b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"
+        )
     });
     let data = if has_terminal_image_filter {
         stream
@@ -3338,11 +4334,7 @@ fn image_data_depth(
         height: height as u32,
         bits_per_component,
         color_space,
-        filter: if filter {
-            ImageFilter::Dct
-        } else {
-            ImageFilter::Raw
-        },
+        filter,
         data: Arc::new(data),
         palette,
         mask_ranges: stream
@@ -3473,6 +4465,133 @@ impl OutlinePen for GlyphPen {
     }
 }
 
+fn micro_point(x: f64, y: f64) -> Point {
+    Point::new(
+        (x * 1_000_000.0).round() as i64,
+        (y * 1_000_000.0).round() as i64,
+    )
+}
+
+fn circle_segments(cx: f64, cy: f64, radius: f64, clockwise: bool) -> Vec<PathSegment> {
+    if radius <= 0.0 {
+        return Vec::new();
+    }
+    let k = radius * 0.552_284_749_830_793_6;
+    let anchors = [
+        (cx + radius, cy),
+        (cx, cy + radius),
+        (cx - radius, cy),
+        (cx, cy - radius),
+    ];
+    let controls = [
+        ((cx + radius, cy + k), (cx + k, cy + radius)),
+        ((cx - k, cy + radius), (cx - radius, cy + k)),
+        ((cx - radius, cy - k), (cx - k, cy - radius)),
+        ((cx + k, cy - radius), (cx + radius, cy - k)),
+    ];
+    let mut segments = Vec::with_capacity(6);
+    segments.push(PathSegment::MoveTo(micro_point(anchors[0].0, anchors[0].1)));
+    if clockwise {
+        for index in (0..4).rev() {
+            let (control1, control2) = controls[index];
+            let end = anchors[index];
+            segments.push(PathSegment::CubicTo {
+                control1: micro_point(control2.0, control2.1),
+                control2: micro_point(control1.0, control1.1),
+                to: micro_point(end.0, end.1),
+            });
+        }
+    } else {
+        for index in 0..4 {
+            let (control1, control2) = controls[index];
+            let end = anchors[(index + 1) % 4];
+            segments.push(PathSegment::CubicTo {
+                control1: micro_point(control1.0, control1.1),
+                control2: micro_point(control2.0, control2.1),
+                to: micro_point(end.0, end.1),
+            });
+        }
+    }
+    segments.push(PathSegment::Close);
+    segments
+}
+
+/// The page-space region where an axial/radial shading is defined when both
+/// `/Extend` entries are false.  Outside this region the `/Background` colour
+/// (or nothing) is painted.
+fn shading_domain_segments(kind: &ShadingKind, matrix: Matrix) -> Option<Vec<PathSegment>> {
+    match kind {
+        ShadingKind::Axial { start, end } => {
+            let (sx, sy) = matrix.apply_xy(f64::from(start[0]), f64::from(start[1]));
+            let (ex, ey) = matrix.apply_xy(f64::from(end[0]), f64::from(end[1]));
+            let dx = ex - sx;
+            let dy = ey - sy;
+            let length = dx.hypot(dy);
+            if length < 1e-9 {
+                return None;
+            }
+            let nx = -dy / length;
+            let ny = dx / length;
+            let extent = 10_000.0;
+            let points = [
+                (sx + nx * extent, sy + ny * extent),
+                (ex + nx * extent, ey + ny * extent),
+                (ex - nx * extent, ey - ny * extent),
+                (sx - nx * extent, sy - ny * extent),
+            ];
+            let mut segments = Vec::with_capacity(5);
+            for (index, (x, y)) in points.iter().enumerate() {
+                segments.push(if index == 0 {
+                    PathSegment::MoveTo(micro_point(*x, *y))
+                } else {
+                    PathSegment::LineTo(micro_point(*x, *y))
+                });
+            }
+            segments.push(PathSegment::Close);
+            Some(segments)
+        }
+        ShadingKind::Radial {
+            start,
+            start_radius,
+            end,
+            end_radius,
+        } => {
+            let (sx, sy) = matrix.apply_xy(f64::from(start[0]), f64::from(start[1]));
+            let (ex, ey) = matrix.apply_xy(f64::from(end[0]), f64::from(end[1]));
+            let (ox, oy) = matrix.apply_xy(0.0, 0.0);
+            let (ux, uy) = matrix.apply_xy(1.0, 0.0);
+            let (vx, vy) = matrix.apply_xy(0.0, 1.0);
+            let scale = ((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy)) / 2.0;
+            let mut segments = circle_segments(ex, ey, f64::from(*end_radius) * scale, true);
+            segments.extend(circle_segments(
+                sx,
+                sy,
+                f64::from(*start_radius) * scale,
+                false,
+            ));
+            Some(segments)
+        }
+        ShadingKind::Sampled { .. } => None,
+    }
+}
+
+fn fill_rect_op(rect: Rect, color: [f32; 4]) -> DrawOp {
+    DrawOp::Path {
+        segments: vec![
+            PathSegment::MoveTo(Point::new(rect.left, rect.bottom)),
+            PathSegment::LineTo(Point::new(rect.right, rect.bottom)),
+            PathSegment::LineTo(Point::new(rect.right, rect.top)),
+            PathSegment::LineTo(Point::new(rect.left, rect.top)),
+            PathSegment::Close,
+        ],
+        bbox: rect,
+        fill: Some(color),
+        stroke: None,
+        width: 0.0,
+        even_odd: false,
+    }
+}
+
 fn path_bbox(segments: &[PathSegment]) -> Rect {
     let mut points = Vec::new();
     for segment in segments {
@@ -3545,6 +4664,22 @@ fn transform_bbox(matrix: Matrix, left: f64, bottom: f64, right: f64, top: f64) 
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
+
+    #[test]
+    fn type4_sweep_trace() {
+        let source = "{exch atan 360 div\ndup 0 le {pop .333 .333 .333 }\n{dup 1 le {dup -.06666667 mul .333 add exch\ndup -.06666667 mul .333 add exch\n-.06666667 mul .333 add }\n{pop .267 .267 .267} ifelse\n} ifelse\n}";
+        let program = parse_postscript(source);
+        for (x, y) in [
+            (10.0, 10.0),
+            (-10.0, 10.0),
+            (10.0, -10.0),
+            (-10.0, -10.0),
+            (100.0, 0.0),
+            (0.0, 100.0),
+        ] {
+            println!("{:?} -> {:?}", (x, y), eval_type4(&program, &[x, y], 3));
+        }
+    }
 
     fn page_with_type0_text(content: &str) -> (Document, ObjectId) {
         let to_unicode = r#"
@@ -3719,10 +4854,7 @@ end
         let space = PdfColorSpace::Separation {
             alternate: Box::new(PdfColorSpace::Cmyk),
             tint: Some(ShadingFunction::Type4 {
-                program: "0 0 3 -1 roll"
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect(),
+                program: parse_postscript("0 0 3 -1 roll"),
                 outputs: 4,
             }),
         };
@@ -3941,7 +5073,13 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, display_list) = interpreter.finish_page();
-        match display_list.ops.first() {
+        let Some(DrawOp::Clip { ops, .. }) = display_list.ops.first() else {
+            panic!(
+                "expected the form bbox clip, got {:?}",
+                display_list.ops.first()
+            );
+        };
+        match ops.first() {
             Some(DrawOp::Path { bbox, .. }) => {
                 assert_eq!(
                     *bbox,
