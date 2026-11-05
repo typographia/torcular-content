@@ -1107,7 +1107,8 @@ impl Interpreter {
                     if let Some(shading) = self.shadings.get(name).cloned() {
                         let page = self.core.page.page_box.crop;
                         let ctm = self.core.ctm;
-                        let (bbox, sampled_background, sampled_clip) = match &shading.kind {
+                        let (bbox, shading, sampled_background, sampled_clip) = match &shading.kind
+                        {
                             ShadingKind::Sampled {
                                 bounds,
                                 clip,
@@ -1121,6 +1122,7 @@ impl Interpreter {
                                     bounds.right as f64 / 1_000_000.0,
                                     bounds.top as f64 / 1_000_000.0,
                                 ),
+                                shading.clone(),
                                 *background,
                                 clip.as_ref().map(|clip| {
                                     transform_bbox(
@@ -1132,7 +1134,40 @@ impl Interpreter {
                                     )
                                 }),
                             ),
-                            _ => (page, None, None),
+                            ShadingKind::Axial { start, end } => {
+                                let (sx, sy) =
+                                    ctm.apply_xy(f64::from(start[0]), f64::from(start[1]));
+                                let (ex, ey) = ctm.apply_xy(f64::from(end[0]), f64::from(end[1]));
+                                let mut transformed = (*shading).clone();
+                                transformed.kind = ShadingKind::Axial {
+                                    start: [sx as f32, sy as f32],
+                                    end: [ex as f32, ey as f32],
+                                };
+                                (page, Arc::new(transformed), None, None)
+                            }
+                            ShadingKind::Radial {
+                                start,
+                                start_radius,
+                                end,
+                                end_radius,
+                            } => {
+                                let (sx, sy) =
+                                    ctm.apply_xy(f64::from(start[0]), f64::from(start[1]));
+                                let (ex, ey) = ctm.apply_xy(f64::from(end[0]), f64::from(end[1]));
+                                let (ox, oy) = ctm.apply_xy(0.0, 0.0);
+                                let (ux, uy) = ctm.apply_xy(1.0, 0.0);
+                                let (vx, vy) = ctm.apply_xy(0.0, 1.0);
+                                let scale = (((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy))
+                                    / 2.0) as f32;
+                                let mut transformed = (*shading).clone();
+                                transformed.kind = ShadingKind::Radial {
+                                    start: [sx as f32, sy as f32],
+                                    start_radius: start_radius * scale,
+                                    end: [ex as f32, ey as f32],
+                                    end_radius: end_radius * scale,
+                                };
+                                (page, Arc::new(transformed), None, None)
+                            }
                         };
                         let background = sampled_background.or(shading.background);
                         let shading_clip = sampled_clip.or_else(|| {
@@ -1465,6 +1500,7 @@ impl Interpreter {
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
                     width: self.line_width,
                     even_odd,
+                    glyph_origin: None,
                 });
             }
         } else if let Some(pattern) = pattern {
@@ -1477,6 +1513,7 @@ impl Interpreter {
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
                     width: self.line_width,
                     even_odd,
+                    glyph_origin: None,
                 });
             }
         } else {
@@ -1487,6 +1524,7 @@ impl Interpreter {
                 stroke: stroke.then_some(with_alpha(self.stroke, self.stroke_alpha)),
                 width: self.line_width,
                 even_odd,
+                glyph_origin: None,
             });
         }
         if let Some((clip, segments)) = self.pending_clip.take() {
@@ -1895,6 +1933,7 @@ impl Interpreter {
                     if (4..=7).contains(&mode) {
                         self.text_clip.extend_from_slice(&pen.segments);
                     }
+                    let glyph_origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
                     if matches!(mode, 0 | 2 | 4 | 6) {
                         let shading_pattern = self.fill_shading_pattern.clone();
                         let pattern = self.fill_pattern.clone();
@@ -1912,6 +1951,7 @@ impl Interpreter {
                                     stroke: None,
                                     width: 0.0,
                                     even_odd: false,
+                                    glyph_origin,
                                 });
                             }
                         }
@@ -1924,6 +1964,7 @@ impl Interpreter {
                             stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
                             width: self.line_width,
                             even_odd: false,
+                            glyph_origin,
                         });
                     }
                 } else if matches!(mode, 0..=2) && !glyph_text.trim().is_empty() {
@@ -3291,17 +3332,10 @@ fn parse_shading(
     }
     let function = parse_function(doc, dict.get(b"Function").ok()?)?;
     let color_space = dict
-        .get_deref(b"ColorSpace", doc)
+        .get(b"ColorSpace")
         .ok()
-        .and_then(|object| match object {
-            Object::Name(name) => Some(name.clone()),
-            Object::Array(array) => array
-                .first()
-                .and_then(|first| first.as_name().ok())
-                .map(Vec::from),
-            _ => None,
-        })
-        .unwrap_or_else(|| b"DeviceRGB".to_vec());
+        .and_then(|object| parse_color_space(doc, object))
+        .unwrap_or(PdfColorSpace::Rgb);
     let extend = dict
         .get_deref(b"Extend", doc)
         .and_then(Object::as_array)
@@ -3320,7 +3354,7 @@ fn parse_shading(
     for index in 0..=32 {
         let t = index as f32 / 32.0;
         let components = function.eval(t);
-        stops.push((t, shading_color(&components, &color_space)));
+        stops.push((t, color_space.to_rgba(&components)));
     }
 
     let kind = if shading_type == 3 {
@@ -3350,7 +3384,7 @@ fn parse_shading(
                         .and_then(|(_, object)| object.as_float().ok())
                 })
                 .collect::<Vec<_>>();
-            shading_color(&components, &color_space)
+            color_space.to_rgba(&components)
         });
     let bbox = dict
         .get(b"BBox")
@@ -3779,8 +3813,14 @@ fn parse_mesh_shading(
     if bounds.width() <= 0 || bounds.height() <= 0 {
         return None;
     }
-    let width = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
-    let height = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
+    // Mesh coordinates are often normalized to a 0..1 square; a texture at
+    // one sample per shading unit would collapse the mesh to a solid colour.
+    let width = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize)
+        .max(256)
+        .clamp(1, 512);
+    let height = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize)
+        .max(256)
+        .clamp(1, 512);
     if !patches.is_empty() {
         let steps = (width.max(height) / 16).clamp(4, 24);
         for patch in &patches {
@@ -3992,8 +4032,12 @@ fn parse_sampled_shading(
         .ok()
         .and_then(|object| parse_color_space(doc, object))
         .unwrap_or(PdfColorSpace::Rgb);
-    let steps_x = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
-    let steps_y = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize).clamp(1, 512);
+    let steps_x = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize)
+        .max(128)
+        .clamp(1, 512);
+    let steps_y = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize)
+        .max(128)
+        .clamp(1, 512);
     let width = steps_x + 1;
     let height = steps_y + 1;
     let mut pixels = Vec::with_capacity(width * height * 4);
@@ -4133,34 +4177,6 @@ fn numeric_array(doc: &Document, object: &Object) -> Option<Vec<f32>> {
     )
 }
 
-fn shading_color(components: &[f32], color_space: &[u8]) -> [f32; 4] {
-    match color_space {
-        b"DeviceGray" => {
-            let value = components.first().copied().unwrap_or(0.0);
-            [value, value, value, 1.0]
-        }
-        b"DeviceCMYK" => {
-            let c = components.first().copied().unwrap_or(0.0);
-            let m = components.get(1).copied().unwrap_or(0.0);
-            let y = components.get(2).copied().unwrap_or(0.0);
-            let k = components.get(3).copied().unwrap_or(0.0);
-            let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
-            [
-                f32::from(rgb[0]) / 255.0,
-                f32::from(rgb[1]) / 255.0,
-                f32::from(rgb[2]) / 255.0,
-                1.0,
-            ]
-        }
-        _ => [
-            components.first().copied().unwrap_or(0.0),
-            components.get(1).copied().unwrap_or(0.0),
-            components.get(2).copied().unwrap_or(0.0),
-            1.0,
-        ],
-    }
-}
-
 fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [
         color[0],
@@ -4244,14 +4260,16 @@ fn image_data_depth(
             .unwrap_or(0)
             .clamp(0, 65535) as usize;
         let lookup = array.get(3).and_then(|object| match object {
-            Object::String(data, _) => Some(data.as_slice()),
-            Object::Reference(id) => doc
-                .get_object(*id)
-                .ok()
-                .and_then(|object| object.as_str().ok()),
+            Object::String(data, _) => Some(data.clone()),
+            Object::Reference(id) => match doc.get_object(*id).ok()? {
+                Object::String(data, _) => Some(data.clone()),
+                Object::Stream(stream) => stream.get_plain_content().ok(),
+                _ => None,
+            },
+            Object::Stream(stream) => stream.get_plain_content().ok(),
             _ => None,
         });
-        if let Some(lookup) = lookup {
+        if let Some(lookup) = lookup.as_deref() {
             let entries = (high + 1).min(lookup.len() / base_components);
             let mut colors = Vec::with_capacity(entries);
             for index in 0..entries {
@@ -4261,17 +4279,12 @@ fn image_data_depth(
                         let gray = lookup[offset];
                         [gray, gray, gray]
                     }
-                    4 => {
-                        let c = lookup[offset] as u16;
-                        let m = lookup[offset + 1] as u16;
-                        let y = lookup[offset + 2] as u16;
-                        let k = lookup[offset + 3] as u16;
-                        [
-                            ((255 - c) * (255 - k) / 255) as u8,
-                            ((255 - m) * (255 - k) / 255) as u8,
-                            ((255 - y) * (255 - k) / 255) as u8,
-                        ]
-                    }
+                    4 => torcular_render::cmyk::to_rgb(
+                        lookup[offset],
+                        lookup[offset + 1],
+                        lookup[offset + 2],
+                        lookup[offset + 3],
+                    ),
                     _ => [lookup[offset], lookup[offset + 1], lookup[offset + 2]],
                 };
                 colors.push(color);
@@ -4589,6 +4602,7 @@ fn fill_rect_op(rect: Rect, color: [f32; 4]) -> DrawOp {
         stroke: None,
         width: 0.0,
         even_odd: false,
+        glyph_origin: None,
     }
 }
 
@@ -4666,18 +4680,29 @@ mod tests {
     use torcular_syntax::lopdf::{dictionary, Stream};
 
     #[test]
-    fn type4_sweep_trace() {
+    fn devicen_tint_transforms_reach_cmyk() {
+        let black = "{1.000000 2 1 roll 1.000000 2 1 roll 1.000000 2 1 roll 0 index 1.000000 cvr exch sub 2 1 roll 5 -1 roll 1.000000 cvr exch sub 5 1 roll 4 -1 roll 1.000000 cvr exch sub 4 1 roll 3 -1 roll 1.000000 cvr exch sub 3 1 roll 2 -1 roll 1.000000 cvr exch sub 2 1 roll pop}";
+        let black = parse_postscript(black);
+        assert_eq!(eval_type4(&black, &[0.5], 4), vec![0.0, 0.0, 0.0, 0.5]);
+
+        let cmy = "{2 index 1.000000 cvr exch sub 4 1 roll 1 index 1.000000 cvr exch sub 4 1 roll 0 index 1.000000 cvr exch sub 4 1 roll 1.000000 4 1 roll 7 -1 roll 1.000000 cvr exch sub 7 1 roll 6 -1 roll 1.000000 cvr exch sub 6 1 roll 5 -1 roll 1.000000 cvr exch sub 5 1 roll 4 -1 roll 1.000000 cvr exch sub 4 1 roll pop pop pop}";
+        let cmy = parse_postscript(cmy);
+        assert_eq!(
+            eval_type4(&cmy, &[0.0, 1.0, 1.0], 4),
+            vec![0.0, 1.0, 1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn type4_postscript_control_flow() {
         let source = "{exch atan 360 div\ndup 0 le {pop .333 .333 .333 }\n{dup 1 le {dup -.06666667 mul .333 add exch\ndup -.06666667 mul .333 add exch\n-.06666667 mul .333 add }\n{pop .267 .267 .267} ifelse\n} ifelse\n}";
         let program = parse_postscript(source);
-        for (x, y) in [
-            (10.0, 10.0),
-            (-10.0, 10.0),
-            (10.0, -10.0),
-            (-10.0, -10.0),
-            (100.0, 0.0),
-            (0.0, 100.0),
-        ] {
-            println!("{:?} -> {:?}", (x, y), eval_type4(&program, &[x, y], 3));
+        for (x, y) in [(10.0, 10.0), (-10.0, 10.0), (10.0, -10.0), (0.0, 100.0)] {
+            let color = eval_type4(&program, &[x, y], 3);
+            assert_eq!(color.len(), 3);
+            assert!((0.0..=1.0).contains(&color[0]));
+            assert_eq!(color[0], color[1]);
+            assert_eq!(color[1], color[2]);
         }
     }
 
