@@ -1691,6 +1691,16 @@ impl Interpreter {
     }
 
     fn emit_tiling_pattern(&mut self, pattern: &PatternData, segments: &[PathSegment], bbox: Rect) {
+        // pdfium draws nothing for a tiling pattern whose /XStep or /YStep
+        // is missing or zero (CPDF_RenderTiling::Draw bails), so the marked
+        // path stays unfilled rather than falling back to a solid colour.
+        if !pattern.x_step.is_finite()
+            || !pattern.y_step.is_finite()
+            || pattern.x_step == 0.0
+            || pattern.y_step == 0.0
+        {
+            return;
+        }
         let paint_ctm = self.core.ctm;
         let pattern_to_page = pattern.form.matrix.then(paint_ctm);
         let Some(inverse) = pattern_to_page.inverse() else {
@@ -2360,7 +2370,14 @@ fn collect_patterns(
     let mut patterns = BTreeMap::new();
     let mut shading_patterns = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_patterns(doc, resource, search, &mut patterns, &mut shading_patterns);
+        extend_patterns(
+            doc,
+            resource,
+            search,
+            &mut patterns,
+            &mut shading_patterns,
+            0,
+        );
     }
     (patterns, shading_patterns)
 }
@@ -2371,7 +2388,11 @@ fn extend_patterns(
     search: &crate::substitute::FontSearch,
     patterns: &mut BTreeMap<Vec<u8>, Arc<PatternData>>,
     shading_patterns: &mut BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
+    depth: usize,
 ) {
+    if depth > 8 {
+        return;
+    }
     let Ok(entries) = resource
         .get_deref(b"Pattern", doc)
         .and_then(Object::as_dict)
@@ -2478,13 +2499,13 @@ fn extend_patterns(
                 .ok()
                 .map(f64::from)
         };
-        let (Some(x_step), Some(y_step)) = (step(b"XStep"), step(b"YStep")) else {
-            continue;
-        };
-        if x_step == 0.0 || y_step == 0.0 {
-            continue;
-        }
-        let Some(form) = form_data(doc, stream, 0, search) else {
+        // A missing /XStep or /YStep is malformed, but pdfium still loads
+        // the pattern (its GetFloatFor defaults to 0) and skips the fill at
+        // render time instead of falling back to a solid colour.  Keep the
+        // pattern registered with zero steps and let the emit path decide.
+        let x_step = step(b"XStep").unwrap_or(0.0);
+        let y_step = step(b"YStep").unwrap_or(0.0);
+        let Some(form) = form_data(doc, stream, depth + 1, search) else {
             continue;
         };
         patterns.insert(
@@ -2646,6 +2667,7 @@ fn form_data(
             search,
             &mut resources.patterns,
             &mut resources.shading_patterns,
+            depth,
         );
         extend_properties(doc, resource, &mut resources.properties);
         extend_color_spaces(doc, resource, &mut resources.color_spaces);
@@ -5072,6 +5094,141 @@ end
         // The replacement consumes the original four-glyph advance.
         let total: i64 = replaced.iter().map(|glyph| glyph.advance.x).sum();
         assert_eq!(total, 28_800_000);
+    }
+
+    #[test]
+    fn a_zero_step_pattern_leaves_the_path_unfilled() {
+        // bug_451265: a tiling pattern without /XStep//YStep is malformed;
+        // pdfium loads it (steps default to zero) and draws nothing for the
+        // fill instead of falling back to the current colour.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "PatternType" => Object::Integer(1),
+                "BBox" => vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(100),
+                    Object::Integer(100),
+                ],
+                "PaintType" => Object::Integer(1),
+                "TilingType" => Object::Integer(1),
+            },
+            b"0 0 50 50 re f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! {
+                "P0" => pattern_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P0 scn 0 0 100 100 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // The marked path is not filled with a fallback colour: no filled
+        // path op reaches the display list.
+        let has_fill = display_list
+            .ops
+            .iter()
+            .any(|op| matches!(op, torcular_render::DrawOp::Path { fill: Some(_), .. }));
+        assert!(!has_fill, "unexpected fill ops: {:?}", display_list.ops);
+    }
+
+    #[test]
+    fn a_pattern_form_cycle_terminates() {
+        // bug_451265's object graph: a pattern whose form fills with the
+        // pattern again through a form cycle.  The resource walk must stop
+        // instead of recursing forever.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        // Form A fills with the pattern; the pattern's form invokes form A.
+        let pattern_id = doc.new_object_id();
+        let form_a_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "Resources" => dictionary! {
+                    "Pattern" => dictionary! {
+                        "P0" => Object::Reference(pattern_id),
+                    },
+                },
+                "BBox" => vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(100),
+                    Object::Integer(100),
+                ],
+            },
+            b"/Pattern cs /P0 scn 0 0 100 100 re f".to_vec(),
+        ));
+        doc.objects.insert(
+            pattern_id,
+            Object::Stream(Stream::new(
+                dictionary! {
+                    "PatternType" => Object::Integer(1),
+                    "BBox" => vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(100),
+                        Object::Integer(100),
+                    ],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! {
+                            "A" => Object::Reference(form_a_id),
+                        },
+                    },
+                },
+                b"/A Do".to_vec(),
+            )),
+        );
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "A" => Object::Reference(form_a_id),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/A Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        // Termination is the assertion: this used to overflow the stack.
+        interpreter.run_page(&doc, page_id).unwrap();
     }
 
     #[test]
