@@ -7,12 +7,16 @@
 pub mod cmap;
 pub mod font;
 pub mod interp;
+pub mod metadata;
+pub mod outline;
 pub mod page;
 pub mod standard_font_cid;
 pub mod substitute;
 
 pub use font::Font;
 pub use interp::{page_fonts, page_fonts_with_search, InterpretError, Interpreter};
+pub use metadata::{document_metadata, DocumentMetadata};
+pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use substitute::{FontRequest, FontSearch, SubstituteFont};
 

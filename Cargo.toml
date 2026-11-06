@@ -11,6 +11,7 @@ torcular-syntax = { path = "../torcular-syntax" }
 torcular-layout = { path = "../torcular-layout" }
 torcular-render = { path = "../torcular-render" }
 encoding_rs = "0.8"
+indexmap = "2"
 skrifa = "0.45"
 stet-fonts = "0.8"
 
