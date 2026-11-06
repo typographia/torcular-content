@@ -6,6 +6,7 @@
 
 pub mod cmap;
 pub mod font;
+pub mod forms;
 pub mod interp;
 pub mod labels;
 pub mod links;
@@ -16,6 +17,7 @@ pub mod standard_font_cid;
 pub mod substitute;
 
 pub use font::Font;
+pub use forms::{document_form_fields, FieldType, FormField};
 pub use interp::{page_fonts, page_fonts_with_search, InterpretError, Interpreter};
 pub use labels::{document_page_labels, PageLabel};
 pub use links::{document_links, Link, LinkTarget};
