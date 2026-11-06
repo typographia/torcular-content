@@ -83,6 +83,10 @@ pub struct Font {
     pub identity_encoding: bool,
     /// A simple-font code → text map built from its encoding.
     pub simple_text: HashMap<u8, String>,
+    /// A simple-font code → glyph-name map from `/Encoding /Differences`.
+    /// The PDF encoding is authoritative over the font program's built-in
+    /// encoding, and outline lookups need the names, not just the text.
+    pub simple_glyph_names: Vec<String>,
     /// The simple font declares `/Encoding /WinAnsiEncoding` (or a
     /// dictionary whose `/BaseEncoding` does), so widths follow WinAnsi.
     pub win_ansi: bool,
@@ -152,6 +156,8 @@ impl Default for Font {
             unicode_utf16: false,
             identity_encoding: false,
             simple_text: HashMap::new(),
+
+            simple_glyph_names: vec![String::new(); 256],
             win_ansi: false,
             font_data: None,
             cid_to_gid: None,
@@ -607,10 +613,16 @@ impl Font {
 
     fn stet_outline_to(&self, code: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
         if let Some(font) = &self.parsed_type1 {
-            let Some(name) = font.encoding.get(code as usize) else {
+            let name = self
+                .simple_glyph_names
+                .get(code as usize)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .or_else(|| font.encoding.get(code as usize).cloned());
+            let Some(name) = name else {
                 return false;
             };
-            let Some(charstring) = font.charstrings.get(name) else {
+            let Some(charstring) = font.charstrings.get(&name) else {
                 return false;
             };
             let Ok(result) = execute_charstring(charstring, &font.subrs, font.len_iv, false) else {
@@ -630,7 +642,20 @@ impl Font {
             let gid = if font.is_cid {
                 font.cid_to_gid.get(cid).copied()
             } else {
-                font.encoding.get(cid).copied().filter(|gid| *gid != 0)
+                // The PDF `/Encoding /Differences` is authoritative over the
+                // CFF's built-in `/Encoding`, which PDF producers often leave
+                // as a standard encoding unrelated to the subset codes.
+                self.simple_glyph_names
+                    .get(cid)
+                    .filter(|name| !name.is_empty())
+                    .and_then(|name| {
+                        font.charset
+                            .iter()
+                            .position(|candidate| candidate == name)
+                            .map(|gid| gid as u16)
+                    })
+                    .or_else(|| font.encoding.get(cid).copied())
+                    .filter(|gid| *gid != 0)
             };
             let Some(gid) = gid else {
                 return false;
@@ -996,6 +1021,22 @@ impl Font {
         }
         if self.base_name.to_ascii_lowercase().contains("zapfdingbats") {
             self.read_dingbat_differences(doc, dict);
+        }
+        if let Ok(encoding) = dict.get_deref(b"Encoding", doc).and_then(Object::as_dict) {
+            if let Ok(differences) = encoding
+                .get_deref(b"Differences", doc)
+                .and_then(Object::as_array)
+            {
+                let mut code = 0usize;
+                for item in differences {
+                    if let Ok(value) = item.as_i64() {
+                        code = value.clamp(0, 255) as usize;
+                    } else if let Ok(name) = item.as_name() {
+                        self.simple_glyph_names[code] = String::from_utf8_lossy(name).into_owned();
+                        code = (code + 1).min(255);
+                    }
+                }
+            }
         }
     }
 
@@ -1755,4 +1796,91 @@ fn numeric(doc: &Document, object: &Object) -> Option<f64> {
         .ok()
         .and_then(|(_, object)| object.as_float().ok())
         .map(f64::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use torcular_syntax::lopdf::{dictionary, Stream};
+
+    /// Counts outline segments without needing a rendering surface.
+    #[derive(Default)]
+    struct CountingPen {
+        segments: usize,
+    }
+
+    impl skrifa::outline::OutlinePen for CountingPen {
+        fn move_to(&mut self, _x: f32, _y: f32) {
+            self.segments += 1;
+        }
+
+        fn line_to(&mut self, _x: f32, _y: f32) {
+            self.segments += 1;
+        }
+
+        fn quad_to(&mut self, _cx: f32, _cy: f32, _x: f32, _y: f32) {
+            self.segments += 1;
+        }
+
+        fn curve_to(&mut self, _cx0: f32, _cy0: f32, _cx1: f32, _cy1: f32, _x: f32, _y: f32) {
+            self.segments += 1;
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn differences_names_drive_cff_outline_lookup() {
+        // A FontFile3/Type1C (bare CFF) simple font whose PDF `/Encoding
+        // /Differences` re-maps the content codes: the outline lookup must
+        // resolve the code through the Differences glyph name into the CFF
+        // charset.  Producers often leave the CFF's own `/Encoding` as a
+        // standard encoding that does not match the subset codes at all,
+        // which rendered such runs as layout boxes.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let cff_id = doc.add_object(Stream::new(
+            dictionary! {},
+            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "AAAAAA+Subset",
+            "FontFile3" => cff_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(1),
+                Object::Name(b"H".to_vec()),
+                Object::Name(b"e".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "AAAAAA+Subset",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+            "FirstChar" => 1,
+            "LastChar" => 2,
+            "Widths" => vec![700.into(), 500.into()],
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let mut pen = CountingPen::default();
+        assert!(font.outline_to(1, 1, 12.0, &mut pen), "code 1 -> /H");
+        assert!(pen.segments > 0, "the /H outline reached the pen");
+        pen.segments = 0;
+        assert!(font.outline_to(2, 1, 12.0, &mut pen), "code 2 -> /e");
+        assert!(pen.segments > 0, "the /e outline reached the pen");
+        // A code outside the Differences map still resolves through the
+        // CFF's own encoding ('a' is a standard-code glyph in FoxitSans).
+        assert!(
+            font.outline_to(u32::from(b'a'), 1, 12.0, &mut pen),
+            "code 'a' via the CFF encoding"
+        );
+    }
 }
