@@ -408,14 +408,41 @@ impl FontRequest {
             _ => Vec::new(),
         };
         candidates.push(self.family.as_str());
-        let generic: &[&str] = if self.monospace {
-            &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"]
-        } else if self.serif {
-            &["Liberation Serif", "DejaVu Serif", "Noto Serif"]
+        // A known CJK family never falls back to the western generic faces:
+        // those lack CJK glyphs entirely, so the runs would render nothing.
+        // Alias to the installed CJK families instead (see cjk_style_alias).
+        if let Some(prefer_serif) = cjk_style_alias(&key) {
+            let cjk: &[&str] = if prefer_serif {
+                &[
+                    "Noto Serif CJK SC",
+                    "Noto Serif CJK TC",
+                    "Noto Serif CJK",
+                    "Source Han Serif",
+                    "AR PL UMing",
+                    "SimSun",
+                    "NSimSun",
+                ]
+            } else {
+                &[
+                    "Noto Sans CJK SC",
+                    "Noto Sans CJK",
+                    "Source Han Sans",
+                    "WenQuanYi Zen Hei",
+                    "SimHei",
+                    "Microsoft YaHei",
+                ]
+            };
+            candidates.extend_from_slice(cjk);
         } else {
-            &["Liberation Sans", "DejaVu Sans", "Noto Sans"]
-        };
-        candidates.extend_from_slice(generic);
+            let generic: &[&str] = if self.monospace {
+                &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"]
+            } else if self.serif {
+                &["Liberation Serif", "DejaVu Serif", "Noto Serif"]
+            } else {
+                &["Liberation Sans", "DejaVu Sans", "Noto Sans"]
+            };
+            candidates.extend_from_slice(generic);
+        }
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         for candidate in candidates {
@@ -802,7 +829,29 @@ impl FontSearch {
                 best = Some(key);
             }
         }
-        let (_, _, _, index) = best?;
+        let index = match best {
+            Some((_, _, _, index)) => index,
+            // CJK alias fallback: known CJK family names map to the installed
+            // CJK-capable faces (Noto CJK, Source Han, WenQuanYi…) even when
+            // the requested family is absent from the system.
+            None => {
+                let prefer_serif = request
+                    .candidates()
+                    .iter()
+                    .find_map(|c| cjk_style_alias(&normalize_name(c)))?;
+                let mut best_score: Option<(u8, usize)> = None;
+                for (entry_index, entry) in state.entries.iter().enumerate() {
+                    let Some(score) = cjk_fallback_score(&entry.normalized, prefer_serif) else {
+                        continue;
+                    };
+                    let key = (score, entry_index);
+                    if best_score.is_none_or(|current| key < current) {
+                        best_score = Some(key);
+                    }
+                }
+                best_score?.1
+            }
+        };
         let entry = state.entries[index].clone();
         let key = entry.cache_key();
         if let Some(font) = state.cache.get(&key) {
@@ -1020,6 +1069,70 @@ fn read_font_entries(path: &Path, configured: bool, entries: &mut Vec<FontEntry>
     }
 }
 
+/// CJK families commonly requested by CJK PDFs, with the glyph style to
+/// prefer when falling back to an installed CJK face.  pdfium resolves these
+/// through fontconfig aliases; without the same fallback the runs render no
+/// glyphs at all (`ch_1.pdf`).
+fn cjk_style_alias(normalized_family: &str) -> Option<bool> {
+    // (family, prefer-serif).  Song/Kai/Fang faces are brush or song style
+    // (serif-like); Hei/YaHei/Gothic faces are sans.
+    const SERIF: &[&str] = &[
+        "simsun",
+        "nsimsun",
+        "stsong",
+        "stzhongsong",
+        "song",
+        "sung",
+        "stkaiti",
+        "kaiti",
+        "stfangsong",
+        "fangsong",
+        "ming",
+        "uming",
+    ];
+    const SANS: &[&str] = &[
+        "simhei",
+        "stxihei",
+        "heiti",
+        "microsoftyahei",
+        "yahei",
+        "msung",
+        "gothic",
+        "hei",
+    ];
+    if SERIF.iter().any(|alias| normalized_family.contains(alias)) {
+        return Some(true);
+    }
+    if SANS.iter().any(|alias| normalized_family.contains(alias)) {
+        return Some(false);
+    }
+    None
+}
+
+/// Ranks an installed face as a CJK fallback for the requested style.
+/// Lower is better; `None` marks the face as not CJK-capable.
+fn cjk_fallback_score(normalized_face: &str, prefer_serif: bool) -> Option<u8> {
+    if normalized_face.contains("cjk") {
+        let style_matches = (prefer_serif && normalized_face.contains("serif"))
+            || (!prefer_serif && normalized_face.contains("sans"));
+        return Some(if style_matches { 0 } else { 1 });
+    }
+    for marker in [
+        "sourcehan",
+        "sourcehanserif",
+        "sourcehansans",
+        "wenquanyi",
+        "ukai",
+        "uming",
+        "arpl",
+    ] {
+        if normalized_face.contains(marker) {
+            return Some(2);
+        }
+    }
+    None
+}
+
 fn normalize_name(name: &str) -> String {
     name.chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -1172,5 +1285,24 @@ mod tests {
             .resolve(&FontRequest::from_base_font("Courier"))
             .expect("mono");
         assert_eq!(mono.family, "Courier");
+    }
+
+    #[test]
+    fn cjk_family_aliases_resolve_to_installed_cjk_faces() {
+        // The CLI search includes installed system fonts; the bundled package
+        // has no CJK faces, so this test needs the environment scan.
+        let search = FontSearch::from_environment();
+        for family in ["STKaiti", "SimSun", "KaiTi", "SimHei"] {
+            let request = FontRequest::from_base_font(family);
+            let resolved = search.resolve(&request);
+            let font = resolved.unwrap_or_else(|| panic!("{family} did not resolve"));
+            let normalized = normalize_name(&font.family);
+            assert!(
+                cjk_fallback_score(&normalized, true).is_some()
+                    || cjk_fallback_score(&normalized, false).is_some(),
+                "{family} resolved to non-CJK face {}",
+                font.family
+            );
+        }
     }
 }
