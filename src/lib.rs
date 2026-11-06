@@ -7,6 +7,7 @@
 pub mod cmap;
 pub mod font;
 pub mod interp;
+pub mod labels;
 pub mod metadata;
 pub mod outline;
 pub mod page;
@@ -15,6 +16,7 @@ pub mod substitute;
 
 pub use font::Font;
 pub use interp::{page_fonts, page_fonts_with_search, InterpretError, Interpreter};
+pub use labels::{document_page_labels, PageLabel};
 pub use metadata::{document_metadata, DocumentMetadata};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
