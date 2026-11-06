@@ -1801,7 +1801,6 @@ fn numeric(doc: &Document, object: &Object) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use torcular_syntax::lopdf::{dictionary, Stream};
 
     /// Counts outline segments without needing a rendering surface.
