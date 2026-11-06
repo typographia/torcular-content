@@ -1041,6 +1041,7 @@ fn environment_config() -> (Vec<PathBuf>, bool, bool) {
 }
 
 fn system_font_directories() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut paths = Vec::new();
     #[cfg(target_os = "linux")]
     {
