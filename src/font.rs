@@ -189,6 +189,23 @@ impl Default for Font {
     }
 }
 
+/// Resolves a ToUnicode scalar against a CFF charset using Adobe's
+/// `uniXXXX`/`uXXXXX` glyph-name convention (PDFlib-style subsets name their
+/// entries that way while the PDF /Differences uses AGL names).
+fn charset_pos_by_unicode(charset: &[String], scalar: u32) -> Option<u16> {
+    charset
+        .iter()
+        .position(|candidate| {
+            candidate
+                .strip_prefix("uni")
+                .or_else(|| candidate.strip_prefix("u"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .map(|value| value == scalar)
+                .unwrap_or(false)
+        })
+        .map(|pos| pos as u16)
+}
+
 impl Font {
     /// The standard Helvetica fallback used when a file references a missing
     /// or null font resource.
@@ -697,7 +714,8 @@ impl Font {
                 // The PDF `/Encoding /Differences` is authoritative over the
                 // CFF's built-in `/Encoding`, which PDF producers often leave
                 // as a standard encoding unrelated to the subset codes.
-                self.simple_glyph_names
+                let by_name = self
+                    .simple_glyph_names
                     .get(cid)
                     .filter(|name| !name.is_empty())
                     .and_then(|name| {
@@ -705,7 +723,17 @@ impl Font {
                             .iter()
                             .position(|candidate| candidate == name)
                             .map(|gid| gid as u16)
-                    })
+                    });
+                // Subset charsets frequently use Adobe's `uniXXXX`/`uXXXXX`
+                // naming: resolve through the ToUnicode text so a code whose
+                // Differences name is `lessequal` still finds the charset
+                // entry `uni2264`.
+                let by_unicode = self
+                    .decode(code, 1)
+                    .chars()
+                    .find_map(|ch| charset_pos_by_unicode(&font.charset, u32::from(ch)));
+                by_name
+                    .or(by_unicode)
                     .or_else(|| font.encoding.get(cid).copied())
                     .filter(|gid| *gid != 0)
             };
@@ -1932,6 +1960,65 @@ mod tests {
         assert!(
             font.outline_to(u32::from(b'a'), 1, 12.0, &mut pen),
             "code 'a' via the CFF encoding"
+        );
+    }
+
+    #[test]
+    fn unicode_charset_names_bridge_through_to_unicode() {
+        // PDFlib-style subsets name charset entries `uniXXXX` while the PDF
+        // /Encoding /Differences uses AGL names.  The bridge: code ->
+        // ToUnicode char -> charset entry named `uniXXXX`.
+        let charset = vec![
+            ".notdef".to_string(),
+            "uni2264".to_string(), // <=
+            "uni2265".to_string(), // >=
+        ];
+        assert_eq!(charset_pos_by_unicode(&charset, 0x2264), Some(1));
+        assert_eq!(charset_pos_by_unicode(&charset, 0x2265), Some(2));
+        assert_eq!(charset_pos_by_unicode(&charset, 0x0041), None);
+
+        // Also matches the single-`u` convention used for wider scalars.
+        let charset = vec![".notdef".to_string(), "u1F600".to_string()];
+        assert_eq!(charset_pos_by_unicode(&charset, 0x1F600), Some(1));
+    }
+
+    #[test]
+    fn missing_math_glyphs_follow_pdfium() {
+        // The bundled standard-14 faces have no math glyphs: a /Differences
+        // name absent from the charset falls back to the CFF encoding and
+        // then to no glyph — exactly pdfium's behaviour for the same input.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let cff_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "AAAAAA+Subset",
+            "FontFile3" => cff_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(30),
+                Object::Name(b"lessequal".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "AAAAAA+Subset",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let mut pen = CountingPen::default();
+        assert!(
+            !font.outline_to(30, 1, 12.0, &mut pen),
+            "lessequal does not exist in FoxitSans: no glyph, like pdfium"
         );
     }
 }
