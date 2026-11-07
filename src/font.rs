@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{
+    DrawSettings, HintingInstance, HintingOptions, OutlineGlyphFormat, OutlinePen,
+};
 use skrifa::{FontRef, MetadataProvider};
 use stet_fonts::cff_parser::CffFont;
 use stet_fonts::charstring::execute_charstring;
@@ -27,6 +29,16 @@ use torcular_syntax::{Dictionary, Document, Object};
 use crate::standard_font_cid::unicode_for_cid;
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::{cmap, Matrix};
+
+/// TrueType hinting opt-in.  Off by default: skrifa's embedded TT
+/// interpreter diverges from pdfium's FreeType build (see
+/// docs/notes/feature-gap-analysis.md), so unhinted outlines match the
+/// corpus better overall.
+fn hinting_enabled() -> bool {
+    std::env::var("TORCULAR_HINTING")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
 
 #[derive(Clone)]
 pub struct Font {
@@ -484,6 +496,34 @@ impl Font {
         if let Some(data) = &self.font_data {
             if let Ok(font) = FontRef::new(data) {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
+                    // pdfium parity (`cfx_face.cpp`): TrueType faces load
+                    // hinted through FreeType's interpreter, CFF/Type1 faces
+                    // load with FT_LOAD_NO_HINTING.  skrifa's embedded
+                    // interpreter is wired but OFF by default: it diverges
+                    // from pdfium's FreeType build (two corpus fixtures flip
+                    // to fail), so the unhinted outlines stay the default and
+                    // TORCULAR_HINTING=1 opts in for comparison runs.
+                    if font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf)
+                        && hinting_enabled()
+                    {
+                        if let Ok(instance) = HintingInstance::new(
+                            &font.outline_glyphs(),
+                            Size::new(size as f32),
+                            LocationRef::default(),
+                            HintingOptions::default(),
+                        ) {
+                            if let Some(glyph) =
+                                font.outline_glyphs().get(skrifa::GlyphId::new(gid))
+                            {
+                                let settings = DrawSettings::hinted(&instance, false);
+                                if glyph.draw(settings, pen).is_ok() {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    // Unhinted path (the default; also the fallback for CFF
+                    // faces and hinting failures).
                     if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
                         let settings =
                             DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
