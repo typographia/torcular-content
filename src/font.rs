@@ -1087,13 +1087,17 @@ impl Font {
                 self.unicode_utf16 = true;
             }
             other => {
-                if self.composite || self.to_unicode.is_some() {
-                    return;
-                }
-                for code in 0u8..=255 {
-                    if let Ok(text) = other.bytes_to_string(&[code]) {
-                        if !text.is_empty() {
-                            self.simple_text.insert(code, text);
+                // `/ToUnicode` (and composite fonts) are authoritative for
+                // *text*; the base encoding only feeds `simple_text` when no
+                // ToUnicode map exists.  It must NOT skip the /Differences
+                // glyph-name parse below — outlines need those names even
+                // when the text mapping comes from ToUnicode.
+                if !self.composite && self.to_unicode.is_none() {
+                    for code in 0u8..=255 {
+                        if let Ok(text) = other.bytes_to_string(&[code]) {
+                            if !text.is_empty() {
+                                self.simple_text.insert(code, text);
+                            }
                         }
                     }
                 }
@@ -1961,6 +1965,69 @@ mod tests {
             font.outline_to(u32::from(b'a'), 1, 12.0, &mut pen),
             "code 'a' via the CFF encoding"
         );
+    }
+
+    #[test]
+    fn differences_names_survive_a_to_unicode_map() {
+        // Regression: when /ToUnicode is present, /Encoding /Differences must
+        // still be parsed into the glyph-name map.  The early return that
+        // skipped it for text reasons also dropped outline names, so fonts
+        // with both (TeX/PDFium-produced papers) rendered ligatures like
+        // `fi` as .notdef (the arXiv "Unified" title bug).
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let cff_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "AAAAAA+Subset",
+            "FontFile3" => cff_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(2),
+                Object::Name(b"H".to_vec()),
+            ],
+        });
+        // A ToUnicode that maps code 2 to 'H' — present, so the early-return
+        // bug would previously skip the Differences.
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00><ff>
+endcodespacerange
+1 beginbfchar
+<02><0048>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+            .to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "AAAAAA+Subset",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+            "ToUnicode" => to_unicode_id,
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let mut pen = CountingPen::default();
+        assert!(
+            font.outline_to(2, 1, 12.0, &mut pen),
+            "code 2 -> /H still resolves with a ToUnicode present"
+        );
+        assert!(pen.segments > 0);
     }
 
     #[test]
