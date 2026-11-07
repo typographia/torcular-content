@@ -161,6 +161,9 @@ pub struct Interpreter {
     form_depth: usize,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
+    /// Marked-content ids of the open `/P <</MCID ..>> BDC .. EMC` spans,
+    /// innermost last; joined against the structure tree downstream.
+    mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
     pending_clip: Option<(Rect, Vec<PathSegment>)>,
     text_clip: Vec<PathSegment>,
@@ -242,6 +245,7 @@ impl Interpreter {
                 soft_mask_transfer: None,
                 ops: Vec::new(),
             }],
+            mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
             pending_clip: None,
             text_clip: Vec::new(),
@@ -1276,6 +1280,19 @@ impl Interpreter {
                             .and_then(|object| decode_text_string(object).ok())
                     })
                     .filter(|text| !text.is_empty());
+                let mcid = operation
+                    .operands
+                    .get(1)
+                    .and_then(|object| match object {
+                        Object::Dictionary(dict) => Some(dict),
+                        Object::Name(name) => self.properties.get(name),
+                        _ => None,
+                    })
+                    .and_then(|dict| dict.get(b"MCID").ok())
+                    .and_then(|value| value.as_i64().ok())
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as u32);
+                self.mcid_stack.push(mcid);
                 self.marked_stack.push(actual.map(|actual| MarkedSpan {
                     start: self.core.page.glyphs.len(),
                     actual,
@@ -1283,6 +1300,7 @@ impl Interpreter {
                 }));
             }
             "EMC" => {
+                self.mcid_stack.pop();
                 if let Some(Some(span)) = self.marked_stack.pop() {
                     self.apply_actual_text(span);
                 }
@@ -1944,6 +1962,7 @@ impl Interpreter {
             self.core.record_glyph(GlyphInput {
                 text: glyph_text.clone(),
                 gid: code,
+                mcid: self.mcid_stack.last().copied().flatten(),
                 font: font.base_name.clone(),
                 w_glyph,
                 font_matrix_a: font.font_matrix_a,

@@ -220,6 +220,8 @@ impl TextState {
 pub struct GlyphInput {
     pub text: String,
     pub gid: u32,
+    /// Marked-content id of the enclosing marked-content span.
+    pub mcid: Option<u32>,
     pub font: String,
     pub w_glyph: f64,
     pub font_matrix_a: f64,
@@ -319,6 +321,7 @@ impl ContentInterpreter {
                     text: ch.to_string(),
                     gid: input.gid,
                     text_object: self.text_object,
+                    mcid: input.mcid,
                     font: input.font.clone(),
                     // The effective size after the text matrix and CTM.  Text
                     // outside a scaled page (for example annotation
@@ -421,6 +424,7 @@ mod tests {
             bbox_loose: Rect::ZERO,
             origin_offset: (0.0, 0.0),
             word_space: false,
+            mcid: None,
             vertical: false,
             w_vertical: 0.0,
         });
@@ -442,6 +446,7 @@ mod tests {
             bbox_loose: Rect::ZERO,
             origin_offset: (0.0, 0.0),
             word_space: false,
+            mcid: None,
             vertical: false,
             w_vertical: 0.0,
         });

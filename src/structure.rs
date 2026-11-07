@@ -407,8 +407,13 @@ mod tests {
 
         let content_id = doc.add_object(Stream::new(
             Dictionary::default(),
-            b"/P <</MCID 0>> BDC (hello) Tj EMC".to_vec(),
+            b"BT /F1 12 Tf 10 100 Td /P <</MCID 0>> BDC (hello) Tj EMC ET".to_vec(),
         ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+        });
         doc.objects.insert(
             page_id,
             Object::Dictionary(dictionary! {
@@ -416,6 +421,9 @@ mod tests {
                 "Parent" => Object::Reference(pages_id),
                 "Contents" => Object::Reference(content_id),
                 "StructParents" => Object::Integer(0),
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                },
             }),
         );
         doc.objects.insert(
@@ -518,6 +526,52 @@ mod tests {
 
         // A different page has no marked content.
         assert!(page_marked_content(&tree, (999, 0)).is_empty());
+    }
+
+    #[test]
+    fn interpretation_carries_the_marked_content_id() {
+        // The block-semantics join: a text run inside `/P <</MCID ..>> BDC ..
+        // EMC` carries the MCID on its glyphs, which joins against the
+        // structure tree (same document as the read tests).
+        use crate::FontSearch;
+
+        let (doc, page_id, _p_elem_id) = tagged_document();
+        let tree = document_structure(&doc).expect("tagged document");
+        let info = crate::document_info(&doc).unwrap();
+        let page = info
+            .pages
+            .iter()
+            .find(|candidate| candidate.index == 1)
+            .unwrap();
+        let mut interpreter = crate::Interpreter::for_page_with_search(
+            &doc,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &FontSearch::default(),
+        );
+        interpreter.run_page(&doc, page.object_id).unwrap();
+        let (layout, _display_list) = interpreter.finish_page();
+
+        // Every glyph of the marked run carries the enclosing MCID.
+        assert!(!layout.glyphs.is_empty());
+        assert!(
+            layout.glyphs.iter().all(|glyph| glyph.mcid == Some(0)),
+            "glyphs lost the marked-content id: {:?}",
+            layout
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.mcid)
+                .collect::<Vec<_>>()
+        );
+
+        // The MCID joins against the structure element (role + alt text).
+        let marked = crate::structure::page_marked_content(&tree, page_id);
+        assert_eq!(marked.len(), 1);
+        let (mcid, element) = marked[0];
+        assert_eq!(mcid, 0);
+        assert_eq!(element.structure_type, "P");
+        assert_eq!(element.alt_text.as_deref(), Some("a paragraph"));
     }
 
     #[test]
