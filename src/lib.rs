@@ -20,7 +20,7 @@ pub mod substitute;
 
 pub use attachments::{document_attachments, Attachment};
 pub use font::Font;
-pub use forms::{document_form_fields, FieldType, FormField};
+pub use forms::{document_form_fields, FieldActions, FieldType, FormField};
 pub use interp::{page_fonts, page_fonts_with_search, InterpretError, Interpreter};
 pub use labels::{document_page_labels, PageLabel};
 pub use links::{document_links, Link, LinkTarget};

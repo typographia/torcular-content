@@ -30,6 +30,30 @@ impl FieldType {
     }
 }
 
+/// JavaScript entries from the field's additional-actions dictionary
+/// (`/AA`).  They are kept as source text: executing them is the job of a
+/// JS provider (`torcular-js`), never of the content crate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldActions {
+    /// `/AA /C` — recalculate dependent fields.
+    pub calculate: Option<String>,
+    /// `/AA /F` — format the value for display.
+    pub format: Option<String>,
+    /// `/AA /V` — validate a committed value.
+    pub validate: Option<String>,
+    /// `/AA /K` — keystroke filter.
+    pub keystroke: Option<String>,
+}
+
+impl FieldActions {
+    pub fn is_empty(&self) -> bool {
+        self.calculate.is_none()
+            && self.format.is_none()
+            && self.validate.is_none()
+            && self.keystroke.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormField {
     /// Fully qualified field name (`parent.child`).
@@ -43,6 +67,8 @@ pub struct FormField {
     pub flags: u32,
     pub read_only: bool,
     pub required: bool,
+    /// Additional-actions scripts (`/AA`), if any.
+    pub actions: FieldActions,
 }
 
 pub fn document_form_fields(document: &Document) -> Vec<FormField> {
@@ -151,6 +177,7 @@ fn walk_field(
         flags,
         read_only: flags & 1 != 0,
         required: flags & 2 != 0,
+        actions: read_actions(document, dict),
     });
 }
 
@@ -179,6 +206,94 @@ fn field_value(document: &Document, object: Option<&Object>) -> Option<String> {
         Object::Integer(value) => Some(value.to_string()),
         Object::Real(value) => Some(value.to_string()),
         _ => None,
+    }
+}
+
+/// Reads the `/C`, `/F`, `/V` and `/K` entries of the field's `/AA`
+/// additional-actions dictionary.  Each entry is a JavaScript action
+/// dictionary whose `/JS` is either a text string or a (possibly filtered)
+/// stream.
+fn read_actions(document: &Document, dict: &Dictionary) -> FieldActions {
+    let Some(actions) = dict
+        .get_deref(b"AA", document)
+        .and_then(Object::as_dict)
+        .ok()
+    else {
+        return FieldActions::default();
+    };
+    FieldActions {
+        calculate: action_script(document, actions.get(b"C").ok()),
+        format: action_script(document, actions.get(b"F").ok()),
+        validate: action_script(document, actions.get(b"V").ok()),
+        keystroke: action_script(document, actions.get(b"K").ok()),
+    }
+}
+
+fn action_script(document: &Document, entry: Option<&Object>) -> Option<String> {
+    let action = resolve(document, entry?)?;
+    let dict = action.as_dict().ok()?;
+    // Ignore non-JavaScript actions (sound, submit-form, …) rather than
+    // trying to interpret their /JS key.
+    if let Some(subtype) = dict.get(b"S").ok().and_then(|object| object.as_name().ok()) {
+        if subtype != b"JavaScript" {
+            return None;
+        }
+    }
+    javascript_text(document, dict.get(b"JS").ok()?)
+}
+
+fn javascript_text(document: &Document, object: &Object) -> Option<String> {
+    match resolve(document, object)? {
+        Object::String(bytes, _) => Some(decode_script_bytes(bytes)),
+        Object::Stream(stream) => {
+            // Scripts are small; a bounded decode keeps a hostile stream from
+            // turning field inspection into a decompression bomb.
+            const MAX_SCRIPT_BYTES: usize = 1 << 20;
+            let data = stream
+                .decompressed_content_with_limit(MAX_SCRIPT_BYTES)
+                .ok()?;
+            Some(decode_script_bytes(&data))
+        }
+        _ => None,
+    }
+}
+
+fn resolve<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Object> {
+    let mut current = object;
+    for _ in 0..8 {
+        match current {
+            Object::Reference(id) => current = document.get_object(*id).ok()?,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+/// JS action streams are UTF-8, UTF-16 (with a BOM) or PDFDocEncoding in
+/// practice; try them in that order rather than assuming one.
+fn decode_script_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
+            .collect::<Vec<_>>();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect::<Vec<_>>();
+        return String::from_utf16_lossy(&units);
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(body) {
+        Ok(text) => text.to_string(),
+        Err(_) => decode_pdf_string(body),
     }
 }
 
@@ -300,5 +415,76 @@ mod tests {
         assert!(fields[0].read_only);
         assert_eq!(fields[1].field_type, FieldType::Choice);
         assert_eq!(fields[1].options, ["Red", "Blue"]);
+    }
+
+    #[test]
+    fn reads_field_action_scripts_from_strings_and_streams() {
+        use torcular_syntax::lopdf::Stream;
+
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let calculate_id = document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal(b"event.value = this.value * 2;".to_vec()),
+        });
+        let format_id = document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::Stream(Stream::new(dictionary! {}, b"event.value = 3;".to_vec())),
+        });
+        // Non-JavaScript actions are not scripts, even if they carry /JS.
+        let submit_id = document.add_object(dictionary! {
+            "S" => "SubmitForm",
+            "JS" => Object::string_literal(b"ignored".to_vec()),
+        });
+        // UTF-16BE with BOM, as Acrobat writes non-ASCII scripts.
+        let validate_id = document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal(vec![0xFE, 0xFF, 0x00, 0x41, 0x00, 0x3D, 0x00, 0x31]),
+        });
+        let field_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"amount".to_vec()),
+            "AA" => Object::Dictionary(dictionary! {
+                "C" => Object::Reference(calculate_id),
+                "F" => Object::Reference(format_id),
+                "V" => Object::Reference(validate_id),
+                "K" => Object::Reference(submit_id),
+            }),
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let fields = document_form_fields(&document);
+        assert_eq!(fields.len(), 1);
+        let actions = &fields[0].actions;
+        assert_eq!(
+            actions.calculate.as_deref(),
+            Some("event.value = this.value * 2;")
+        );
+        assert_eq!(actions.format.as_deref(), Some("event.value = 3;"));
+        assert_eq!(actions.validate.as_deref(), Some("A=1"));
+        assert_eq!(actions.keystroke, None);
+        assert!(!actions.is_empty());
     }
 }
