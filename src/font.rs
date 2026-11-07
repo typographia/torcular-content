@@ -495,6 +495,12 @@ impl Font {
             }
         }
         if let Some(substitute) = &self.substitute {
+            eprintln!(
+                "DBG subst [{}] font_ref={} cff={}",
+                self.base_name,
+                substitute.font_ref().is_some(),
+                substitute.cff_font().is_some()
+            );
             if let Some(font) = substitute.font_ref() {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
                     if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
@@ -509,7 +515,13 @@ impl Font {
             if let Some(font) = substitute.cff_font() {
                 let text = self.decode(code, code_len);
                 let ch = text.chars().next();
-                if let Some(gid) = substitute.cff_gid(ch, code) {
+                let gid_probe = substitute.cff_gid(ch, code);
+                eprintln!(
+                    "DBG cff glyph [{}] ch={ch:?} gid={gid_probe:?} charset_has_H={}",
+                    self.base_name,
+                    font.charset.iter().any(|name| name == "H")
+                );
+                if let Some(gid) = gid_probe {
                     if let Some(charstring) = font.char_strings.get(gid as usize) {
                         if let Ok(result) = execute_type2_charstring(
                             charstring,
