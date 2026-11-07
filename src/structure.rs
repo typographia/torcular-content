@@ -111,8 +111,29 @@ fn collect_marked_content<'a>(
 ) {
     match kid {
         StructureKid::Element(element) => {
-            if element.mcid.is_some() && element.page == Some(page) {
+            // /MCID is a marked-content property carried by the element's /K
+            // children (integer kids or /Type /MCR dicts), not by the
+            // StructElem itself.  pdfium cpdf_structelement.cpp:120-186;
+            // pdf.js struct_tree.js:850-860.
+            let mut mcids = Vec::new();
+            if element.page == Some(page) {
                 if let Some(mcid) = element.mcid {
+                    mcids.push(mcid);
+                }
+            }
+            for kid in &element.kids {
+                if let StructureKid::MarkedContent {
+                    page: Some(kid_page),
+                    mcid,
+                } = kid
+                {
+                    if *kid_page == page {
+                        mcids.push(*mcid);
+                    }
+                }
+            }
+            for mcid in mcids {
+                if !found.iter().any(|(existing, _)| *existing == mcid) {
                     found.push((mcid, element));
                 }
             }
@@ -433,7 +454,7 @@ mod tests {
                 "S" => Object::Name(b"P".to_vec()),
                 "P" => Object::Reference(part_id),
                 "Pg" => Object::Reference(page_id),
-                "MCID" => Object::Integer(0),
+                "K" => vec![Object::Integer(0)],
                 "A" => dictionary! {
                     "O" => Object::Name(b"Layout".to_vec()),
                     "Alt" => Object::String(b"a paragraph".to_vec(), torcular_syntax::lopdf::StringFormat::Literal),
@@ -506,7 +527,8 @@ mod tests {
             panic!("nested element missing");
         };
         assert_eq!(paragraph.structure_type, "P");
-        assert_eq!(paragraph.mcid, Some(0));
+        // The MCID lives in the /K kid, not on the StructElem.
+        assert_eq!(paragraph.mcid, None);
         assert_eq!(paragraph.page, Some(page_id));
         assert_eq!(paragraph.alt_text.as_deref(), Some("a paragraph"));
 

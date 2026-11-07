@@ -16,7 +16,7 @@ use torcular_render::{
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
-use torcular_syntax::{Document, Object, ObjectId};
+use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
 use crate::font::Font;
 use crate::{is_rtl_char, ContentInterpreter, GlyphInput, Matrix, TextState};
@@ -333,11 +333,8 @@ impl Interpreter {
                 continue;
             };
             let stream = match normal {
-                Object::Dictionary(states) => annotation
-                    .get(b"AS")
-                    .and_then(Object::as_name)
-                    .ok()
-                    .and_then(|state| states.get(state).ok())
+                Object::Dictionary(states) => appearance_state(doc, annotation)
+                    .and_then(|state| states.get(&state).ok())
                     .and_then(|value| dereference_stream(doc, value))
                     .or_else(|| {
                         states
@@ -2710,6 +2707,36 @@ fn form_data(
     })
 }
 
+/// The appearance state a widget selects: `/AS`, then `/V` on the widget or
+/// its `/Parent` chain, then nothing (the caller falls back to `Off`).  pdfium
+/// `cpdf_annot.cpp:133-142`; pdf.js requires `/AS` and paints nothing without
+/// it (registered disagreement).
+fn appearance_state(doc: &Document, annotation: &Dictionary) -> Option<Vec<u8>> {
+    if let Ok(name) = annotation.get(b"AS").and_then(Object::as_name) {
+        if !name.is_empty() {
+            return Some(name.to_vec());
+        }
+    }
+    let mut current = Some(annotation);
+    for _ in 0..8 {
+        let Some(dict) = current else {
+            break;
+        };
+        match dict.get(b"V") {
+            Ok(Object::Name(name)) if !name.is_empty() => return Some(name.clone()),
+            Ok(Object::String(bytes, _)) if !bytes.is_empty() => {
+                return Some(bytes.clone());
+            }
+            _ => {}
+        }
+        current = dict
+            .get_deref(b"Parent", doc)
+            .ok()
+            .and_then(|object| object.as_dict().ok());
+    }
+    None
+}
+
 fn dereference_stream<'a>(
     doc: &'a Document,
     object: &'a Object,
@@ -5067,6 +5094,80 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    #[test]
+    fn widget_without_as_uses_its_value_state() {
+        // A merged field/widget often has /V but no /AS.  The selected
+        // appearance is /V's state (pdfium cpdf_annot.cpp:133-142), not Off.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let appearance = |text: &str| {
+            Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                    "Resources" => resources_id,
+                },
+                format!("BT /F1 12 Tf 2 5 Td ({text}) Tj ET").into_bytes(),
+            )
+        };
+        let off_id = doc.add_object(appearance("Off"));
+        let on_id = doc.add_object(appearance("On"));
+        let ap_id = doc.add_object(dictionary! {
+            "N" => dictionary! {
+                "Off" => Object::Reference(off_id),
+                "On" => Object::Reference(on_id),
+            },
+        });
+        let widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Btn",
+            "Rect" => vec![10.into(), 10.into(), 110.into(), 30.into()],
+            "V" => Object::Name(b"On".to_vec()),
+            "AP" => Object::Reference(ap_id),
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => vec![Object::Reference(widget_id)],
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let page = interpreter.finish();
+        let texts = page
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts.concat(), "On", "got {texts:?}");
     }
 
     #[test]

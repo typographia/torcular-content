@@ -66,7 +66,10 @@ fn item_from_destination(
             .iter()
             .find(|(_, value)| *value == id)
             .map(|(number, _)| *number),
-        Some(Object::Integer(number)) => u32::try_from(*number).ok().filter(|number| *number > 0),
+        Some(Object::Integer(number)) => u32::try_from(*number)
+            .ok()
+            .and_then(|number| number.checked_add(1))
+            .filter(|page| *page as usize <= pages.len()),
         _ => None,
     };
     OutlineItem {
@@ -143,6 +146,64 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Chapter");
         assert_eq!(items[0].page, Some(1));
+        assert_eq!(items[1].title, "Second");
+    }
+
+    #[test]
+    fn cyclic_next_chain_terminates() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let outlines_id = document.new_object_id();
+        let second_id = document.new_object_id();
+        let first_id = document.new_object_id();
+        document.objects.insert(
+            first_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(b"Chapter".to_vec()),
+                "Parent" => Object::Reference(outlines_id),
+                "Next" => Object::Reference(second_id),
+                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+            }),
+        );
+        document.objects.insert(
+            second_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(b"Second".to_vec()),
+                "Parent" => Object::Reference(outlines_id),
+                "Next" => Object::Reference(first_id),
+                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+            }),
+        );
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(first_id),
+                "Last" => Object::Reference(second_id),
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Outlines" => Object::Reference(outlines_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let items = document_outlines(&document).unwrap();
+        assert_eq!(items.len(), 2);
         assert_eq!(items[1].title, "Second");
     }
 }

@@ -1088,11 +1088,13 @@ impl Font {
             }
             other => {
                 // `/ToUnicode` (and composite fonts) are authoritative for
-                // *text*; the base encoding only feeds `simple_text` when no
-                // ToUnicode map exists.  It must NOT skip the /Differences
-                // glyph-name parse below — outlines need those names even
-                // when the text mapping comes from ToUnicode.
-                if !self.composite && self.to_unicode.is_none() {
+                // *text*, but a partial ToUnicode map must fall back to the
+                // encoding for the codes it omits (pdfium
+                // cpdf_simplefont.cpp:123-133, pdf.js evaluator.js:3973-3981).
+                // Build the base/Differences text map unconditionally; decode
+                // consults ToUnicode first.  The /Differences glyph-name parse
+                // below is independent and feeds outlines.
+                if !self.composite {
                     for code in 0u8..=255 {
                         if let Ok(text) = other.bytes_to_string(&[code]) {
                             if !text.is_empty() {
@@ -1991,18 +1993,21 @@ mod tests {
                 Object::Name(b"H".to_vec()),
             ],
         });
-        // A ToUnicode that maps code 2 to 'H' — present, so the early-return
-        // bug would previously skip the Differences.
+        // A valid ToUnicode present alongside the Differences; the old early
+        // return skipped the Differences whenever this key existed.
         let to_unicode_id = doc.add_object(Stream::new(
             Dictionary::default(),
             b"/CIDInit /ProcSet findresource begin
 12 dict begin
 begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
 1 begincodespacerange
 <00><ff>
 endcodespacerange
 1 beginbfchar
-<02><0048>
+<41><0048>
 endbfchar
 endcmap
 CMapName currentdict /CMap defineresource pop
@@ -2028,6 +2033,54 @@ end"
             "code 2 -> /H still resolves with a ToUnicode present"
         );
         assert!(pen.segments > 0);
+    }
+
+    #[test]
+    fn partial_to_unicode_falls_back_to_differences_text() {
+        // A /ToUnicode map is authoritative only for the codes it contains.
+        // Missing codes must fall back to /Encoding /Differences, not to
+        // U+FFFD or a raw byte (pdfium cpdf_simplefont.cpp:123-133).
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00><ff>
+endcodespacerange
+1 beginbfchar
+<41><0048>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+            .to_vec(),
+        ));
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(0x42),
+                Object::Name(b"A".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "AAAAAA+Subset",
+            "Encoding" => encoding_id,
+            "ToUnicode" => to_unicode_id,
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        assert_eq!(font.decode(0x41, 1), "H");
+        assert_eq!(font.decode(0x42, 1), "A");
     }
 
     #[test]

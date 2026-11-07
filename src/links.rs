@@ -164,7 +164,12 @@ fn page_from_destination(
     let array = destination.as_array().ok()?;
     match array.first()? {
         Object::Reference(id) => page_by_id.get(id).copied(),
-        Object::Integer(number) => u32::try_from(*number).ok().filter(|number| *number > 0),
+        Object::Integer(number) => {
+            // Integer destinations are zero-based (pdfium cpdf_dest.cpp:42-77;
+            // pdf.js pdf_link_service.js:175-176).
+            let page = u32::try_from(*number).ok()?.checked_add(1)?;
+            (page as usize <= page_by_id.len()).then_some(page)
+        }
         _ => None,
     }
 }
@@ -197,10 +202,21 @@ mod tests {
             "Rect" => vec![10.into(), 50.into(), 110.into(), 70.into()],
             "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
         });
+        let indexed_link = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 80.into(), 110.into(), 100.into()],
+            // Integer destinations are 0-based.
+            "Dest" => vec![0.into(), Object::Name(b"Fit".to_vec())],
+        });
         let page_dict = document.get_dictionary_mut(page_id).unwrap();
         page_dict.set(
             "Annots",
-            vec![Object::Reference(uri_link), Object::Reference(goto_link)],
+            vec![
+                Object::Reference(uri_link),
+                Object::Reference(goto_link),
+                Object::Reference(indexed_link),
+            ],
         );
         document.objects.insert(
             pages_id,
@@ -217,11 +233,12 @@ mod tests {
         document.trailer.set("Root", catalog_id);
 
         let links = document_links(&document);
-        assert_eq!(links.len(), 2);
+        assert_eq!(links.len(), 3);
         assert_eq!(
             links[0].target,
             LinkTarget::Uri("https://example.com".to_string())
         );
         assert_eq!(links[1].target, LinkTarget::Page(1));
+        assert_eq!(links[2].target, LinkTarget::Page(1));
     }
 }

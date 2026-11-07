@@ -146,8 +146,18 @@ fn walk_field(
         .get_deref(b"Kids", document)
         .and_then(Object::as_array)
         .ok();
+    // A terminal field's widget kids are controls, not child fields: pushing
+    // them would list the same field once per widget (pdfium
+    // cpdf_formfield.cpp:308-320 keeps one field with N controls).  A parent
+    // that is not itself a field still recurses so a widget carrying /FT can
+    // supply the field.
+    let is_widget = dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget");
+    let current_is_field = dict.has(b"FT") || is_widget;
     if let Some(kids) = kids {
         for kid in kids {
+            if current_is_field && is_widget_object(document, kid) {
+                continue;
+            }
             walk_field(
                 document,
                 kid,
@@ -160,7 +170,6 @@ fn walk_field(
         }
         // A field with kids may also carry a value (parent value, widget kids).
     }
-    let is_widget = dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget");
     let is_terminal = is_widget || kids.is_none() || dict.has(b"FT");
     if !is_terminal || name.is_empty() {
         return;
@@ -179,6 +188,17 @@ fn walk_field(
         required: flags & 2 != 0,
         actions: read_actions(document, dict),
     });
+}
+
+fn is_widget_object(document: &Document, object: &Object) -> bool {
+    let dict = match object {
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    };
+    dict.and_then(|dict| dict.get(b"Subtype").and_then(Object::as_name).ok())
+        .map(|name| name == b"Widget")
+        .unwrap_or(false)
 }
 
 fn field_type(name: &[u8]) -> FieldType {
@@ -415,6 +435,58 @@ mod tests {
         assert!(fields[0].read_only);
         assert_eq!(fields[1].field_type, FieldType::Choice);
         assert_eq!(fields[1].options, ["Red", "Blue"]);
+    }
+
+    #[test]
+    fn field_with_widget_kids_lists_once() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let widget_one = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => vec![10.into(), 20.into(), 110.into(), 40.into()],
+        });
+        let widget_two = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => vec![10.into(), 50.into(), 110.into(), 70.into()],
+        });
+        let field_id = document.add_object(dictionary! {
+            "T" => Object::string_literal(b"name".to_vec()),
+            "FT" => "Tx",
+            "V" => Object::string_literal(b"Alice".to_vec()),
+            "Kids" => vec![
+                Object::Reference(widget_one),
+                Object::Reference(widget_two),
+            ],
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let fields = document_form_fields(&document);
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert_eq!(fields[0].name, "name");
+        assert_eq!(fields[0].value.as_deref(), Some("Alice"));
+        assert_eq!(fields[0].field_type, FieldType::Text);
     }
 
     #[test]
