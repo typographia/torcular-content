@@ -12,7 +12,7 @@ use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
     BlendMode, ClipStroke, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter,
-    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
+    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -117,6 +117,9 @@ struct PatternData {
     bbox: [f64; 4],
     x_step: f64,
     y_step: f64,
+    /// `/PaintType 1` paints its own colours; anything else is an alpha cell
+    /// painted with the pattern colour (pdfium cpdf_tilingpattern.cpp:26).
+    colored: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -524,6 +527,17 @@ impl Interpreter {
     }
 
     fn build_form_display_list(&mut self, form: &FormData) -> Option<DisplayList> {
+        // The soft-mask form is evaluated at the CTM in force when `/SMask`
+        // was set (pdfium cpdf_allstates.cpp:113-114).
+        let ctm = form.matrix.then(self.core.ctm);
+        self.build_form_display_list_at(form, ctm)
+    }
+
+    /// Renders `form` into a standalone display list at `ctm`.  This is the
+    /// cell of a tiling pattern (rendered once, then replicated) or the form
+    /// of a soft mask.  `run_form_with_ctm` handles the form's `/BBox` clip,
+    /// `/Group` buffering and nested resource stack.
+    fn build_form_display_list_at(&mut self, form: &FormData, ctm: Matrix) -> Option<DisplayList> {
         let saved_frames = std::mem::replace(
             &mut self.frames,
             vec![Frame {
@@ -589,37 +603,8 @@ impl Interpreter {
         let merged_forms = merge_resources(&self.forms, &form.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
-        self.core.ctm = form.matrix.then(saved_ctm);
-        // A soft mask is evaluated at the CTM in force when `/SMask` was set
-        // (pdfium cpdf_allstates.cpp:113-114) and clipped to the mask form's
-        // /BBox (ISO 32000-1 11.6.5.3), so marks outside the box mask nothing.
-        if let Some(bbox) = form.bbox {
-            let clip = transform_bbox(
-                self.core.ctm,
-                bbox.left as f64 / 1_000_000.0,
-                bbox.bottom as f64 / 1_000_000.0,
-                bbox.right as f64 / 1_000_000.0,
-                bbox.top as f64 / 1_000_000.0,
-            );
-            self.frames.push(Frame {
-                clip: Some(clip),
-                clip_segments: None,
-                clip_even_odd: false,
-                alpha: None,
-                blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
-                ops: Vec::new(),
-                isolated: false,
-                knockout: false,
-            });
-        }
-        let result = self
-            .run(&form.content)
-            .ok()
-            .map(|()| self.take_display_list());
+        self.run_form_with_ctm(form, ctm);
+        let result = Some(self.take_display_list());
 
         self.fonts = saved_fonts;
         self.images = saved_images;
@@ -2010,7 +1995,12 @@ impl Interpreter {
                 });
             }
         } else if let Some(pattern) = pattern {
-            self.emit_tiling_pattern(&pattern, &segments, bbox);
+            self.emit_tiling_pattern(
+                &pattern,
+                &segments,
+                bbox,
+                with_alpha(self.fill, self.fill_alpha),
+            );
             if stroke && !stroke_patterned {
                 self.push_op(DrawOp::Path {
                     segments: segments.clone(),
@@ -2270,7 +2260,12 @@ impl Interpreter {
         }
         if !drawn {
             if let Some(pattern) = &pattern {
-                self.emit_tiling_pattern(pattern, &segments, bbox);
+                self.emit_tiling_pattern(
+                    pattern,
+                    &segments,
+                    bbox,
+                    with_alpha(self.fill, self.fill_alpha),
+                );
                 drawn = true;
             }
         }
@@ -2291,7 +2286,18 @@ impl Interpreter {
         true
     }
 
-    fn emit_tiling_pattern(&mut self, pattern: &PatternData, segments: &[PathSegment], bbox: Rect) {
+    /// Emits one `DrawOp::TilingPattern`: the cell is rendered once at the
+    /// pattern origin and the backend replicates it over the `/XStep` grid
+    /// (pdfium `CPDF_RenderTiling::Draw`, cpdf_rendertiling.cpp:82-276).
+    /// `paint` is the pattern colour for an uncoloured (`PaintType 2`) cell
+    /// and supplies the composite alpha.
+    fn emit_tiling_pattern(
+        &mut self,
+        pattern: &PatternData,
+        segments: &[PathSegment],
+        bbox: Rect,
+        paint: [f32; 4],
+    ) {
         // pdfium draws nothing for a tiling pattern whose /XStep or /YStep
         // is missing or zero (CPDF_RenderTiling::Draw bails), so the marked
         // path stays unfilled rather than falling back to a solid colour.
@@ -2308,65 +2314,47 @@ impl Interpreter {
         }
         let paint_ctm = self.stream_ctm;
         let pattern_to_page = pattern.form.matrix.then(paint_ctm);
-        let Some(inverse) = pattern_to_page.inverse() else {
-            return;
-        };
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for (x, y) in [
-            (bbox.left, bbox.bottom),
-            (bbox.left, bbox.top),
-            (bbox.right, bbox.bottom),
-            (bbox.right, bbox.top),
-        ] {
-            let (px, py) = inverse.apply_xy(x as f64 / 1_000_000.0, y as f64 / 1_000_000.0);
-            min_x = min_x.min(px);
-            min_y = min_y.min(py);
-            max_x = max_x.max(px);
-            max_y = max_y.max(py);
-        }
-        let tile_range = |low: f64, high: f64, step: f64| -> (i64, i64) {
-            let a = (low / step).ceil() as i64;
-            let b = (high / step).floor() as i64;
-            (a.min(b), a.max(b))
-        };
-        let (first_x, last_x) = tile_range(min_x - right, max_x - left, pattern.x_step);
-        let (first_y, last_y) = tile_range(min_y - top, max_y - bottom, pattern.y_step);
-        let tiles = (last_x - first_x + 1).saturating_mul(last_y - first_y + 1);
-        if tiles <= 0 || tiles > 10_000 {
-            return;
-        }
-
         let saved_fill_pattern = self.fill_pattern.take();
         let saved_stroke_pattern = self.stroke_pattern.take();
         let saved_glyphs = self.core.page.glyphs.len();
-        // pdfium renders the tile once and composites the pattern fill as a
-        // single marking operation: the graphics-state blend mode and fill
-        // alpha apply to the whole tiled result, not to the tile contents.
-        // Wrap the tile expansion in a group when either is active so the
-        // composite happens against the true backdrop.  The pattern cell is
-        // its own (transparent) group and pdfium sets group knockout on the
-        // cell bitmap (cpdf_rendertiling.cpp:61); with an empty backdrop
-        // knockout is the identity of source-over, so the same flag is safe
-        // here.
-        if self.blend != BlendMode::Normal || self.fill_alpha < 0.999 {
-            self.frames.push(Frame {
-                clip: None,
-                clip_segments: None,
-                clip_even_odd: false,
-                alpha: Some(self.fill_alpha),
-                blend: self.blend,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
-                ops: Vec::new(),
-                isolated: true,
-                knockout: true,
-            });
-        }
+        // The cell marks carry no object alpha or blend: pdfium composites
+        // the whole tiled result once, so the op carries them instead.
+        let saved_fill_alpha = self.fill_alpha;
+        let saved_stroke_alpha = self.stroke_alpha;
+        let saved_blend = self.blend;
+        self.fill_alpha = 1.0;
+        self.stroke_alpha = 1.0;
+        self.blend = BlendMode::Normal;
+        let cell = self.build_form_display_list_at(&pattern.form, pattern_to_page);
+        self.fill_alpha = saved_fill_alpha;
+        self.stroke_alpha = saved_stroke_alpha;
+        self.blend = saved_blend;
+        self.core.page.glyphs.truncate(saved_glyphs);
+        self.fill_pattern = saved_fill_pattern;
+        self.stroke_pattern = saved_stroke_pattern;
+        let Some(cell) = cell else {
+            return;
+        };
+        let data = TilingPatternData {
+            cell: Arc::new(cell),
+            matrix: [
+                pattern_to_page.a as f32,
+                pattern_to_page.b as f32,
+                pattern_to_page.c as f32,
+                pattern_to_page.d as f32,
+                pattern_to_page.e as f32,
+                pattern_to_page.f as f32,
+            ],
+            bbox: [
+                pattern.bbox[0] as f32,
+                pattern.bbox[1] as f32,
+                pattern.bbox[2] as f32,
+                pattern.bbox[3] as f32,
+            ],
+            x_step: pattern.x_step as f32,
+            y_step: pattern.y_step as f32,
+            colored: pattern.colored,
+        };
         self.frames.push(Frame {
             clip: Some(bbox),
             clip_segments: Some(segments.to_vec()),
@@ -2381,21 +2369,13 @@ impl Interpreter {
             isolated: false,
             knockout: false,
         });
-        for tile_y in first_y..=last_y {
-            for tile_x in first_x..=last_x {
-                let offset = Matrix::translate(
-                    tile_x as f64 * pattern.x_step,
-                    tile_y as f64 * pattern.y_step,
-                );
-                let saved_ctm = self.core.ctm;
-                let tile_ctm = offset.then(pattern.form.matrix).then(paint_ctm);
-                self.run_form_with_ctm(&pattern.form, tile_ctm);
-                self.core.ctm = saved_ctm;
-            }
-        }
-        self.core.page.glyphs.truncate(saved_glyphs);
-        self.fill_pattern = saved_fill_pattern;
-        self.stroke_pattern = saved_stroke_pattern;
+        self.push_op(DrawOp::TilingPattern {
+            bbox,
+            pattern: Arc::new(data),
+            tint: (!pattern.colored).then(|| [paint[0], paint[1], paint[2], 1.0]),
+            alpha: paint[3].clamp(0.0, 1.0),
+            blend: self.blend,
+        });
         let frame = self.frames.pop().expect("pushed above");
         self.push_frame_to_parent(frame);
     }
@@ -2447,7 +2427,12 @@ impl Interpreter {
         }
         if !drawn {
             if let Some(tiling) = tiling {
-                self.emit_tiling_pattern(tiling, &[], extent);
+                self.emit_tiling_pattern(
+                    tiling,
+                    &[],
+                    extent,
+                    with_alpha(self.stroke, self.stroke_alpha),
+                );
                 drawn = true;
             }
         }
@@ -2743,7 +2728,12 @@ impl Interpreter {
                         });
                         if !shading_drawn {
                             if let Some(pattern) = pattern {
-                                self.emit_tiling_pattern(&pattern, &pen.segments, bbox);
+                                self.emit_tiling_pattern(
+                                    &pattern,
+                                    &pen.segments,
+                                    bbox,
+                                    with_alpha(self.fill, self.fill_alpha),
+                                );
                             } else {
                                 self.push_op(DrawOp::Path {
                                     segments: pen.segments.clone(),
@@ -3501,6 +3491,11 @@ fn extend_patterns(
         let Some(form) = form_data(doc, stream, depth + 1, search) else {
             continue;
         };
+        let colored = dict
+            .get_deref(b"PaintType", doc)
+            .and_then(Object::as_i64)
+            .map(|paint_type| paint_type == 1)
+            .unwrap_or(false);
         patterns.insert(
             name.clone(),
             Arc::new(PatternData {
@@ -3508,6 +3503,7 @@ fn extend_patterns(
                 bbox,
                 x_step,
                 y_step,
+                colored,
             }),
         );
     }
@@ -8147,6 +8143,132 @@ end
         // at the live CTM would put it 30% along.
         let pixel = pixel_at(&display_list, 8, 90);
         assert!(pixel[2] > 150 && pixel[0] < 120, "{pixel:?}");
+    }
+
+    #[test]
+    fn tiling_pattern_cell_is_emitted_once() {
+        let (doc, page_id) =
+            tiling_pattern_pdf(Some(vec![0.into(), 0.into(), 10.into(), 10.into()]), 10, 10);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        fn count<'a>(ops: &'a [DrawOp], wanted: &dyn Fn(&DrawOp) -> bool) -> usize {
+            ops.iter()
+                .map(|op| {
+                    let mut total = usize::from(wanted(op));
+                    match op {
+                        DrawOp::Group { ops, .. }
+                        | DrawOp::SoftMask { ops, .. }
+                        | DrawOp::Clip { ops, .. }
+                        | DrawOp::StencilMask { ops, .. } => total += count(ops, wanted),
+                        DrawOp::TilingPattern { pattern, .. } => {
+                            total += count(&pattern.cell.ops, wanted)
+                        }
+                        _ => {}
+                    }
+                    total
+                })
+                .sum()
+        }
+        // One pattern op for the whole 100x100 fill; its cell carries one
+        // filled path.  The old per-tile expansion emitted about 100.
+        assert_eq!(
+            count(&display_list.ops, &|op| matches!(
+                op,
+                DrawOp::TilingPattern { .. }
+            )),
+            1,
+            "{display_list:?}"
+        );
+        assert_eq!(
+            count(&display_list.ops, &|op| matches!(op, DrawOp::Path { .. })),
+            1,
+            "{display_list:?}"
+        );
+        let Some(DrawOp::Clip { ops, .. }) = display_list.ops.first() else {
+            panic!("expected the filled-path clip, got {display_list:?}");
+        };
+        let Some(DrawOp::TilingPattern { pattern, .. }) = ops.first() else {
+            panic!("expected a tiling pattern op, got {display_list:?}");
+        };
+        assert!(pattern.colored);
+        assert_eq!(pattern.bbox, [0.0, 0.0, 10.0, 10.0]);
+        assert_eq!(pattern.x_step, 10.0);
+        assert!(!pattern.cell.ops.is_empty());
+    }
+
+    #[test]
+    fn uncoloured_tiling_pattern_carries_the_paint_colour() {
+        // PaintType 2: the cell is an alpha mask painted with the fill
+        // colour instead of the cell's own colour operators.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 2,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+                "Resources" => Dictionary::default(),
+            },
+            b"0 0 5 5 re 1 0 0 rg f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 100 100 re /Pattern cs /P1 scn f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        fn first_pattern(ops: &[DrawOp]) -> Option<&DrawOp> {
+            for op in ops {
+                match op {
+                    DrawOp::TilingPattern { .. } => return Some(op),
+                    DrawOp::Group { ops, .. }
+                    | DrawOp::SoftMask { ops, .. }
+                    | DrawOp::Clip { ops, .. }
+                    | DrawOp::StencilMask { ops, .. } => {
+                        if let Some(found) = first_pattern(ops) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let Some(DrawOp::TilingPattern { tint, pattern, .. }) = first_pattern(&display_list.ops)
+        else {
+            panic!("expected a tiling pattern, got {display_list:?}");
+        };
+        assert!(!pattern.colored);
+        assert_eq!(*tint, Some([0.0, 0.0, 0.0, 1.0]));
     }
 
     #[test]
