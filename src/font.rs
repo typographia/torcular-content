@@ -26,6 +26,7 @@ use torcular_syntax::lopdf::encodings::Glyph;
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
+use crate::cmap::EmbeddedCmap;
 use crate::standard_font_cid::unicode_for_cid;
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
@@ -88,6 +89,8 @@ pub struct Font {
     pub default_vertical_width: f64,
     /// An owned ToUnicode map, shared by cloned font handles.
     pub to_unicode: Option<Arc<ToUnicodeCMap>>,
+    /// `/Encoding` as a CMap stream (codespace ranges + code->CID).
+    pub(crate) embedded_cmap: Option<Arc<EmbeddedCmap>>,
     /// The predefined `UniGB-UCS2-*` / `UniGB-UTF16-*` CMaps store UTF-16BE
     /// code units directly, with no ToUnicode stream.
     pub unicode_utf16: bool,
@@ -166,6 +169,7 @@ impl Default for Font {
             vertical_widths: BTreeMap::new(),
             default_vertical_width: -1000.0,
             to_unicode: None,
+            embedded_cmap: None,
             unicode_utf16: false,
             identity_encoding: false,
             simple_text: HashMap::new(),
@@ -488,6 +492,9 @@ impl Font {
     /// variable-length codes; every other supported composite font uses a
     /// fixed two-byte code.
     pub fn code_chunks<'a>(&self, bytes: &'a [u8]) -> Vec<&'a [u8]> {
+        if let Some(cmap) = &self.embedded_cmap {
+            return cmap.split(bytes);
+        }
         if !self.shift_jis && !self.gbk {
             let code_len = usize::from(self.code_len.max(1));
             return bytes.chunks(code_len).collect();
@@ -534,6 +541,9 @@ impl Font {
     /// The CID for a character code.  Identity encodings and ordinary
     /// composite fonts use the code itself; predefined Unicode CMaps map it.
     pub fn cid(&self, code: u32) -> u32 {
+        if let Some(cmap) = &self.embedded_cmap {
+            return u32::from(cmap.cid(code).unwrap_or(0));
+        }
         self.cid_from_code
             .as_ref()
             .and_then(|mapping| mapping.get(&code).copied())
@@ -1133,6 +1143,13 @@ impl Font {
             }
         }
 
+        if let Ok(stream) = dict.get_deref(b"Encoding", doc).and_then(Object::as_stream) {
+            if let Ok(data) = stream.get_plain_content() {
+                if let Some(cmap) = EmbeddedCmap::parse(&data) {
+                    self.embedded_cmap = Some(Arc::new(cmap));
+                }
+            }
+        }
         let Ok(encoding) = dict.get_font_encoding(doc) else {
             return;
         };
@@ -2151,6 +2168,69 @@ end"
         assert_eq!(font.decode(67, 1), "B");
         // Out-of-range code skips its name; the next valid code resumes.
         assert_eq!(font.decode(68, 1), "D");
+    }
+
+    #[test]
+    fn embedded_cmap_stream_drives_code_splitting_and_cids() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+2 begincodespacerange
+<00><7f>
+<8000><ffff>
+endcodespacerange
+1 begincidchar
+<41> 5
+endcidchar
+1 begincidrange
+<8000><8002> 10
+endcidrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+        .to_vec();
+        let encoding_id = doc.add_object(Stream::new(Dictionary::default(), cmap));
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "Test",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Identity".to_vec()),
+                "Supplement" => 0,
+            },
+            "DW" => 1000,
+            "W" => vec![
+                5.into(),
+                Object::Array(vec![500.into()]),
+                10.into(),
+                Object::Array(vec![600.into(), 610.into(), 620.into()]),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "Test",
+            "Encoding" => Object::Reference(encoding_id),
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let chunks = font.code_chunks(&[0x41, 0x80, 0x01, 0x00]);
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.len()).collect::<Vec<_>>(),
+            vec![1, 2, 1]
+        );
+        assert_eq!(font.cid(0x41), 5);
+        assert_eq!(font.cid(0x8001), 11);
+        assert_eq!(font.cid(0x99), 0);
+        assert_eq!(font.width(0x41), 500.0);
+        assert_eq!(font.width(0x8001), 610.0);
+        assert_eq!(font.width(0x99), 1000.0);
     }
 
     #[test]

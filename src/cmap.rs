@@ -457,3 +457,179 @@ mod tests {
         assert_eq!(mapping.get(&u32::from(b' ')), Some(&231));
     }
 }
+
+/// A CMap stream embedded in the PDF (`/Encoding` is a stream, not a name).
+///
+/// Only the source-code -> CID part is needed: codespace ranges drive byte
+/// splitting, and cidchar/cidrange entries drive CIDs.  ToUnicode still owns
+/// the text mapping.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EmbeddedCmap {
+    /// (low, high, byte length) for each codespace range.
+    codespaces: Vec<(u32, u32, u8)>,
+    cid_map: BTreeMap<u32, u16>,
+}
+
+impl EmbeddedCmap {
+    pub(crate) fn parse(data: &[u8]) -> Option<Self> {
+        use torcular_syntax::lopdf::content::Content;
+        use torcular_syntax::Object;
+
+        let content = Content::decode(data).ok()?;
+        let mut cmap = EmbeddedCmap::default();
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mode {
+            Codespace,
+            CidChar,
+            CidRange,
+        }
+        let mut mode: Option<Mode> = None;
+        for operation in &content.operations {
+            match operation.operator.as_str() {
+                "begincodespacerange" => mode = Some(Mode::Codespace),
+                "begincidchar" => mode = Some(Mode::CidChar),
+                "begincidrange" => mode = Some(Mode::CidRange),
+                "usecmap" => {
+                    if let Some(Object::Name(name)) = operation.operands.first() {
+                        if let Some(base) = predefined(name) {
+                            cmap.cid_map
+                                .extend(base.iter().map(|(code, cid)| (*code, *cid)));
+                        }
+                    }
+                }
+                "endcodespacerange" | "endcidchar" | "endcidrange" => {
+                    let Some(current) = mode.take() else {
+                        continue;
+                    };
+                    match current {
+                        Mode::Codespace => {
+                            for pair in operation.operands.chunks(2) {
+                                let (Some(low), Some(high)) = (
+                                    pair.first().and_then(|object| object.as_str().ok()),
+                                    pair.get(1).and_then(|object| object.as_str().ok()),
+                                ) else {
+                                    continue;
+                                };
+                                if low.len() != high.len() || !(1..=4).contains(&low.len()) {
+                                    continue;
+                                }
+                                let size = low.len() as u8;
+                                let Some(low) = bytes_value(low) else {
+                                    continue;
+                                };
+                                let Some(high) = bytes_value(high) else {
+                                    continue;
+                                };
+                                cmap.codespaces.push((low, high, size));
+                            }
+                        }
+                        Mode::CidChar => {
+                            for pair in operation.operands.chunks(2) {
+                                let Some(code) = pair
+                                    .first()
+                                    .and_then(|object| object.as_str().ok())
+                                    .and_then(bytes_value)
+                                else {
+                                    continue;
+                                };
+                                let Some(cid) = pair
+                                    .get(1)
+                                    .and_then(|object| object.as_i64().ok())
+                                    .and_then(|value| u16::try_from(value).ok())
+                                else {
+                                    continue;
+                                };
+                                cmap.cid_map.insert(code, cid);
+                            }
+                        }
+                        Mode::CidRange => {
+                            for triple in operation.operands.chunks(3) {
+                                let (Some(start), Some(end), Some(cid)) = (
+                                    triple.first().and_then(|object| object.as_str().ok()),
+                                    triple.get(1).and_then(|object| object.as_str().ok()),
+                                    triple.get(2).and_then(|object| object.as_i64().ok()),
+                                ) else {
+                                    continue;
+                                };
+                                let (Some(mut start), Some(end)) =
+                                    (bytes_value(start), bytes_value(end))
+                                else {
+                                    continue;
+                                };
+                                if cid < 0 || end < start {
+                                    continue;
+                                }
+                                for offset in 0..=(end - start) {
+                                    if let Ok(cid) = u16::try_from(cid + i64::from(offset)) {
+                                        cmap.cid_map.insert(start, cid);
+                                    }
+                                    start = start.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cmap.codespaces.is_empty() && cmap.cid_map.is_empty() {
+            return None;
+        }
+        Some(cmap)
+    }
+
+    pub(crate) fn split<'a>(&self, bytes: &'a [u8]) -> Vec<&'a [u8]> {
+        let mut chunks = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let mut length = 1usize;
+            for &(low, high, size) in &self.codespaces {
+                let size = usize::from(size);
+                if index + size <= bytes.len() {
+                    if let Some(value) = bytes_value(&bytes[index..index + size]) {
+                        if low <= value && value <= high && size > length {
+                            length = size;
+                        }
+                    }
+                }
+            }
+            let end = (index + length).min(bytes.len());
+            chunks.push(&bytes[index..end]);
+            index = end;
+        }
+        chunks
+    }
+
+    pub(crate) fn cid(&self, code: u32) -> Option<u16> {
+        self.cid_map.get(&code).copied()
+    }
+}
+
+fn bytes_value(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    Some(
+        bytes
+            .iter()
+            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte)),
+    )
+}
+
+/// The vendored predefined CMaps, by PDF CMap name.
+pub(crate) fn predefined(name: &[u8]) -> Option<CidMap> {
+    match name {
+        b"UniGB-UTF16-H" => unigb_utf16_h(),
+        b"UniGB-UTF16-V" => unigb_utf16_v(),
+        b"90ms-RKSJ-H" => rksj_h(),
+        b"90ms-RKSJ-V" => rksj_v(),
+        b"90pv-RKSJ-H" => rksj_90pv_h(),
+        b"90pv-RKSJ-V" => rksj_90pv_v(),
+        b"Adobe-Japan1-UCS2" => adobe_japan1_ucs2(),
+        b"Adobe-GB1-UCS2" => adobe_gb1_ucs2(),
+        b"Adobe-CNS1-UCS2" => adobe_cns1_ucs2(),
+        b"Adobe-Korea1-UCS2" => adobe_korea1_ucs2(),
+        b"GBK-EUC-H" | b"GBK-EUC-V" => gbk_euc_h(),
+        _ => None,
+    }
+}
