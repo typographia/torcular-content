@@ -12,7 +12,7 @@ use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
     BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
-    ShadingData, ShadingKind,
+    ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -47,6 +47,11 @@ struct GraphicsState {
     fill_alpha: f32,
     stroke_alpha: f32,
     line_width: f32,
+    line_cap: StrokeCap,
+    line_join: StrokeJoin,
+    miter_limit: f32,
+    dash: Vec<f32>,
+    dash_offset: f32,
     frame_depth: usize,
     blend: BlendMode,
     fill_space: PdfColorSpace,
@@ -141,6 +146,11 @@ struct HiddenState {
     fill_alpha: f32,
     stroke_alpha: f32,
     line_width: f32,
+    line_cap: StrokeCap,
+    line_join: StrokeJoin,
+    miter_limit: f32,
+    dash: Vec<f32>,
+    dash_offset: f32,
     frame_depth: usize,
     marked_stack: Vec<Option<MarkedSpan>>,
 }
@@ -186,6 +196,11 @@ pub struct Interpreter {
     fill_alpha: f32,
     stroke_alpha: f32,
     line_width: f32,
+    line_cap: StrokeCap,
+    line_join: StrokeJoin,
+    miter_limit: f32,
+    dash: Vec<f32>,
+    dash_offset: f32,
 }
 
 impl Interpreter {
@@ -269,6 +284,11 @@ impl Interpreter {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             line_width: 1.0,
+            line_cap: StrokeCap::Butt,
+            line_join: StrokeJoin::Miter,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
         }
     }
 
@@ -474,6 +494,11 @@ impl Interpreter {
         let saved_fill_alpha = self.fill_alpha;
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
+        let saved_line_cap = self.line_cap;
+        let saved_line_join = self.line_join;
+        let saved_miter_limit = self.miter_limit;
+        let saved_dash = self.dash.clone();
+        let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -533,6 +558,11 @@ impl Interpreter {
         self.fill_alpha = saved_fill_alpha;
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
+        self.line_cap = saved_line_cap;
+        self.line_join = saved_line_join;
+        self.miter_limit = saved_miter_limit;
+        self.dash = saved_dash;
+        self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -577,6 +607,11 @@ impl Interpreter {
         let saved_fill_alpha = self.fill_alpha;
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
+        let saved_line_cap = self.line_cap;
+        let saved_line_join = self.line_join;
+        let saved_miter_limit = self.miter_limit;
+        let saved_dash = self.dash.clone();
+        let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -681,6 +716,11 @@ impl Interpreter {
         self.fill_alpha = saved_fill_alpha;
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
+        self.line_cap = saved_line_cap;
+        self.line_join = saved_line_join;
+        self.miter_limit = saved_miter_limit;
+        self.dash = saved_dash;
+        self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -712,6 +752,11 @@ impl Interpreter {
             fill_alpha: self.fill_alpha,
             stroke_alpha: self.stroke_alpha,
             line_width: self.line_width,
+            line_cap: self.line_cap,
+            line_join: self.line_join,
+            miter_limit: self.miter_limit,
+            dash: self.dash.clone(),
+            dash_offset: self.dash_offset,
             frame_depth: self.frames.len(),
             marked_stack: std::mem::take(&mut self.marked_stack),
         });
@@ -743,6 +788,11 @@ impl Interpreter {
             self.fill_alpha = state.fill_alpha;
             self.stroke_alpha = state.stroke_alpha;
             self.line_width = state.line_width;
+            self.line_cap = state.line_cap;
+            self.line_join = state.line_join;
+            self.miter_limit = state.miter_limit;
+            self.dash = state.dash;
+            self.dash_offset = state.dash_offset;
             self.marked_stack = state.marked_stack;
         }
     }
@@ -818,6 +868,25 @@ impl Interpreter {
         Ok(())
     }
 
+    /// The non-default stroking parameters for a `DrawOp::Path`, or `None`
+    /// when the PDF defaults are in force.
+    fn stroke_style(&self) -> Option<Arc<StrokeStyle>> {
+        if self.line_cap == StrokeCap::Butt
+            && self.line_join == StrokeJoin::Miter
+            && (self.miter_limit - 10.0).abs() < f32::EPSILON
+            && self.dash.is_empty()
+        {
+            return None;
+        }
+        Some(Arc::new(StrokeStyle {
+            cap: self.line_cap,
+            join: self.line_join,
+            miter_limit: self.miter_limit,
+            dash: self.dash.clone(),
+            dash_offset: self.dash_offset,
+        }))
+    }
+
     fn run_operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
         if self.hidden_depth > 0 {
             match operation.operator.as_str() {
@@ -844,6 +913,11 @@ impl Interpreter {
                 fill_alpha: self.fill_alpha,
                 stroke_alpha: self.stroke_alpha,
                 line_width: self.line_width,
+                line_cap: self.line_cap,
+                line_join: self.line_join,
+                miter_limit: self.miter_limit,
+                dash: self.dash.clone(),
+                dash_offset: self.dash_offset,
                 frame_depth: self.frames.len(),
                 blend: self.blend,
                 fill_space: self.fill_space.clone(),
@@ -865,6 +939,11 @@ impl Interpreter {
                     self.fill_alpha = state.fill_alpha;
                     self.stroke_alpha = state.stroke_alpha;
                     self.line_width = state.line_width;
+                    self.line_cap = state.line_cap;
+                    self.line_join = state.line_join;
+                    self.miter_limit = state.miter_limit;
+                    self.dash = state.dash;
+                    self.dash_offset = state.dash_offset;
                     self.blend = state.blend;
                     self.fill_space = state.fill_space;
                     self.stroke_space = state.stroke_space;
@@ -886,6 +965,49 @@ impl Interpreter {
             "w" => {
                 if let Some(value) = number(&operation.operands, 0) {
                     self.line_width = value.max(0.0) as f32;
+                }
+            }
+            "J" => match number(&operation.operands, 0).map(|value| value as i64) {
+                Some(0) => self.line_cap = StrokeCap::Butt,
+                Some(1) => self.line_cap = StrokeCap::Round,
+                Some(2) => self.line_cap = StrokeCap::Square,
+                _ => {}
+            },
+            "j" => match number(&operation.operands, 0).map(|value| value as i64) {
+                Some(0) => self.line_join = StrokeJoin::Miter,
+                Some(1) => self.line_join = StrokeJoin::Round,
+                Some(2) => self.line_join = StrokeJoin::Bevel,
+                _ => {}
+            },
+            "M" => {
+                if let Some(value) = number(&operation.operands, 0) {
+                    if value >= 1.0 && value.is_finite() {
+                        self.miter_limit = value as f32;
+                    }
+                }
+            }
+            "d" => {
+                if let Some(Object::Array(array)) = operation.operands.first() {
+                    let mut values = Vec::with_capacity(array.len());
+                    let mut valid = !array.is_empty();
+                    for item in array {
+                        match item.as_float() {
+                            Ok(value) if value.is_finite() && value >= 0.0 => {
+                                // pdfium/pdf.js replace a zero dash length with
+                                // a sub-pixel length instead of dropping it.
+                                values.push(if value == 0.0 { 0.1 } else { value });
+                            }
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    let phase = number(&operation.operands, 1).unwrap_or(0.0);
+                    if valid && phase.is_finite() && phase >= 0.0 {
+                        self.dash = values;
+                        self.dash_offset = phase as f32;
+                    }
                 }
             }
             "gs" => {
@@ -1585,6 +1707,7 @@ impl Interpreter {
                     fill: None,
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
                     width: self.line_width,
+                    stroke_style: self.stroke_style(),
                     even_odd,
                     glyph_origin: None,
                     blend: self.blend,
@@ -1599,6 +1722,7 @@ impl Interpreter {
                     fill: None,
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
                     width: self.line_width,
+                    stroke_style: self.stroke_style(),
                     even_odd,
                     glyph_origin: None,
                     blend: self.blend,
@@ -1611,6 +1735,7 @@ impl Interpreter {
                 fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
                 stroke: stroke.then_some(with_alpha(self.stroke, self.stroke_alpha)),
                 width: self.line_width,
+                stroke_style: self.stroke_style(),
                 even_odd,
                 glyph_origin: None,
                 blend: self.blend,
@@ -2080,6 +2205,7 @@ impl Interpreter {
                                     fill: Some(with_alpha(self.fill, self.fill_alpha)),
                                     stroke: None,
                                     width: 0.0,
+                                    stroke_style: None,
                                     even_odd: false,
                                     glyph_origin,
                                     blend: self.blend,
@@ -2094,6 +2220,7 @@ impl Interpreter {
                             fill: None,
                             stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
                             width: self.line_width,
+                            stroke_style: self.stroke_style(),
                             even_odd: false,
                             glyph_origin,
                             blend: self.blend,
@@ -4794,6 +4921,7 @@ fn fill_rect_op(rect: Rect, color: [f32; 4], blend: BlendMode) -> DrawOp {
         fill: Some(color),
         stroke: None,
         width: 0.0,
+        stroke_style: None,
         even_odd: false,
         glyph_origin: None,
         blend,
@@ -5573,6 +5701,36 @@ end
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
         assert_eq!(page.glyphs[0].advance.x, 3_600_000);
+    }
+
+    #[test]
+    fn stroke_parameters_reach_the_display_list_and_follow_q() {
+        let (doc, page_id) = page_with_text(
+            "1 J 2 j 4 M [3 1] 0 d 0 0 m 100 0 l S q 2 J 0 0 m 100 0 l S Q 0 0 m 100 0 l S",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let records = display_list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Path { stroke_style, .. } => Some(stroke_style.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 3, "{records:?}");
+        let first = records[0].as_ref().expect("first stroke style");
+        assert_eq!(first.cap, StrokeCap::Round);
+        assert_eq!(first.join, StrokeJoin::Bevel);
+        assert!((first.miter_limit - 4.0).abs() < 1e-6);
+        assert_eq!(first.dash, vec![3.0, 1.0]);
+        let second = records[1].as_ref().expect("second stroke style");
+        assert_eq!(second.cap, StrokeCap::Square);
+        let third = records[2].as_ref().expect("restored stroke style");
+        assert_eq!(third.cap, StrokeCap::Round);
+        assert_eq!(third.join, StrokeJoin::Bevel);
+        assert_eq!(third.dash, vec![3.0, 1.0]);
     }
 
     #[test]
