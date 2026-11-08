@@ -4687,6 +4687,20 @@ fn image_data_depth(
                 )
             })
             .filter(|ranges: &Arc<Vec<i64>>| !ranges.is_empty()),
+        decode: stream
+            .dict
+            .get_deref(b"Decode", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| {
+                Arc::new(
+                    array
+                        .iter()
+                        .filter_map(|object| object.as_float().ok())
+                        .collect::<Vec<f32>>(),
+                )
+            })
+            .filter(|values: &Arc<Vec<f32>>| !values.is_empty()),
         smask: stream
             .dict
             .get_deref(b"SMask", doc)
