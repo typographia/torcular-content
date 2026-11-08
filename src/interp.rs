@@ -80,6 +80,9 @@ struct ExtGState {
 
 #[derive(Clone, Debug)]
 struct FormData {
+    /// Stream object id when the form came from an indirect reference; used
+    /// for cycle detection independent of resource-map copies.
+    object_id: Option<ObjectId>,
     content: Arc<Vec<u8>>,
     matrix: Matrix,
     bbox: Option<Rect>,
@@ -136,6 +139,12 @@ struct MarkedSpan {
     origin: Option<Point>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormKey {
+    Object(ObjectId),
+    Content(usize),
+}
+
 pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
@@ -163,6 +172,7 @@ pub struct Interpreter {
     hidden_depth: usize,
     hidden_frame_depth: Option<usize>,
     form_depth: usize,
+    active_forms: Vec<FormKey>,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
     /// Marked-content ids of the open `/P <</MCID ..>> BDC .. EMC` spans,
@@ -246,6 +256,7 @@ impl Interpreter {
             hidden_depth: 0,
             hidden_frame_depth: None,
             form_depth: 0,
+            active_forms: Vec::new(),
             marked_stack: Vec::new(),
             frames: vec![Frame {
                 clip: None,
@@ -1439,10 +1450,19 @@ impl Interpreter {
                             blend: self.blend,
                         });
                     } else if let Some(form) = self.forms.get(name).cloned() {
-                        if self.form_depth < 16 {
+                        let identity = form
+                            .object_id
+                            .map(FormKey::Object)
+                            .unwrap_or(FormKey::Content(Arc::as_ptr(&form.content) as usize));
+                        if self.active_forms.contains(&identity) {
+                            self.diagnostics
+                                .push(format!("form XObject cycle through {name:?} skipped"));
+                        } else if self.form_depth < 40 {
+                            self.active_forms.push(identity);
                             self.form_depth += 1;
                             self.run_form(&form);
                             self.form_depth -= 1;
+                            self.active_forms.pop();
                         } else {
                             self.diagnostics
                                 .push("form XObject recursion limit reached".to_string());
@@ -1934,6 +1954,10 @@ impl Interpreter {
         {
             return;
         }
+        let [left, bottom, right, top] = pattern.bbox;
+        if right <= left || top <= bottom {
+            return;
+        }
         let paint_ctm = self.core.ctm;
         let pattern_to_page = pattern.form.matrix.then(paint_ctm);
         let Some(inverse) = pattern_to_page.inverse() else {
@@ -1955,11 +1979,13 @@ impl Interpreter {
             max_x = max_x.max(px);
             max_y = max_y.max(py);
         }
-        let [left, bottom, right, top] = pattern.bbox;
-        let first_x = ((min_x - right) / pattern.x_step).floor() as i64;
-        let last_x = ((max_x - left) / pattern.x_step).ceil() as i64;
-        let first_y = ((min_y - top) / pattern.y_step).floor() as i64;
-        let last_y = ((max_y - bottom) / pattern.y_step).ceil() as i64;
+        let tile_range = |low: f64, high: f64, step: f64| -> (i64, i64) {
+            let a = (low / step).ceil() as i64;
+            let b = (high / step).floor() as i64;
+            (a.min(b), a.max(b))
+        };
+        let (first_x, last_x) = tile_range(min_x - right, max_x - left, pattern.x_step);
+        let (first_y, last_y) = tile_range(min_y - top, max_y - bottom, pattern.y_step);
         let tiles = (last_x - first_x + 1).saturating_mul(last_y - first_y + 1);
         if tiles <= 0 || tiles > 10_000 {
             return;
@@ -2840,7 +2866,11 @@ fn extend_patterns(
         let Some(stream) = object.as_stream().ok() else {
             continue;
         };
-        let Some(bbox) = dict
+        // A missing /BBox is malformed; keep the pattern registered with a
+        // degenerate box so a selected pattern paints nothing instead of
+        // falling back to the previous solid colour (pdfium
+        // cpdf_tilingpattern.cpp:57 requires GetRectFor("BBox")).
+        let bbox = dict
             .get_deref(b"BBox", doc)
             .ok()
             .and_then(|object| object.as_array().ok())
@@ -2855,16 +2885,14 @@ fn extend_patterns(
                     .collect::<Vec<_>>();
                 (values.len() == 4).then(|| {
                     [
-                        f64::from(values[0]),
-                        f64::from(values[1]),
-                        f64::from(values[2]),
-                        f64::from(values[3]),
+                        f64::from(values[0].min(values[2])),
+                        f64::from(values[1].min(values[3])),
+                        f64::from(values[0].max(values[2])),
+                        f64::from(values[1].max(values[3])),
                     ]
                 })
             })
-        else {
-            continue;
-        };
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
         let step = |key: &[u8]| -> Option<f64> {
             dict.get_deref(key, doc)
                 .and_then(Object::as_float)
@@ -2935,7 +2963,8 @@ fn extend_forms(
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
             continue;
         }
-        if let Some(form) = form_data(doc, stream, depth, search) {
+        if let Some(mut form) = form_data(doc, stream, depth, search) {
+            form.object_id = value.as_reference().ok();
             forms.insert(name.clone(), Arc::new(form));
         }
     }
@@ -3046,6 +3075,7 @@ fn form_data(
         extend_forms(doc, resource, search, &mut resources.forms, depth + 1);
     }
     Some(FormData {
+        object_id: None,
         content: Arc::new(content),
         matrix,
         bbox,
@@ -5998,6 +6028,140 @@ end
             22,
             "ops: {}",
             display_list.ops.len()
+        );
+    }
+
+    fn tiling_pattern_pdf(
+        bbox: Option<Vec<Object>>,
+        x_step: i64,
+        y_step: i64,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let mut pattern_dict = dictionary! {
+            "Type" => "Pattern",
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "XStep" => Object::Integer(x_step),
+            "YStep" => Object::Integer(y_step),
+            "Resources" => Dictionary::default(),
+        };
+        if let Some(bbox) = bbox {
+            pattern_dict.set("BBox", Object::Array(bbox));
+        }
+        let pattern_id = doc.add_object(Stream::new(pattern_dict, b"0 0 5 5 re f".to_vec()));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 100 100 re /Pattern cs /P1 scn f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    #[test]
+    fn tiling_pattern_without_bbox_paints_nothing() {
+        let (doc, page_id) = tiling_pattern_pdf(None, 10, 10);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(display_list.ops.is_empty(), "{display_list:?}");
+    }
+
+    #[test]
+    fn tiling_pattern_accepts_negative_steps() {
+        let (doc, page_id) = tiling_pattern_pdf(
+            Some(vec![0.into(), 0.into(), 10.into(), 10.into()]),
+            -10,
+            10,
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            !display_list.ops.is_empty(),
+            "negative step produced no tiles"
+        );
+    }
+
+    #[test]
+    fn form_cycles_are_cut_by_stream_identity() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let form_id = doc.new_object_id();
+        let form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                    "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+                },
+            },
+            b"BT /F1 12 Tf 10 10 Td (A) Tj ET /Fm1 Do".to_vec(),
+        );
+        doc.objects
+            .insert(form_id, Object::Dictionary(form.dict.clone()));
+        doc.objects.insert(form_id, Object::Stream(form));
+        let page_resources = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/Fm1 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => page_resources,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let diagnostics = interpreter.diagnostics().to_vec();
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs.len(), 1, "{page:?}");
+        assert!(
+            diagnostics.iter().any(|line| line.contains("cycle")),
+            "{diagnostics:?}"
         );
     }
 
