@@ -83,7 +83,7 @@ fn parse_filespec(document: &Document, name: &str, value: &Object) -> Option<Att
         _ => None,
     };
     let dict = dict?;
-    let display = ["UF", "F"]
+    let display = ["UF", "F", "DOS", "Mac", "Unix"]
         .iter()
         .find_map(|key| {
             dict.get(key.as_bytes())
@@ -91,6 +91,7 @@ fn parse_filespec(document: &Document, name: &str, value: &Object) -> Option<Att
                 .and_then(|object| object.as_str().ok())
                 .map(decode_pdf_string)
         })
+        .map(|name| strip_path(&name))
         .unwrap_or_else(|| name.to_string());
     let description = dict
         .get(b"Desc")
@@ -101,9 +102,18 @@ fn parse_filespec(document: &Document, name: &str, value: &Object) -> Option<Att
         .get_deref(b"EF", document)
         .and_then(Object::as_dict)
         .ok();
-    let stream = ef
-        .and_then(|ef| ef.get(b"F").ok())
-        .and_then(|object| object.as_reference().ok());
+    let stream = ef.and_then(|ef| {
+        [b"UF".as_slice(), b"F", b"DOS", b"Mac", b"Unix"]
+            .iter()
+            .find_map(|key| {
+                let id = ef.get(key).ok()?.as_reference().ok()?;
+                document
+                    .get_object(id)
+                    .ok()
+                    .and_then(|object| object.as_stream().ok())
+                    .map(|_| id)
+            })
+    });
     let (mime_type, size, modification_date) = stream
         .and_then(|id| document.get_object(id).ok())
         .and_then(|object| object.as_stream().ok())
@@ -158,6 +168,12 @@ fn decode_name(name: &[u8]) -> String {
     decode_pdf_string(&decoded)
 }
 
+/// A filespec name may carry a path; only the final component is a display
+/// name (pdfium cpdf_filespec.cpp:95-155, pdf.js file_spec.js).
+fn strip_path(name: &str) -> String {
+    name.rsplit(['/', '\\']).next().unwrap_or(name).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +223,47 @@ mod tests {
             attachments[0].modification_date.as_deref(),
             Some("D:20260101")
         );
+    }
+    #[test]
+    fn filespec_names_and_ef_entries_fall_back_in_order() {
+        let mut document = Document::new();
+        let payload_f = document.add_object(Stream::new(dictionary! {}, b"f".to_vec()));
+        let payload_dos = document.add_object(Stream::new(dictionary! {}, b"dos".to_vec()));
+        let first = document.add_object(dictionary! {
+            "Type" => "Filespec",
+            "UF" => Object::string_literal(b"dir/sub/name.txt".to_vec()),
+            "EF" => dictionary! {
+                "UF" => Object::Reference((999, 0)),
+                "F" => Object::Reference(payload_f),
+            },
+        });
+        let second = document.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal(b"old.txt".to_vec()),
+            "EF" => dictionary! { "DOS" => Object::Reference(payload_dos) },
+        });
+        let names_id = document.add_object(dictionary! {
+            "Names" => vec![
+                Object::string_literal(b"name.txt".to_vec()),
+                Object::Reference(first),
+                Object::string_literal(b"old.txt".to_vec()),
+                Object::Reference(second),
+            ],
+        });
+        let tree_id = document.add_object(dictionary! {
+            "EmbeddedFiles" => Object::Reference(names_id),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Names" => Object::Reference(tree_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let attachments = document_attachments(&document);
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].name, "name.txt");
+        assert_eq!(attachments[0].stream, Some(payload_f));
+        assert_eq!(attachments[1].name, "old.txt");
+        assert_eq!(attachments[1].stream, Some(payload_dos));
     }
 }
