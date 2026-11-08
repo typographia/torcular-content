@@ -1427,6 +1427,14 @@ impl Interpreter {
                             .then(|| with_alpha(self.fill, self.fill_alpha));
                         self.push_op(DrawOp::Image {
                             bbox,
+                            matrix: [
+                                self.core.ctm.a as f32,
+                                self.core.ctm.b as f32,
+                                self.core.ctm.c as f32,
+                                self.core.ctm.d as f32,
+                                self.core.ctm.e as f32,
+                                self.core.ctm.f as f32,
+                            ],
                             image,
                             tint,
                             alpha: self.fill_alpha,
