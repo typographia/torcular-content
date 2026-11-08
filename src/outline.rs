@@ -6,12 +6,20 @@ use torcular_syntax::{Document, Object};
 
 use crate::metadata::decode_pdf_string;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutlineItem {
     pub title: String,
     /// 1-based page number, when the destination resolves to a page in this
     /// document.  Remote/URI destinations leave this empty.
     pub page: Option<u32>,
+    /// `/Count`: positive = open, negative = closed.
+    pub count: Option<i32>,
+    /// `/F`: bit 0 italic, bit 1 bold, bit 2 fixed-width.
+    pub style: Option<u8>,
+    /// `/C`: RGB colour in 0..=1.
+    pub color: Option<[f32; 3]>,
+    /// Action `/S` for a non-GoTo bookmark (URI, Launch, JavaScript, Named).
+    pub action: Option<String>,
     pub children: Vec<OutlineItem>,
 }
 
@@ -72,9 +80,36 @@ fn item_from_destination(
             .filter(|page| *page as usize <= pages.len()),
         _ => None,
     };
+    let count = destination
+        .get(b"Count")
+        .ok()
+        .and_then(|object| object.as_i64().ok())
+        .and_then(|count| i32::try_from(count).ok());
+    let style = destination
+        .get(b"F")
+        .ok()
+        .and_then(|object| object.as_i64().ok())
+        .map(|flags| (flags & 0xff) as u8);
+    let color = destination.get(b"C").ok().and_then(|object| {
+        let array = object.as_array().ok()?;
+        let mut rgb = [0.0f32; 3];
+        for (slot, item) in rgb.iter_mut().zip(array.iter()) {
+            *slot = item.as_float().ok()?;
+        }
+        (array.len() >= 3).then_some(rgb)
+    });
+    let action = destination
+        .get(b"Action")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned());
     OutlineItem {
         title,
         page,
+        count,
+        style,
+        color,
+        action,
         children: Vec::new(),
     }
 }
@@ -83,6 +118,65 @@ fn item_from_destination(
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Document, Object};
+
+    #[test]
+    fn keeps_non_goto_actions_and_presentation_attributes() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let outlines_id = document.new_object_id();
+        let first_id = document.new_object_id();
+        document.objects.insert(
+            first_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(b"Web".to_vec()),
+                "Parent" => Object::Reference(outlines_id),
+                "A" => dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::string_literal(b"https://example.com".to_vec()),
+                },
+                "F" => 2,
+                "C" => vec![1.into(), 0.into(), 0.into()],
+                "Count" => -1,
+            }),
+        );
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(first_id),
+                "Last" => Object::Reference(first_id),
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Outlines" => Object::Reference(outlines_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let items = document_outlines(&document).expect("outlines");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.title, "Web");
+        assert_eq!(item.action.as_deref(), Some("URI"));
+        assert_eq!(item.page, None);
+        assert_eq!(item.style, Some(2));
+        assert_eq!(item.color, Some([1.0, 0.0, 0.0]));
+        assert_eq!(item.count, Some(-1));
+    }
 
     #[test]
     fn reads_a_simple_outline_tree() {
