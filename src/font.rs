@@ -87,6 +87,9 @@ pub struct Font {
     pub vertical_widths: BTreeMap<u32, (f64, f64, f64)>,
     /// The second element of `/DW2`, normally -1000.
     pub default_vertical_width: f64,
+    /// The first element of `/DW2`, the default vertical origin y, normally
+    /// 880 (`cpdf_cidfont.h:107`).
+    pub default_vertical_origin_y: f64,
     /// An owned ToUnicode map, shared by cloned font handles.
     pub to_unicode: Option<Arc<ToUnicodeCMap>>,
     /// `/Encoding` as a CMap stream (codespace ranges + code->CID).
@@ -168,6 +171,7 @@ impl Default for Font {
             default_width: 1000.0,
             vertical_widths: BTreeMap::new(),
             default_vertical_width: -1000.0,
+            default_vertical_origin_y: 880.0,
             to_unicode: None,
             embedded_cmap: None,
             unicode_utf16: false,
@@ -284,41 +288,13 @@ impl Font {
                 .ok();
             font.vertical = encoding.is_some_and(|name| name.ends_with(b"-V"));
             font.identity_encoding = encoding.is_some_and(|name| name.starts_with(b"Identity"));
-            font.cid_from_code = match encoding {
-                Some(b"UniGB-UTF16-H") => cmap::unigb_utf16_h(),
-                Some(b"UniGB-UTF16-V") => cmap::unigb_utf16_v(),
-                Some(b"90ms-RKSJ-H")
-                | Some(b"90msp-RKSJ-H")
-                | Some(b"90pv-RKSJ-H")
-                | Some(b"Add-RKSJ-H")
-                | Some(b"78ms-RKSJ-H")
-                | Some(b"78-RKSJ-H")
-                | Some(b"RKSJ-H") => {
-                    font.shift_jis = true;
-                    if encoding == Some(b"90pv-RKSJ-H") {
-                        cmap::rksj_90pv_h()
-                    } else {
-                        cmap::rksj_h()
-                    }
-                }
-                Some(b"90ms-RKSJ-V")
-                | Some(b"90msp-RKSJ-V")
-                | Some(b"78ms-RKSJ-V")
-                | Some(b"78-RKSJ-V")
-                | Some(b"RKSJ-V") => {
-                    font.shift_jis = true;
-                    cmap::rksj_v()
-                }
-                Some(b"90pv-RKSJ-V") => {
-                    font.shift_jis = true;
-                    cmap::rksj_90pv_v()
-                }
-                Some(b"GBK-EUC-H") | Some(b"GBKp-EUC-H") => {
-                    font.gbk = true;
-                    cmap::gbk_euc_h()
-                }
-                _ => None,
-            };
+            if let Some(name) = encoding {
+                // Shift-JIS and GBK legacy decoders also decide the byte
+                // chunking; the CMap table itself supplies code -> CID.
+                font.shift_jis = name.windows(4).any(|window| window == b"RKSJ");
+                font.gbk = name.starts_with(b"GBK");
+            }
+            font.cid_from_code = encoding.and_then(cmap::predefined);
             font.read_descendant(doc, dict);
         } else {
             font.first_char = dict
@@ -481,11 +457,14 @@ impl Font {
             .unwrap_or(self.default_vertical_width)
     }
 
-    /// `(v1x, v1y)` from `/W2` for a vertical glyph origin, in 1/1000 em.
-    pub fn vertical_origin(&self, code: u32) -> Option<(f64, f64)> {
+    /// `(v1x, v1y)` for a vertical glyph origin, in 1/1000 em.  A `/W2`
+    /// entry supplies both values; otherwise pdfium uses half the horizontal
+    /// width and the `/DW2` default y (`cpdf_cidfont.cpp:599-616`).
+    pub fn vertical_origin(&self, code: u32) -> (f64, f64) {
         self.vertical_widths
             .get(&self.cid(code))
             .map(|metrics| (metrics.1, metrics.2))
+            .unwrap_or((self.width(code) / 2.0, self.default_vertical_origin_y))
     }
 
     /// Split a PDF string into source-code sized chunks.  Shift-JIS uses
@@ -1098,6 +1077,13 @@ impl Font {
             self.cid_widths = parse_cid_widths(doc, widths);
         }
         if let Ok(default) = descendant.get_deref(b"DW2", doc).and_then(Object::as_array) {
+            if let Some(value) = default
+                .first()
+                .and_then(|object| doc.dereference(object).ok())
+                .and_then(|(_, object)| object.as_float().ok())
+            {
+                self.default_vertical_origin_y = f64::from(value);
+            }
             if let Some(value) = default
                 .get(1)
                 .and_then(|object| doc.dereference(object).ok())
@@ -2016,6 +2002,25 @@ mod tests {
     }
 
     #[test]
+    fn vertical_origin_uses_half_width_and_dw2_origin() {
+        let mut font = Font {
+            vertical: true,
+            composite: true,
+            default_width: 1000.0,
+            ..Font::default()
+        };
+        font.cid_widths.insert(7, 600.0);
+        // No /W2 entry: half the horizontal width, DW2[0] default 880.
+        assert_eq!(font.vertical_origin(5), (500.0, 880.0));
+        assert_eq!(font.vertical_origin(7), (300.0, 880.0));
+        font.default_vertical_origin_y = 900.0;
+        assert_eq!(font.vertical_origin(7), (300.0, 900.0));
+        // A /W2 entry supplies both origin components.
+        font.vertical_widths.insert(7, (-1000.0, 250.0, 750.0));
+        assert_eq!(font.vertical_origin(7), (250.0, 750.0));
+    }
+
+    #[test]
     fn differences_names_drive_cff_outline_lookup() {
         // A FontFile3/Type1C (bare CFF) simple font whose PDF `/Encoding
         // /Differences` re-maps the content codes: the outline lookup must
@@ -2168,6 +2173,39 @@ end"
         assert_eq!(font.decode(67, 1), "B");
         // Out-of-range code skips its name; the next valid code resumes.
         assert_eq!(font.decode(68, 1), "D");
+    }
+
+    #[test]
+    fn predefined_type0_encoding_uses_its_cid_table() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "Test",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Japan1".to_vec()),
+                "Supplement" => 6,
+            },
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "Test",
+            "Encoding" => Object::Name(b"UniJIS-UTF16-H".to_vec()),
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let expected = crate::cmap::predefined(b"UniJIS-UTF16-H")
+            .expect("table")
+            .get(&0x3042)
+            .copied()
+            .expect("hiragana A");
+        assert_eq!(font.cid(0x3042), u32::from(expected));
+        assert_eq!(font.code_chunks(&[0x30, 0x42]).len(), 1);
     }
 
     #[test]

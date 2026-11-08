@@ -392,6 +392,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn predefined_cjk_cmaps_load() {
+        for name in [
+            b"UniJIS-UTF16-H".as_slice(),
+            b"UniKS-UCS2-H",
+            b"UniCNS-UTF16-H",
+            b"UniGB-UCS2-H",
+            b"B5-H",
+            b"ETen-B5-H",
+            b"GBK2K-H",
+            b"GBKp-EUC-H",
+        ] {
+            let mapping = predefined(name)
+                .unwrap_or_else(|| panic!("{} missing", String::from_utf8_lossy(name)));
+            assert!(
+                !mapping.is_empty(),
+                "{} empty",
+                String::from_utf8_lossy(name)
+            );
+        }
+        let jis = predefined(b"UniJIS-UTF16-H").expect("UniJIS");
+        assert!(jis.contains_key(&0x3042), "hiragana A must map to a CID");
+    }
+
+    #[test]
     fn unigb_utf16_maps_ascii_and_cjk() {
         let mapping = parse(include_bytes!("../data/cmaps/UniGB-UTF16-H.bcmap"), None)
             .expect("UniGB-UTF16-H.bcmap");
@@ -616,6 +640,92 @@ fn bytes_value(bytes: &[u8]) -> Option<u32> {
     )
 }
 
+macro_rules! cmap_h_loader {
+    ($function:ident, $file:literal) => {
+        pub(crate) fn $function() -> Option<CidMap> {
+            static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+            cached(&CELL, include_bytes!($file), None)
+        }
+    };
+}
+
+macro_rules! cmap_v_loader {
+    ($function:ident, $horizontal:ident, $file:literal) => {
+        pub(crate) fn $function() -> Option<CidMap> {
+            static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
+            if let Some(mapping) = CELL.get() {
+                return mapping.clone();
+            }
+            let base = $horizontal();
+            let parsed = parse(include_bytes!($file), base.as_deref())
+                .map(Arc::new)
+                .or(base);
+            CELL.get_or_init(|| parsed).clone()
+        }
+    };
+}
+
+cmap_h_loader!(unigb_ucs2_h, "../data/cmaps/UniGB-UCS2-H.bcmap");
+cmap_v_loader!(
+    unigb_ucs2_v,
+    unigb_ucs2_h,
+    "../data/cmaps/UniGB-UCS2-V.bcmap"
+);
+cmap_h_loader!(unijis_ucs2_h, "../data/cmaps/UniJIS-UCS2-H.bcmap");
+cmap_v_loader!(
+    unijis_ucs2_v,
+    unijis_ucs2_h,
+    "../data/cmaps/UniJIS-UCS2-V.bcmap"
+);
+cmap_h_loader!(unijis_utf16_h, "../data/cmaps/UniJIS-UTF16-H.bcmap");
+cmap_v_loader!(
+    unijis_utf16_v,
+    unijis_utf16_h,
+    "../data/cmaps/UniJIS-UTF16-V.bcmap"
+);
+cmap_h_loader!(uniks_ucs2_h, "../data/cmaps/UniKS-UCS2-H.bcmap");
+cmap_v_loader!(
+    uniks_ucs2_v,
+    uniks_ucs2_h,
+    "../data/cmaps/UniKS-UCS2-V.bcmap"
+);
+cmap_h_loader!(uniks_utf16_h, "../data/cmaps/UniKS-UTF16-H.bcmap");
+cmap_v_loader!(
+    uniks_utf16_v,
+    uniks_utf16_h,
+    "../data/cmaps/UniKS-UTF16-V.bcmap"
+);
+cmap_h_loader!(unicns_ucs2_h, "../data/cmaps/UniCNS-UCS2-H.bcmap");
+cmap_v_loader!(
+    unicns_ucs2_v,
+    unicns_ucs2_h,
+    "../data/cmaps/UniCNS-UCS2-V.bcmap"
+);
+cmap_h_loader!(unicns_utf16_h, "../data/cmaps/UniCNS-UTF16-H.bcmap");
+cmap_v_loader!(
+    unicns_utf16_v,
+    unicns_utf16_h,
+    "../data/cmaps/UniCNS-UTF16-V.bcmap"
+);
+cmap_h_loader!(b5_h, "../data/cmaps/B5-H.bcmap");
+cmap_v_loader!(b5_v, b5_h, "../data/cmaps/B5-V.bcmap");
+cmap_h_loader!(b5pc_h, "../data/cmaps/B5pc-H.bcmap");
+cmap_v_loader!(b5pc_v, b5pc_h, "../data/cmaps/B5pc-V.bcmap");
+cmap_h_loader!(eten_b5_h, "../data/cmaps/ETen-B5-H.bcmap");
+cmap_v_loader!(eten_b5_v, eten_b5_h, "../data/cmaps/ETen-B5-V.bcmap");
+cmap_h_loader!(gbk2k_h, "../data/cmaps/GBK2K-H.bcmap");
+cmap_v_loader!(gbk2k_v, gbk2k_h, "../data/cmaps/GBK2K-V.bcmap");
+cmap_h_loader!(gbkp_euc_h, "../data/cmaps/GBKp-EUC-H.bcmap");
+
+fn gbkp_euc_h_placeholder() -> Option<CidMap> {
+    gbkp_euc_h()
+}
+cmap_v_loader!(
+    gbkp_euc_v,
+    gbkp_euc_h_placeholder,
+    "../data/cmaps/GBKp-EUC-V.bcmap"
+);
+
 /// The vendored predefined CMaps, by PDF CMap name.
 pub(crate) fn predefined(name: &[u8]) -> Option<CidMap> {
     match name {
@@ -630,6 +740,32 @@ pub(crate) fn predefined(name: &[u8]) -> Option<CidMap> {
         b"Adobe-CNS1-UCS2" => adobe_cns1_ucs2(),
         b"Adobe-Korea1-UCS2" => adobe_korea1_ucs2(),
         b"GBK-EUC-H" | b"GBK-EUC-V" => gbk_euc_h(),
+        b"UniGB-UCS2-H" => unigb_ucs2_h(),
+        b"UniGB-UCS2-V" => unigb_ucs2_v(),
+        b"UniJIS-UCS2-H" => unijis_ucs2_h(),
+        b"UniJIS-UCS2-V" => unijis_ucs2_v(),
+        b"UniJIS-UTF16-H" => unijis_utf16_h(),
+        b"UniJIS-UTF16-V" => unijis_utf16_v(),
+        b"UniKS-UCS2-H" => uniks_ucs2_h(),
+        b"UniKS-UCS2-V" => uniks_ucs2_v(),
+        b"UniKS-UTF16-H" => uniks_utf16_h(),
+        b"UniKS-UTF16-V" => uniks_utf16_v(),
+        b"UniCNS-UCS2-H" => unicns_ucs2_h(),
+        b"UniCNS-UCS2-V" => unicns_ucs2_v(),
+        b"UniCNS-UTF16-H" => unicns_utf16_h(),
+        b"UniCNS-UTF16-V" => unicns_utf16_v(),
+        b"B5-H" => b5_h(),
+        b"B5-V" => b5_v(),
+        b"B5pc-H" => b5pc_h(),
+        b"B5pc-V" => b5pc_v(),
+        b"ETen-B5-H" => eten_b5_h(),
+        b"ETen-B5-V" => eten_b5_v(),
+        b"GBK2K-H" => gbk2k_h(),
+        b"GBK2K-V" => gbk2k_v(),
+        b"GBKp-EUC-H" => gbkp_euc_h(),
+        b"GBKp-EUC-V" => gbkp_euc_v(),
+        b"90msp-RKSJ-H" | b"Add-RKSJ-H" | b"78ms-RKSJ-H" | b"78-RKSJ-H" | b"RKSJ-H" => rksj_h(),
+        b"90msp-RKSJ-V" | b"78ms-RKSJ-V" | b"78-RKSJ-V" | b"RKSJ-V" => rksj_v(),
         _ => None,
     }
 }

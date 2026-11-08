@@ -2216,15 +2216,26 @@ impl Interpreter {
             let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
 
             let origin_offset = if font.vertical {
-                font.vertical_origin(code)
-                    .map(|(v1x, v1y)| (-v1x / 1000.0, -v1y / 1000.0))
-                    .unwrap_or((0.0, 0.0))
+                let (v1x, v1y) = font.vertical_origin(code);
+                (-v1x / 1000.0, -v1y / 1000.0)
             } else {
                 (0.0, 0.0)
             };
             let text_to_user = self.core.text_matrix.then(self.core.ctm);
+            // Vertical glyphs are centred on the text position: pdfium shifts
+            // the glyph origin by (-v1x, -v1y)*font_size/1000
+            // (`cpdf_font.cpp:479-481`).
+            let glyph_to_user = if font.vertical {
+                Matrix::translate(
+                    origin_offset.0 * self.core.text_state.font_size * self.core.text_state.h_scale,
+                    origin_offset.1 * self.core.text_state.font_size,
+                )
+                .then(text_to_user)
+            } else {
+                text_to_user
+            };
             let mut pen = GlyphPen::new(
-                text_to_user,
+                glyph_to_user,
                 self.core.text_state.h_scale,
                 self.core.text_state.rise,
             );
