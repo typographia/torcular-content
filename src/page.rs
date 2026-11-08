@@ -338,6 +338,64 @@ mod tests {
     }
 
     #[test]
+    fn page_tree_keeps_typeless_leaves_and_kidless_pages() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let typeless = doc.add_object(dictionary! {});
+        let kidless_id = doc.new_object_id();
+        doc.objects.insert(
+            kidless_id,
+            Object::Dictionary(dictionary! { "Type" => "Pages" }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![
+                    Object::Reference(typeless),
+                    Object::Reference(kidless_id),
+                ],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let info = document_info(&doc).unwrap();
+        assert_eq!(info.pages.len(), 2, "{:?}", info.pages);
+    }
+
+    #[test]
+    fn page_tree_skips_a_self_referencing_pages_node() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![
+                    Object::Reference(pages_id),
+                    Object::Reference(page_id),
+                ],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let info = document_info(&doc).unwrap();
+        assert_eq!(info.pages.len(), 1);
+    }
+
+    #[test]
     fn missing_media_box_falls_back_and_reports() {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
