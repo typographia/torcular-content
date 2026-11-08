@@ -61,8 +61,25 @@ fn info_dictionary(document: &Document) -> Option<&torcular_syntax::Dictionary> 
 
 fn xmp_packet(document: &Document) -> Option<Vec<u8>> {
     let catalog = document.catalog().ok()?;
-    let id = catalog.get(b"Metadata").ok()?.as_reference().ok()?;
-    let stream = document.get_object(id).ok()?.as_stream().ok()?;
+    let object = match catalog.get(b"Metadata").ok()? {
+        Object::Reference(id) => document.get_object(*id).ok()?,
+        object => object,
+    };
+    let stream = object.as_stream().ok()?;
+    // ISO 32000-1 table 315: XMP is a stream with /Type /Metadata and
+    // /Subtype /XML (pdfium IsMetaDataStreamDictionary,
+    // cpdf_stream.cpp:36-40).  Both are required.
+    let name_is = |key: &[u8], expected: &[u8]| {
+        stream
+            .dict
+            .get(key)
+            .ok()
+            .and_then(|object| object.as_name().ok())
+            .is_some_and(|name| name == expected)
+    };
+    if !name_is(b"Type", b"Metadata") || !name_is(b"Subtype", b"XML") {
+        return None;
+    }
     stream.get_plain_content().ok()
 }
 
@@ -103,6 +120,7 @@ pub fn decode_pdf_string(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Document, Object};
+    use torcular_syntax::Stream;
 
     #[test]
     fn decodes_utf16_and_latin1_strings() {
@@ -126,5 +144,37 @@ mod tests {
             metadata.custom.get("Custom").map(String::as_str),
             Some("value")
         );
+    }
+    #[test]
+    fn xmp_requires_metadata_and_xml_and_supports_direct_streams() {
+        let mut document = Document::new();
+        let info_id = document.add_object(dictionary! {
+            "Title" => Object::string_literal(b"Info title".to_vec()),
+        });
+        document.trailer.set("Info", Object::Reference(info_id));
+        let stream = document.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+            b"<x:xmpmeta/>".to_vec(),
+        ));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Metadata" => Object::Reference(stream),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let metadata = document_metadata(&document);
+        assert_eq!(metadata.title.as_deref(), Some("Info title"));
+        assert_eq!(metadata.xmp.as_deref(), Some(b"<x:xmpmeta/>".as_slice()));
+
+        // A stream without /Type /Metadata or /Subtype /XML is not XMP.
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Metadata" => Object::Stream(Stream::new(
+                dictionary! { "Type" => "Metadata" },
+                b"<x/>".to_vec(),
+            )),
+        });
+        document.trailer.set("Root", catalog_id);
+        assert_eq!(document_metadata(&document).xmp, None);
     }
 }
