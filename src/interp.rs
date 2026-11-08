@@ -37,6 +37,10 @@ impl std::error::Error for InterpretError {}
 struct GraphicsState {
     ctm: Matrix,
     text_state: TextState,
+    /// Text and line matrices are part of the graphics state (ISO 32000-1
+    /// 8.4.4/9.3.1): `Q` restores the pen position, not just the font.
+    text_matrix: Matrix,
+    line_matrix: Matrix,
     font: Option<Font>,
     fill: [f32; 4],
     stroke: [f32; 4],
@@ -45,6 +49,12 @@ struct GraphicsState {
     line_width: f32,
     frame_depth: usize,
     blend: BlendMode,
+    fill_space: PdfColorSpace,
+    stroke_space: PdfColorSpace,
+    fill_pattern: Option<Arc<PatternData>>,
+    stroke_pattern: Option<Arc<PatternData>>,
+    fill_shading_pattern: Option<Arc<ShadingPatternData>>,
+    stroke_shading_pattern: Option<Arc<ShadingPatternData>>,
 }
 
 #[derive(Clone, Debug)]
@@ -461,6 +471,12 @@ impl Interpreter {
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
         let saved_blend = self.blend;
+        let saved_fill_space = self.fill_space.clone();
+        let saved_stroke_space = self.stroke_space.clone();
+        let saved_fill_pattern = self.fill_pattern.clone();
+        let saved_stroke_pattern = self.stroke_pattern.clone();
+        let saved_fill_shading_pattern = self.fill_shading_pattern.clone();
+        let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
         let saved_form_depth = self.form_depth;
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
         let merged_fonts = merge_resources(&self.fonts, &form.fonts);
@@ -514,6 +530,12 @@ impl Interpreter {
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
         self.blend = saved_blend;
+        self.fill_space = saved_fill_space;
+        self.stroke_space = saved_stroke_space;
+        self.fill_pattern = saved_fill_pattern;
+        self.stroke_pattern = saved_stroke_pattern;
+        self.fill_shading_pattern = saved_fill_shading_pattern;
+        self.stroke_shading_pattern = saved_stroke_shading_pattern;
         self.form_depth = saved_form_depth;
         self.marked_stack = saved_marked_stack;
         result
@@ -552,6 +574,12 @@ impl Interpreter {
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_line_width = self.line_width;
         let saved_blend = self.blend;
+        let saved_fill_space = self.fill_space.clone();
+        let saved_stroke_space = self.stroke_space.clone();
+        let saved_fill_pattern = self.fill_pattern.clone();
+        let saved_stroke_pattern = self.stroke_pattern.clone();
+        let saved_fill_shading_pattern = self.fill_shading_pattern.clone();
+        let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
         let saved_frame_depth = self.frames.len();
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
 
@@ -648,6 +676,12 @@ impl Interpreter {
         self.stroke_alpha = saved_stroke_alpha;
         self.line_width = saved_line_width;
         self.blend = saved_blend;
+        self.fill_space = saved_fill_space;
+        self.stroke_space = saved_stroke_space;
+        self.fill_pattern = saved_fill_pattern;
+        self.stroke_pattern = saved_stroke_pattern;
+        self.fill_shading_pattern = saved_fill_shading_pattern;
+        self.stroke_shading_pattern = saved_stroke_shading_pattern;
         self.marked_stack = saved_marked_stack;
     }
 
@@ -795,6 +829,8 @@ impl Interpreter {
             "q" => self.stack.push(GraphicsState {
                 ctm: self.core.ctm,
                 text_state: self.core.text_state,
+                text_matrix: self.core.text_matrix,
+                line_matrix: self.line_matrix,
                 font: self.current_font.clone(),
                 fill: self.fill,
                 stroke: self.stroke,
@@ -803,11 +839,19 @@ impl Interpreter {
                 line_width: self.line_width,
                 frame_depth: self.frames.len(),
                 blend: self.blend,
+                fill_space: self.fill_space.clone(),
+                stroke_space: self.stroke_space.clone(),
+                fill_pattern: self.fill_pattern.clone(),
+                stroke_pattern: self.stroke_pattern.clone(),
+                fill_shading_pattern: self.fill_shading_pattern.clone(),
+                stroke_shading_pattern: self.stroke_shading_pattern.clone(),
             }),
             "Q" => {
                 if let Some(state) = self.stack.pop() {
                     self.core.ctm = state.ctm;
                     self.core.text_state = state.text_state;
+                    self.core.text_matrix = state.text_matrix;
+                    self.line_matrix = state.line_matrix;
                     self.current_font = state.font;
                     self.fill = state.fill;
                     self.stroke = state.stroke;
@@ -815,6 +859,12 @@ impl Interpreter {
                     self.stroke_alpha = state.stroke_alpha;
                     self.line_width = state.line_width;
                     self.blend = state.blend;
+                    self.fill_space = state.fill_space;
+                    self.stroke_space = state.stroke_space;
+                    self.fill_pattern = state.fill_pattern;
+                    self.stroke_pattern = state.stroke_pattern;
+                    self.fill_shading_pattern = state.fill_shading_pattern;
+                    self.stroke_shading_pattern = state.stroke_shading_pattern;
                     while self.frames.len() > state.frame_depth {
                         let frame = self.frames.pop().expect("checked above");
                         self.push_frame_to_parent(frame);
@@ -5496,6 +5546,18 @@ end
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
         assert_eq!(page.glyphs[0].advance.x, 3_600_000);
+    }
+
+    #[test]
+    fn restore_rewinds_the_text_pen() {
+        // q/Q covers the text matrix: a Td inside q must not move the glyph
+        // after Q (pdfium cpdf_allstates.h:95-99; pdf.js evaluator.js:5119).
+        let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td q 50 50 Td Q (A) Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs[0].origin.x, 100_000_000);
+        assert_eq!(page.glyphs[0].origin.y, 200_000_000);
     }
 
     #[test]
