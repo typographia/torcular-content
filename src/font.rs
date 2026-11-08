@@ -190,6 +190,27 @@ impl Default for Font {
 }
 
 /// Resolves a ToUnicode scalar against a CFF charset using Adobe's
+fn glyph_name_unicode(name: &str) -> Option<char> {
+    if let Some(hex) = name.strip_prefix("uni") {
+        if hex.len() == 4 {
+            if let Ok(value) = u32::from_str_radix(hex, 16) {
+                return char::from_u32(value);
+            }
+        }
+    }
+    if let Some(hex) = name.strip_prefix('u') {
+        if (4..=6).contains(&hex.len()) {
+            if let Ok(value) = u32::from_str_radix(hex, 16) {
+                return char::from_u32(value);
+            }
+        }
+    }
+    let glyph = Glyph::from_name(name.as_bytes())?;
+    char::decode_utf16([glyph.utf16_code_unit()])
+        .next()
+        .and_then(Result::ok)
+}
+
 /// `uniXXXX`/`uXXXXX` glyph-name convention (PDFlib-style subsets name their
 /// entries that way while the PDF /Differences uses AGL names).
 fn charset_pos_by_unicode(charset: &[String], scalar: u32) -> Option<u16> {
@@ -777,6 +798,30 @@ impl Font {
                 Some(map) => map.get(cid as usize).copied().map(u32::from),
                 None => Some(cid),
             };
+        }
+        // A simple embedded TrueType font resolves the code through its
+        // /Encoding name first, then the name's Unicode value, then the cmap
+        // (pdfium cpdf_truetypefont.cpp:60-113).  This keeps ligature and
+        // math names independent of a possibly contradictory ToUnicode map.
+        if self.is_embedded() && !self.type3 {
+            if let Some(name) = self
+                .simple_glyph_names
+                .get(code as usize)
+                .filter(|name| !name.is_empty())
+            {
+                let ch = if name == ".notdef" {
+                    Some(' ')
+                } else {
+                    glyph_name_unicode(name)
+                };
+                if let Some(ch) = ch {
+                    if let Some(gid) = font.charmap().map(ch) {
+                        if gid.to_u32() != 0 {
+                            return Some(gid.to_u32());
+                        }
+                    }
+                }
+            }
         }
         let text = self.decode(code, code_len);
         let ch = text.chars().next()?;
@@ -2033,6 +2078,98 @@ end"
             "code 2 -> /H still resolves with a ToUnicode present"
         );
         assert!(pen.segments > 0);
+    }
+
+    #[test]
+    fn unknown_differences_names_leave_only_their_code_unmapped() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(65),
+                Object::Name(b"A".to_vec()),
+                Object::Name(b"definitelyNotAGlyph".to_vec()),
+                Object::Name(b"B".to_vec()),
+                Object::Integer(300),
+                Object::Name(b"C".to_vec()),
+                Object::Integer(68),
+                Object::Name(b"D".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "AAAAAA+Subset",
+            "Encoding" => encoding_id,
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        assert_eq!(font.decode(65, 1), "A");
+        // Code 66 has no Differences entry; the base encoding still applies.
+        assert_eq!(font.decode(66, 1), "B");
+        // The name after the unknown one still maps.
+        assert_eq!(font.decode(67, 1), "B");
+        // Out-of-range code skips its name; the next valid code resumes.
+        assert_eq!(font.decode(68, 1), "D");
+    }
+
+    #[test]
+    fn truetype_simple_glyph_prefers_the_encoding_name() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let program = include_bytes!("../data/fonts/LiberationSans-Regular.ttf").to_vec();
+        let file_id = doc.add_object(Stream::new(Dictionary::default(), program.clone()));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "AAAAAA+LiberationSans",
+            "FontFile2" => file_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(65),
+                Object::Name(b"A".to_vec()),
+            ],
+        });
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00><ff>
+endcodespacerange
+1 beginbfchar
+<41><0042>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+            .to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "AAAAAA+LiberationSans",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+            "ToUnicode" => to_unicode_id,
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let font_ref = FontRef::new(&program).unwrap();
+        let by_name = font_ref.charmap().map('A').unwrap().to_u32();
+        let by_text = font_ref.charmap().map('B').unwrap().to_u32();
+        assert_ne!(by_name, by_text);
+        assert_eq!(font.decode(65, 1), "B");
+        assert_eq!(font.glyph_id(&font_ref, 65, 1), Some(by_name));
     }
 
     #[test]
