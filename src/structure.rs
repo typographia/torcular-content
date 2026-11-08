@@ -5,7 +5,7 @@
 //! structure elements carry reading order, roles and alternative text that
 //! later feed translation block decisions and accessibility reporting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
@@ -55,8 +55,15 @@ pub struct StructureTree {
     /// `/RoleMap`: custom structure type → standard type.
     pub role_map: BTreeMap<String, String>,
     /// `/ParentTree`: structured-element lookup by marked-content id (or by
-    /// object number for `ParentTreeNextKey` entries).
-    pub parent_tree: BTreeMap<u32, Vec<StructureRef>>,
+    /// object number for `ParentTreeNextKey` entries).  The inner vector is
+    /// indexed by MCID, so a null entry must keep its slot rather than shift
+    /// every later id.
+    pub parent_tree: BTreeMap<u32, Vec<Option<StructureRef>>>,
+    /// The root carries a `/ParentTree` entry (even when it is empty or
+    /// malformed).  A present parent tree is authoritative: page membership
+    /// no longer comes from the `/K` down-walk (pdfium cpdf_structtree.cpp:
+    /// 60-118; pdf.js struct_tree.js `parse` vs `#parseWithoutParentTree`).
+    pub parent_tree_present: bool,
 }
 
 /// A structure-tree reference stored in the parent tree: either a structure
@@ -83,9 +90,12 @@ pub fn document_structure(document: &Document) -> Option<StructureTree> {
             }
         }
     }
-    if let Ok(parent_tree) = root.get_deref(b"ParentTree", document) {
-        if let Ok(dict) = parent_tree.as_dict() {
-            parse_parent_tree(document, dict, 0, &mut tree.parent_tree);
+    if root.get(b"ParentTree").is_ok() {
+        tree.parent_tree_present = true;
+        if let Ok(parent_tree) = root.get_deref(b"ParentTree", document) {
+            if let Ok(dict) = parent_tree.as_dict() {
+                parse_parent_tree(document, dict, 0, &mut tree.parent_tree);
+            }
         }
     }
     if let Ok(kids) = root.get(b"K") {
@@ -95,8 +105,22 @@ pub fn document_structure(document: &Document) -> Option<StructureTree> {
     Some(tree)
 }
 
-/// Flattens the content elements that mark this page, in tree order.
-pub fn page_marked_content(tree: &StructureTree, page: ObjectId) -> Vec<(u32, &StructureElement)> {
+/// Flattens the content elements that mark this page, in MCID order.
+///
+/// When the document has a `/ParentTree`, membership comes from the page's
+/// `/StructParents` entry: the parent-tree array is indexed by MCID and each
+/// slot names the owning structure element.  The element is then joined with
+/// its `/P` ancestors (depth-capped and deduped) so a broken parent chain
+/// cannot cycle.  Only documents without a parent tree fall back to the
+/// `/K` down-walk that pdf.js calls `#parseWithoutParentTree`.
+pub fn page_marked_content(
+    document: &Document,
+    tree: &StructureTree,
+    page: ObjectId,
+) -> Vec<(u32, StructureElement)> {
+    if tree.parent_tree_present {
+        return page_marked_content_from_parent_tree(document, tree, page);
+    }
     let mut found = Vec::new();
     for kid in &tree.kids {
         collect_marked_content(kid, page, &mut found);
@@ -104,10 +128,89 @@ pub fn page_marked_content(tree: &StructureTree, page: ObjectId) -> Vec<(u32, &S
     found
 }
 
-fn collect_marked_content<'a>(
-    kid: &'a StructureKid,
+/// Parent-tree membership: `/StructParents` selects the array, the array
+/// index is the MCID, and each reference is the owning `StructElem`.
+fn page_marked_content_from_parent_tree(
+    document: &Document,
+    tree: &StructureTree,
     page: ObjectId,
-    found: &mut Vec<(u32, &'a StructureElement)>,
+) -> Vec<(u32, StructureElement)> {
+    let Some(key) = struct_parents(document, page) else {
+        return Vec::new();
+    };
+    let Some(entries) = tree.parent_tree.get(&key) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    // pdfium keeps one StructElementMap across the parent array; sharing the
+    // parse result (and the dedupe set inside resolve_element) keeps repeated
+    // references to one element cheap and cycle-safe.
+    let mut resolved: BTreeMap<ObjectId, Option<StructureElement>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(StructureRef::Element(id)) = entry else {
+            continue;
+        };
+        let Ok(mcid) = u32::try_from(index) else {
+            continue;
+        };
+        let element = resolved.entry(*id).or_insert_with(|| {
+            let mut visited = BTreeSet::new();
+            resolve_element(document, *id, &tree.role_map, 0, &mut visited)
+        });
+        if let Some(element) = element.clone() {
+            found.push((mcid, element));
+        }
+    }
+    found
+}
+
+fn struct_parents(document: &Document, page: ObjectId) -> Option<u32> {
+    let page = document.get_dictionary(page).ok()?;
+    u32::try_from(page.get(b"StructParents").ok()?.as_i64().ok()?).ok()
+}
+
+/// Parses one parent-tree element and walks its `/P` chain.
+///
+/// The chain walk is the membership check pdfium performs in `AddPageNode`
+/// (depth cap 32) and pdf.js in `StructTreePage.addNode` (MAX_DEPTH 40); the
+/// visited set makes a cyclic `/P` chain terminate instead of recursing
+/// forever.
+fn resolve_element(
+    document: &Document,
+    id: ObjectId,
+    role_map: &BTreeMap<String, String>,
+    depth: usize,
+    visited: &mut BTreeSet<ObjectId>,
+) -> Option<StructureElement> {
+    if depth > 32 || !visited.insert(id) {
+        return None;
+    }
+    let dict = document.get_dictionary(id).ok()?;
+    let element = parse_element(document, dict, None, role_map, depth)?;
+    if let Ok(Object::Reference(parent)) = dict.get(b"P") {
+        if !is_structure_tree_root(document, *parent) {
+            let _ = resolve_element(document, *parent, role_map, depth + 1, visited);
+        }
+    }
+    Some(element)
+}
+
+fn is_structure_tree_root(document: &Document, id: ObjectId) -> bool {
+    document
+        .get_dictionary(id)
+        .ok()
+        .and_then(|dict| {
+            dict.get(b"Type")
+                .ok()
+                .and_then(|value| value.as_name().ok())
+        })
+        .is_some_and(|name| name == b"StructTreeRoot")
+}
+
+fn collect_marked_content(
+    kid: &StructureKid,
+    page: ObjectId,
+    found: &mut Vec<(u32, StructureElement)>,
 ) {
     match kid {
         StructureKid::Element(element) => {
@@ -115,26 +218,15 @@ fn collect_marked_content<'a>(
             // children (integer kids or /Type /MCR dicts), not by the
             // StructElem itself.  pdfium cpdf_structelement.cpp:120-186;
             // pdf.js struct_tree.js:850-860.
-            let mut mcids = Vec::new();
-            if element.page == Some(page) {
-                if let Some(mcid) = element.mcid {
-                    mcids.push(mcid);
-                }
-            }
             for kid in &element.kids {
                 if let StructureKid::MarkedContent {
                     page: Some(kid_page),
                     mcid,
                 } = kid
                 {
-                    if *kid_page == page {
-                        mcids.push(*mcid);
+                    if *kid_page == page && !found.iter().any(|(existing, _)| *existing == *mcid) {
+                        found.push((*mcid, element.clone()));
                     }
-                }
-            }
-            for mcid in mcids {
-                if !found.iter().any(|(existing, _)| *existing == mcid) {
-                    found.push((mcid, element));
                 }
             }
             for kid in &element.kids {
@@ -223,10 +315,13 @@ fn parse_structure_node(
     match node_type {
         Some(b"MCR") => {
             vec![StructureKid::MarkedContent {
+                // /Pg inherits from the element when the MCR omits it
+                // (pdfium cpdf_structelement.cpp LoadKid).
                 page: dict
                     .get(b"Pg")
                     .ok()
-                    .and_then(|value| value.as_reference().ok()),
+                    .and_then(|value| value.as_reference().ok())
+                    .or(parent_page),
                 mcid: marked_content_id(dict),
             }]
         }
@@ -235,7 +330,8 @@ fn parse_structure_node(
                 page: dict
                     .get(b"Pg")
                     .ok()
-                    .and_then(|value| value.as_reference().ok()),
+                    .and_then(|value| value.as_reference().ok())
+                    .or(parent_page),
                 object: dict
                     .get(b"Obj")
                     .ok()
@@ -243,66 +339,77 @@ fn parse_structure_node(
                     .unwrap_or((0, 0)),
             }]
         }
-        _ => {
-            // A structure element; `/S` is required for a well-formed one.
-            let Some(raw_type) = dict
-                .get(b"S")
-                .ok()
-                .and_then(|value| value.as_name().ok())
-                .map(|name| String::from_utf8_lossy(name).into_owned())
-            else {
-                return Vec::new();
-            };
-            let structure_type = role_map.get(&raw_type).cloned().unwrap_or(raw_type);
-            let page = dict
-                .get(b"Pg")
-                .ok()
-                .and_then(|value| value.as_reference().ok())
-                .or(parent_page);
-            let attributes = match dict.get(b"A").ok() {
-                Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
-                Some(Object::Dictionary(dict)) => Some(dict),
-                Some(Object::Array(array)) => array.iter().find_map(|item| match item {
-                    Object::Reference(id) => document.get_dictionary(*id).ok(),
-                    Object::Dictionary(dict) => Some(dict),
-                    _ => None,
-                }),
-                _ => None,
-            };
-            let alt_text = display_string(dict, attributes, b"Alt");
-            let actual_text = display_string(dict, attributes, b"ActualText");
-            let language = match dict.get(b"Lang").ok() {
-                Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
-                Some(Object::Name(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => attributes.and_then(|attrs| match attrs.get(b"Lang").ok() {
-                    Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
-                    Some(Object::Name(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                    _ => None,
-                }),
-            };
-            vec![StructureKid::Element(StructureElement {
-                structure_type,
-                title: dict.get(b"T").ok().and_then(|value| match value {
-                    Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
-                    Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                    _ => None,
-                }),
-                language,
-                alt_text,
-                actual_text,
-                page,
-                mcid: dict
-                    .get(b"MCID")
-                    .ok()
-                    .and_then(|value| value.as_i64().ok())
-                    .map(|value| value.max(0) as u32),
-                kids: dict
-                    .get(b"K")
-                    .map(|kids| parse_kids(document, kids, page, role_map, depth))
-                    .unwrap_or_default(),
-            })]
-        }
+        _ => parse_element(document, dict, parent_page, role_map, depth)
+            .map(|element| vec![StructureKid::Element(element)])
+            .unwrap_or_default(),
     }
+}
+
+/// Parses one `/StructElem` dictionary.
+fn parse_element(
+    document: &Document,
+    dict: &Dictionary,
+    parent_page: Option<ObjectId>,
+    role_map: &BTreeMap<String, String>,
+    depth: usize,
+) -> Option<StructureElement> {
+    // A structure element; `/S` is required for a well-formed one.
+    let raw_type = dict
+        .get(b"S")
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())?;
+    // RoleMap is resolved exactly one level, as pdfium's GetRoleMapNameFor:
+    // a mapped value is a standard type, never another custom alias.
+    let structure_type = role_map.get(&raw_type).cloned().unwrap_or(raw_type);
+    let page = dict
+        .get(b"Pg")
+        .ok()
+        .and_then(|value| value.as_reference().ok())
+        .or(parent_page);
+    let attributes = match dict.get(b"A").ok() {
+        Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
+        Some(Object::Dictionary(dict)) => Some(dict),
+        Some(Object::Array(array)) => array.iter().find_map(|item| match item {
+            Object::Reference(id) => document.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let actual_text = display_string(dict, attributes, b"ActualText");
+    // pdf.js struct_tree.js `serializable`: Alt, then ActualText.
+    let alt_text = display_string(dict, attributes, b"Alt").or_else(|| actual_text.clone());
+    let language = match dict.get(b"Lang").ok() {
+        Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
+        Some(Object::Name(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        _ => attributes.and_then(|attrs| match attrs.get(b"Lang").ok() {
+            Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
+            Some(Object::Name(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            _ => None,
+        }),
+    };
+    Some(StructureElement {
+        structure_type,
+        title: dict.get(b"T").ok().and_then(|value| match value {
+            Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+            Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            _ => None,
+        }),
+        language,
+        alt_text,
+        actual_text,
+        page,
+        mcid: dict
+            .get(b"MCID")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .map(|value| value.max(0) as u32),
+        kids: dict
+            .get(b"K")
+            .map(|kids| parse_kids(document, kids, page, role_map, depth))
+            .unwrap_or_default(),
+    })
 }
 
 fn marked_content_id(dict: &Dictionary) -> u32 {
@@ -331,12 +438,12 @@ fn parse_parent_tree(
     document: &Document,
     node: &Dictionary,
     depth: usize,
-    tree: &mut BTreeMap<u32, Vec<StructureRef>>,
+    tree: &mut BTreeMap<u32, Vec<Option<StructureRef>>>,
 ) {
     if depth > 32 {
         return;
     }
-    if let Ok(nums) = node.get(b"Nums").and_then(Object::as_array) {
+    if let Ok(nums) = node.get_deref(b"Nums", document).and_then(Object::as_array) {
         let mut iter = nums.iter();
         while let (Some(key), Some(value)) = (iter.next(), iter.next()) {
             let key = match key {
@@ -346,7 +453,7 @@ fn parse_parent_tree(
             tree.insert(key, parent_tree_refs(document, value));
         }
     }
-    if let Ok(kids) = node.get(b"Kids").and_then(Object::as_array) {
+    if let Ok(kids) = node.get_deref(b"Kids", document).and_then(Object::as_array) {
         for kid in kids {
             let dict = match kid {
                 Object::Reference(id) => document.get_dictionary(*id).ok(),
@@ -360,46 +467,60 @@ fn parse_parent_tree(
     }
 }
 
-fn parent_tree_refs(document: &Document, value: &Object) -> Vec<StructureRef> {
-    let items: Vec<Object> = match value {
-        Object::Array(array) => array.to_vec(),
-        single => vec![single.clone()],
+/// Reads one parent-tree array, preserving null slots because the array index
+/// is the MCID: `[null, <P>]` maps MCID 1 to `<P>`, never MCID 0.
+fn parent_tree_refs(document: &Document, value: &Object) -> Vec<Option<StructureRef>> {
+    let array = match value {
+        Object::Array(array) => Some(array.as_slice()),
+        // The array itself may be an indirect object.
+        Object::Reference(id) => match document.get_object(*id).ok() {
+            Some(Object::Array(array)) => Some(array.as_slice()),
+            _ => None,
+        },
+        _ => None,
     };
-    items
-        .into_iter()
-        .filter_map(|item| match item {
-            Object::Reference(id) => {
-                // A reference may point to a structure element or to an /MCR
-                // dict; sniff the target.
-                if let Ok(dict) = document.get_dictionary(id) {
-                    if is_mcr(dict) {
-                        return Some(StructureRef::MarkedContent {
-                            page: dict
-                                .get_deref(b"Pg", document)
-                                .ok()
-                                .and_then(|value| value.as_reference().ok()),
-                            mcid: marked_content_id(dict),
-                        });
-                    }
-                }
-                Some(StructureRef::Element(id))
-            }
-            Object::Dictionary(dict) => {
-                if is_mcr(&dict) {
-                    Some(StructureRef::MarkedContent {
+    match array {
+        Some(array) => array
+            .iter()
+            .map(|item| parent_tree_entry(document, item))
+            .collect(),
+        None => vec![parent_tree_entry(document, value)],
+    }
+}
+
+fn parent_tree_entry(document: &Document, item: &Object) -> Option<StructureRef> {
+    match item {
+        Object::Reference(id) => {
+            // A reference may point to a structure element or to an /MCR
+            // dict; sniff the target.
+            if let Ok(dict) = document.get_dictionary(*id) {
+                if is_mcr(dict) {
+                    return Some(StructureRef::MarkedContent {
                         page: dict
                             .get_deref(b"Pg", document)
                             .ok()
                             .and_then(|value| value.as_reference().ok()),
-                        mcid: marked_content_id(&dict),
-                    })
-                } else {
-                    None
+                        mcid: marked_content_id(dict),
+                    });
                 }
             }
-            _ => None,
-        })
-        .collect()
+            Some(StructureRef::Element(*id))
+        }
+        Object::Dictionary(dict) => {
+            if is_mcr(dict) {
+                Some(StructureRef::MarkedContent {
+                    page: dict
+                        .get_deref(b"Pg", document)
+                        .ok()
+                        .and_then(|value| value.as_reference().ok()),
+                    mcid: marked_content_id(dict),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn is_mcr(dict: &Dictionary) -> bool {
@@ -533,21 +654,22 @@ mod tests {
         assert_eq!(paragraph.alt_text.as_deref(), Some("a paragraph"));
 
         // Parent tree: key 0 points at the paragraph element.
+        assert!(tree.parent_tree_present);
         let refs = tree.parent_tree.get(&0).expect("parent tree entry");
-        assert_eq!(refs.first(), Some(&StructureRef::Element(p_elem_id)));
+        assert_eq!(refs.first(), Some(&Some(StructureRef::Element(p_elem_id))));
     }
 
     #[test]
     fn page_marked_content_finds_the_page_elements() {
         let (doc, page_id, _p_elem_id) = tagged_document();
         let tree = document_structure(&doc).expect("tagged document");
-        let found = page_marked_content(&tree, page_id);
+        let found = page_marked_content(&doc, &tree, page_id);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, 0);
         assert_eq!(found[0].1.structure_type, "P");
 
         // A different page has no marked content.
-        assert!(page_marked_content(&tree, (999, 0)).is_empty());
+        assert!(page_marked_content(&doc, &tree, (999, 0)).is_empty());
     }
 
     #[test]
@@ -588,12 +710,192 @@ mod tests {
         );
 
         // The MCID joins against the structure element (role + alt text).
-        let marked = crate::structure::page_marked_content(&tree, page_id);
+        let marked = crate::structure::page_marked_content(&doc, &tree, page_id);
         assert_eq!(marked.len(), 1);
-        let (mcid, element) = marked[0];
-        assert_eq!(mcid, 0);
+        let (mcid, element) = &marked[0];
+        assert_eq!(*mcid, 0);
         assert_eq!(element.structure_type, "P");
         assert_eq!(element.alt_text.as_deref(), Some("a paragraph"));
+    }
+
+    fn structure_root_id(doc: &Document) -> ObjectId {
+        match doc.catalog().unwrap().get(b"StructTreeRoot").unwrap() {
+            Object::Reference(id) => *id,
+            Object::Dictionary(_) => panic!("fixture uses an indirect structure root"),
+            _ => panic!("fixture has no structure root"),
+        }
+    }
+
+    fn parent_tree_id(doc: &Document) -> ObjectId {
+        match doc
+            .get_dictionary(structure_root_id(doc))
+            .unwrap()
+            .get(b"ParentTree")
+            .unwrap()
+        {
+            Object::Reference(id) => *id,
+            _ => panic!("fixture uses an indirect parent tree"),
+        }
+    }
+
+    #[test]
+    fn parent_tree_drives_membership_when_k_has_no_mcid() {
+        // The /K down-walk alone cannot see MCID 0 once the element's kids are
+        // empty; only the /StructParents -> ParentTree array names the owner.
+        let (mut doc, page_id, p_elem_id) = tagged_document();
+        doc.get_dictionary_mut(p_elem_id)
+            .unwrap()
+            .set("K", Object::Array(Vec::new()));
+        let tree = document_structure(&doc).expect("tagged document");
+
+        let found = page_marked_content(&doc, &tree, page_id);
+        assert_eq!(found.len(), 1, "parent tree must supply the association");
+        assert_eq!(found[0].0, 0);
+        assert_eq!(found[0].1.structure_type, "P");
+    }
+
+    #[test]
+    fn parent_tree_keeps_null_slots_as_mcid_gaps() {
+        // A null parent-array slot is an unused MCID: the next element stays at
+        // index 1, not index 0.
+        let (mut doc, page_id, p_elem_id) = tagged_document();
+        doc.get_dictionary_mut(parent_tree_id(&doc)).unwrap().set(
+            "Nums",
+            vec![
+                Object::Integer(0),
+                Object::Array(vec![Object::Null, Object::Reference(p_elem_id)]),
+            ],
+        );
+        let tree = document_structure(&doc).expect("tagged document");
+        let found = page_marked_content(&doc, &tree, page_id);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 1, "the null slot must not shift the MCID");
+    }
+
+    #[test]
+    fn page_marked_content_falls_back_to_k_without_a_parent_tree() {
+        let (mut doc, page_id, _p_elem_id) = tagged_document();
+        doc.get_dictionary_mut(structure_root_id(&doc))
+            .unwrap()
+            .remove(b"ParentTree");
+        let tree = document_structure(&doc).expect("tagged document");
+        assert!(!tree.parent_tree_present);
+
+        let found = page_marked_content(&doc, &tree, page_id);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 0);
+        assert_eq!(found[0].1.structure_type, "P");
+    }
+
+    #[test]
+    fn alt_text_falls_back_to_actual_text() {
+        let (mut doc, _page_id, p_elem_id) = tagged_document();
+        let paragraph = doc.get_dictionary_mut(p_elem_id).unwrap();
+        let mut attributes = paragraph.get(b"A").unwrap().as_dict().unwrap().clone();
+        attributes.remove(b"Alt");
+        attributes.set(
+            "ActualText",
+            Object::String(
+                b"actual paragraph".to_vec(),
+                torcular_syntax::lopdf::StringFormat::Literal,
+            ),
+        );
+        paragraph.set("A", Object::Dictionary(attributes));
+
+        let tree = document_structure(&doc).expect("tagged document");
+        let Some(StructureKid::Element(part)) = tree.kids.first() else {
+            panic!("top-level element missing");
+        };
+        let Some(StructureKid::Element(paragraph)) = part.kids.first() else {
+            panic!("nested element missing");
+        };
+        assert_eq!(paragraph.alt_text.as_deref(), Some("actual paragraph"));
+        assert_eq!(paragraph.actual_text.as_deref(), Some("actual paragraph"));
+    }
+
+    #[test]
+    fn role_map_resolves_exactly_one_level() {
+        let (mut doc, _page_id, _p_elem_id) = tagged_document();
+        doc.get_dictionary_mut(structure_root_id(&doc))
+            .unwrap()
+            .set(
+                "RoleMap",
+                dictionary! {
+                    "Custom" => Object::Name(b"Alias".to_vec()),
+                    "Alias" => Object::Name(b"Section".to_vec()),
+                },
+            );
+        let tree = document_structure(&doc).expect("tagged document");
+        let Some(StructureKid::Element(part)) = tree.kids.first() else {
+            panic!("top-level element missing");
+        };
+        // One lookup: Custom -> Alias, not Custom -> Alias -> Section.
+        assert_eq!(part.structure_type, "Alias");
+    }
+
+    #[test]
+    fn cyclic_parent_chains_terminate() {
+        let (mut doc, page_id, p_elem_id) = tagged_document();
+        // Part is P's parent; make the chain cyclic.
+        let part_id = doc
+            .get_dictionary(p_elem_id)
+            .unwrap()
+            .get(b"P")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        doc.get_dictionary_mut(part_id)
+            .unwrap()
+            .set("P", Object::Reference(p_elem_id));
+        let tree = document_structure(&doc).expect("tagged document");
+        let found = page_marked_content(&doc, &tree, page_id);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.structure_type, "P");
+    }
+
+    #[test]
+    fn mcr_page_inherits_from_its_element() {
+        let (mut doc, page_id, p_elem_id) = tagged_document();
+        let span_id = doc.new_object_id();
+        doc.objects.insert(
+            span_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"StructElem".to_vec()),
+                "S" => Object::Name(b"Span".to_vec()),
+                "P" => Object::Reference(p_elem_id),
+                // No /Pg: it inherits the paragraph's page.
+                "K" => dictionary! {
+                    "Type" => Object::Name(b"MCR".to_vec()),
+                    "MCID" => Object::Integer(1),
+                },
+            }),
+        );
+        doc.get_dictionary_mut(p_elem_id)
+            .unwrap()
+            .set("K", vec![Object::Integer(0), Object::Reference(span_id)]);
+        let tree = document_structure(&doc).expect("tagged document");
+        let Some(StructureKid::Element(part)) = tree.kids.first() else {
+            panic!("top-level element missing");
+        };
+        let Some(StructureKid::Element(paragraph)) = part.kids.first() else {
+            panic!("nested element missing");
+        };
+        let Some(StructureKid::Element(span)) = paragraph.kids.iter().find(
+            |kid| matches!(kid, StructureKid::Element(element) if element.structure_type == "Span"),
+        ) else {
+            panic!("span element missing");
+        };
+        assert_eq!(span.page, Some(page_id));
+        match span.kids.first() {
+            Some(StructureKid::MarkedContent {
+                page: Some(mcr_page),
+                mcid,
+            }) => {
+                assert_eq!(*mcr_page, page_id);
+                assert_eq!(*mcid, 1);
+            }
+            other => panic!("unexpected span kid: {other:?}"),
+        }
     }
 
     #[test]
