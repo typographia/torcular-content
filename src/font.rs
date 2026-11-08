@@ -14,6 +14,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
     DrawSettings, HintingInstance, HintingOptions, OutlineGlyphFormat, OutlinePen,
 };
+use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 use stet_fonts::cff_parser::CffFont;
 use stet_fonts::charstring::execute_charstring_ex;
@@ -234,6 +235,49 @@ fn glyph_name_unicode(name: &str) -> Option<char> {
     char::decode_utf16([glyph.utf16_code_unit()])
         .next()
         .and_then(Result::ok)
+}
+
+/// pdfium's Windows Symbol mapping: try the 0x00/0xF0/0xF1/0xF2 high-byte
+/// prefixes in the font's (3,0) cmap (`cpdf_truetypefont.cpp:20-30`).
+fn symbolic_glyph_id(font: &FontRef<'_>, first_char: u16, code: u32) -> Option<u32> {
+    let Ok(cmap) = font.cmap() else {
+        return Some(first_char_glyph(first_char, code));
+    };
+    let records = cmap.encoding_records();
+    if records.is_empty() {
+        return Some(first_char_glyph(first_char, code));
+    }
+    if let Some(record) = records.iter().find(|record| record.is_symbol()) {
+        let Ok(subtable) = record.subtable(cmap.offset_data()) else {
+            return None;
+        };
+        let low = (code & 0xff) as u16;
+        for prefix in [0x00u16, 0xf0, 0xf1, 0xf2] {
+            if let Some(gid) = subtable.map_codepoint(prefix * 256 + low) {
+                if gid.to_u32() != 0 {
+                    return Some(gid.to_u32());
+                }
+            }
+        }
+        return Some(0);
+    }
+    if let Some(record) = records.iter().find(|record| record.is_mac_roman()) {
+        let Ok(subtable) = record.subtable(cmap.offset_data()) else {
+            return None;
+        };
+        return subtable.map_codepoint(code & 0xff).map(|gid| gid.to_u32());
+    }
+    None
+}
+
+/// A TrueType face with no usable cmap maps glyph IDs from `/FirstChar`
+/// (pdfium `SetGlyphIndicesFromFirstChar`, cpdf_truetypefont.cpp:242-253).
+fn first_char_glyph(first_char: u16, code: u32) -> u32 {
+    if code >= u32::from(first_char) {
+        code - u32::from(first_char) + 3
+    } else {
+        0
+    }
 }
 
 /// `uniXXXX`/`uXXXXX` glyph-name convention (PDFlib-style subsets name their
@@ -540,16 +584,18 @@ impl Font {
     }
 
     /// The CID for a character code.  Identity encodings and ordinary
-    /// composite fonts use the code itself; predefined Unicode CMaps map it.
+    /// composite fonts use the code itself; a predefined CMap maps it and a
+    /// miss is CID 0 (notdef), not the raw code (pdfium
+    /// cpdf_cidfont.cpp:360-380; pdf.js falls back to the code, which stays a
+    /// registered text-side disagreement).
     pub fn cid(&self, code: u32) -> u32 {
         if let Some(cmap) = &self.embedded_cmap {
             return u32::from(cmap.cid(code).unwrap_or(0));
         }
-        self.cid_from_code
-            .as_ref()
-            .and_then(|mapping| mapping.get(&code).copied())
-            .map(u32::from)
-            .unwrap_or(code)
+        if let Some(mapping) = &self.cid_from_code {
+            return mapping.get(&code).copied().map(u32::from).unwrap_or(0);
+        }
+        code
     }
 
     /// Draws one glyph outline into `pen`, scaled to `size` points, with the
@@ -931,6 +977,19 @@ impl Font {
                 Some(map) => map.get(cid as usize).copied().map(u32::from),
                 None => Some(cid),
             };
+        }
+        // A symbolic TrueType face selects glyphs through its Windows
+        // Symbol (3,0) or MacRoman (1,0) cmap, not through Unicode text
+        // (pdfium cpdf_truetypefont.cpp:58-145).
+        if self.is_embedded()
+            && !self.type3
+            && font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf)
+            && self.flags & 0x4 != 0
+            && self.flags & 0x20 == 0
+        {
+            if let Some(gid) = symbolic_glyph_id(font, self.first_char, code) {
+                return Some(gid);
+            }
         }
         // A simple embedded TrueType font resolves the code through its
         // /Encoding name first, then the name's Unicode value, then the cmap
@@ -2285,6 +2344,46 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_truetype_uses_windows_symbol_cmap_and_first_char_fallback() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! {},
+            include_bytes!("../data/fonts/SymbolCmapTest.ttf").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "SymbolCmapTest",
+            "Flags" => 4,
+            "FontBBox" => vec![0.into(), (-200).into(), 600.into(), 800.into()],
+            "FontFile2" => file_id,
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "SymbolCmapTest",
+            "FirstChar" => 33,
+            "LastChar" => 33,
+            "Widths" => vec![600.into()],
+            "Encoding" => "WinAnsiEncoding",
+            "FontDescriptor" => descriptor_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        // The fixture's only (3,0) entry is 0xF021 -> "exclam".
+        let mut pen = CountingPen::default();
+        assert!(font.outline_to(0x21, 1, 100.0, &mut pen));
+        assert!(pen.segments > 0);
+        // No cmap: glyph id = code - FirstChar + 3.
+        assert_eq!(first_char_glyph(33, 33), 3);
+        assert_eq!(first_char_glyph(33, 34), 4);
+        assert_eq!(first_char_glyph(33, 32), 0);
+    }
+
+    #[test]
     fn type3_width_falls_back_to_charproc_d0_and_font_bbox() {
         let mut doc = torcular_syntax::lopdf::Document::new();
         let a = doc.add_object(Stream::new(
@@ -2511,6 +2610,11 @@ end"
             .copied()
             .expect("hiragana A");
         assert_eq!(font.cid(0x3042), u32::from(expected));
+        let table = crate::cmap::predefined(b"UniJIS-UTF16-H").expect("table");
+        let absent = (0xe000u32..=0xf8ff)
+            .find(|code| !table.contains_key(code))
+            .expect("private-use code outside the table");
+        assert_eq!(font.cid(absent), 0);
         assert_eq!(font.code_chunks(&[0x30, 0x42]).len(), 1);
     }
 

@@ -18,6 +18,10 @@ the specification-defined PDF widths.  The files are used for glyph outlines
 and for the advance widths of non-standard, non-embedded fonts such as Calibri
 when no real Calibri/Carlito installation is available.
 
+`SymbolCmapTest.ttf` is a generated test fixture (fontTools) with a single
+Windows Symbol (3,0) cmap entry, 0xF021 -> `exclam`.  It is not a substitute
+font; it covers the symbolic TrueType glyph-selection path (F7).
+
 Search order is documented in `crates/torcular-content/src/substitute.rs`:
 explicit `--font-dir`/`TORCULAR_FONT_DIRS` directories, installed system
 fonts, then these bundled files.  Set `TORCULAR_SYSTEM_FONTS=0` for a
