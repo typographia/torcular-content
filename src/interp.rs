@@ -1430,7 +1430,12 @@ impl Interpreter {
             }
             "Tr" => {
                 if let Some(value) = number(&operation.operands, 0) {
-                    self.core.text_state.render_mode = value.clamp(0.0, 7.0) as u8;
+                    // An out-of-range render mode is ignored (pdfium
+                    // cpdf_textstate.cpp:142-148); clamping 9 to 7 would turn
+                    // it into clip-only text.
+                    if (0.0..=7.0).contains(&value) {
+                        self.core.text_state.render_mode = value as u8;
+                    }
                 }
             }
             "Td" => {
@@ -5546,6 +5551,15 @@ end
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
         assert_eq!(page.glyphs[0].advance.x, 3_600_000);
+    }
+
+    #[test]
+    fn out_of_range_render_mode_is_ignored() {
+        let (doc, page_id) = page_with_text("BT /F1 12 Tf 3 Tr 9 Tr 100 200 Td (A) Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs[0].render_mode, 3);
     }
 
     #[test]
