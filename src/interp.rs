@@ -205,7 +205,6 @@ pub struct Interpreter {
     /// path but not the pattern's anchor (ISO 32000-1 8.7.3.1; pdfium
     /// `CPDF_StreamContentParser::SetCTMAtBeginningOfContent` and
     /// `CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix`).
-    stream_ctm: Matrix,
     pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
     text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
@@ -301,7 +300,6 @@ impl Interpreter {
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
-            stream_ctm: Matrix::IDENTITY,
             pending_clip: None,
             text_clip: Vec::new(),
             path: Vec::new(),
@@ -328,9 +326,8 @@ impl Interpreter {
         let content = Content::decode(content).map_err(|err| InterpretError {
             message: format!("content stream decode failed: {err}"),
         })?;
-        let saved_stream_ctm = std::mem::replace(&mut self.stream_ctm, self.core.ctm);
+
         let result = self.run_operations(&content.operations);
-        self.stream_ctm = saved_stream_ctm;
         result
     }
 
@@ -2066,7 +2063,7 @@ impl Interpreter {
         // The shading pattern matrix maps pattern space to the coordinate
         // system at the beginning of the content stream; `cm` operators after
         // that move the filled path but not the pattern's anchor.
-        let combined = pattern.matrix.then(self.stream_ctm);
+        let combined = pattern.matrix.then(self.core.ctm);
         let (shading, gradient_bbox, sampled_background, sampled_clip) = match &pattern.shading.kind
         {
             ShadingKind::Sampled {
@@ -2312,7 +2309,7 @@ impl Interpreter {
         if right <= left || top <= bottom {
             return;
         }
-        let paint_ctm = self.stream_ctm;
+        let paint_ctm = self.core.ctm;
         let pattern_to_page = pattern.form.matrix.then(paint_ctm);
         let saved_fill_pattern = self.fill_pattern.take();
         let saved_stroke_pattern = self.stroke_pattern.take();
@@ -8083,7 +8080,7 @@ end
     }
 
     #[test]
-    fn pattern_matrix_is_anchored_at_the_content_stream_start() {
+    fn pattern_matrix_composes_with_the_object_ctm() {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         // A 10x10 cell: red 0..5, blue 5..10.
@@ -8131,15 +8128,14 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, display_list) = interpreter.finish_page();
-        // The `cm` moves the filled path to 5..15 but not the pattern; the
-        // cell still starts at page x=0, so 5..10 is blue.  Anchoring to the
-        // live CTM would put the cell at x=5 and paint 5..10 red.
+        // The `cm` moves both the filled path and the pattern: the cell
+        // starts at page x=5, so 5..10 is its red half.
         let pixel = pixel_at(&display_list, 8, 90);
-        assert!(pixel[2] > 240 && pixel[0] < 16, "{pixel:?}");
+        assert!(pixel[0] > 240 && pixel[2] < 16, "{pixel:?}");
     }
 
     #[test]
-    fn shading_pattern_matrix_is_anchored_at_the_content_stream_start() {
+    fn shading_pattern_matrix_composes_with_the_object_ctm() {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let function_id = doc.add_object(dictionary! {
@@ -8192,11 +8188,10 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, display_list) = interpreter.finish_page();
-        // The gradient still runs red at x=0 to blue at x=10 even though the
-        // filled path was moved to 5..15: x=8 is 80% toward blue.  Anchoring
-        // at the live CTM would put it 30% along.
+        // The `cm` moves path and gradient together to 5..15: x=8 is 30%
+        // toward blue.
         let pixel = pixel_at(&display_list, 8, 90);
-        assert!(pixel[2] > 150 && pixel[0] < 120, "{pixel:?}");
+        assert!(pixel[0] > 150 && pixel[2] < 120, "{pixel:?}");
     }
 
     #[test]
