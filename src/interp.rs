@@ -2592,7 +2592,10 @@ fn extend_properties(
 }
 
 fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_syntax::Dictionary> {
-    let mut resources = Vec::new();
+    // The nearest /Resources dictionary wins as a whole (pdfium
+    // CPDF_PageObjectHolder::GetResources).  pdf.js merges per
+    // category/name instead; that is a registered disagreement and a repair
+    // behaviour, not the inheritance contract.
     let mut current = Some(page_id);
     let mut depth = 0;
     while let Some(id) = current {
@@ -2605,10 +2608,10 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
         };
         if let Ok(object) = page.get(b"Resources") {
             match object {
-                Object::Dictionary(dict) => resources.push(dict),
+                Object::Dictionary(dict) => return vec![dict],
                 Object::Reference(resource_id) => {
                     if let Ok(dict) = doc.get_dictionary(*resource_id) {
-                        resources.push(dict);
+                        return vec![dict];
                     }
                 }
                 _ => {}
@@ -2616,7 +2619,7 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
         }
         current = page.get(b"Parent").and_then(Object::as_reference).ok();
     }
-    resources
+    Vec::new()
 }
 
 pub fn page_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
@@ -6224,6 +6227,51 @@ end
             "ops: {}",
             display_list.ops.len()
         );
+    }
+
+    #[test]
+    fn nearest_resources_replace_the_parent_dictionary() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let parent_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let page_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica-Bold",
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "PageFont" => page_font },
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "ParentFont" => parent_font },
+                },
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let fonts = page_fonts(&doc, page_id);
+        assert!(fonts.contains_key(b"PageFont".as_slice()));
+        // pdfium replaces the whole dictionary; pdf.js's per-name merge is
+        // a registered disagreement.
+        assert!(!fonts.contains_key(b"ParentFont".as_slice()));
     }
 
     fn tiling_pattern_pdf(
