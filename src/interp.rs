@@ -70,6 +70,9 @@ struct ExtGState {
     soft_mask: Option<FormData>,
     soft_mask_luminosity: bool,
     soft_mask_transfer: Option<ShadingFunction>,
+    /// `/SMask /BC` converted to RGB through the mask group's `/CS`; the
+    /// default is opaque black (pdfium `GetBackgroundColor`).
+    soft_mask_backdrop: Option<[f32; 4]>,
     line_width: Option<f32>,
     line_cap: Option<StrokeCap>,
     line_join: Option<StrokeJoin>,
@@ -140,6 +143,7 @@ struct Frame {
     soft_mask: Option<Arc<DisplayList>>,
     soft_mask_luminosity: bool,
     soft_mask_transfer: Option<Arc<[u8; 256]>>,
+    soft_mask_backdrop: Option<[f32; 4]>,
     ops: Vec<DrawOp>,
 }
 
@@ -287,6 +291,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -486,6 +491,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -529,6 +535,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -603,6 +610,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -739,6 +747,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -769,6 +778,7 @@ impl Interpreter {
                     soft_mask: None,
                     soft_mask_luminosity: false,
                     soft_mask_transfer: None,
+                    soft_mask_backdrop: None,
                     ops: Vec::new(),
                 });
                 let saved_fill_alpha = self.fill_alpha;
@@ -971,6 +981,7 @@ impl Interpreter {
                 mask,
                 luminance: frame.soft_mask_luminosity,
                 transfer: frame.soft_mask_transfer,
+                backdrop: frame.soft_mask_backdrop,
                 ops: frame.ops,
             }
         } else if let Some(alpha) = frame.alpha {
@@ -1249,6 +1260,7 @@ impl Interpreter {
                                     soft_mask: Some(Arc::new(mask_list)),
                                     soft_mask_luminosity: state.soft_mask_luminosity,
                                     soft_mask_transfer: transfer,
+                                    soft_mask_backdrop: state.soft_mask_backdrop,
                                     ops: Vec::new(),
                                     isolated: false,
                                     knockout: false,
@@ -1471,6 +1483,7 @@ impl Interpreter {
                         soft_mask: None,
                         soft_mask_luminosity: false,
                         soft_mask_transfer: None,
+                        soft_mask_backdrop: None,
                         ops: Vec::new(),
                         isolated: false,
                         knockout: false,
@@ -1587,6 +1600,7 @@ impl Interpreter {
                                 soft_mask: None,
                                 soft_mask_luminosity: false,
                                 soft_mask_transfer: None,
+                                soft_mask_backdrop: None,
                                 ops: Vec::new(),
                                 isolated: false,
                                 knockout: false,
@@ -1605,6 +1619,7 @@ impl Interpreter {
                                     soft_mask: None,
                                     soft_mask_luminosity: false,
                                     soft_mask_transfer: None,
+                                    soft_mask_backdrop: None,
                                     ops: Vec::new(),
                                     isolated: false,
                                     knockout: false,
@@ -1777,6 +1792,7 @@ impl Interpreter {
                             soft_mask: None,
                             soft_mask_luminosity: false,
                             soft_mask_transfer: None,
+                            soft_mask_backdrop: None,
                             ops: Vec::new(),
                             isolated: false,
                             knockout: false,
@@ -2040,6 +2056,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -2140,6 +2157,7 @@ impl Interpreter {
             soft_mask: None,
             soft_mask_luminosity: false,
             soft_mask_transfer: None,
+            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -2155,6 +2173,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -2181,6 +2200,7 @@ impl Interpreter {
                     soft_mask: None,
                     soft_mask_luminosity: false,
                     soft_mask_transfer: None,
+                    soft_mask_backdrop: None,
                     ops: Vec::new(),
                     isolated: false,
                     knockout: false,
@@ -2235,6 +2255,7 @@ impl Interpreter {
             soft_mask: None,
             soft_mask_luminosity: false,
             soft_mask_transfer: None,
+            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -2340,6 +2361,7 @@ impl Interpreter {
                 soft_mask: None,
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
+                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: true,
                 knockout: true,
@@ -2354,6 +2376,7 @@ impl Interpreter {
             soft_mask: None,
             soft_mask_luminosity: false,
             soft_mask_transfer: None,
+            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -2408,6 +2431,7 @@ impl Interpreter {
             soft_mask: None,
             soft_mask_luminosity: false,
             soft_mask_transfer: None,
+            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -3150,7 +3174,7 @@ fn extend_extgstates(
             .and_then(Object::as_name)
             .map(BlendMode::from_pdf_name)
             .unwrap_or_default();
-        let (soft_mask, soft_mask_luminosity, soft_mask_transfer) = dict
+        let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = dict
             .get_deref(b"SMask", doc)
             .and_then(Object::as_dict)
             .ok()
@@ -3170,9 +3194,13 @@ fn extend_extgstates(
                     .ok()
                     .or_else(|| mask.get(b"TR").ok())
                     .and_then(|object| parse_function(doc, object));
-                (form, luminosity, transfer)
+                // An alpha mask clears to transparent; a luminosity mask is
+                // cleared to /BC, default opaque black (pdfium
+                // cpdf_renderstatus.cpp:1531-1536,1604-1638).
+                let backdrop = luminosity.then(|| soft_mask_backdrop(doc, mask));
+                (form, luminosity, transfer, backdrop)
             })
-            .unwrap_or((None, true, None));
+            .unwrap_or((None, true, None, None));
         let line_width = dict
             .get_deref(b"LW", doc)
             .and_then(Object::as_float)
@@ -3243,6 +3271,7 @@ fn extend_extgstates(
                 soft_mask,
                 soft_mask_luminosity,
                 soft_mask_transfer,
+                soft_mask_backdrop,
                 line_width,
                 line_cap,
                 line_join,
@@ -3251,6 +3280,76 @@ fn extend_extgstates(
                 font,
             },
         );
+    }
+}
+
+/// `/SMask /BC` converted to RGB through the mask group's `/Group /CS`.
+/// pdfium's `GetBackgroundColor` (cpdf_renderstatus.cpp:1620-1650) returns
+/// opaque black when `/BC` is absent, when the group has no usable
+/// `/CS` (Lab, Separation, DeviceN and non-normal ICCBased are refused), and
+/// for any unsupported family; missing `/BC` components read as zero.
+fn soft_mask_backdrop(doc: &Document, mask: &Dictionary) -> [f32; 4] {
+    const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    let Some(bc) = mask
+        .get_deref(b"BC", doc)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    else {
+        return BLACK;
+    };
+    let cs_name = mask
+        .get_deref(b"G", doc)
+        .ok()
+        .and_then(|object| object.as_stream().ok())
+        .and_then(|stream| stream.dict.get_deref(b"Group", doc).ok())
+        .and_then(|object| object.as_dict().ok())
+        .and_then(|group| group.get_deref(b"CS", doc).ok())
+        .and_then(|object| match object {
+            Object::Name(name) => Some(Vec::from(name.as_slice())),
+            Object::Array(array) => array
+                .first()
+                .and_then(|first| first.as_name().ok())
+                .map(Vec::from),
+            _ => None,
+        });
+    let components = match cs_name.as_deref() {
+        Some(b"DeviceGray") => 1,
+        Some(b"DeviceRGB") => 3,
+        Some(b"DeviceCMYK") => 4,
+        _ => return BLACK,
+    };
+    let values = bc
+        .iter()
+        .take(8)
+        .map(|object| {
+            doc.dereference(object)
+                .ok()
+                .and_then(|(_, object)| object.as_float().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0)
+        })
+        .collect::<Vec<_>>();
+    let component = |index: usize| values.get(index).copied().unwrap_or(0.0);
+    match components {
+        1 => {
+            let gray = component(0);
+            [gray, gray, gray, 1.0]
+        }
+        3 => [component(0), component(1), component(2), 1.0],
+        _ => {
+            let rgb = torcular_render::cmyk::to_rgb_f32(
+                component(0),
+                component(1),
+                component(2),
+                component(3),
+            );
+            [
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+                1.0,
+            ]
+        }
     }
 }
 
@@ -7331,6 +7430,174 @@ end
         let inside = pixel_at(&display_list, 25, 75);
         assert!(inside[0] > 240 && inside[1] < 16, "{inside:?}");
         assert_eq!(pixel_at(&display_list, 80, 20), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn soft_mask_backdrop_converts_bc_through_the_group_cs() {
+        let mut doc = Document::new();
+        let form = |doc: &mut Document, cs: &str| {
+            doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Group" => dictionary! { "S" => "Transparency", "CS" => cs },
+                },
+                Vec::new(),
+            ))
+        };
+        let gray_form = form(&mut doc, "DeviceGray");
+        let rgb_form = form(&mut doc, "DeviceRGB");
+        let cmyk_form = form(&mut doc, "DeviceCMYK");
+        // No /BC: opaque black.
+        assert_eq!(
+            soft_mask_backdrop(&doc, &dictionary! { "S" => "Luminosity" }),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        // /BC without a mask group: pdfium's GetColorSpace(nullptr) fails.
+        assert_eq!(
+            soft_mask_backdrop(
+                &doc,
+                &dictionary! {
+                    "S" => "Luminosity",
+                    "BC" => vec![Object::Real(0.5)],
+                }
+            ),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            soft_mask_backdrop(
+                &doc,
+                &dictionary! {
+                    "S" => "Luminosity",
+                    "BC" => vec![Object::Real(0.5)],
+                    "G" => gray_form,
+                }
+            ),
+            [0.5, 0.5, 0.5, 1.0]
+        );
+        assert_eq!(
+            soft_mask_backdrop(
+                &doc,
+                &dictionary! {
+                    "S" => "Luminosity",
+                    "BC" => vec![Object::Real(0.25), Object::Real(0.5), Object::Real(0.75)],
+                    "G" => rgb_form,
+                }
+            ),
+            [0.25, 0.5, 0.75, 1.0]
+        );
+        // A missing /BC component reads as zero (pdfium resizes the vector
+        // to the component count).
+        assert_eq!(
+            soft_mask_backdrop(
+                &doc,
+                &dictionary! {
+                    "S" => "Luminosity",
+                    "BC" => vec![Object::Real(0.5)],
+                    "G" => rgb_form,
+                }
+            ),
+            [0.5, 0.0, 0.0, 1.0]
+        );
+        // CMYK converts through the shared table.
+        let cmyk = soft_mask_backdrop(
+            &doc,
+            &dictionary! {
+                "S" => "Luminosity",
+                "BC" => vec![0.into(), 0.into(), 0.into(), Object::Real(0.5)],
+                "G" => cmyk_form,
+            },
+        );
+        assert!((cmyk[0] - cmyk[1]).abs() < 0.02 && (cmyk[1] - cmyk[2]).abs() < 0.02);
+        assert!((0.4..=0.6).contains(&cmyk[0]), "{cmyk:?}");
+        // A non-RGB family pdfium refuses falls back to black.
+        let icc_form = form(&mut doc, "DeviceN");
+        assert_eq!(
+            soft_mask_backdrop(
+                &doc,
+                &dictionary! {
+                    "S" => "Luminosity",
+                    "BC" => vec![Object::Real(1.0)],
+                    "G" => icc_form,
+                }
+            ),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn a_luminosity_soft_mask_carries_its_bc_backdrop() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let mask_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! {
+                    "S" => "Transparency",
+                    "CS" => "DeviceGray",
+                },
+            },
+            Vec::new(),
+        ));
+        let gs_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "SMask" => dictionary! {
+                "S" => "Luminosity",
+                "BC" => vec![Object::Real(0.5)],
+                "G" => mask_form_id,
+            },
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "ExtGState" => dictionary! { "GS1" => gs_id },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /GS1 gs 0 0 100 100 re 0 0 1 rg f Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::SoftMask {
+            backdrop,
+            luminance,
+            ..
+        }) = display_list.ops.first()
+        else {
+            panic!("expected a soft mask, got {display_list:?}");
+        };
+        assert!(*luminance);
+        assert_eq!(*backdrop, Some([0.5, 0.5, 0.5, 1.0]));
+        // The empty mask group leaves the 50% grey backdrop: Rec.601 gives
+        // 127/255 coverage, so the blue mark lightens halfway to white.
+        let pixel = centre_pixel(&display_list);
+        assert!(
+            (120..=135).contains(&pixel[0]) && (120..=135).contains(&pixel[1]) && pixel[2] == 255,
+            "{pixel:?}"
+        );
     }
 
     #[test]
