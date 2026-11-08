@@ -14,6 +14,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
     DrawSettings, HintingInstance, HintingOptions, OutlineGlyphFormat, OutlinePen,
 };
+use skrifa::raw::tables::cmap::PlatformId;
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 use stet_fonts::cff_parser::CffFont;
@@ -300,6 +301,37 @@ fn chinese_gb2312_name(bytes: &[u8]) -> Option<&'static str> {
         .iter()
         .find(|(prefix, _)| bytes.starts_with(prefix))
         .map(|(_, name)| *name)
+}
+
+/// Whether the face has a Unicode-capable cmap (platform 0, or Windows
+/// encoding other than the symbolic (3,0) one).
+fn cmap_has_unicode(font: &FontRef<'_>) -> bool {
+    let Ok(cmap) = font.cmap() else {
+        return false;
+    };
+    cmap.encoding_records().iter().any(|record| {
+        record.platform_id() == PlatformId::Unicode
+            || (record.platform_id() == PlatformId::Windows && record.encoding_id() != 0)
+    })
+}
+
+fn cmap_has_symbol(font: &FontRef<'_>) -> bool {
+    font.cmap()
+        .map(|cmap| {
+            cmap.encoding_records()
+                .iter()
+                .any(|record| record.is_symbol())
+        })
+        .unwrap_or(false)
+}
+
+/// A glyph id from the `post` (or CFF charset) name table.  pdfium falls
+/// back to `GetNameIndex` when the cmap has no Unicode entry
+/// (`cpdf_truetypefont.cpp:105-112`).
+fn glyph_id_by_name(font: &FontRef<'_>, name: &str) -> Option<u32> {
+    font.glyph_names()
+        .iter()
+        .find_map(|(gid, candidate)| (candidate.as_str() == name).then_some(gid.to_u32()))
 }
 
 /// pdfium's Windows Symbol mapping: try the 0x00/0xF0/0xF1/0xF2 high-byte
@@ -1193,6 +1225,14 @@ impl Font {
         // (pdfium cpdf_truetypefont.cpp:60-113).  This keeps ligature and
         // math names independent of a possibly contradictory ToUnicode map.
         if self.is_embedded() && !self.type3 {
+            // A face with only a Windows Symbol (3,0) table masks the code
+            // through the 0xF000-family prefixes even when the PDF font is
+            // not declared symbolic (cpdf_truetypefont.cpp:58-78).
+            if !cmap_has_unicode(font) && cmap_has_symbol(font) {
+                if let Some(gid) = symbolic_glyph_id(font, self.first_char, code) {
+                    return Some(gid);
+                }
+            }
             if let Some(name) = self
                 .simple_glyph_names
                 .get(code as usize)
@@ -1207,6 +1247,13 @@ impl Font {
                     if let Some(gid) = font.charmap().map(ch) {
                         if gid.to_u32() != 0 {
                             return Some(gid.to_u32());
+                        }
+                    }
+                }
+                if name != ".notdef" {
+                    if let Some(gid) = glyph_id_by_name(font, name) {
+                        if gid != 0 {
+                            return Some(gid);
                         }
                     }
                 }
@@ -2866,6 +2913,71 @@ end"
         let mut pen = CountingPen::default();
         assert!(font.outline_to(1391, 2, 100.0, &mut pen));
         assert!(pen.segments > 0);
+    }
+
+    #[test]
+    fn truetype_cmap_mask_and_post_name_fallback() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let symbol_data = include_bytes!("../data/fonts/SymbolCmapTest.ttf");
+        let symbol_file = doc.add_object(Stream::new(dictionary! {}, symbol_data.to_vec()));
+        let symbol_desc = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "SymbolCmapTest",
+            "Flags" => 32,
+            "FontFile2" => symbol_file,
+        });
+        let symbol_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "SymbolCmapTest",
+            "FirstChar" => 33,
+            "LastChar" => 33,
+            "Widths" => vec![600.into()],
+            "Encoding" => "WinAnsiEncoding",
+            "FontDescriptor" => symbol_desc,
+        });
+        let symbol_dict = doc
+            .get_object(symbol_font)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let symbol = Font::from_dict(&doc, &symbol_dict);
+        let symbol_ref = FontRef::new(symbol_data).unwrap();
+        // 33 -> 0xF021 in the (3,0) table.
+        assert_eq!(symbol.glyph_id(&symbol_ref, 0x21, 1), Some(1));
+
+        let post_data = include_bytes!("../data/fonts/PostNameTest.ttf");
+        let post_file = doc.add_object(Stream::new(dictionary! {}, post_data.to_vec()));
+        let post_desc = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "PostNameTest",
+            "Flags" => 32,
+            "FontFile2" => post_file,
+        });
+        let encoding = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![65.into(), "A".into()],
+        });
+        let post_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "PostNameTest",
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![600.into()],
+            "Encoding" => encoding,
+            "FontDescriptor" => post_desc,
+        });
+        let post_dict = doc
+            .get_object(post_font)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let post = Font::from_dict(&doc, &post_dict);
+        let post_ref = FontRef::new(post_data).unwrap();
+        // The cmap only maps 'B', so the /Differences name "A" resolves
+        // through the post table.
+        assert_eq!(post.glyph_id(&post_ref, 65, 1), Some(1));
     }
 
     #[test]

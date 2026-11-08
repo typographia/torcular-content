@@ -22,6 +22,10 @@ when no real Calibri/Carlito installation is available.
 Windows Symbol (3,0) cmap entry, 0xF021 -> `exclam`.  It is not a substitute
 font; it covers the symbolic TrueType glyph-selection path (F7).
 
+`PostNameTest.ttf` is a generated fixture whose Unicode cmap maps only
+`B`; it covers the post-table glyph-name fallback for a `/Differences`
+name absent from the cmap (F6).
+
 `NotoSansSC-CID.subset.otf` is an 11-glyph subset of Noto Sans SC from
 pdfium's third_party test data (SIL OFL 1.1, `LICENSE_NOTO`).  It is only a
 test fixture for the sfnt-wrapped CID-keyed CFF charset mapping (F12).
