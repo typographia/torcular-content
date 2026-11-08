@@ -1470,6 +1470,35 @@ impl Interpreter {
                     }
                 }
             }
+            "BI" => {
+                if let Some(Object::Stream(stream)) = operation.operands.first() {
+                    // Inline image dictionaries contain direct values; a
+                    // scratch document lets the shared decoder dereference
+                    // them without threading the page document through.
+                    let scratch = Document::new();
+                    if let Some(image) = image_data_depth(&scratch, stream, 0).map(Arc::new) {
+                        let bbox = unit_square_bbox(self.core.ctm);
+                        let tint = image
+                            .image_mask
+                            .then(|| with_alpha(self.fill, self.fill_alpha));
+                        self.push_op(DrawOp::Image {
+                            bbox,
+                            matrix: [
+                                self.core.ctm.a as f32,
+                                self.core.ctm.b as f32,
+                                self.core.ctm.c as f32,
+                                self.core.ctm.d as f32,
+                                self.core.ctm.e as f32,
+                                self.core.ctm.f as f32,
+                            ],
+                            image,
+                            tint,
+                            alpha: self.fill_alpha,
+                            blend: self.blend,
+                        });
+                    }
+                }
+            }
             "BDC" | "BMC" => {
                 let (property, property_id) = match operation.operands.get(1) {
                     Some(Object::Dictionary(dict)) => (Some(dict), None),
@@ -6078,6 +6107,25 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    #[test]
+    fn inline_images_are_decoded_and_painted() {
+        // ASCIIHex keeps the fixture self-contained while exercising the
+        // inline-image filter path (BI .. ID .. EI).
+        let (doc, page_id) =
+            page_with_text("q 100 0 0 100 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID FF> EI Q");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Image { bbox, image, .. }) = display_list.ops.first() else {
+            panic!("expected an inline image, got {:?}", display_list.ops);
+        };
+        assert_eq!(image.width, 1);
+        assert_eq!(image.height, 1);
+        assert_eq!(image.color_space, ImageColorSpace::Gray);
+        assert_eq!(bbox.left, 0);
+        assert_eq!(bbox.right, 100_000_000);
     }
 
     #[test]
