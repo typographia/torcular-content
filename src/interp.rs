@@ -192,6 +192,13 @@ pub struct Interpreter {
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
+    /// The CTM at the beginning of the content stream being interpreted.
+    /// A pattern's `/Matrix` maps pattern space to this coordinate system, not
+    /// to the live CTM: `cm` operators after the stream began move the filled
+    /// path but not the pattern's anchor (ISO 32000-1 8.7.3.1; pdfium
+    /// `CPDF_StreamContentParser::SetCTMAtBeginningOfContent` and
+    /// `CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix`).
+    stream_ctm: Matrix,
     pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
     text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
@@ -286,6 +293,7 @@ impl Interpreter {
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
+            stream_ctm: Matrix::IDENTITY,
             pending_clip: None,
             text_clip: Vec::new(),
             path: Vec::new(),
@@ -312,7 +320,10 @@ impl Interpreter {
         let content = Content::decode(content).map_err(|err| InterpretError {
             message: format!("content stream decode failed: {err}"),
         })?;
-        self.run_operations(&content.operations)
+        let saved_stream_ctm = std::mem::replace(&mut self.stream_ctm, self.core.ctm);
+        let result = self.run_operations(&content.operations);
+        self.stream_ctm = saved_stream_ctm;
+        result
     }
 
     /// Paints annotation appearance streams on top of page content.
@@ -356,11 +367,15 @@ impl Interpreter {
                     })
                     .collect::<Vec<_>>();
                 (values.len() == 4).then(|| {
+                    let left = f64::from(values[0].min(values[2]));
+                    let bottom = f64::from(values[1].min(values[3]));
+                    let right = f64::from(values[0].max(values[2]));
+                    let top = f64::from(values[1].max(values[3]));
                     Rect::new(
-                        (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                        (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                        (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                        (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                        (left * 1_000_000.0).round() as i64,
+                        (bottom * 1_000_000.0).round() as i64,
+                        (right * 1_000_000.0).round() as i64,
+                        (top * 1_000_000.0).round() as i64,
                     )
                 })
             }) else {
@@ -425,21 +440,43 @@ impl Interpreter {
             let Some(bbox) = bbox else {
                 continue;
             };
+            // pdfium's `CFX_Matrix::MatchRect` (fx_coordinates.cpp:438-449):
+            // scale each axis by rect/aabb, but keep scale 1 for a degenerate
+            // axis, and translate the transformed bbox's corner to the rect's.
             let transformed = transformed_bbox(bbox, form.matrix);
-            if transformed.width() <= 0 || transformed.height() <= 0 {
-                continue;
-            }
-            let scale_x = rect.width() as f64 / transformed.width() as f64;
-            let scale_y = rect.height() as f64 / transformed.height() as f64;
-            let extra = Matrix::new(
+            let scale_x = if transformed.width() == 0 {
+                1.0
+            } else {
+                rect.width() as f64 / transformed.width() as f64
+            };
+            let scale_y = if transformed.height() == 0 {
+                1.0
+            } else {
+                rect.height() as f64 / transformed.height() as f64
+            };
+            let rect_left = rect.left as f64 / 1_000_000.0;
+            let rect_bottom = rect.bottom as f64 / 1_000_000.0;
+            let rect_top = rect.top as f64 / 1_000_000.0;
+            let mut extra = Matrix::new(
                 scale_x,
                 0.0,
                 0.0,
                 scale_y,
-                rect.left as f64 / 1_000_000.0 - transformed.left as f64 / 1_000_000.0 * scale_x,
-                rect.bottom as f64 / 1_000_000.0
-                    - transformed.bottom as f64 / 1_000_000.0 * scale_y,
+                rect_left - transformed.left as f64 / 1_000_000.0 * scale_x,
+                rect_bottom - transformed.bottom as f64 / 1_000_000.0 * scale_y,
             );
+            // `/F` bit 5 (NoRotate) counter-rotates the appearance about the
+            // rect's top-left by the page rotation (pdfium
+            // cpdf_annot.cpp:64-75).
+            let rotation = self.core.page.page_box.rotate;
+            if flags & 0x10 != 0 && rotation % 360 != 0 {
+                let angle = std::f64::consts::PI / 2.0 * f64::from(rotation / 90);
+                let (sin, cos) = angle.sin_cos();
+                extra = extra
+                    .then(Matrix::translate(-rect_left, -rect_top))
+                    .then(Matrix::new(cos, sin, -sin, cos, 0.0, 0.0))
+                    .then(Matrix::translate(rect_left, rect_top));
+            }
             self.frames.push(Frame {
                 clip: Some(rect),
                 clip_segments: None,
@@ -546,6 +583,31 @@ impl Interpreter {
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.core.ctm = form.matrix.then(saved_ctm);
+        // A soft mask is evaluated at the CTM in force when `/SMask` was set
+        // (pdfium cpdf_allstates.cpp:113-114) and clipped to the mask form's
+        // /BBox (ISO 32000-1 11.6.5.3), so marks outside the box mask nothing.
+        if let Some(bbox) = form.bbox {
+            let clip = transform_bbox(
+                self.core.ctm,
+                bbox.left as f64 / 1_000_000.0,
+                bbox.bottom as f64 / 1_000_000.0,
+                bbox.right as f64 / 1_000_000.0,
+                bbox.top as f64 / 1_000_000.0,
+            );
+            self.frames.push(Frame {
+                clip: Some(clip),
+                clip_segments: None,
+                clip_even_odd: false,
+                alpha: None,
+                blend: BlendMode::Normal,
+                soft_mask: None,
+                soft_mask_luminosity: false,
+                soft_mask_transfer: None,
+                ops: Vec::new(),
+                isolated: false,
+                knockout: false,
+            });
+        }
         let result = self
             .run(&form.content)
             .ok()
@@ -970,7 +1032,39 @@ impl Interpreter {
         }))
     }
 
+    /// Reports unknown operators and operand-count mismatches without
+    /// interrupting interpretation.  The operator still runs with whatever
+    /// operands are present (missing numeric operands read as 0 in the
+    /// handlers), which is pdfium's tolerance model: `GetNumber` returns 0
+    /// past the end of the parameter stack and unknown operators are skipped
+    /// (cpdf_streamcontentparser.cpp:574-597, 1700).
+    fn check_operands(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
+        let operator = operation.operator.as_str();
+        let count = operation.operands.len();
+        match operand_arity(operator) {
+            OperandArity::Fixed(min, max) => {
+                if count < min {
+                    self.diagnostics.push(format!(
+                        "operator {operator:?} has {count} operand(s), expected {min} to {max}; \
+                         missing operands read as 0"
+                    ));
+                } else if count > max {
+                    self.diagnostics.push(format!(
+                        "operator {operator:?} has {count} operand(s), expected {min} to {max}; \
+                         surplus operands ignored"
+                    ));
+                }
+            }
+            OperandArity::Variable => {}
+            OperandArity::Unknown => {
+                self.diagnostics
+                    .push(format!("unknown content operator {operator:?} skipped"));
+            }
+        }
+    }
+
     fn run_operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
+        self.check_operands(operation);
         if self.hidden_depth > 0 {
             match operation.operator.as_str() {
                 "BDC" | "BMC" => {
@@ -1944,9 +2038,10 @@ impl Interpreter {
         segments: &[PathSegment],
         bbox: Rect,
     ) -> bool {
-        // The shading pattern matrix maps pattern space to default user space;
-        // apply it before the current transformation matrix.
-        let combined = pattern.matrix.then(self.core.ctm);
+        // The shading pattern matrix maps pattern space to the coordinate
+        // system at the beginning of the content stream; `cm` operators after
+        // that move the filled path but not the pattern's anchor.
+        let combined = pattern.matrix.then(self.stream_ctm);
         let (shading, gradient_bbox, sampled_background, sampled_clip) = match &pattern.shading.kind
         {
             ShadingKind::Sampled {
@@ -2172,7 +2267,7 @@ impl Interpreter {
         if right <= left || top <= bottom {
             return;
         }
-        let paint_ctm = self.core.ctm;
+        let paint_ctm = self.stream_ctm;
         let pattern_to_page = pattern.form.matrix.then(paint_ctm);
         let Some(inverse) = pattern_to_page.inverse() else {
             return;
@@ -2252,7 +2347,7 @@ impl Interpreter {
                     tile_y as f64 * pattern.y_step,
                 );
                 let saved_ctm = self.core.ctm;
-                let tile_ctm = offset.then(pattern.form.matrix).then(saved_ctm);
+                let tile_ctm = offset.then(pattern.form.matrix).then(paint_ctm);
                 self.run_form_with_ctm(&pattern.form, tile_ctm);
                 self.core.ctm = saved_ctm;
             }
@@ -2265,23 +2360,86 @@ impl Interpreter {
     }
 
     /// Replaces the glyphs emitted inside an `ActualText` span with one
-    /// synthetic glyph per replacement character.  pdfium keeps every
-    /// replacement character at the span origin (its bidi pass may reorder
-    /// them), so per-character origins are intentionally not advanced.  The
-    /// last glyph carries the original run's total advance, which keeps the
-    /// following glyph in the same layout run without inventing a gap.
+    /// synthetic glyph per replacement character, laid out across the rect of
+    /// the span's *first* text object (pdfium `CPDF_TextPage::ProcessMarkedContent`,
+    /// cpdf_textpage.cpp:1176-1228).  Each replacement character is one slice
+    /// of that rect, left to right in the paragraph direction, or from the
+    /// right edge for an RTL run.  Later text objects under the same span
+    /// produce no characters: pdfium's `PreMarkedContent` returns `kDone` when
+    /// the same mark set repeats on a following text object.
+    ///
+    /// pdfium keeps every replacement character at the text object's start
+    /// position (its bidi pass may reorder them), so the character box carries
+    /// the placement rather than the origin.  The last glyph carries the
+    /// span's total advance, which keeps the following glyph in the same
+    /// layout run without inventing a gap.
     fn apply_actual_text(&mut self, span: MarkedSpan) {
         let glyphs = &mut self.core.page.glyphs;
         let end = glyphs.len();
         if span.start >= end {
             return;
         }
-        let chars: Vec<char> = span.actual.chars().collect();
+        let first_object = glyphs[span.start].text_object;
+        let first_end = glyphs[span.start..end]
+            .iter()
+            .position(|glyph| glyph.text_object != first_object)
+            .map_or(end, |offset| span.start + offset);
+        let first = glyphs[span.start].clone();
+        let mut first_tight = first.bbox_tight;
+        let mut first_loose = first.bbox_loose;
+        for glyph in &glyphs[span.start + 1..first_end] {
+            first_tight = first_tight.union(glyph.bbox_tight);
+            first_loose = first_loose.union(glyph.bbox_loose);
+        }
+        // An ActualText consisting only of non-printable ASCII, U+FFFD or
+        // above replaces the span with nothing at all (pdfium
+        // cpdf_textpage.cpp:1161-1171).
+        if !span.actual.chars().any(is_printable_actual_text) {
+            glyphs.drain(span.start..end);
+            return;
+        }
+        let chars: Vec<char> = span
+            .actual
+            .chars()
+            .filter(|ch| u32::from(*ch) < 0xFFFD)
+            .map(|ch| {
+                let code = u32::from(ch);
+                if code <= 0x80 && !ch.is_ascii_graphic() && ch != ' ' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
         if chars.is_empty() {
+            glyphs.drain(span.start..end);
             return;
         }
 
-        let first = glyphs[span.start].clone();
+        let first_text = glyphs[span.start..first_end]
+            .iter()
+            .map(|glyph| glyph.text.as_str())
+            .collect::<String>();
+        // pdfium also treats the run as RTL when the preceding text object was
+        // RTL and the replacement itself resolves RTL (cpdf_textpage.cpp:1192).
+        let previous_rtl = if span.start == 0 {
+            false
+        } else {
+            let previous_object = glyphs[span.start - 1].text_object;
+            let previous_start = glyphs[..span.start]
+                .iter()
+                .rposition(|glyph| glyph.text_object != previous_object)
+                .map_or(0, |index| index + 1);
+            let previous_text = glyphs[previous_start..span.start]
+                .iter()
+                .map(|glyph| glyph.text.as_str())
+                .collect::<String>();
+            base_direction(&previous_text) == torcular_layout::TextDirection::Rtl
+        };
+        let rtl = base_direction(&first_text) == torcular_layout::TextDirection::Rtl
+            || (previous_rtl
+                && base_direction(&span.actual) == torcular_layout::TextDirection::Rtl);
+
         let origin = span.origin.unwrap_or(first.origin);
         let total_dx: i64 = glyphs[span.start..end]
             .iter()
@@ -2292,13 +2450,23 @@ impl Interpreter {
             .map(|glyph| glyph.advance.y)
             .sum();
         let count = chars.len() as i64;
-        let fallback = (first.font_size.unsigned_abs() / 2) as i64;
-        let step_x = if total_dx != 0 {
-            total_dx / count
+        let width = first_tight.width() as f64;
+        let step = width / count as f64;
+        // pdfium shrinks the rect to one character at the paragraph's start
+        // edge and translates that cell by `step` per character.
+        let (cell_left, cell_right, placement_step) = if rtl {
+            (
+                first_tight.right as f64 - step,
+                first_tight.right as f64,
+                -step,
+            )
         } else {
-            fallback
+            (
+                first_tight.left as f64,
+                first_tight.left as f64 + step,
+                step,
+            )
         };
-        let step_y = if total_dy != 0 { total_dy / count } else { 0 };
         let base = base_direction(&span.actual);
         let mut direction = base;
 
@@ -2327,37 +2495,23 @@ impl Interpreter {
                 Point::new(0, 0)
             };
 
-            let left = origin.x + step_x * index;
-            let right = origin.x + step_x * (index + 1);
-            let bottom = origin.y + step_y * index;
-            let top = origin.y + step_y * (index + 1);
-            if first.vertical {
-                glyph.bbox_tight = Rect::new(
-                    first.bbox_tight.left,
-                    bottom.min(top),
-                    first.bbox_tight.right,
-                    bottom.max(top),
-                );
-                glyph.bbox_loose = Rect::new(
-                    first.bbox_loose.left,
-                    bottom.min(top),
-                    first.bbox_loose.right,
-                    bottom.max(top),
-                );
-            } else {
-                glyph.bbox_tight = Rect::new(
-                    left.min(right),
-                    first.bbox_tight.bottom,
-                    left.max(right),
-                    first.bbox_tight.top,
-                );
-                glyph.bbox_loose = Rect::new(
-                    left.min(right),
-                    first.bbox_loose.bottom,
-                    left.max(right),
-                    first.bbox_loose.top,
-                );
-            }
+            // pdfium slices the first object's rect left-to-right, or from
+            // the right edge with a negative step for RTL.
+            let offset = placement_step * index as f64;
+            let left = (cell_left + offset).round() as i64;
+            let right = (cell_right + offset).round() as i64;
+            glyph.bbox_tight = Rect::new(
+                left.min(right),
+                first_tight.bottom,
+                left.max(right),
+                first_tight.top,
+            );
+            glyph.bbox_loose = Rect::new(
+                left.min(right),
+                first_loose.bottom,
+                left.max(right),
+                first_loose.top,
+            );
             synthetic.push(glyph);
         }
         glyphs.splice(span.start..end, synthetic);
@@ -2529,6 +2683,14 @@ impl Interpreter {
 /// pdfium's fallback for a missing or null font resource.
 fn helvetica_font() -> Font {
     Font::helvetica()
+}
+
+/// A replacement character that survives pdfium's `ActualText` precheck: any
+/// non-ASCII character below U+FFFD, or printable ASCII (C `isprint`, which
+/// includes space).  Non-printable ASCII and U+FFFD and above are not.
+fn is_printable_actual_text(ch: char) -> bool {
+    let code = u32::from(ch);
+    (0x80 < code && code < 0xFFFD) || (code <= 0x80 && (ch.is_ascii_graphic() || ch == ' '))
 }
 
 /// The paragraph direction used for bracket mirroring.  Digits and
@@ -5199,6 +5361,31 @@ fn unit_square_bbox(ctm: Matrix) -> Rect {
     )
 }
 
+/// The operand count each content operator consumes.  Variable-arity
+/// operators (`sc`/`scn` and their stroking forms) take components plus an
+/// optional pattern name, so only unknown names are diagnosed.
+enum OperandArity {
+    Fixed(usize, usize),
+    Variable,
+    Unknown,
+}
+
+fn operand_arity(operator: &str) -> OperandArity {
+    let fixed = |min: usize, max: usize| OperandArity::Fixed(min, max);
+    match operator {
+        "q" | "Q" | "h" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" | "W"
+        | "W*" | "BT" | "ET" | "T*" | "EMC" | "BX" | "EX" => fixed(0, 0),
+        "w" | "J" | "j" | "M" | "gs" | "g" | "G" | "cs" | "CS" | "sh" | "Do" | "BMC" | "MP"
+        | "Tc" | "Tw" | "Tz" | "TL" | "Ts" | "Tr" | "Tj" | "TJ" | "'" | "BI" => fixed(1, 1),
+        "Td" | "TD" | "d" | "BDC" | "DP" | "m" | "l" | "d0" => fixed(2, 2),
+        "rg" | "RG" | "\"" => fixed(3, 3),
+        "k" | "K" | "re" | "v" | "y" => fixed(4, 4),
+        "c" | "cm" | "Tm" | "d1" => fixed(6, 6),
+        "sc" | "scn" | "SC" | "SCN" => OperandArity::Variable,
+        _ => OperandArity::Unknown,
+    }
+}
+
 fn number(operands: &[Object], index: usize) -> Option<f64> {
     operands
         .get(index)
@@ -5626,6 +5813,58 @@ end
         (doc, page_id)
     }
 
+    /// Like [`page_with_soft_mask`], with a chosen mask-form /BBox and content.
+    fn page_with_soft_mask_form(
+        bbox: [i64; 4],
+        mask_content: &str,
+        content: &str,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let to_objects =
+            |values: [i64; 4]| values.into_iter().map(Object::Integer).collect::<Vec<_>>();
+        let mask_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => to_objects(bbox),
+            },
+            mask_content.as_bytes().to_vec(),
+        ));
+        let gs_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "SMask" => dictionary! {
+                "S" => "Alpha",
+                "G" => mask_form_id,
+            },
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "ExtGState" => dictionary! {
+                "GS1" => gs_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
     fn page_with_form(form_content: &str, content: &str) -> (Document, ObjectId) {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -5793,6 +6032,38 @@ end
         None
     }
 
+    fn find_path_bbox(ops: &[DrawOp]) -> Option<Rect> {
+        for op in ops {
+            match op {
+                DrawOp::Path { bbox, .. } => return Some(*bbox),
+                DrawOp::Group { ops, .. }
+                | DrawOp::Clip { ops, .. }
+                | DrawOp::SoftMask { ops, .. } => {
+                    if let Some(bbox) = find_path_bbox(ops) {
+                        return Some(bbox);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn find_clip_bbox(ops: &[DrawOp]) -> Option<Rect> {
+        for op in ops {
+            match op {
+                DrawOp::Clip { bbox, .. } => return Some(*bbox),
+                DrawOp::Group { ops, .. } | DrawOp::SoftMask { ops, .. } => {
+                    if let Some(bbox) = find_clip_bbox(ops) {
+                        return Some(bbox);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn pixel_at(display_list: &DisplayList, x: usize, y: usize) -> [u8; 4] {
         let viewport = torcular_render::Viewport {
             x: 0.0,
@@ -5940,6 +6211,34 @@ end
         assert!(
             green[1] > 240 && green[0] < 16 && green[2] < 16,
             "{green:?}"
+        );
+    }
+
+    #[test]
+    fn a_transparency_group_resets_alpha_but_honours_inner_gs() {
+        // The caller's 50% alpha belongs to the group buffer, so the group
+        // contents start at full alpha; an explicit `gs` inside the form
+        // still applies its own alpha per mark.
+        let (doc, page_id) = page_with_group_form(
+            Some(dictionary! { "S" => "Transparency" }),
+            "/GS1 gs 1 0 0 rg 0 0 100 100 re f",
+            "q /GS1 gs /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Group { alpha, ops, .. }) = find_group(&display_list.ops) else {
+            panic!("expected a transparency group");
+        };
+        assert!((alpha - 0.5).abs() < 1e-6, "group alpha {alpha}");
+        let alphas = path_alpha(ops);
+        assert_eq!(alphas.len(), 1);
+        assert!((alphas[0] - 0.5).abs() < 1e-6, "inner alpha {alphas:?}");
+        // 0.5 (mark) times 0.5 (group) over white: (255, 191, 191).
+        let pixel = centre_pixel(&display_list);
+        assert!(
+            pixel[0] > 240 && (180..=203).contains(&pixel[1]),
+            "{pixel:?}"
         );
     }
 
@@ -6271,6 +6570,130 @@ end
         assert_eq!(glyph.advance.y, 0);
     }
 
+    /// A page with one annotation whose `/AP /N` form draws `content`, for
+    /// exercising the appearance placement from `/BBox` to `/Rect`.
+    fn annotation_appearance_page(
+        rect: [i64; 4],
+        bbox: [i64; 4],
+        flags: i64,
+        content: &str,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let resources_id = doc.add_object(dictionary! {});
+        let to_objects =
+            |values: [i64; 4]| values.into_iter().map(Object::Integer).collect::<Vec<_>>();
+        let appearance_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => to_objects(bbox),
+                "Resources" => resources_id,
+            },
+            content.as_bytes().to_vec(),
+        ));
+        let ap_id = doc.add_object(dictionary! {
+            "N" => appearance_id,
+        });
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => to_objects(rect),
+            "F" => flags,
+            "AP" => ap_id,
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => vec![Object::Reference(annot_id)],
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn annotation_display_list(
+        rect: [i64; 4],
+        bbox: [i64; 4],
+        flags: i64,
+        rotate: i32,
+        content: &str,
+    ) -> DisplayList {
+        let (doc, page_id) = annotation_appearance_page(rect, bbox, flags, content);
+        let page_box = PageBox {
+            rotate,
+            ..PageBox::default()
+        };
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, page_box);
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        interpreter.finish_page().1
+    }
+
+    #[test]
+    fn annotation_rect_is_normalized_before_mapping_the_appearance() {
+        // A reversed /Rect [110 30 10 10] is normalized, so the left half of
+        // the appearance lands on the left half of 10..110, not mirrored.
+        let display_list = annotation_display_list(
+            [110, 30, 10, 10],
+            [0, 0, 100, 20],
+            0,
+            0,
+            "1 0 0 rg 0 0 50 20 re f",
+        );
+        assert_eq!(
+            find_path_bbox(&display_list.ops),
+            Some(Rect::new(10_000_000, 10_000_000, 60_000_000, 30_000_000))
+        );
+    }
+
+    #[test]
+    fn a_degenerate_appearance_bbox_maps_with_scale_one() {
+        // pdfium's MatchRect keeps scale 1 for a zero-sized axis and still
+        // translates the content by rect[0] - bbox.left.
+        let display_list =
+            annotation_display_list([10, 20, 30, 40], [5, 5, 5, 5], 0, 0, "0 0 10 10 re f");
+        assert_eq!(
+            find_path_bbox(&display_list.ops),
+            Some(Rect::new(5_000_000, 15_000_000, 15_000_000, 25_000_000))
+        );
+    }
+
+    #[test]
+    fn no_rotate_counter_rotates_the_appearance_about_the_rect_top_left() {
+        let rotated = annotation_display_list(
+            [10, 10, 110, 30],
+            [0, 0, 100, 20],
+            0x10,
+            90,
+            "0 0 100 20 re f",
+        );
+        assert_eq!(
+            find_path_bbox(&rotated.ops),
+            Some(Rect::new(10_000_000, 30_000_000, 30_000_000, 130_000_000))
+        );
+        // Without the flag the appearance stays in /Rect unrotated.
+        let plain =
+            annotation_display_list([10, 10, 110, 30], [0, 0, 100, 20], 0, 90, "0 0 100 20 re f");
+        assert_eq!(
+            find_path_bbox(&plain.ops),
+            Some(Rect::new(10_000_000, 10_000_000, 110_000_000, 30_000_000))
+        );
+    }
+
     #[test]
     fn actual_text_replaces_the_span_at_one_origin() {
         let (doc, page_id) = page_with_text(
@@ -6299,6 +6722,178 @@ end
         // The replacement consumes the original four-glyph advance.
         let total: i64 = replaced.iter().map(|glyph| glyph.advance.x).sum();
         assert_eq!(total, 28_800_000);
+        // The source text object is LTR, so the replacement characters run
+        // left-to-right across its rect even though their own direction is
+        // RTL (pdfium keys the placement direction off the text object).
+        assert_eq!(replaced[0].bbox_tight.left, 40_000_000);
+        assert_eq!(replaced[0].bbox_tight.right, 49_600_000);
+        assert_eq!(replaced[2].bbox_tight.left, 59_200_000);
+        assert_eq!(replaced[2].bbox_tight.right, 68_800_000);
+    }
+
+    #[test]
+    fn actual_text_spans_the_first_text_object_and_hides_later_ones() {
+        let (doc, page_id) = page_with_text(
+            "/Span << /ActualText (xyz) >> BDC \
+             BT /F1 12 Tf 20 200 Td (AA) Tj ET \
+             BT /F1 12 Tf 20 180 Td (AA) Tj ET \
+             EMC",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+
+        // Three replacement characters replace both text objects, and they
+        // are laid out across the first object's two-glyph rect only.
+        let texts = page
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["x", "y", "z"]);
+        assert_eq!(page.glyphs[0].origin, Point::new(20_000_000, 200_000_000));
+        assert_eq!(page.glyphs[0].bbox_tight.left, 20_000_000);
+        assert_eq!(page.glyphs[0].bbox_tight.right, 24_800_000);
+        assert_eq!(page.glyphs[2].bbox_tight.left, 29_600_000);
+        assert_eq!(page.glyphs[2].bbox_tight.right, 34_400_000);
+        // The second text object (at y=180) contributes no characters.
+        assert!(page
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.origin.y == 200_000_000));
+    }
+
+    #[test]
+    fn actual_text_replaces_non_printables_by_space_and_drops_fffd() {
+        let (doc, page_id) = page_with_text(
+            "/Span << /ActualText <FEFF000103A9FFFD0042> >> BDC \
+             BT /F1 12 Tf 20 200 Td (AB) Tj EMC ET",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+
+        let texts = page
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.text.as_str())
+            .collect::<Vec<_>>();
+        // U+0001 (non-printable ASCII) becomes a space, U+03A9 survives,
+        // U+FFFD is dropped and the trailing B is kept.
+        assert_eq!(texts, [" ", "Ω", "B"]);
+    }
+
+    #[test]
+    fn actual_text_with_only_non_printables_removes_the_span() {
+        let (doc, page_id) = page_with_text(
+            "/Span << /ActualText <FEFF0001FFFD> >> BDC \
+             BT /F1 12 Tf 20 200 Td (AB) Tj EMC ET",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+
+        assert!(page.glyphs.is_empty(), "{:?}", page.glyphs);
+    }
+
+    /// A Type0 font whose only glyph (code 1) is Hebrew heth, so a text
+    /// object built from it resolves RTL.
+    fn page_with_rtl_text(content: &str) -> (Document, ObjectId) {
+        let to_unicode = r#"
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfchar
+<0001> <05DD>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+"#;
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let to_unicode_id =
+            doc.add_object(Stream::new(dictionary! {}, to_unicode.as_bytes().to_vec()));
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "TestHebrew",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => "Adobe",
+                "Ordering" => "Identity",
+                "Supplement" => 0,
+            },
+            "DW" => 1000,
+            "W" => vec![
+                Object::Integer(1),
+                Object::Array(vec![Object::Integer(500)]),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "TestHebrew",
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => to_unicode_id,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    #[test]
+    fn an_rtl_text_object_lays_actual_text_out_from_the_right_edge() {
+        let (doc, page_id) = page_with_rtl_text(
+            "/Span << /ActualText (abc) >> BDC \
+             BT /F1 12 Tf 20 200 Td <00010001> Tj EMC ET",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+
+        let texts = page
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["a", "b", "c"]);
+        // Two 6-point glyphs give a 12-point rect, 20..32.  An RTL source
+        // object slices it from the right edge, even for LTR replacement
+        // characters (pdfium cpdf_textpage.cpp:1201-1207).
+        assert_eq!(page.glyphs[0].bbox_tight.left, 28_000_000);
+        assert_eq!(page.glyphs[0].bbox_tight.right, 32_000_000);
+        assert_eq!(page.glyphs[2].bbox_tight.left, 20_000_000);
+        assert_eq!(page.glyphs[2].bbox_tight.right, 24_000_000);
     }
 
     #[test]
@@ -6475,6 +7070,58 @@ end
     }
 
     #[test]
+    fn unknown_operators_are_diagnosed_and_interpretation_continues() {
+        let (doc, page_id) = page_with_text("0 0 10 10 re 1 0 0 rg f Qq 0 0 20 20 re 0 1 0 rg f");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let diagnostics = interpreter.diagnostics().to_vec();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.contains("unknown content operator \"Qq\"")),
+            "{diagnostics:?}"
+        );
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 2, "{display_list:?}");
+    }
+
+    #[test]
+    fn operand_shortfalls_are_diagnosed_and_interpretation_continues() {
+        // `cm` is missing its last operand; the rectangles still paint and
+        // the CTM change is simply dropped.
+        let (doc, page_id) =
+            page_with_text("0 0 10 10 re 1 0 0 rg f 1 0 0 1 5 cm 0 0 10 10 re 0 1 0 rg f");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let diagnostics = interpreter.diagnostics().to_vec();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.contains("operator \"cm\" has 5 operand(s)")),
+            "{diagnostics:?}"
+        );
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 2, "{display_list:?}");
+    }
+
+    #[test]
+    fn surplus_operands_are_diagnosed_without_poisoning_the_next_operator() {
+        // The extra 99 belongs to `re`; the following `f` still sees none.
+        let (doc, page_id) = page_with_text("0 0 10 10 99 re f");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let diagnostics = interpreter.diagnostics().to_vec();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.contains("operator \"re\" has 5 operand(s)")),
+            "{diagnostics:?}"
+        );
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 1, "{display_list:?}");
+    }
+
+    #[test]
     fn builds_a_filled_rectangle_in_the_display_list() {
         let (doc, page_id) = page_with_text("0 0 10 10 re 1 0 0 rg f");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
@@ -6488,6 +7135,31 @@ end
             }
             other => panic!("expected a path, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_soft_mask_form_is_clipped_to_its_bbox() {
+        // The mask form paints a 200x200 square but its /BBox is 0..50; the
+        // mask must be transparent outside the box.
+        let (doc, page_id) = page_with_soft_mask_form(
+            [0, 0, 50, 50],
+            "0 0 200 200 re 0 0 0 rg f",
+            "q /GS1 gs 0 0 200 200 re 1 0 0 rg f Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::SoftMask { mask, .. }) = display_list.ops.first() else {
+            panic!("expected a soft mask, got {:?}", display_list.ops.first());
+        };
+        assert_eq!(
+            find_clip_bbox(&mask.ops),
+            Some(Rect::new(0, 0, 50_000_000, 50_000_000))
+        );
+        // Page pixel (25, 25) is inside the mask, (80, 80) outside it.
+        let inside = pixel_at(&display_list, 25, 75);
+        assert!(inside[0] > 240 && inside[1] < 16, "{inside:?}");
+        assert_eq!(pixel_at(&display_list, 80, 20), [255, 255, 255, 255]);
     }
 
     #[test]
@@ -6920,6 +7592,123 @@ end
         assert_eq!(image.color_space, ImageColorSpace::Gray);
         assert_eq!(bbox.left, 0);
         assert_eq!(bbox.right, 100_000_000);
+    }
+
+    #[test]
+    fn pattern_matrix_is_anchored_at_the_content_stream_start() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        // A 10x10 cell: red 0..5, blue 5..10.
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+                "Resources" => Dictionary::default(),
+            },
+            b"0 0 5 10 re 1 0 0 rg f 5 0 5 10 re 0 0 1 rg f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 1 0 0 1 5 0 cm /Pattern cs /P1 scn 0 0 10 10 re f Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // The `cm` moves the filled path to 5..15 but not the pattern; the
+        // cell still starts at page x=0, so 5..10 is blue.  Anchoring to the
+        // live CTM would put the cell at x=5 and paint 5..10 red.
+        let pixel = pixel_at(&display_list, 8, 90);
+        assert!(pixel[2] > 240 && pixel[0] < 16, "{pixel:?}");
+    }
+
+    #[test]
+    fn shading_pattern_matrix_is_anchored_at_the_content_stream_start() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
+            "Function" => function_id,
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "PatternType" => 2,
+            "Shading" => shading_id,
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 1 0 0 1 5 0 cm /Pattern cs /P1 scn 0 0 10 10 re f Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // The gradient still runs red at x=0 to blue at x=10 even though the
+        // filled path was moved to 5..15: x=8 is 80% toward blue.  Anchoring
+        // at the live CTM would put it 30% along.
+        let pixel = pixel_at(&display_list, 8, 90);
+        assert!(pixel[2] > 150 && pixel[0] < 120, "{pixel:?}");
     }
 
     #[test]
