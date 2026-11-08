@@ -107,6 +107,7 @@ type PatternMaps = (
 struct Frame {
     clip: Option<Rect>,
     clip_segments: Option<Vec<PathSegment>>,
+    clip_even_odd: bool,
     alpha: Option<f32>,
     blend: BlendMode,
     soft_mask: Option<Arc<DisplayList>>,
@@ -132,7 +133,7 @@ struct HiddenState {
     line_matrix: Matrix,
     font: Option<Font>,
     path: Vec<PathSegment>,
-    pending_clip: Option<(Rect, Vec<PathSegment>)>,
+    pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
     current_point: Option<Point>,
     subpath_start: Option<Point>,
     fill: [f32; 4],
@@ -175,7 +176,7 @@ pub struct Interpreter {
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
-    pending_clip: Option<(Rect, Vec<PathSegment>)>,
+    pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
     text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
     current_point: Option<Point>,
@@ -248,6 +249,7 @@ impl Interpreter {
             frames: vec![Frame {
                 clip: None,
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
                 soft_mask: None,
@@ -409,6 +411,7 @@ impl Interpreter {
             self.frames.push(Frame {
                 clip: Some(rect),
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
                 soft_mask: None,
@@ -449,6 +452,7 @@ impl Interpreter {
             vec![Frame {
                 clip: None,
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
                 soft_mask: None,
@@ -616,6 +620,7 @@ impl Interpreter {
             self.frames.push(Frame {
                 clip: Some(clip),
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
                 soft_mask: None,
@@ -628,6 +633,7 @@ impl Interpreter {
             self.frames.push(Frame {
                 clip: None,
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: Some(alpha),
                 blend: if form.group_blend != BlendMode::Normal {
                     form.group_blend
@@ -784,6 +790,7 @@ impl Interpreter {
             DrawOp::Clip {
                 bbox: clip,
                 segments: frame.clip_segments.unwrap_or_default(),
+                even_odd: frame.clip_even_odd,
                 ops: frame.ops,
             }
         } else {
@@ -914,6 +921,7 @@ impl Interpreter {
                                 self.frames.push(Frame {
                                     clip: None,
                                     clip_segments: None,
+                                    clip_even_odd: false,
                                     alpha: None,
                                     blend: BlendMode::Normal,
                                     soft_mask: Some(Arc::new(mask_list)),
@@ -1129,10 +1137,11 @@ impl Interpreter {
                 self.emit_path(true, true, true);
             }
             "n" => {
-                if let Some((clip, segments)) = self.pending_clip.take() {
+                if let Some((clip, segments, even_odd)) = self.pending_clip.take() {
                     self.frames.push(Frame {
                         clip: Some(clip),
                         clip_segments: Some(segments),
+                        clip_even_odd: even_odd,
                         alpha: None,
                         blend: BlendMode::Normal,
                         soft_mask: None,
@@ -1147,7 +1156,11 @@ impl Interpreter {
             }
             "W" | "W*" => {
                 if !self.path.is_empty() {
-                    self.pending_clip = Some((path_bbox(&self.path), self.path.clone()));
+                    self.pending_clip = Some((
+                        path_bbox(&self.path),
+                        self.path.clone(),
+                        operation.operator == "W*",
+                    ));
                 }
             }
             "sh" => {
@@ -1242,6 +1255,7 @@ impl Interpreter {
                             self.frames.push(Frame {
                                 clip: Some(clip),
                                 clip_segments: None,
+                                clip_even_odd: false,
                                 alpha: None,
                                 blend: BlendMode::Normal,
                                 soft_mask: None,
@@ -1257,6 +1271,7 @@ impl Interpreter {
                                 self.frames.push(Frame {
                                     clip: Some(clip),
                                     clip_segments: Some(segments),
+                                    clip_even_odd: false,
                                     alpha: None,
                                     blend: BlendMode::Normal,
                                     soft_mask: None,
@@ -1364,6 +1379,7 @@ impl Interpreter {
                     self.frames.push(Frame {
                         clip: Some(clip),
                         clip_segments: Some(segments),
+                        clip_even_odd: false,
                         alpha: None,
                         blend: BlendMode::Normal,
                         soft_mask: None,
@@ -1600,10 +1616,11 @@ impl Interpreter {
                 blend: self.blend,
             });
         }
-        if let Some((clip, segments)) = self.pending_clip.take() {
+        if let Some((clip, segments, even_odd)) = self.pending_clip.take() {
             self.frames.push(Frame {
                 clip: Some(clip),
                 clip_segments: Some(segments),
+                clip_even_odd: even_odd,
                 alpha: None,
                 blend: BlendMode::Normal,
                 soft_mask: None,
@@ -1699,6 +1716,7 @@ impl Interpreter {
         self.frames.push(Frame {
             clip: Some(bbox),
             clip_segments: Some(segments.to_vec()),
+            clip_even_odd: false,
             alpha: None,
             blend: BlendMode::Normal,
             soft_mask: None,
@@ -1711,6 +1729,7 @@ impl Interpreter {
             self.frames.push(Frame {
                 clip: Some(clip),
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
                 soft_mask: None,
@@ -1734,6 +1753,7 @@ impl Interpreter {
                 self.frames.push(Frame {
                     clip: Some(clip),
                     clip_segments: Some(segments),
+                    clip_even_odd: false,
                     alpha: None,
                     blend: BlendMode::Normal,
                     soft_mask: None,
@@ -1814,6 +1834,7 @@ impl Interpreter {
             self.frames.push(Frame {
                 clip: None,
                 clip_segments: None,
+                clip_even_odd: false,
                 alpha: Some(self.fill_alpha),
                 blend: self.blend,
                 soft_mask: None,
@@ -1825,6 +1846,7 @@ impl Interpreter {
         self.frames.push(Frame {
             clip: Some(bbox),
             clip_segments: Some(segments.to_vec()),
+            clip_even_odd: false,
             alpha: None,
             blend: BlendMode::Normal,
             soft_mask: None,
@@ -5551,6 +5573,18 @@ end
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
         assert_eq!(page.glyphs[0].advance.x, 3_600_000);
+    }
+
+    #[test]
+    fn even_odd_clip_keeps_its_rule() {
+        let (doc, page_id) = page_with_text("10 10 m 100 10 l 100 100 l 10 100 l h W* n");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Clip { even_odd, .. }) = display_list.ops.first() else {
+            panic!("expected a clip, got {:?}", display_list.ops.first());
+        };
+        assert!(even_odd);
     }
 
     #[test]

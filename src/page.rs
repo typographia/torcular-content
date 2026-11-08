@@ -95,16 +95,35 @@ fn page_info(
             Rect::new(0, 0, 612 * 1_000_000, 792 * 1_000_000)
         });
 
+    // The visible box is CropBox intersected with MediaBox (pdfium
+    // cpdf_page.cpp:436-470; pdf.js document.js:234-249).  An empty crop
+    // falls back to MediaBox rather than producing a zero-sized page.
     let crop = inherited(doc, page, b"CropBox")
         .and_then(|object| rect_from_object(doc, object, index, "CropBox", diagnostics))
         .unwrap_or(media);
+    let crop = Rect::new(
+        crop.left.max(media.left),
+        crop.bottom.max(media.bottom),
+        crop.right.min(media.right),
+        crop.top.min(media.top),
+    );
+    let crop = if crop.width() > 0 && crop.height() > 0 {
+        crop
+    } else {
+        diagnostics.push(format!(
+            "page {index}: /CropBox does not intersect /MediaBox, using /MediaBox"
+        ));
+        media
+    };
 
     let rotate = inherited(doc, page, b"Rotate")
         .and_then(|object| object.as_i64().ok())
         .map(|value| normalize_rotate(value, index, diagnostics))
         .unwrap_or(0);
 
-    let user_unit_micro = match inherited(doc, page, b"UserUnit") {
+    // /UserUnit is page-local, not inherited (ISO 32000-1 Table 30; pdf.js
+    // document.js:189-232).
+    let user_unit_micro = match page.get(b"UserUnit").ok() {
         None => 1_000_000,
         Some(object) => object
             .as_float()
@@ -177,12 +196,17 @@ fn rect_from_object(
 
     // Some producers write the corners in the opposite order.  Normalise so
     // downstream code can assume left <= right and bottom <= top.
-    Some(Rect::new(
+    let rect = Rect::new(
         values[0].min(values[2]),
         values[1].min(values[3]),
         values[0].max(values[2]),
         values[1].max(values[3]),
-    ))
+    );
+    if rect.width() <= 0 || rect.height() <= 0 {
+        diagnostics.push(format!("page {page}: /{key} has zero area, ignoring it"));
+        return None;
+    }
+    Some(rect)
 }
 
 fn normalize_rotate(value: i64, page: u32, diagnostics: &mut Vec<String>) -> i32 {
@@ -248,7 +272,8 @@ mod tests {
             Rect::new(10_000_000, 20_000_000, 590_000_000, 780_000_000)
         );
         assert_eq!(page.page_box.rotate, 90);
-        assert_eq!(page.page_box.user_unit_micro, 2_000_000);
+        // /UserUnit is page-local; the /Pages value is not inherited.
+        assert_eq!(page.page_box.user_unit_micro, 1_000_000);
         assert!(info.diagnostics.is_empty());
     }
 
@@ -278,6 +303,37 @@ mod tests {
         assert_eq!(
             info.pages[0].page_box.media,
             Rect::new(0, 0, 300_000_000, 400_000_000)
+        );
+    }
+
+    #[test]
+    fn crop_box_is_intersected_with_media_box() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![(-100).into(), (-100).into(), 700.into(), 900.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let info = document_info(&doc).unwrap();
+        assert_eq!(
+            info.pages[0].page_box.crop,
+            Rect::new(0, 0, 600 * 1_000_000, 800 * 1_000_000)
         );
     }
 
