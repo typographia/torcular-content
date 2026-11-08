@@ -5,7 +5,7 @@
 //! so a reader can list or inspect form fields.
 
 use torcular_layout::Rect;
-use torcular_syntax::{Dictionary, Document, Object};
+use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
 use crate::metadata::decode_pdf_string;
 
@@ -54,14 +54,37 @@ impl FieldActions {
     }
 }
 
+/// One `/Opt` entry: the export value and the display label.  A plain string
+/// option supplies the same text for both (pdf.js annotation.js:3940-3965).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceOption {
+    pub export: String,
+    pub display: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormField {
     /// Fully qualified field name (`parent.child`).
     pub name: String,
     pub field_type: FieldType,
+    /// The effective value: `/V`, else `/DV`, else a non-authoritative XFA
+    /// datasets node (pdf.js annotation.js:1975-2005).
     pub value: Option<String>,
-    /// Choice options from `/Opt`.
+    /// `/DV` (inherited).
+    pub default_value: Option<String>,
+    /// Choice options from `/Opt`; the export values, one per entry.
     pub options: Vec<String>,
+    /// Display labels parallel to [`Self::options`] (`/Opt` pairs).
+    pub option_labels: Vec<String>,
+    /// Valid `/I` entries, zero-based into `/Opt`.  When non-empty these
+    /// outrank `/V` (pdf.js annotation.js:3966-3985).
+    pub selected_indices: Vec<usize>,
+    /// `/TI` — the first visible list row.
+    pub top_index: usize,
+    /// `/Ff` bit 17 (Combo) on a `/Ch` field.
+    pub choice_is_combo: bool,
+    /// `/Ff` bit 21 (MultiSelect) on a `/Ch` field.
+    pub choice_is_multi: bool,
     /// Widget rectangle, when the field has one.
     pub rect: Option<Rect>,
     pub flags: u32,
@@ -69,6 +92,36 @@ pub struct FormField {
     pub required: bool,
     /// Additional-actions scripts (`/AA`), if any.
     pub actions: FieldActions,
+    /// Indirect object carrying the field dictionary (absent for a direct
+    /// dictionary).  Calculation-order lookups compare this id.
+    pub object_id: Option<ObjectId>,
+    /// Inherited `/DA`.
+    pub default_appearance: Option<String>,
+    /// Inherited `/Q` text alignment (0 left, 1 centre, 2 right).
+    pub alignment: Option<i64>,
+    /// Inherited `/MaxLen`, also accepted on a widget kid.
+    pub max_len: Option<usize>,
+}
+
+impl FormField {
+    /// `/Ff` bit 16 — a push button has no value and never calculates.
+    pub fn is_push_button(&self) -> bool {
+        self.field_type == FieldType::Button && self.flags & (1 << 16) != 0
+    }
+
+    /// A list box is the `/Ch` field without the Combo bit.
+    pub fn is_list_box(&self) -> bool {
+        self.field_type == FieldType::Choice && !self.choice_is_combo
+    }
+}
+
+/// Document-wide AcroForm flags needed by appearance generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormInfo {
+    /// `/NeedAppearances` is true.
+    pub needs_appearances: bool,
+    /// The `/CO` calculation order resolved to field objects, array order.
+    pub calculation_order: Vec<ObjectId>,
 }
 
 pub fn document_form_fields(document: &Document) -> Vec<FormField> {
@@ -83,10 +136,54 @@ pub fn document_form_fields(document: &Document) -> Vec<FormField> {
     else {
         return fields;
     };
+    let xfa_values = xfa_dataset_values(document);
     for field in root_fields {
-        walk_field(document, field, "", None, None, 0, &mut fields);
+        walk_field(
+            document,
+            field,
+            "",
+            &Inherited::default(),
+            &xfa_values,
+            0,
+            &mut fields,
+        );
     }
     fields
+}
+
+/// Reads the AcroForm entries that gate generated appearances and scripts.
+pub fn document_form_info(document: &Document) -> FormInfo {
+    let Some(acroform) = acroform(document) else {
+        return FormInfo::default();
+    };
+    let needs_appearances = acroform
+        .get(b"NeedAppearances")
+        .map(|object| match object {
+            Object::Boolean(value) => *value,
+            Object::Name(name) => name == b"true",
+            _ => false,
+        })
+        .unwrap_or(false);
+    let calculation_order = acroform
+        .get_deref(b"CO", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|value| value.as_reference().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    FormInfo {
+        needs_appearances,
+        calculation_order,
+    }
+}
+
+/// True when the AcroForm asks viewers to regenerate widget appearances.
+pub fn document_needs_appearances(document: &Document) -> bool {
+    document_form_info(document).needs_appearances
 }
 
 fn acroform(document: &Document) -> Option<&Dictionary> {
@@ -98,22 +195,79 @@ fn acroform(document: &Document) -> Option<&Dictionary> {
     }
 }
 
+/// Inheritable field attributes (`/FT /Ff /DA /Q /MaxLen /Opt /V /DV`).
+/// A key is captured from the nearest ancestor that carries it.
+#[derive(Clone, Debug, Default)]
+struct Inherited {
+    field_type: Option<FieldType>,
+    flags: Option<u32>,
+    default_appearance: Option<String>,
+    alignment: Option<i64>,
+    max_len: Option<usize>,
+    value: Option<String>,
+    default_value: Option<String>,
+    options: Option<Vec<ChoiceOption>>,
+}
+
+fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited) -> Inherited {
+    let mut merged = inherited.clone();
+    if let Some(field_type) = dict
+        .get(b"FT")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .map(field_type)
+    {
+        merged.field_type = Some(field_type);
+    }
+    if let Some(flags) = dict.get(b"Ff").ok().and_then(|object| object.as_i64().ok()) {
+        merged.flags = Some(flags as u32);
+    }
+    if let Some(da) = string_value(dict.get(b"DA").ok()) {
+        merged.default_appearance = Some(da);
+    }
+    if let Some(alignment) = dict.get(b"Q").ok().and_then(|object| object.as_i64().ok()) {
+        merged.alignment = Some(alignment);
+    }
+    if let Some(max_len) = dict
+        .get(b"MaxLen")
+        .ok()
+        .and_then(|object| object.as_i64().ok())
+        .filter(|value| *value >= 0)
+    {
+        merged.max_len = Some(max_len as usize);
+    }
+    if let Some(value) = field_value(document, dict.get(b"V").ok()) {
+        merged.value = Some(value);
+    }
+    if let Some(value) = field_value(document, dict.get(b"DV").ok()) {
+        merged.default_value = Some(value);
+    }
+    if let Some(options) = choice_options(document, dict) {
+        merged.options = Some(options);
+    }
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_field(
     document: &Document,
     object: &Object,
     parent_name: &str,
-    inherited_type: Option<FieldType>,
-    inherited_flags: Option<u32>,
+    inherited: &Inherited,
+    xfa_values: &[(String, String)],
     depth: usize,
     fields: &mut Vec<FormField>,
 ) {
     if depth > 32 {
         return;
     }
-    let dict = match object {
-        Object::Reference(id) => document.get_dictionary(*id).ok(),
-        Object::Dictionary(dict) => Some(dict),
-        _ => None,
+    let (dict, object_id) = match object {
+        Object::Reference(id) => match document.get_dictionary(*id) {
+            Ok(dict) => (Some(dict), Some(*id)),
+            Err(_) => (None, Some(*id)),
+        },
+        Object::Dictionary(dict) => (Some(dict), None),
+        _ => (None, None),
     };
     let Some(dict) = dict else {
         return;
@@ -129,19 +283,9 @@ fn walk_field(
         (false, true) => parent_name.to_string(),
         (false, false) => format!("{parent_name}.{partial}"),
     };
-    let field_type = dict
-        .get(b"FT")
-        .ok()
-        .and_then(|object| object.as_name().ok())
-        .map(field_type)
-        .or(inherited_type);
-    let flags = dict
-        .get(b"Ff")
-        .ok()
-        .and_then(|object| object.as_i64().ok())
-        .map(|value| value as u32)
-        .or(inherited_flags)
-        .unwrap_or(0);
+    let merged = merge_inherited(document, dict, inherited);
+    let field_type = merged.field_type;
+    let flags = merged.flags.unwrap_or(0);
     let kids = dict
         .get_deref(b"Kids", document)
         .and_then(Object::as_array)
@@ -158,15 +302,7 @@ fn walk_field(
             if current_is_field && is_widget_object(document, kid) {
                 continue;
             }
-            walk_field(
-                document,
-                kid,
-                &name,
-                field_type,
-                Some(flags),
-                depth + 1,
-                fields,
-            );
+            walk_field(document, kid, &name, &merged, xfa_values, depth + 1, fields);
         }
         // A field with kids may also carry a value (parent value, widget kids).
     }
@@ -177,17 +313,124 @@ fn walk_field(
     let rect = field_rect(document, dict).or_else(|| {
         kids.and_then(|kids| kids.iter().find_map(|kid| field_rect_object(document, kid)))
     });
+    let choice_is_combo = merged.field_type == Some(FieldType::Choice) && flags & (1 << 17) != 0;
+    let choice_is_multi = merged.field_type == Some(FieldType::Choice) && flags & (1 << 21) != 0;
+    let options = merged.options.clone().unwrap_or_default();
+    let selected_indices = selected_indices(document, dict, options.len());
+    let mut value = if selected_indices.is_empty() || merged.field_type != Some(FieldType::Choice) {
+        merged.value.clone()
+    } else {
+        let values = selected_indices
+            .iter()
+            .filter_map(|index| options.get(*index))
+            .map(|option| option.export.clone())
+            .collect::<Vec<_>>();
+        (!values.is_empty()).then(|| values.join(", "))
+    };
+    // `/DV` supplies the value when `/V` is absent; a matching XFA datasets
+    // node is the non-authoritative last resort.
+    if value.is_none() {
+        value = merged.default_value.clone();
+    }
+    if value.is_none() {
+        value = xfa_value(xfa_values, &name);
+    }
+    let max_len = merged.max_len.or_else(|| {
+        kids.and_then(|kids| {
+            kids.iter().find_map(|kid| {
+                let dict = match kid {
+                    Object::Reference(id) => document.get_dictionary(*id).ok(),
+                    Object::Dictionary(dict) => Some(dict),
+                    _ => None,
+                }?;
+                dict.get(b"MaxLen")
+                    .ok()
+                    .and_then(|object| object.as_i64().ok())
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as usize)
+            })
+        })
+    });
     fields.push(FormField {
         name,
         field_type: field_type.unwrap_or(FieldType::Unknown),
-        value: field_value(document, dict.get(b"V").ok()),
-        options: choice_options(document, dict),
+        value,
+        default_value: merged.default_value.clone(),
+        options: options.iter().map(|option| option.export.clone()).collect(),
+        option_labels: options
+            .iter()
+            .map(|option| option.display.clone())
+            .collect(),
+        selected_indices,
+        top_index: dict
+            .get(b"TI")
+            .ok()
+            .and_then(|object| object.as_i64().ok())
+            .filter(|value| *value >= 0)
+            .unwrap_or(0) as usize,
+        choice_is_combo,
+        choice_is_multi,
         rect,
         flags,
         read_only: flags & 1 != 0,
         required: flags & 2 != 0,
         actions: read_actions(document, dict),
+        object_id,
+        default_appearance: merged.default_appearance.clone(),
+        alignment: merged.alignment,
+        max_len,
     });
+}
+
+/// Valid `/I` entries: a number or an array of numbers inside `/Opt`.
+fn selected_indices(document: &Document, dict: &Dictionary, option_count: usize) -> Vec<usize> {
+    let Some(object) = dict.get_deref(b"I", document).ok() else {
+        return Vec::new();
+    };
+    let raw: Vec<i64> = match object {
+        Object::Array(values) => values
+            .iter()
+            .filter_map(|value| value.as_i64().ok())
+            .collect(),
+        other => other.as_i64().ok().into_iter().collect(),
+    };
+    raw.into_iter()
+        .filter(|index| *index >= 0 && (*index as usize) < option_count)
+        .map(|index| index as usize)
+        .collect()
+}
+
+/// XFA `datasets` leaf values, loaded once per enumeration.
+fn xfa_dataset_values(document: &Document) -> Vec<(String, String)> {
+    let Ok(Some(form)) = torcular_xfa::XfaForm::from_document(document) else {
+        return Vec::new();
+    };
+    form.field_values()
+        .into_iter()
+        .map(|value| (value.path, value.value))
+        .collect()
+}
+
+/// Matches a field's fully qualified name against a datasets path.  XFA
+/// datasets mirror the field tree; an exact match wins, otherwise the
+/// shortest path with the same suffix is used.
+fn xfa_value(values: &[(String, String)], name: &str) -> Option<String> {
+    if let Some((_, value)) = values.iter().find(|(path, _)| path == name) {
+        return Some(value.clone());
+    }
+    values
+        .iter()
+        .filter(|(path, _)| path.ends_with(&format!(".{name}")))
+        .min_by_key(|(path, _)| path.len())
+        .map(|(_, value)| value.clone())
+}
+
+fn string_value(object: Option<&Object>) -> Option<String> {
+    match object? {
+        Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+        Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
+        _ => None,
+    }
 }
 
 fn is_widget_object(document: &Document, object: &Object) -> bool {
@@ -317,20 +560,44 @@ fn decode_script_bytes(bytes: &[u8]) -> String {
     }
 }
 
-fn choice_options(document: &Document, dict: &Dictionary) -> Vec<String> {
-    let Ok(options) = dict.get_deref(b"Opt", document).and_then(Object::as_array) else {
-        return Vec::new();
-    };
-    options
-        .iter()
-        .filter_map(|option| match option {
-            Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
-            Object::Array(pair) => pair
-                .first()
-                .and_then(|value| value.as_str().ok().map(decode_pdf_string)),
-            _ => None,
-        })
-        .collect()
+fn choice_options(document: &Document, dict: &Dictionary) -> Option<Vec<ChoiceOption>> {
+    let options = dict.get_deref(b"Opt", document).ok()?.as_array().ok()?;
+    Some(
+        options
+            .iter()
+            .map(|option| match option {
+                Object::String(bytes, _) => {
+                    let text = decode_pdf_string(bytes);
+                    ChoiceOption {
+                        export: text.clone(),
+                        display: text,
+                    }
+                }
+                Object::Name(name) => {
+                    let text = String::from_utf8_lossy(name).into_owned();
+                    ChoiceOption {
+                        export: text.clone(),
+                        display: text,
+                    }
+                }
+                Object::Array(pair) => {
+                    let export = pair
+                        .first()
+                        .and_then(|value| value.as_str().ok().map(decode_pdf_string))
+                        .unwrap_or_default();
+                    let display = pair
+                        .get(1)
+                        .and_then(|value| value.as_str().ok().map(decode_pdf_string))
+                        .unwrap_or_else(|| export.clone());
+                    ChoiceOption { export, display }
+                }
+                _ => ChoiceOption {
+                    export: String::new(),
+                    display: String::new(),
+                },
+            })
+            .collect(),
+    )
 }
 
 fn field_rect(document: &Document, dict: &Dictionary) -> Option<Rect> {
@@ -558,5 +825,301 @@ mod tests {
         assert_eq!(actions.validate.as_deref(), Some("A=1"));
         assert_eq!(actions.keystroke, None);
         assert!(!actions.is_empty());
+    }
+
+    #[test]
+    fn choice_indices_outrank_value_and_keep_display_labels() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let field_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Ch",
+            "Ff" => (1 << 17) | (1 << 21),
+            "T" => Object::string_literal(b"color".to_vec()),
+            "V" => Object::string_literal(b"Red".to_vec()),
+            "I" => vec![1.into()],
+            "TI" => 2,
+            "Opt" => vec![
+                Object::Array(vec![
+                    Object::string_literal(b"R".to_vec()),
+                    Object::string_literal(b"Red".to_vec()),
+                ]),
+                Object::Array(vec![
+                    Object::string_literal(b"G".to_vec()),
+                    Object::string_literal(b"Green".to_vec()),
+                ]),
+                Object::string_literal(b"Blue".to_vec()),
+            ],
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let fields = document_form_fields(&document);
+        let field = &fields[0];
+        // `/I` outranks the stale `/V` (pdf.js annotation.js:3966-3985).
+        assert_eq!(field.value.as_deref(), Some("G"));
+        assert_eq!(field.selected_indices, vec![1]);
+        assert_eq!(field.options, ["R", "G", "Blue"]);
+        assert_eq!(field.option_labels, ["Red", "Green", "Blue"]);
+        assert_eq!(field.top_index, 2);
+        assert!(field.choice_is_combo);
+        assert!(field.choice_is_multi);
+        assert!(!field.is_list_box());
+
+        // An out-of-range `/I` leaves `/V` as the selection.
+        if let Ok(dict) = document.get_dictionary_mut(field_id) {
+            dict.set("I", Object::Array(vec![9.into()]));
+        }
+        let fields = document_form_fields(&document);
+        assert_eq!(fields[0].value.as_deref(), Some("Red"));
+        assert!(fields[0].selected_indices.is_empty());
+    }
+
+    #[test]
+    fn field_value_falls_back_to_dv_then_xfa_datasets() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let xfa_stream = document.add_object(torcular_syntax::lopdf::Stream::new(
+            dictionary! {},
+            b"<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\">\
+                  <xfa:data><form1><city>Oslo</city><zip>0150</zip></form1></xfa:data>\
+                  </xfa:datasets>"
+                .to_vec(),
+        ));
+        let dv_only = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"dv_only".to_vec()),
+            "DV" => Object::string_literal(b"default text".to_vec()),
+        });
+        let xfa_only = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"form1.city".to_vec()),
+        });
+        let dv_wins = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"form1.zip".to_vec()),
+            "DV" => Object::string_literal(b"9999".to_vec()),
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![
+                Object::Reference(dv_only),
+                Object::Reference(xfa_only),
+                Object::Reference(dv_wins),
+            ],
+            "XFA" => vec![
+                Object::string_literal(b"datasets".to_vec()),
+                Object::Reference(xfa_stream),
+            ],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let fields = document_form_fields(&document);
+        let dv_only = fields.iter().find(|field| field.name == "dv_only").unwrap();
+        assert_eq!(dv_only.value.as_deref(), Some("default text"));
+        assert_eq!(dv_only.default_value.as_deref(), Some("default text"));
+        let xfa_only = fields
+            .iter()
+            .find(|field| field.name == "form1.city")
+            .unwrap();
+        assert_eq!(xfa_only.value.as_deref(), Some("Oslo"));
+        assert_eq!(xfa_only.default_value, None);
+        // `/DV` is preferred over a datasets node.
+        let dv_wins = fields
+            .iter()
+            .find(|field| field.name == "form1.zip")
+            .unwrap();
+        assert_eq!(dv_wins.value.as_deref(), Some("9999"));
+    }
+
+    #[test]
+    fn every_field_attribute_inherits_through_parent() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let widget_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => vec![10.into(), 20.into(), 110.into(), 40.into()],
+        });
+        let local_id = document.add_object(dictionary! {
+            "T" => Object::string_literal(b"local".to_vec()),
+            "Q" => 0,
+            "V" => Object::string_literal(b"local value".to_vec()),
+        });
+        let parent_id = document.add_object(dictionary! {
+            "T" => Object::string_literal(b"group".to_vec()),
+            "FT" => "Tx",
+            "Ff" => 4,
+            "DA" => Object::string_literal(b"/F1 9 Tf 0 g".to_vec()),
+            "Q" => 2,
+            "MaxLen" => 7,
+            "V" => Object::string_literal(b"parent value".to_vec()),
+            "DV" => Object::string_literal(b"parent default".to_vec()),
+            "Opt" => vec![
+                Object::Array(vec![
+                    Object::string_literal(b"E".to_vec()),
+                    Object::string_literal(b"Export".to_vec()),
+                ]),
+            ],
+            "Kids" => vec![
+                Object::Reference(widget_id),
+                Object::Reference(local_id),
+            ],
+        });
+        let widget_max_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "MaxLen" => 3,
+        });
+        let widget_max_field = document.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"widget_max".to_vec()),
+            "Kids" => vec![Object::Reference(widget_max_id)],
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![
+                Object::Reference(parent_id),
+                Object::Reference(widget_max_field),
+            ],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let fields = document_form_fields(&document);
+        let child = fields.iter().find(|field| field.name == "group").unwrap();
+        assert_eq!(child.field_type, FieldType::Text);
+        assert_eq!(child.flags, 4);
+        assert_eq!(child.default_appearance.as_deref(), Some("/F1 9 Tf 0 g"));
+        assert_eq!(child.alignment, Some(2));
+        assert_eq!(child.max_len, Some(7));
+        assert_eq!(child.value.as_deref(), Some("parent value"));
+        assert_eq!(child.default_value.as_deref(), Some("parent default"));
+
+        // A local key overrides the ancestor; `MaxLen` on the field level is
+        // inherited by the child, and a widget-kid `/MaxLen` is accepted when
+        // no field level carries one.
+        let local = fields
+            .iter()
+            .find(|field| field.name == "group.local")
+            .unwrap();
+        assert_eq!(local.alignment, Some(0));
+        assert_eq!(local.max_len, Some(7));
+        assert_eq!(local.value.as_deref(), Some("local value"));
+        assert_eq!(local.default_appearance.as_deref(), Some("/F1 9 Tf 0 g"));
+        assert_eq!(local.options, ["E"]);
+        assert_eq!(local.option_labels, ["Export"]);
+
+        let widget_max = fields
+            .iter()
+            .find(|field| field.name == "widget_max")
+            .unwrap();
+        assert_eq!(widget_max.max_len, Some(3));
+    }
+
+    #[test]
+    fn form_info_exposes_need_appearances_and_calculation_order() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let first_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"first".to_vec()),
+        });
+        let second_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"second".to_vec()),
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(first_id)],
+            "NeedAppearances" => true,
+            "CO" => vec![
+                Object::Reference(second_id),
+                Object::Reference(first_id),
+            ],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        assert!(document_needs_appearances(&document));
+        let info = document_form_info(&document);
+        assert!(info.needs_appearances);
+        assert_eq!(info.calculation_order, vec![second_id, first_id]);
     }
 }
