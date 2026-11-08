@@ -242,6 +242,49 @@ fn glyph_name_unicode(name: &str) -> Option<char> {
         .and_then(Result::ok)
 }
 
+/// Scales and/or shifts a substitute glyph's x coordinates so its natural
+/// advance matches the PDF `/Widths` entry (pdfium
+/// `cpdf_font.cpp:451-475`).
+struct SpacingPen<'a, P: OutlinePen> {
+    inner: &'a mut P,
+    dx: f32,
+    scale_x: f32,
+}
+
+impl<P: OutlinePen> OutlinePen for SpacingPen<'_, P> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.inner.move_to(x * self.scale_x + self.dx, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.inner.line_to(x * self.scale_x + self.dx, y);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.inner.quad_to(
+            cx * self.scale_x + self.dx,
+            cy,
+            x * self.scale_x + self.dx,
+            y,
+        );
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.inner.curve_to(
+            cx0 * self.scale_x + self.dx,
+            cy0,
+            cx1 * self.scale_x + self.dx,
+            cy1,
+            x * self.scale_x + self.dx,
+            y,
+        );
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
 /// The five GBK-encoded Chinese family names pdfium promotes to a GBK CID
 /// font when a simple TrueType font has no `/FontFile2`
 /// (`cpdf_font.cpp:43-50,316-330`).
@@ -587,6 +630,33 @@ impl Font {
             .unwrap_or(self.default_width)
     }
 
+    /// pdfium's substitute spacing heuristic: when a real substitute face's
+    /// natural advance differs from the declared `/Widths` entry, shift the
+    /// origin by half the excess or scale x, so the painted glyph ends at the
+    /// declared advance.  Standard-14 names and vertical writing keep nominal
+    /// outlines (cpdf_font.cpp:242-266,451-475).
+    fn spacing_adjust(&self, code: u32, font_width: Option<f64>, size: f64) -> Option<(f64, f64)> {
+        if self.is_embedded()
+            || self.vertical
+            || !self.has_widths
+            || is_standard_base_name(&self.base_name)
+        {
+            return None;
+        }
+        let font_width = font_width?;
+        if font_width <= 0.0 {
+            return None;
+        }
+        let pdf_width = self.width(code);
+        if pdf_width > font_width + 1.0 {
+            Some(((pdf_width - font_width) * size / 2000.0, 1.0))
+        } else if pdf_width > 0.0 && pdf_width < font_width {
+            Some((0.0, pdf_width / font_width))
+        } else {
+            None
+        }
+    }
+
     /// The vertical displacement (`w1`) for a CID.
     pub fn vertical_width(&self, code: u32) -> f64 {
         self.vertical_widths
@@ -727,7 +797,20 @@ impl Font {
                     if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
                         let settings =
                             DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
-                        if glyph.draw(settings, pen).is_ok() {
+                        let font_width = font
+                            .glyph_metrics(Size::new(1000.0), LocationRef::default())
+                            .advance_width(skrifa::GlyphId::new(gid))
+                            .map(f64::from);
+                        if let Some((dx, scale_x)) = self.spacing_adjust(code, font_width, size) {
+                            let mut spacing = SpacingPen {
+                                inner: &mut *pen,
+                                dx: dx as f32,
+                                scale_x: scale_x as f32,
+                            };
+                            if glyph.draw(settings, &mut spacing).is_ok() {
+                                return true;
+                            }
+                        } else if glyph.draw(settings, pen).is_ok() {
                             return true;
                         }
                     }
@@ -736,7 +819,17 @@ impl Font {
             if let Some(font) = substitute.cff_font() {
                 let ch = self.decode(code, code_len).chars().next();
                 if let Some(gid) = substitute.cff_gid(ch, code) {
-                    if self.cff_outline_to(font, u32::from(gid), size, pen) {
+                    let font_width = substitute.cff_gid_width(gid);
+                    if let Some((dx, scale_x)) = self.spacing_adjust(code, font_width, size) {
+                        let mut spacing = SpacingPen {
+                            inner: &mut *pen,
+                            dx: dx as f32,
+                            scale_x: scale_x as f32,
+                        };
+                        if self.cff_outline_to(font, u32::from(gid), size, &mut spacing) {
+                            return true;
+                        }
+                    } else if self.cff_outline_to(font, u32::from(gid), size, pen) {
                         return true;
                     }
                 }
@@ -2647,6 +2740,63 @@ end"
         assert_eq!(font.decode(1, 2), "A");
         let base = unicode_for_cid(2).expect("standard-font CID 2");
         assert_eq!(font.decode(2, 2), base.to_string());
+    }
+
+    #[test]
+    fn substitute_glyph_spacing_matches_declared_width() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "LiberationSans",
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![500.into()],
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict_with_search(&doc, &dict, &FontSearch::bundled());
+        assert!(font.substitute.is_some(), "bundled Liberation Sans");
+        // Liberation Sans "A" is 667; the PDF declares 500, so x scales by
+        // 500/667 (pdfium cpdf_font.cpp:460-475).
+        let (dx, scale) = font.spacing_adjust(65, Some(667.0), 1000.0).unwrap();
+        assert_eq!(dx, 0.0);
+        assert!((scale - 500.0 / 667.0).abs() < 1e-9);
+
+        let nominal = {
+            let substitute = font.substitute.as_ref().unwrap();
+            let font_ref = substitute.font_ref().unwrap();
+            let gid = font.glyph_id(&font_ref, 65, 1).unwrap();
+            let glyph = font_ref
+                .outline_glyphs()
+                .get(skrifa::GlyphId::new(gid))
+                .unwrap();
+            let mut pen = RecordingPen::default();
+            glyph
+                .draw(
+                    DrawSettings::unhinted(Size::new(1000.0), LocationRef::default()),
+                    &mut pen,
+                )
+                .unwrap();
+            pen.points
+        };
+        let mut painted = RecordingPen::default();
+        assert!(font.outline_to(65, 1, 1000.0, &mut painted));
+        assert_eq!(painted.points.len(), nominal.len());
+        for ((x, y), (nx, ny)) in painted.points.iter().zip(&nominal) {
+            assert!((x - nx * scale as f32).abs() < 0.01, "{x} vs {nx}");
+            assert!((y - ny).abs() < 0.01);
+        }
+
+        // A declared width wider than the face shifts the origin by half the
+        // excess instead of scaling: (500 - 400) * 1000 / 2000.
+        let (dx, scale) = font.spacing_adjust(65, Some(400.0), 1000.0).unwrap();
+        assert_eq!(dx, 50.0);
+        assert_eq!(scale, 1.0);
     }
 
     #[test]
