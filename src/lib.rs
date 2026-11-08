@@ -17,6 +17,7 @@ pub mod page;
 pub mod standard_font_cid;
 pub mod structure;
 pub mod substitute;
+mod symbol_encoding;
 
 pub use attachments::{document_attachments, Attachment};
 pub use font::Font;

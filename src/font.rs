@@ -28,6 +28,7 @@ use torcular_syntax::{Dictionary, Document, Object};
 
 use crate::standard_font_cid::unicode_for_cid;
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
+use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, Matrix};
 
 /// TrueType hinting opt-in.  Off by default: skrifa's embedded TT
@@ -190,6 +191,17 @@ impl Default for Font {
 }
 
 /// Resolves a ToUnicode scalar against a CFF charset using Adobe's
+fn builtin_symbol_table(base_name: &str) -> Option<&'static [u16; 256]> {
+    let name = base_name.to_ascii_lowercase();
+    if name.contains("zapfdingbats") || name.contains("dingbat") {
+        Some(&ZAPF)
+    } else if name.contains("symbol") {
+        Some(&MSSYMBOL)
+    } else {
+        None
+    }
+}
+
 fn glyph_name_unicode(name: &str) -> Option<char> {
     if let Some(hex) = name.strip_prefix("uni") {
         if hex.len() == 4 {
@@ -418,6 +430,14 @@ impl Font {
             if let Some(substitute) = &self.substitute {
                 let name = self.base_name.to_ascii_lowercase();
                 if name.contains("zapfdingbats") || name.contains("symbol") {
+                    // Width comes from the symbol face's glyph, not the PDF
+                    // code (code 0x41 is Alpha, not Latin 'A').
+                    let text = self.decode(code, self.code_len);
+                    if let Some(ch) = text.chars().next() {
+                        if let Some(width) = substitute.width(ch) {
+                            return width;
+                        }
+                    }
                     if let Some(width) = substitute.cff_code_width(code) {
                         return width;
                     }
@@ -1150,6 +1170,20 @@ impl Font {
                 }
             }
         }
+        // Symbol and ZapfDingbats use their own built-in encodings; a PDF
+        // /Encoding name (often WinAnsi) must not map these codes through
+        // StandardEncoding-style Latin text (pdfium
+        // cpdf_simplefont.cpp:70-94, cpdf_fontencoding.cpp:1750-1790).
+        if let Some(table) = builtin_symbol_table(&self.base_name) {
+            self.simple_text.clear();
+            for (code, unicode) in table.iter().enumerate() {
+                if *unicode != 0 {
+                    if let Some(ch) = char::from_u32(u32::from(*unicode)) {
+                        self.simple_text.insert(code as u8, ch.to_string());
+                    }
+                }
+            }
+        }
         if self.base_name.to_ascii_lowercase().contains("zapfdingbats") {
             self.read_dingbat_differences(doc, dict);
         }
@@ -1163,7 +1197,11 @@ impl Font {
                     if let Ok(value) = item.as_i64() {
                         code = value.clamp(0, 255) as usize;
                     } else if let Ok(name) = item.as_name() {
-                        self.simple_glyph_names[code] = String::from_utf8_lossy(name).into_owned();
+                        let name = String::from_utf8_lossy(name).into_owned();
+                        self.simple_glyph_names[code] = name.clone();
+                        if let Some(ch) = glyph_name_unicode(&name) {
+                            self.simple_text.insert(code as u8, ch.to_string());
+                        }
                         code = (code + 1).min(255);
                     }
                 }
@@ -2113,6 +2151,42 @@ end"
         assert_eq!(font.decode(67, 1), "B");
         // Out-of-range code skips its name; the next valid code resumes.
         assert_eq!(font.decode(68, 1), "D");
+    }
+
+    #[test]
+    fn symbol_and_dingbats_use_their_own_encodings() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let symbol_encoding = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+        });
+        let symbol_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Symbol",
+            "Encoding" => symbol_encoding,
+        });
+        let Object::Dictionary(symbol) = doc.get_object(symbol_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let symbol = Font::from_dict(&doc, symbol);
+        // 0x41 is Alpha in the Adobe Symbol encoding, not Latin 'A'.
+        assert_eq!(symbol.decode(0x41, 1), "\u{0391}");
+        assert_eq!(symbol.decode(0x61, 1), "\u{03B1}");
+        // Alpha's Symbol advance (722), not the Helvetica 'A' table (667).
+        assert_eq!(symbol.width(0x41), 722.0);
+
+        let dingbat_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "ZapfDingbats",
+        });
+        let Object::Dictionary(dingbat) = doc.get_object(dingbat_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let dingbat = Font::from_dict(&doc, dingbat);
+        // 0x21 is a1 (U+2701) in ZapfDingbats.
+        assert_eq!(dingbat.decode(0x21, 1), "\u{2701}");
     }
 
     #[test]
