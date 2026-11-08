@@ -176,7 +176,9 @@ pub struct Interpreter {
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
-    hidden_ocgs: BTreeSet<Vec<u8>>,
+    ocg_states: BTreeMap<ObjectId, bool>,
+    hidden_ocg_names: BTreeSet<Vec<u8>>,
+    property_ids: BTreeMap<Vec<u8>, ObjectId>,
     hidden_depth: usize,
     hidden_state: Option<HiddenState>,
     form_depth: usize,
@@ -234,6 +236,7 @@ impl Interpreter {
         let shadings = collect_shadings(doc, page_id);
         let forms = collect_forms(doc, page_id, search);
         let (patterns, shading_patterns) = collect_patterns(doc, page_id, search);
+        let (ocg_states, hidden_ocg_names) = ocg_visibility(doc);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
@@ -256,7 +259,9 @@ impl Interpreter {
             extgstates,
             shadings,
             forms,
-            hidden_ocgs: hidden_ocg_names(doc),
+            ocg_states,
+            hidden_ocg_names,
+            property_ids: collect_property_ids(doc, page_id),
             hidden_depth: 0,
             hidden_state: None,
             form_depth: 0,
@@ -797,17 +802,51 @@ impl Interpreter {
         }
     }
 
-    fn optional_content_is_hidden(&self, dict: &torcular_syntax::Dictionary) -> bool {
-        let is_ocg = dict
-            .get(b"Type")
-            .and_then(Object::as_name)
-            .is_ok_and(|name| name == b"OCG");
-        if !is_ocg {
+    /// OCG visibility follows object identity and the OCMD policy, not the
+    /// display name (pdfium cpdf_occontext.cpp:39-184,253-296; pdf.js
+    /// catalog.js:519-700, optional_content_config.js:186-260).
+    fn optional_content_is_hidden(
+        &self,
+        dict: &torcular_syntax::Dictionary,
+        id: Option<ObjectId>,
+    ) -> bool {
+        let node_type = dict.get(b"Type").and_then(Object::as_name).ok();
+        if node_type == Some(b"OCMD") {
+            let policy = dict.get(b"P").and_then(Object::as_name).unwrap_or(b"AnyOn");
+            let states = dict
+                .get(b"OCGs")
+                .ok()
+                .and_then(|object| object.as_array().ok())
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|object| object.as_reference().ok())
+                        .map(|member| self.ocg_states.get(&member).copied().unwrap_or(true))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if states.is_empty() {
+                return false;
+            }
+            let any_on = states.iter().any(|on| *on);
+            let all_on = states.iter().all(|on| *on);
+            let visible = match policy {
+                b"AllOn" => all_on,
+                b"AnyOff" => states.iter().any(|on| !*on),
+                b"AllOff" => states.iter().all(|on| !*on),
+                _ => any_on,
+            };
+            return !visible;
+        }
+        if node_type != Some(b"OCG") {
             return false;
+        }
+        if let Some(id) = id {
+            return !self.ocg_states.get(&id).copied().unwrap_or(true);
         }
         dict.get(b"Name")
             .and_then(Object::as_str)
-            .is_ok_and(|name| self.hidden_ocgs.contains(name))
+            .is_ok_and(|name| self.hidden_ocg_names.contains(name))
     }
 
     fn push_op(&mut self, op: DrawOp) {
@@ -1453,12 +1492,15 @@ impl Interpreter {
                 }
             }
             "BDC" | "BMC" => {
-                let property = operation.operands.get(1).and_then(|object| match object {
-                    Object::Dictionary(dict) => Some(dict),
-                    Object::Name(name) => self.properties.get(name),
-                    _ => None,
-                });
-                if property.is_some_and(|dict| self.optional_content_is_hidden(dict)) {
+                let (property, property_id) = match operation.operands.get(1) {
+                    Some(Object::Dictionary(dict)) => (Some(dict), None),
+                    Some(Object::Name(name)) => (
+                        self.properties.get(name),
+                        self.property_ids.get(name).copied(),
+                    ),
+                    _ => (None, None),
+                };
+                if property.is_some_and(|dict| self.optional_content_is_hidden(dict, property_id)) {
                     self.enter_hidden();
                     return;
                 }
@@ -2289,83 +2331,143 @@ fn mirror_bracket(ch: char) -> char {
     }
 }
 
-fn hidden_ocg_names(doc: &Document) -> BTreeSet<Vec<u8>> {
+/// OCG on/off state from `/OCProperties`: BaseState -> ON -> OFF -> AS,
+/// with the View-intent `/Configs` entry preferred over `/D`.
+fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>>) {
+    let mut states = BTreeMap::new();
     let Some(catalog) = doc
         .trailer
         .get_deref(b"Root", doc)
         .ok()
         .and_then(|object| object.as_dict().ok())
     else {
-        return BTreeSet::new();
+        return (states, BTreeSet::new());
     };
     let Some(properties) = catalog
         .get_deref(b"OCProperties", doc)
         .ok()
         .and_then(|object| object.as_dict().ok())
     else {
-        return BTreeSet::new();
+        return (states, BTreeSet::new());
     };
-    let Some(default) = properties
-        .get_deref(b"D", doc)
+    let all = properties
+        .get_deref(b"OCGs", doc)
         .ok()
-        .and_then(|object| object.as_dict().ok())
-    else {
-        return BTreeSet::new();
-    };
-    let names = |key: &[u8]| -> Vec<Vec<u8>> {
-        default
-            .get_deref(key, doc)
-            .ok()
-            .and_then(|object| object.as_array().ok())
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(|object| match object {
-                        Object::Reference(id) => doc
-                            .get_dictionary(*id)
-                            .ok()
-                            .and_then(|dict| dict.get(b"Name").ok())
-                            .and_then(|name| name.as_str().ok())
-                            .map(Vec::from),
-                        _ => None,
-                    })
-                    .collect()
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|object| object.as_reference().ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for id in &all {
+        states.insert(*id, true);
+    }
+    let config = properties
+        .get_deref(b"Configs", doc)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .and_then(|configs| {
+            configs.iter().find_map(|object| {
+                let dict = match object {
+                    Object::Reference(id) => doc.get_dictionary(*id).ok()?,
+                    Object::Dictionary(dict) => dict,
+                    _ => return None,
+                };
+                let intent = dict.get(b"Intent").ok()?;
+                let has_view = match intent {
+                    Object::Array(items) => items
+                        .iter()
+                        .any(|item| item.as_name().is_ok_and(|name| name == b"View")),
+                    _ => false,
+                };
+                has_view.then_some(dict)
             })
-            .unwrap_or_default()
+        })
+        .or_else(|| {
+            properties
+                .get_deref(b"D", doc)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+        });
+    let Some(config) = config else {
+        return (states, BTreeSet::new());
     };
-    let mut hidden = if default
+    if config
         .get(b"BaseState")
         .and_then(Object::as_name)
         .is_ok_and(|state| state == b"OFF")
     {
-        let all = properties
-            .get_deref(b"OCGs", doc)
+        for value in states.values_mut() {
+            *value = false;
+        }
+    }
+    let apply = |states: &mut BTreeMap<ObjectId, bool>, key: &[u8], value: bool| {
+        if let Some(array) = config
+            .get_deref(key, doc)
             .ok()
             .and_then(|object| object.as_array().ok())
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(|object| match object {
-                        Object::Reference(id) => doc
-                            .get_dictionary(*id)
-                            .ok()
-                            .and_then(|dict| dict.get(b"Name").ok())
-                            .and_then(|name| name.as_str().ok())
-                            .map(Vec::from),
-                        _ => None,
-                    })
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        all
-    } else {
-        BTreeSet::new()
+        {
+            for item in array {
+                if let Ok(id) = item.as_reference() {
+                    states.insert(id, value);
+                }
+            }
+        }
     };
-    hidden.extend(names(b"OFF"));
-    for name in names(b"ON") {
-        hidden.remove(&name);
+    apply(&mut states, b"ON", true);
+    apply(&mut states, b"OFF", false);
+    if let Some(pairs) = config
+        .get_deref(b"AS", doc)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    {
+        for pair in pairs.chunks(2) {
+            let (Some(id), Some(state)) = (
+                pair.first().and_then(|item| item.as_reference().ok()),
+                pair.get(1).and_then(|item| item.as_name().ok()),
+            ) else {
+                continue;
+            };
+            let on = match state {
+                b"ON" => true,
+                b"OFF" => false,
+                _ => continue,
+            };
+            states.insert(id, on);
+        }
     }
-    hidden
+    let hidden_names = states
+        .iter()
+        .filter(|(_, on)| !**on)
+        .filter_map(|(id, _)| {
+            doc.get_dictionary(*id)
+                .ok()
+                .and_then(|dict| dict.get(b"Name").ok())
+                .and_then(|name| name.as_str().ok())
+                .map(Vec::from)
+        })
+        .collect();
+    (states, hidden_names)
+}
+
+fn collect_property_ids(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, ObjectId> {
+    let mut ids = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        let Ok(properties) = resource
+            .get_deref(b"Properties", doc)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (name, value) in properties.iter() {
+            if let Ok(id) = value.as_reference() {
+                ids.entry(name.clone()).or_insert(id);
+            }
+        }
+    }
+    ids
 }
 
 fn collect_properties(
@@ -5770,6 +5872,95 @@ end
         assert_eq!(third.cap, StrokeCap::Round);
         assert_eq!(third.join, StrokeJoin::Bevel);
         assert_eq!(third.dash, vec![3.0, 1.0]);
+    }
+
+    #[test]
+    fn ocg_visibility_uses_identity_and_ocmd_policies() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let ocg_one = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Layer".to_vec()),
+        });
+        let ocg_two = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Layer".to_vec()),
+        });
+        let ocmd_any = doc.add_object(dictionary! {
+            "Type" => "OCMD",
+            "OCGs" => vec![
+                Object::Reference(ocg_one),
+                Object::Reference(ocg_two),
+            ],
+            "P" => "AnyOn",
+        });
+        let ocmd_all = doc.add_object(dictionary! {
+            "Type" => "OCMD",
+            "OCGs" => vec![
+                Object::Reference(ocg_one),
+                Object::Reference(ocg_two),
+            ],
+            "P" => "AllOn",
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Properties" => dictionary! {
+                "P1" => Object::Reference(ocg_one),
+                "P2" => Object::Reference(ocg_two),
+                "P3" => Object::Reference(ocmd_any),
+                "P4" => Object::Reference(ocmd_all),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td               /OC /P1 BDC (hidden-one) Tj EMC               /OC /P2 BDC (visible-two) Tj EMC               /OC /P3 BDC (visible-any) Tj EMC               /OC /P4 BDC (hidden-all) Tj EMC ET"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![
+                    Object::Reference(ocg_one),
+                    Object::Reference(ocg_two),
+                ],
+                "D" => dictionary! {
+                    "OFF" => vec![Object::Reference(ocg_one)],
+                },
+            },
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // Hidden spans leave no marks; only "visible-two" (OCG2 on) and
+        // "visible-any" (AnyOn) paint, 11 glyph paths each.
+        assert_eq!(
+            display_list.ops.len(),
+            22,
+            "ops: {}",
+            display_list.ops.len()
+        );
     }
 
     #[test]
