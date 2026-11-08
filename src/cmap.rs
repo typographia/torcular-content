@@ -4,7 +4,7 @@
 //! Unicode mappings stored in the same file (bfchar/bfrange) are skipped.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 struct Reader<'a> {
     data: &'a [u8],
@@ -392,6 +392,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remaining_standard_cmaps_load() {
+        for name in [
+            b"78-EUC-H".as_slice(),
+            b"Add-RKSJ-H",
+            b"EUC-H",
+            b"H",
+            b"HKscs-B5-H",
+            b"KSCms-UHC-H",
+            b"UniJIS2004-UTF16-H",
+        ] {
+            let mapping = predefined(name)
+                .unwrap_or_else(|| panic!("{} missing", String::from_utf8_lossy(name)));
+            assert!(
+                !mapping.is_empty(),
+                "{} empty",
+                String::from_utf8_lossy(name)
+            );
+        }
+        // A vertical table inherits its horizontal counterpart.
+        let horizontal = predefined(b"78-EUC-H").expect("78-EUC-H");
+        let vertical = predefined(b"78-EUC-V").expect("78-EUC-V");
+        // The vertical table overrides some codes with vertical CIDs but
+        // inherits the rest of its horizontal base.
+        assert!(vertical.len() >= horizontal.len());
+        assert!(
+            horizontal
+                .iter()
+                .any(|(code, cid)| vertical.get(code) == Some(cid)),
+            "78-EUC-V lost its horizontal base"
+        );
+    }
+
+    #[test]
     fn predefined_cjk_cmaps_load() {
         for name in [
             b"UniJIS-UTF16-H".as_slice(),
@@ -726,6 +759,414 @@ cmap_v_loader!(
     "../data/cmaps/GBKp-EUC-V.bcmap"
 );
 
+/// Every vendored bcmap name not already special-cased above.
+fn bcmap_bytes(name: &[u8]) -> Option<&'static [u8]> {
+    const TABLES: &[(&str, &[u8])] = &[
+        ("78-EUC-H", include_bytes!("../data/cmaps/78-EUC-H.bcmap")),
+        ("78-EUC-V", include_bytes!("../data/cmaps/78-EUC-V.bcmap")),
+        ("78-H", include_bytes!("../data/cmaps/78-H.bcmap")),
+        ("78-V", include_bytes!("../data/cmaps/78-V.bcmap")),
+        (
+            "83pv-RKSJ-H",
+            include_bytes!("../data/cmaps/83pv-RKSJ-H.bcmap"),
+        ),
+        ("Add-H", include_bytes!("../data/cmaps/Add-H.bcmap")),
+        (
+            "Add-RKSJ-V",
+            include_bytes!("../data/cmaps/Add-RKSJ-V.bcmap"),
+        ),
+        ("Add-V", include_bytes!("../data/cmaps/Add-V.bcmap")),
+        (
+            "Adobe-CNS1-0",
+            include_bytes!("../data/cmaps/Adobe-CNS1-0.bcmap"),
+        ),
+        (
+            "Adobe-CNS1-1",
+            include_bytes!("../data/cmaps/Adobe-CNS1-1.bcmap"),
+        ),
+        (
+            "Adobe-CNS1-2",
+            include_bytes!("../data/cmaps/Adobe-CNS1-2.bcmap"),
+        ),
+        (
+            "Adobe-CNS1-3",
+            include_bytes!("../data/cmaps/Adobe-CNS1-3.bcmap"),
+        ),
+        (
+            "Adobe-CNS1-4",
+            include_bytes!("../data/cmaps/Adobe-CNS1-4.bcmap"),
+        ),
+        (
+            "Adobe-CNS1-5",
+            include_bytes!("../data/cmaps/Adobe-CNS1-5.bcmap"),
+        ),
+        (
+            "Adobe-CNS1-6",
+            include_bytes!("../data/cmaps/Adobe-CNS1-6.bcmap"),
+        ),
+        (
+            "Adobe-GB1-0",
+            include_bytes!("../data/cmaps/Adobe-GB1-0.bcmap"),
+        ),
+        (
+            "Adobe-GB1-1",
+            include_bytes!("../data/cmaps/Adobe-GB1-1.bcmap"),
+        ),
+        (
+            "Adobe-GB1-2",
+            include_bytes!("../data/cmaps/Adobe-GB1-2.bcmap"),
+        ),
+        (
+            "Adobe-GB1-3",
+            include_bytes!("../data/cmaps/Adobe-GB1-3.bcmap"),
+        ),
+        (
+            "Adobe-GB1-4",
+            include_bytes!("../data/cmaps/Adobe-GB1-4.bcmap"),
+        ),
+        (
+            "Adobe-GB1-5",
+            include_bytes!("../data/cmaps/Adobe-GB1-5.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-0",
+            include_bytes!("../data/cmaps/Adobe-Japan1-0.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-1",
+            include_bytes!("../data/cmaps/Adobe-Japan1-1.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-2",
+            include_bytes!("../data/cmaps/Adobe-Japan1-2.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-3",
+            include_bytes!("../data/cmaps/Adobe-Japan1-3.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-4",
+            include_bytes!("../data/cmaps/Adobe-Japan1-4.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-5",
+            include_bytes!("../data/cmaps/Adobe-Japan1-5.bcmap"),
+        ),
+        (
+            "Adobe-Japan1-6",
+            include_bytes!("../data/cmaps/Adobe-Japan1-6.bcmap"),
+        ),
+        (
+            "Adobe-Korea1-0",
+            include_bytes!("../data/cmaps/Adobe-Korea1-0.bcmap"),
+        ),
+        (
+            "Adobe-Korea1-1",
+            include_bytes!("../data/cmaps/Adobe-Korea1-1.bcmap"),
+        ),
+        (
+            "Adobe-Korea1-2",
+            include_bytes!("../data/cmaps/Adobe-Korea1-2.bcmap"),
+        ),
+        ("CNS-EUC-H", include_bytes!("../data/cmaps/CNS-EUC-H.bcmap")),
+        ("CNS-EUC-V", include_bytes!("../data/cmaps/CNS-EUC-V.bcmap")),
+        ("CNS1-H", include_bytes!("../data/cmaps/CNS1-H.bcmap")),
+        ("CNS1-V", include_bytes!("../data/cmaps/CNS1-V.bcmap")),
+        ("CNS2-H", include_bytes!("../data/cmaps/CNS2-H.bcmap")),
+        ("CNS2-V", include_bytes!("../data/cmaps/CNS2-V.bcmap")),
+        ("ETHK-B5-H", include_bytes!("../data/cmaps/ETHK-B5-H.bcmap")),
+        ("ETHK-B5-V", include_bytes!("../data/cmaps/ETHK-B5-V.bcmap")),
+        (
+            "ETenms-B5-H",
+            include_bytes!("../data/cmaps/ETenms-B5-H.bcmap"),
+        ),
+        (
+            "ETenms-B5-V",
+            include_bytes!("../data/cmaps/ETenms-B5-V.bcmap"),
+        ),
+        ("EUC-H", include_bytes!("../data/cmaps/EUC-H.bcmap")),
+        ("EUC-V", include_bytes!("../data/cmaps/EUC-V.bcmap")),
+        ("Ext-H", include_bytes!("../data/cmaps/Ext-H.bcmap")),
+        (
+            "Ext-RKSJ-H",
+            include_bytes!("../data/cmaps/Ext-RKSJ-H.bcmap"),
+        ),
+        (
+            "Ext-RKSJ-V",
+            include_bytes!("../data/cmaps/Ext-RKSJ-V.bcmap"),
+        ),
+        ("Ext-V", include_bytes!("../data/cmaps/Ext-V.bcmap")),
+        ("GB-EUC-H", include_bytes!("../data/cmaps/GB-EUC-H.bcmap")),
+        ("GB-EUC-V", include_bytes!("../data/cmaps/GB-EUC-V.bcmap")),
+        ("GB-H", include_bytes!("../data/cmaps/GB-H.bcmap")),
+        ("GB-V", include_bytes!("../data/cmaps/GB-V.bcmap")),
+        ("GBT-EUC-H", include_bytes!("../data/cmaps/GBT-EUC-H.bcmap")),
+        ("GBT-EUC-V", include_bytes!("../data/cmaps/GBT-EUC-V.bcmap")),
+        ("GBT-H", include_bytes!("../data/cmaps/GBT-H.bcmap")),
+        ("GBT-V", include_bytes!("../data/cmaps/GBT-V.bcmap")),
+        (
+            "GBTpc-EUC-H",
+            include_bytes!("../data/cmaps/GBTpc-EUC-H.bcmap"),
+        ),
+        (
+            "GBTpc-EUC-V",
+            include_bytes!("../data/cmaps/GBTpc-EUC-V.bcmap"),
+        ),
+        (
+            "GBpc-EUC-H",
+            include_bytes!("../data/cmaps/GBpc-EUC-H.bcmap"),
+        ),
+        (
+            "GBpc-EUC-V",
+            include_bytes!("../data/cmaps/GBpc-EUC-V.bcmap"),
+        ),
+        ("H", include_bytes!("../data/cmaps/H.bcmap")),
+        (
+            "HKdla-B5-H",
+            include_bytes!("../data/cmaps/HKdla-B5-H.bcmap"),
+        ),
+        (
+            "HKdla-B5-V",
+            include_bytes!("../data/cmaps/HKdla-B5-V.bcmap"),
+        ),
+        (
+            "HKdlb-B5-H",
+            include_bytes!("../data/cmaps/HKdlb-B5-H.bcmap"),
+        ),
+        (
+            "HKdlb-B5-V",
+            include_bytes!("../data/cmaps/HKdlb-B5-V.bcmap"),
+        ),
+        (
+            "HKgccs-B5-H",
+            include_bytes!("../data/cmaps/HKgccs-B5-H.bcmap"),
+        ),
+        (
+            "HKgccs-B5-V",
+            include_bytes!("../data/cmaps/HKgccs-B5-V.bcmap"),
+        ),
+        (
+            "HKm314-B5-H",
+            include_bytes!("../data/cmaps/HKm314-B5-H.bcmap"),
+        ),
+        (
+            "HKm314-B5-V",
+            include_bytes!("../data/cmaps/HKm314-B5-V.bcmap"),
+        ),
+        (
+            "HKm471-B5-H",
+            include_bytes!("../data/cmaps/HKm471-B5-H.bcmap"),
+        ),
+        (
+            "HKm471-B5-V",
+            include_bytes!("../data/cmaps/HKm471-B5-V.bcmap"),
+        ),
+        (
+            "HKscs-B5-H",
+            include_bytes!("../data/cmaps/HKscs-B5-H.bcmap"),
+        ),
+        (
+            "HKscs-B5-V",
+            include_bytes!("../data/cmaps/HKscs-B5-V.bcmap"),
+        ),
+        ("Hankaku", include_bytes!("../data/cmaps/Hankaku.bcmap")),
+        ("Hiragana", include_bytes!("../data/cmaps/Hiragana.bcmap")),
+        ("KSC-EUC-H", include_bytes!("../data/cmaps/KSC-EUC-H.bcmap")),
+        ("KSC-EUC-V", include_bytes!("../data/cmaps/KSC-EUC-V.bcmap")),
+        ("KSC-H", include_bytes!("../data/cmaps/KSC-H.bcmap")),
+        (
+            "KSC-Johab-H",
+            include_bytes!("../data/cmaps/KSC-Johab-H.bcmap"),
+        ),
+        (
+            "KSC-Johab-V",
+            include_bytes!("../data/cmaps/KSC-Johab-V.bcmap"),
+        ),
+        ("KSC-V", include_bytes!("../data/cmaps/KSC-V.bcmap")),
+        (
+            "KSCms-UHC-H",
+            include_bytes!("../data/cmaps/KSCms-UHC-H.bcmap"),
+        ),
+        (
+            "KSCms-UHC-HW-H",
+            include_bytes!("../data/cmaps/KSCms-UHC-HW-H.bcmap"),
+        ),
+        (
+            "KSCms-UHC-HW-V",
+            include_bytes!("../data/cmaps/KSCms-UHC-HW-V.bcmap"),
+        ),
+        (
+            "KSCms-UHC-V",
+            include_bytes!("../data/cmaps/KSCms-UHC-V.bcmap"),
+        ),
+        (
+            "KSCpc-EUC-H",
+            include_bytes!("../data/cmaps/KSCpc-EUC-H.bcmap"),
+        ),
+        (
+            "KSCpc-EUC-V",
+            include_bytes!("../data/cmaps/KSCpc-EUC-V.bcmap"),
+        ),
+        ("Katakana", include_bytes!("../data/cmaps/Katakana.bcmap")),
+        ("NWP-H", include_bytes!("../data/cmaps/NWP-H.bcmap")),
+        ("NWP-V", include_bytes!("../data/cmaps/NWP-V.bcmap")),
+        ("Roman", include_bytes!("../data/cmaps/Roman.bcmap")),
+        (
+            "UniCNS-UTF32-H",
+            include_bytes!("../data/cmaps/UniCNS-UTF32-H.bcmap"),
+        ),
+        (
+            "UniCNS-UTF32-V",
+            include_bytes!("../data/cmaps/UniCNS-UTF32-V.bcmap"),
+        ),
+        (
+            "UniCNS-UTF8-H",
+            include_bytes!("../data/cmaps/UniCNS-UTF8-H.bcmap"),
+        ),
+        (
+            "UniCNS-UTF8-V",
+            include_bytes!("../data/cmaps/UniCNS-UTF8-V.bcmap"),
+        ),
+        (
+            "UniGB-UTF32-H",
+            include_bytes!("../data/cmaps/UniGB-UTF32-H.bcmap"),
+        ),
+        (
+            "UniGB-UTF32-V",
+            include_bytes!("../data/cmaps/UniGB-UTF32-V.bcmap"),
+        ),
+        (
+            "UniGB-UTF8-H",
+            include_bytes!("../data/cmaps/UniGB-UTF8-H.bcmap"),
+        ),
+        (
+            "UniGB-UTF8-V",
+            include_bytes!("../data/cmaps/UniGB-UTF8-V.bcmap"),
+        ),
+        (
+            "UniJIS-UCS2-HW-H",
+            include_bytes!("../data/cmaps/UniJIS-UCS2-HW-H.bcmap"),
+        ),
+        (
+            "UniJIS-UCS2-HW-V",
+            include_bytes!("../data/cmaps/UniJIS-UCS2-HW-V.bcmap"),
+        ),
+        (
+            "UniJIS-UTF32-H",
+            include_bytes!("../data/cmaps/UniJIS-UTF32-H.bcmap"),
+        ),
+        (
+            "UniJIS-UTF32-V",
+            include_bytes!("../data/cmaps/UniJIS-UTF32-V.bcmap"),
+        ),
+        (
+            "UniJIS-UTF8-H",
+            include_bytes!("../data/cmaps/UniJIS-UTF8-H.bcmap"),
+        ),
+        (
+            "UniJIS-UTF8-V",
+            include_bytes!("../data/cmaps/UniJIS-UTF8-V.bcmap"),
+        ),
+        (
+            "UniJIS2004-UTF16-H",
+            include_bytes!("../data/cmaps/UniJIS2004-UTF16-H.bcmap"),
+        ),
+        (
+            "UniJIS2004-UTF16-V",
+            include_bytes!("../data/cmaps/UniJIS2004-UTF16-V.bcmap"),
+        ),
+        (
+            "UniJIS2004-UTF32-H",
+            include_bytes!("../data/cmaps/UniJIS2004-UTF32-H.bcmap"),
+        ),
+        (
+            "UniJIS2004-UTF32-V",
+            include_bytes!("../data/cmaps/UniJIS2004-UTF32-V.bcmap"),
+        ),
+        (
+            "UniJIS2004-UTF8-H",
+            include_bytes!("../data/cmaps/UniJIS2004-UTF8-H.bcmap"),
+        ),
+        (
+            "UniJIS2004-UTF8-V",
+            include_bytes!("../data/cmaps/UniJIS2004-UTF8-V.bcmap"),
+        ),
+        (
+            "UniJISPro-UCS2-HW-V",
+            include_bytes!("../data/cmaps/UniJISPro-UCS2-HW-V.bcmap"),
+        ),
+        (
+            "UniJISPro-UCS2-V",
+            include_bytes!("../data/cmaps/UniJISPro-UCS2-V.bcmap"),
+        ),
+        (
+            "UniJISPro-UTF8-V",
+            include_bytes!("../data/cmaps/UniJISPro-UTF8-V.bcmap"),
+        ),
+        (
+            "UniJISX0213-UTF32-H",
+            include_bytes!("../data/cmaps/UniJISX0213-UTF32-H.bcmap"),
+        ),
+        (
+            "UniJISX0213-UTF32-V",
+            include_bytes!("../data/cmaps/UniJISX0213-UTF32-V.bcmap"),
+        ),
+        (
+            "UniJISX02132004-UTF32-H",
+            include_bytes!("../data/cmaps/UniJISX02132004-UTF32-H.bcmap"),
+        ),
+        (
+            "UniJISX02132004-UTF32-V",
+            include_bytes!("../data/cmaps/UniJISX02132004-UTF32-V.bcmap"),
+        ),
+        (
+            "UniKS-UTF32-H",
+            include_bytes!("../data/cmaps/UniKS-UTF32-H.bcmap"),
+        ),
+        (
+            "UniKS-UTF32-V",
+            include_bytes!("../data/cmaps/UniKS-UTF32-V.bcmap"),
+        ),
+        (
+            "UniKS-UTF8-H",
+            include_bytes!("../data/cmaps/UniKS-UTF8-H.bcmap"),
+        ),
+        (
+            "UniKS-UTF8-V",
+            include_bytes!("../data/cmaps/UniKS-UTF8-V.bcmap"),
+        ),
+        ("V", include_bytes!("../data/cmaps/V.bcmap")),
+        ("WP-Symbol", include_bytes!("../data/cmaps/WP-Symbol.bcmap")),
+    ];
+    TABLES
+        .iter()
+        .find(|(candidate, _)| candidate.as_bytes() == name)
+        .map(|(_, data)| *data)
+}
+
+/// Parses a predefined CMap lazily and caches the result.  Vertical tables
+/// inherit their horizontal counterpart through `usecmap`.
+fn generic_bcmap(name: &[u8]) -> Option<CidMap> {
+    static CACHE: OnceLock<Mutex<BTreeMap<Vec<u8>, Option<CidMap>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(cached) = cache.lock().ok()?.get(name) {
+        return cached.clone();
+    }
+    let data = bcmap_bytes(name);
+    let base = if name.ends_with(b"-V") {
+        let mut horizontal = name.to_vec();
+        *horizontal.last_mut()? = b'H';
+        predefined(&horizontal)
+    } else {
+        None
+    };
+    let parsed = data
+        .and_then(|data| parse(data, base.as_deref()))
+        .map(Arc::new);
+    cache.lock().ok()?.insert(name.to_vec(), parsed.clone());
+    parsed
+}
+
 /// The vendored predefined CMaps, by PDF CMap name.
 pub(crate) fn predefined(name: &[u8]) -> Option<CidMap> {
     match name {
@@ -766,6 +1207,6 @@ pub(crate) fn predefined(name: &[u8]) -> Option<CidMap> {
         b"GBKp-EUC-V" => gbkp_euc_v(),
         b"90msp-RKSJ-H" | b"Add-RKSJ-H" | b"78ms-RKSJ-H" | b"78-RKSJ-H" | b"RKSJ-H" => rksj_h(),
         b"90msp-RKSJ-V" | b"78ms-RKSJ-V" | b"78-RKSJ-V" | b"RKSJ-V" => rksj_v(),
-        _ => None,
+        _ => generic_bcmap(name),
     }
 }
