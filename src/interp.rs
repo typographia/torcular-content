@@ -1422,9 +1422,13 @@ impl Interpreter {
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     if let Some(image) = self.images.get(name).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
+                        let tint = image
+                            .image_mask
+                            .then(|| with_alpha(self.fill, self.fill_alpha));
                         self.push_op(DrawOp::Image {
                             bbox,
                             image,
+                            tint,
                             alpha: self.fill_alpha,
                             blend: self.blend,
                         });
@@ -4534,6 +4538,12 @@ fn image_data_depth(
         return None;
     }
 
+    let image_mask = stream
+        .dict
+        .get_deref(b"ImageMask", doc)
+        .ok()
+        .and_then(|object| object.as_bool().ok())
+        .unwrap_or(false);
     let color_object = stream.dict.get_deref(b"ColorSpace", doc).ok();
     let color_name = color_object.and_then(|object| match object {
         Object::Name(name) => Some(name.clone()),
@@ -4544,7 +4554,9 @@ fn image_data_depth(
         _ => None,
     });
     let mut palette = None;
-    let color_space = if color_name.as_deref() == Some(b"Indexed") {
+    let color_space = if image_mask {
+        ImageColorSpace::Gray
+    } else if color_name.as_deref() == Some(b"Indexed") {
         let array = color_object.and_then(|object| object.as_array().ok())?;
         let base_components = array
             .get(1)
@@ -4611,12 +4623,16 @@ fn image_data_depth(
             .unwrap_or(ImageColorSpace::Rgb)
     };
 
-    let bits_per_component = stream
-        .dict
-        .get_deref(b"BitsPerComponent", doc)
-        .and_then(Object::as_i64)
-        .unwrap_or(8)
-        .clamp(1, 16) as u8;
+    let bits_per_component = if image_mask {
+        1
+    } else {
+        stream
+            .dict
+            .get_deref(b"BitsPerComponent", doc)
+            .and_then(Object::as_i64)
+            .unwrap_or(8)
+            .clamp(1, 16) as u8
+    };
 
     let filters = stream.filters().unwrap_or_default();
     let filter = if filters.iter().any(|name| *name == b"JBIG2Decode") {
@@ -4687,6 +4703,7 @@ fn image_data_depth(
                 )
             })
             .filter(|ranges: &Arc<Vec<i64>>| !ranges.is_empty()),
+        image_mask,
         decode: stream
             .dict
             .get_deref(b"Decode", doc)
