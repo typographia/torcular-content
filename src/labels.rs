@@ -106,7 +106,9 @@ fn format_label(entry_page: u32, page: u32, dict: &Dictionary) -> String {
         Some(b"r") => roman(number, false),
         Some(b"A") => alpha(number, true),
         Some(b"a") => alpha(number, false),
-        _ => number.to_string(),
+        // pdfium leaves the number empty for an unknown /S (pdf.js rejects
+        // the whole label list).
+        Some(_) => String::new(),
     };
     // A label dictionary without /S contains only its prefix.
     if style.is_none() && !dict.has(b"S") {
@@ -147,17 +149,15 @@ fn roman(mut number: u32, upper: bool) -> String {
 }
 
 fn alpha(number: u32, upper: bool) -> String {
-    let mut result = String::new();
-    let mut number = number.max(1);
-    while number > 0 {
-        let index = ((number - 1) % 26) as u8;
-        result.insert(0, char::from(b'A' + index));
-        number = (number - 1) / 26;
-    }
+    // pdf.js repeats the same letter per 26-block: 1..26 = A..Z,
+    // 27 = AA, 28 = BB (catalog.js:904-916).
+    let index = number.max(1) - 1;
+    let letter = char::from(b'A' + (index % 26) as u8);
+    let repeated = letter.to_string().repeat((index / 26 + 1) as usize);
     if upper {
-        result
+        repeated
     } else {
-        result.to_ascii_lowercase()
+        repeated.to_ascii_lowercase()
     }
 }
 
@@ -165,6 +165,17 @@ fn alpha(number: u32, upper: bool) -> String {
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Document, Object};
+
+    #[test]
+    fn alpha_labels_repeat_per_26_block_and_unknown_styles_are_empty() {
+        assert_eq!(alpha(1, true), "A");
+        assert_eq!(alpha(26, true), "Z");
+        assert_eq!(alpha(27, false), "aa");
+        assert_eq!(alpha(28, true), "BB");
+        assert_eq!(alpha(53, true), "AAA");
+        let unknown = dictionary! { "S" => "X" };
+        assert_eq!(format_label(0, 0, &unknown), "");
+    }
 
     #[test]
     fn formats_decimal_roman_and_prefixed_labels() {
