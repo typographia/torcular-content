@@ -70,6 +70,12 @@ struct ExtGState {
     soft_mask: Option<FormData>,
     soft_mask_luminosity: bool,
     soft_mask_transfer: Option<ShadingFunction>,
+    line_width: Option<f32>,
+    line_cap: Option<StrokeCap>,
+    line_join: Option<StrokeJoin>,
+    miter_limit: Option<f32>,
+    dash: Option<(Vec<f32>, f32)>,
+    font: Option<(Vec<u8>, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,31 +136,6 @@ struct MarkedSpan {
     origin: Option<Point>,
 }
 
-struct HiddenState {
-    stack: Vec<GraphicsState>,
-    ctm: Matrix,
-    text_state: TextState,
-    text_matrix: Matrix,
-    line_matrix: Matrix,
-    font: Option<Font>,
-    path: Vec<PathSegment>,
-    pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
-    current_point: Option<Point>,
-    subpath_start: Option<Point>,
-    fill: [f32; 4],
-    stroke: [f32; 4],
-    fill_alpha: f32,
-    stroke_alpha: f32,
-    line_width: f32,
-    line_cap: StrokeCap,
-    line_join: StrokeJoin,
-    miter_limit: f32,
-    dash: Vec<f32>,
-    dash_offset: f32,
-    frame_depth: usize,
-    marked_stack: Vec<Option<MarkedSpan>>,
-}
-
 pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
@@ -180,7 +161,7 @@ pub struct Interpreter {
     hidden_ocg_names: BTreeSet<Vec<u8>>,
     property_ids: BTreeMap<Vec<u8>, ObjectId>,
     hidden_depth: usize,
-    hidden_state: Option<HiddenState>,
+    hidden_frame_depth: Option<usize>,
     form_depth: usize,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
@@ -263,7 +244,7 @@ impl Interpreter {
             hidden_ocg_names,
             property_ids: collect_property_ids(doc, page_id),
             hidden_depth: 0,
-            hidden_state: None,
+            hidden_frame_depth: None,
             form_depth: 0,
             marked_stack: Vec::new(),
             frames: vec![Frame {
@@ -741,30 +722,10 @@ impl Interpreter {
             self.hidden_depth += 1;
             return;
         }
-        self.hidden_state = Some(HiddenState {
-            stack: std::mem::take(&mut self.stack),
-            ctm: self.core.ctm,
-            text_state: self.core.text_state,
-            text_matrix: self.core.text_matrix,
-            line_matrix: self.line_matrix,
-            font: self.current_font.clone(),
-            path: std::mem::take(&mut self.path),
-            pending_clip: self.pending_clip.take(),
-            current_point: self.current_point,
-            subpath_start: self.subpath_start,
-            fill: self.fill,
-            stroke: self.stroke,
-            fill_alpha: self.fill_alpha,
-            stroke_alpha: self.stroke_alpha,
-            line_width: self.line_width,
-            line_cap: self.line_cap,
-            line_join: self.line_join,
-            miter_limit: self.miter_limit,
-            dash: self.dash.clone(),
-            dash_offset: self.dash_offset,
-            frame_depth: self.frames.len(),
-            marked_stack: std::mem::take(&mut self.marked_stack),
-        });
+        // Only marks are suppressed.  Graphics-state operators inside the
+        // span still execute, so CTM/text/colour changes survive EMC
+        // (pdfium cpdf_renderstatus.cpp:270-274; pdf.js canvas.js:4371-4383).
+        self.hidden_frame_depth = Some(self.frames.len());
         self.hidden_depth = 1;
     }
 
@@ -776,35 +737,11 @@ impl Interpreter {
         if self.hidden_depth > 0 {
             return;
         }
-        if let Some(state) = self.hidden_state.take() {
-            self.frames.truncate(state.frame_depth);
-            self.stack = state.stack;
-            self.core.ctm = state.ctm;
-            self.core.text_state = state.text_state;
-            self.core.text_matrix = state.text_matrix;
-            self.line_matrix = state.line_matrix;
-            self.current_font = state.font;
-            self.path = state.path;
-            self.pending_clip = state.pending_clip;
-            self.current_point = state.current_point;
-            self.subpath_start = state.subpath_start;
-            self.fill = state.fill;
-            self.stroke = state.stroke;
-            self.fill_alpha = state.fill_alpha;
-            self.stroke_alpha = state.stroke_alpha;
-            self.line_width = state.line_width;
-            self.line_cap = state.line_cap;
-            self.line_join = state.line_join;
-            self.miter_limit = state.miter_limit;
-            self.dash = state.dash;
-            self.dash_offset = state.dash_offset;
-            self.marked_stack = state.marked_stack;
+        if let Some(depth) = self.hidden_frame_depth.take() {
+            self.frames.truncate(depth);
         }
     }
 
-    /// OCG visibility follows object identity and the OCMD policy, not the
-    /// display name (pdfium cpdf_occontext.cpp:39-184,253-296; pdf.js
-    /// catalog.js:519-700, optional_content_config.js:186-260).
     fn optional_content_is_hidden(
         &self,
         dict: &torcular_syntax::Dictionary,
@@ -1065,6 +1002,28 @@ impl Interpreter {
                         // carried on the emitted ops instead of forcing the
                         // content into an isolated group.
                         self.blend = state.blend;
+                        if let Some(width) = state.line_width {
+                            self.line_width = width;
+                        }
+                        if let Some(cap) = state.line_cap {
+                            self.line_cap = cap;
+                        }
+                        if let Some(join) = state.line_join {
+                            self.line_join = join;
+                        }
+                        if let Some(limit) = state.miter_limit {
+                            self.miter_limit = limit;
+                        }
+                        if let Some((dash, phase)) = state.dash {
+                            self.dash = dash;
+                            self.dash_offset = phase;
+                        }
+                        if let Some((font_name, size)) = state.font {
+                            if let Some(font) = self.fonts.get(&font_name).cloned() {
+                                self.current_font = Some(font);
+                                self.core.text_state.font_size = f64::from(size);
+                            }
+                        }
                         if let Some(mask) = state.soft_mask {
                             if let Some(mask_list) = self.build_form_display_list(&mask) {
                                 let transfer = state.soft_mask_transfer.as_ref().map(|function| {
@@ -1551,18 +1510,23 @@ impl Interpreter {
             "ET" => {
                 if !self.text_clip.is_empty() {
                     let segments = std::mem::take(&mut self.text_clip);
-                    let clip = path_bbox(&segments);
-                    self.frames.push(Frame {
-                        clip: Some(clip),
-                        clip_segments: Some(segments),
-                        clip_even_odd: false,
-                        alpha: None,
-                        blend: BlendMode::Normal,
-                        soft_mask: None,
-                        soft_mask_luminosity: false,
-                        soft_mask_transfer: None,
-                        ops: Vec::new(),
-                    });
+                    // The clip is committed with the render mode in force at
+                    // ET (pdfium cpdf_streamcontentparser.cpp:1049-1067):
+                    // `4 Tr ... 0 Tr ET` installs no clip.
+                    if (4..=7).contains(&self.core.text_state.render_mode) {
+                        let clip = path_bbox(&segments);
+                        self.frames.push(Frame {
+                            clip: Some(clip),
+                            clip_segments: Some(segments),
+                            clip_even_odd: false,
+                            alpha: None,
+                            blend: BlendMode::Normal,
+                            soft_mask: None,
+                            soft_mask_luminosity: false,
+                            soft_mask_transfer: None,
+                            ops: Vec::new(),
+                        });
+                    }
                 }
             }
             "Tf" => {
@@ -2235,11 +2199,17 @@ impl Interpreter {
                 }
             }
 
-            let mode = self.core.text_state.render_mode;
+            let mut mode = self.core.text_state.render_mode;
+            // Type3 glyphs are always painted as fills (except invisible):
+            // pdfium cpdf_streamcontentparser.cpp:1500-1502; pdf.js
+            // canvas.js:2817-2822,3116-3117.
+            if font.type3 && mode != 3 {
+                mode = 0;
+            }
             if mode != 3 {
                 if has_outline && !pen.segments.is_empty() {
                     let bbox = path_bbox(&pen.segments);
-                    if (4..=7).contains(&mode) {
+                    if (4..=7).contains(&mode) && self.hidden_depth == 0 {
                         self.text_clip.extend_from_slice(&pen.segments);
                     }
                     let glyph_origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
@@ -2676,12 +2646,74 @@ fn extend_extgstates(
                     .ok()
                     .and_then(|stream| form_data(doc, stream, 0, search));
                 let transfer = mask
-                    .get(b"TR")
+                    .get(b"TR2")
                     .ok()
+                    .or_else(|| mask.get(b"TR").ok())
                     .and_then(|object| parse_function(doc, object));
                 (form, luminosity, transfer)
             })
             .unwrap_or((None, true, None));
+        let line_width = dict
+            .get_deref(b"LW", doc)
+            .and_then(Object::as_float)
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        let line_cap = dict
+            .get_deref(b"LC", doc)
+            .and_then(Object::as_i64)
+            .ok()
+            .and_then(|value| match value {
+                0 => Some(StrokeCap::Butt),
+                1 => Some(StrokeCap::Round),
+                2 => Some(StrokeCap::Square),
+                _ => None,
+            });
+        let line_join = dict
+            .get_deref(b"LJ", doc)
+            .and_then(Object::as_i64)
+            .ok()
+            .and_then(|value| match value {
+                0 => Some(StrokeJoin::Miter),
+                1 => Some(StrokeJoin::Round),
+                2 => Some(StrokeJoin::Bevel),
+                _ => None,
+            });
+        let miter_limit = dict
+            .get_deref(b"ML", doc)
+            .and_then(Object::as_float)
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 1.0);
+        let dash = dict
+            .get_deref(b"D", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .and_then(|array| {
+                let values = array
+                    .first()?
+                    .as_array()
+                    .ok()?
+                    .iter()
+                    .filter_map(|item| item.as_float().ok())
+                    .collect::<Vec<f32>>();
+                if values.is_empty()
+                    || values
+                        .iter()
+                        .any(|value| !value.is_finite() || *value < 0.0)
+                {
+                    return None;
+                }
+                let phase = array.get(1).and_then(|item| item.as_float().ok())?;
+                Some((values, phase))
+            });
+        let font = dict
+            .get_deref(b"Font", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .and_then(|array| {
+                let name = array.first()?.as_name().ok()?.to_vec();
+                let size = array.get(1).and_then(|item| item.as_float().ok())?;
+                Some((name, size))
+            });
         states.insert(
             name.clone(),
             ExtGState {
@@ -2691,6 +2723,12 @@ fn extend_extgstates(
                 soft_mask,
                 soft_mask_luminosity,
                 soft_mask_transfer,
+                line_width,
+                line_cap,
+                line_join,
+                miter_limit,
+                dash,
+                font,
             },
         );
     }
@@ -5964,6 +6002,58 @@ end
     }
 
     #[test]
+    fn hidden_ocg_keeps_graphics_state_changes() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let ocg = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Layer".to_vec()),
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Properties" => dictionary! { "OC1" => Object::Reference(ocg) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/OC /OC1 BDC 1 0 0 1 100 0 cm EMC 0 0 m 10 0 l S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![Object::Reference(ocg)],
+                "D" => dictionary! {
+                    "OFF" => vec![Object::Reference(ocg)],
+                },
+            },
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Path { bbox, .. }) = display_list.ops.first() else {
+            panic!("expected the post-EMC path, got {:?}", display_list.ops);
+        };
+        // The cm inside the hidden span still applies to later content.
+        assert_eq!(bbox.left, 100_000_000);
+        assert_eq!(bbox.right, 110_000_000);
+    }
+
+    #[test]
     fn even_odd_clip_keeps_its_rule() {
         let (doc, page_id) = page_with_text("10 10 m 100 10 l 100 100 l 10 100 l h W* n");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
@@ -5973,6 +6063,174 @@ end
             panic!("expected a clip, got {:?}", display_list.ops.first());
         };
         assert!(even_odd);
+    }
+
+    #[test]
+    fn extgstate_carries_line_and_font_state() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let helvetica = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let courier = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+        });
+        let gs_id = doc.add_object(dictionary! {
+            "LW" => 5,
+            "LC" => 1,
+            "LJ" => 1,
+            "ML" => 3,
+            "D" => vec![
+                Object::Array(vec![2.into(), 1.into()]),
+                Object::Integer(0),
+            ],
+            "Font" => vec![
+                Object::Name(b"F2".to_vec()),
+                Object::Integer(20),
+            ],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => Object::Reference(helvetica),
+                "F2" => Object::Reference(courier),
+            },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(gs_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf /GS1 gs 10 10 Td (A) Tj ET 0 0 m 10 0 l S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (layout, display_list) = interpreter.finish_page();
+        let mut stroke_style = None;
+        for op in &display_list.ops {
+            if let DrawOp::Path {
+                stroke: Some(_),
+                width,
+                stroke_style: style,
+                ..
+            } = op
+            {
+                assert_eq!(*width, 5.0);
+                stroke_style = style.clone();
+            }
+        }
+        let style = stroke_style.expect("stroke style");
+        assert_eq!(style.cap, StrokeCap::Round);
+        assert_eq!(style.join, StrokeJoin::Round);
+        assert_eq!(style.miter_limit, 3.0);
+        assert_eq!(style.dash, vec![2.0, 1.0]);
+        assert_eq!(layout.glyphs[0].font, "Courier");
+        assert_eq!(layout.glyphs[0].font_size, 20_000_000);
+    }
+
+    #[test]
+    fn type3_text_is_always_filled() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let proc_id = doc.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "FontMatrix" => vec![
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ],
+            "CharProcs" => dictionary! { "A" => Object::Reference(proc_id) },
+            "Encoding" => dictionary! {
+                "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec())],
+            },
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![10.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 1 Tr 10 10 Td (A) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Path { fill, stroke, .. }) = display_list.ops.first() else {
+            panic!("expected a Type3 path, got {:?}", display_list.ops);
+        };
+        assert!(
+            fill.is_some(),
+            "Type3 text with 1 Tr must fill: {display_list:?}"
+        );
+        assert!(
+            stroke.is_none(),
+            "Type3 text must not stroke: {display_list:?}"
+        );
+    }
+
+    #[test]
+    fn text_clip_uses_the_mode_at_end_text() {
+        let clipped = |content: &str| {
+            let (doc, page_id) = page_with_text(content);
+            let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+            interpreter.run_page(&doc, page_id).unwrap();
+            let (_layout, display_list) = interpreter.finish_page();
+            display_list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DrawOp::Clip { .. }))
+        };
+        assert!(clipped("BT /F1 12 Tf 4 Tr 10 10 Td (A) Tj ET"));
+        assert!(!clipped("BT /F1 12 Tf 4 Tr 10 10 Td (A) Tj 0 Tr ET"));
     }
 
     #[test]
