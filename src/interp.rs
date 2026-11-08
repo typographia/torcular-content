@@ -11,8 +11,8 @@ use std::sync::Arc;
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
-    BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
-    ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
+    BlendMode, ClipStroke, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter,
+    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -986,6 +986,7 @@ impl Interpreter {
                 bbox: clip,
                 segments: frame.clip_segments.unwrap_or_default(),
                 even_odd: frame.clip_even_odd,
+                stroke: None,
                 ops: frame.ops,
             }
         } else {
@@ -1968,11 +1969,18 @@ impl Interpreter {
         let bbox = path_bbox(&segments);
         let shading_pattern = fill.then(|| self.fill_shading_pattern.clone()).flatten();
         let pattern = fill.then(|| self.fill_pattern.clone()).flatten();
+        // A pattern selected as the stroke colour paints the stroke band
+        // (pdfium `ProcessPathPattern` -> `DrawPathWithPattern(.., stroke)`).
+        let stroke_pattern = stroke.then(|| self.stroke_pattern.clone()).flatten();
+        let stroke_shading = stroke
+            .then(|| self.stroke_shading_pattern.clone())
+            .flatten();
+        let stroke_patterned = stroke_pattern.is_some() || stroke_shading.is_some();
         let shading_drawn = shading_pattern.as_ref().is_some_and(|shading_pattern| {
-            self.emit_shading_pattern(shading_pattern, &segments, bbox)
+            self.emit_shading_pattern(shading_pattern, &segments, bbox, self.fill_alpha)
         });
         if shading_drawn {
-            if stroke {
+            if stroke && !stroke_patterned {
                 self.push_op(DrawOp::Path {
                     segments: segments.clone(),
                     bbox,
@@ -1987,7 +1995,7 @@ impl Interpreter {
             }
         } else if let Some(pattern) = pattern {
             self.emit_tiling_pattern(&pattern, &segments, bbox);
-            if stroke {
+            if stroke && !stroke_patterned {
                 self.push_op(DrawOp::Path {
                     segments: segments.clone(),
                     bbox,
@@ -2000,18 +2008,27 @@ impl Interpreter {
                     blend: self.blend,
                 });
             }
-        } else {
+        } else if fill || (stroke && !stroke_patterned) {
             self.push_op(DrawOp::Path {
-                segments,
+                segments: segments.clone(),
                 bbox,
                 fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
-                stroke: stroke.then_some(with_alpha(self.stroke, self.stroke_alpha)),
+                stroke: (stroke && !stroke_patterned)
+                    .then(|| with_alpha(self.stroke, self.stroke_alpha)),
                 width: self.line_width,
                 stroke_style: self.stroke_style(),
                 even_odd,
                 glyph_origin: None,
                 blend: self.blend,
             });
+        }
+        if stroke_patterned {
+            self.emit_stroke_pattern(
+                stroke_shading.as_ref(),
+                stroke_pattern.as_ref(),
+                &segments,
+                bbox,
+            );
         }
         if let Some((clip, segments, even_odd)) = self.pending_clip.take() {
             self.frames.push(Frame {
@@ -2037,6 +2054,7 @@ impl Interpreter {
         pattern: &ShadingPatternData,
         segments: &[PathSegment],
         bbox: Rect,
+        alpha: f32,
     ) -> bool {
         // The shading pattern matrix maps pattern space to the coordinate
         // system at the beginning of the content stream; `cm` operators after
@@ -2147,7 +2165,7 @@ impl Interpreter {
             let rect = shading_clip.unwrap_or(bbox);
             self.push_op(fill_rect_op(
                 rect,
-                with_alpha(background, self.fill_alpha),
+                with_alpha(background, alpha),
                 self.blend,
             ));
         }
@@ -2173,7 +2191,7 @@ impl Interpreter {
         self.push_op(DrawOp::Shading {
             bbox: gradient_bbox,
             shading,
-            alpha: self.fill_alpha,
+            alpha,
             flip_y: combined.d < 0.0,
             blend: self.blend,
         });
@@ -2227,7 +2245,7 @@ impl Interpreter {
         self.blend = BlendMode::Normal;
         let mut drawn = false;
         if let Some(shading) = &shading_pattern {
-            drawn = self.emit_shading_pattern(shading, &segments, bbox);
+            drawn = self.emit_shading_pattern(shading, &segments, bbox, self.fill_alpha);
         }
         if !drawn {
             if let Some(pattern) = &pattern {
@@ -2357,6 +2375,73 @@ impl Interpreter {
         self.stroke_pattern = saved_stroke_pattern;
         let frame = self.frames.pop().expect("pushed above");
         self.push_frame_to_parent(frame);
+    }
+
+    /// Paints the selected tiling or shading pattern through the *stroke
+    /// band* of `segments`.  pdfium clips to the stroked path
+    /// (`SetClip_PathStroke`, cpdf_renderstatus.cpp `SelectClipPath`) and then
+    /// draws the pattern into that clip, so the stroke-colour pattern never
+    /// leaks into the filled area or outside the band.
+    fn emit_stroke_pattern(
+        &mut self,
+        shading: Option<&Arc<ShadingPatternData>>,
+        tiling: Option<&Arc<PatternData>>,
+        segments: &[PathSegment],
+        bbox: Rect,
+    ) {
+        // The pattern only has to cover the stroke band; the miter limit is
+        // the furthest a join can extend beyond the path's bbox.
+        let half = f64::from(self.line_width) * f64::from(self.miter_limit.max(1.0)) * 0.5;
+        let half_micro = (half * 1_000_000.0).round() as i64;
+        let extent = Rect::new(
+            bbox.left - half_micro,
+            bbox.bottom - half_micro,
+            bbox.right + half_micro,
+            bbox.top + half_micro,
+        );
+        self.frames.push(Frame {
+            clip: None,
+            clip_segments: None,
+            clip_even_odd: false,
+            alpha: None,
+            blend: BlendMode::Normal,
+            soft_mask: None,
+            soft_mask_luminosity: false,
+            soft_mask_transfer: None,
+            ops: Vec::new(),
+            isolated: false,
+            knockout: false,
+        });
+        // The pattern cell carries the stroke alpha; the extruded band is the
+        // clip, not a group, so the alpha applies per mark as pdfium's
+        // pattern renderer does for the object's stroke state.
+        let saved_fill_alpha = self.fill_alpha;
+        self.fill_alpha = self.stroke_alpha;
+        let mut drawn = false;
+        if let Some(shading) = shading {
+            drawn = self.emit_shading_pattern(shading, &[], extent, self.stroke_alpha);
+        }
+        if !drawn {
+            if let Some(tiling) = tiling {
+                self.emit_tiling_pattern(tiling, &[], extent);
+                drawn = true;
+            }
+        }
+        self.fill_alpha = saved_fill_alpha;
+        let frame = self.frames.pop().expect("pushed above");
+        if !drawn || frame.ops.is_empty() {
+            return;
+        }
+        self.push_op(DrawOp::Clip {
+            bbox: extent,
+            segments: segments.to_vec(),
+            even_odd: false,
+            stroke: Some(Arc::new(ClipStroke {
+                width: self.line_width,
+                style: self.stroke_style(),
+            })),
+            ops: frame.ops,
+        });
     }
 
     /// Replaces the glyphs emitted inside an `ActualText` span with one
@@ -2630,7 +2715,7 @@ impl Interpreter {
                         let shading_pattern = self.fill_shading_pattern.clone();
                         let pattern = self.fill_pattern.clone();
                         let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
-                            self.emit_shading_pattern(shading, &pen.segments, bbox)
+                            self.emit_shading_pattern(shading, &pen.segments, bbox, self.fill_alpha)
                         });
                         if !shading_drawn {
                             if let Some(pattern) = pattern {
@@ -2651,17 +2736,28 @@ impl Interpreter {
                         }
                     }
                     if matches!(mode, 1 | 2 | 5 | 6) {
-                        self.push_op(DrawOp::Path {
-                            segments: pen.segments,
-                            bbox,
-                            fill: None,
-                            stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                            width: self.line_width,
-                            stroke_style: self.stroke_style(),
-                            even_odd: false,
-                            glyph_origin,
-                            blend: self.blend,
-                        });
+                        let stroke_shading = self.stroke_shading_pattern.clone();
+                        let stroke_tiling = self.stroke_pattern.clone();
+                        if stroke_shading.is_some() || stroke_tiling.is_some() {
+                            self.emit_stroke_pattern(
+                                stroke_shading.as_ref(),
+                                stroke_tiling.as_ref(),
+                                &pen.segments,
+                                bbox,
+                            );
+                        } else {
+                            self.push_op(DrawOp::Path {
+                                segments: pen.segments,
+                                bbox,
+                                fill: None,
+                                stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                                width: self.line_width,
+                                stroke_style: self.stroke_style(),
+                                even_odd: false,
+                                glyph_origin,
+                                blend: self.blend,
+                            });
+                        }
                     }
                 } else if matches!(mode, 0..=2) && !glyph_text.trim().is_empty() {
                     if let Some(glyph) = self.core.page.glyphs.last() {
@@ -7734,6 +7830,169 @@ end
             !display_list.ops.is_empty(),
             "negative step produced no tiles"
         );
+    }
+
+    #[test]
+    fn stroke_pattern_paints_the_stroke_band_with_the_tiling_pattern() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        // 10x10 cell: red left half, blue right half.
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+                "Resources" => Dictionary::default(),
+            },
+            b"0 0 5 10 re 1 0 0 rg f 5 0 5 10 re 0 0 1 rg f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"10 w /Pattern CS /P1 SCN 20 20 60 60 re S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // The stroke pattern is a stroked clip around the tiling marks, not a
+        // solid stroke and not a filled pattern.
+        let Some(DrawOp::Clip {
+            stroke: Some(stroke),
+            ops,
+            ..
+        }) = display_list.ops.first()
+        else {
+            panic!("expected a stroked pattern clip, got {display_list:?}");
+        };
+        assert_eq!(stroke.width, 10.0);
+        assert!(
+            !ops.is_empty(),
+            "the tiling pattern emitted no marks: {display_list:?}"
+        );
+        fn has_solid_stroke(ops: &[DrawOp]) -> bool {
+            ops.iter().any(|op| match op {
+                DrawOp::Path {
+                    stroke: Some(_), ..
+                } => true,
+                DrawOp::Clip { ops, .. } => has_solid_stroke(ops),
+                _ => false,
+            })
+        }
+        assert!(
+            !has_solid_stroke(ops),
+            "the solid stroke colour painted over the pattern"
+        );
+        // The band is 15..25 around the rectangle path: x=17 is the blue
+        // half of a cell, x=22 the red half, and the centre is unpainted.
+        let blue = pixel_at(&display_list, 17, 50);
+        assert!(blue[2] > 180 && blue[0] < 100, "{blue:?}");
+        let red = pixel_at(&display_list, 22, 50);
+        assert!(red[0] > 180 && red[2] < 100, "{red:?}");
+        assert_eq!(centre_pixel(&display_list), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn stroke_pattern_paints_the_stroke_band_with_the_shading_pattern() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
+            "Function" => function_id,
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "PatternType" => 2,
+            "Shading" => shading_id,
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"10 w /Pattern CS /P1 SCN 20 20 60 60 re S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Clip {
+            stroke: Some(_),
+            ops,
+            ..
+        }) = display_list.ops.first()
+        else {
+            panic!("expected a stroked shading clip, got {display_list:?}");
+        };
+        fn has_shading(ops: &[DrawOp]) -> bool {
+            ops.iter().any(|op| match op {
+                DrawOp::Shading { .. } => true,
+                DrawOp::Clip { ops, .. } => has_shading(ops),
+                _ => false,
+            })
+        }
+        assert!(has_shading(ops), "{display_list:?}");
+        // x=22 is past the axial gradient's end (10), so Extend pads blue;
+        // the centre of the rectangle is outside the stroke band.
+        let band = pixel_at(&display_list, 22, 50);
+        assert!(band[2] > 180 && band[0] < 100, "{band:?}");
+        assert_eq!(centre_pixel(&display_list), [255, 255, 255, 255]);
     }
 
     #[test]
