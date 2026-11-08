@@ -12,7 +12,7 @@ use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
     BlendMode, ClipStroke, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, ImageData, ImageFilter,
-    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
+    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -117,9 +117,6 @@ struct PatternData {
     bbox: [f64; 4],
     x_step: f64,
     y_step: f64,
-    /// `/PaintType 1` paints its own colours; anything else is an alpha cell
-    /// painted with the pattern colour (pdfium cpdf_tilingpattern.cpp:26).
-    colored: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3506,11 +3503,6 @@ fn extend_patterns(
         let Some(form) = form_data(doc, stream, depth + 1, search) else {
             continue;
         };
-        let colored = dict
-            .get_deref(b"PaintType", doc)
-            .and_then(Object::as_i64)
-            .map(|paint_type| paint_type == 1)
-            .unwrap_or(false);
         patterns.insert(
             name.clone(),
             Arc::new(PatternData {
@@ -3518,7 +3510,6 @@ fn extend_patterns(
                 bbox,
                 x_step,
                 y_step,
-                colored,
             }),
         );
     }
