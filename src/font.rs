@@ -456,9 +456,12 @@ impl Font {
             font.bbox = [0.0, font.descent, 1.0, font.ascent];
         }
 
+        // The base glyph-order table stays the text base even when a partial
+        // /ToUnicode is present; `decode` consults ToUnicode per code first
+        // and falls back here (pdfium cpdf_cidfont.cpp:318-333, pdf.js
+        // standard_fonts.js:getGlyphMapForStandardFonts).
         font.standard_font_cid = font.composite
             && font.identity_encoding
-            && font.to_unicode.is_none()
             && !font.is_embedded()
             && is_standard_base_name(&font.base_name);
         font.parse_legacy_program();
@@ -2590,6 +2593,60 @@ mod tests {
         // GBK 0xBABA is 汉; GB1 supplies the Unicode value.
         assert_eq!(font.decode(0xbaba, 2), "汉");
         assert_eq!(font.code_chunks(&[0xba, 0xba]).len(), 1);
+    }
+
+    #[test]
+    fn standard_font_cid_base_table_survives_partial_to_unicode() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000><ffff>
+endcodespacerange
+1 beginbfchar
+<0001><0041>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+            .to_vec(),
+        ));
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "Arial",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Identity".to_vec()),
+                "Supplement" => 0,
+            },
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "Arial",
+            "Encoding" => Object::Name(b"Identity-H".to_vec()),
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => to_unicode_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert!(font.standard_font_cid);
+        // ToUnicode overrides code 1; code 2 keeps the standard-font table.
+        assert_eq!(font.decode(1, 2), "A");
+        let base = unicode_for_cid(2).expect("standard-font CID 2");
+        assert_eq!(font.decode(2, 2), base.to_string());
     }
 
     #[test]
