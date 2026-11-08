@@ -848,10 +848,20 @@ impl Font {
             }
         }
         if let Some(data) = &self.font_data {
-            if let Ok(mut fonts) = stet_fonts::cff_parser::parse_cff(data) {
-                if !fonts.is_empty() {
-                    self.parsed_cff = Some(Arc::new(fonts.remove(0)));
-                }
+            // A bare CFF program parses directly; an sfnt-wrapped CFF needs
+            // its `CFF ` table extracted first so CID-keyed faces can map
+            // CIDs through the charset (pdfium cpdf_cidfont.cpp:806-815).
+            let parsed = stet_fonts::cff_parser::parse_cff(data)
+                .ok()
+                .and_then(|mut fonts| (!fonts.is_empty()).then(|| fonts.remove(0)))
+                .or_else(|| {
+                    let font = FontRef::new(data).ok()?;
+                    let cff = font.data_for_tag(skrifa::Tag::new(b"CFF "))?;
+                    let mut fonts = stet_fonts::cff_parser::parse_cff(cff.as_bytes()).ok()?;
+                    (!fonts.is_empty()).then(|| fonts.remove(0))
+                });
+            if let Some(font) = parsed {
+                self.parsed_cff = Some(Arc::new(font));
             }
         }
     }
@@ -1140,6 +1150,16 @@ impl Font {
             let cid = self.cid(code);
             if let Some(map) = &self.cid_to_gid {
                 return map.get(cid as usize).copied().map(u32::from);
+            }
+            // An sfnt-wrapped CID-keyed CFF selects through its charset
+            // position, not CID as GID (ISO 32000-2 9.7.4.2; pdfium
+            // cpdf_cidfont.cpp:806-815).
+            if let Some(cff) = &self.parsed_cff {
+                if cff.is_cid {
+                    if let Some(gid) = cff.cid_to_gid.get(cid as usize) {
+                        return Some(u32::from(*gid));
+                    }
+                }
             }
             // An embedded TrueType CID font with a predefined non-Identity
             // CMap and no CIDToGIDMap selects through the face's charmap,
@@ -2797,6 +2817,55 @@ end"
         let (dx, scale) = font.spacing_adjust(65, Some(400.0), 1000.0).unwrap();
         assert_eq!(dx, 50.0);
         assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn sfnt_cid_keyed_cff_maps_cid_through_charset() {
+        let data = include_bytes!("../data/fonts/NotoSansSC-CID.subset.otf");
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! { "Subtype" => "OpenType" },
+            data.to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "NotoSansSC",
+            "Flags" => 4,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+            "FontFile3" => file_id,
+        });
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType0",
+            "BaseFont" => "NotoSansSC",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Identity".to_vec()),
+                "Supplement" => 0,
+            },
+            "FontDescriptor" => descriptor_id,
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "NotoSansSC",
+            "Encoding" => Object::Name(b"Identity-H".to_vec()),
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let cff = font.parsed_cff.as_ref().expect("CID-keyed CFF table");
+        assert!(cff.is_cid);
+        assert_eq!(cff.cid_to_gid.get(1391), Some(&2));
+        let font_ref = FontRef::new(data).unwrap();
+        assert_eq!(font.glyph_id(&font_ref, 1391, 2), Some(2));
+        let mut pen = CountingPen::default();
+        assert!(font.outline_to(1391, 2, 100.0, &mut pen));
+        assert!(pen.segments > 0);
     }
 
     #[test]

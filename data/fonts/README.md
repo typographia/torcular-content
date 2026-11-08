@@ -22,6 +22,10 @@ when no real Calibri/Carlito installation is available.
 Windows Symbol (3,0) cmap entry, 0xF021 -> `exclam`.  It is not a substitute
 font; it covers the symbolic TrueType glyph-selection path (F7).
 
+`NotoSansSC-CID.subset.otf` is an 11-glyph subset of Noto Sans SC from
+pdfium's third_party test data (SIL OFL 1.1, `LICENSE_NOTO`).  It is only a
+test fixture for the sfnt-wrapped CID-keyed CFF charset mapping (F12).
+
 Search order is documented in `crates/torcular-content/src/substitute.rs`:
 explicit `--font-dir`/`TORCULAR_FONT_DIRS` directories, installed system
 fonts, then these bundled files.  Set `TORCULAR_SYSTEM_FONTS=0` for a
