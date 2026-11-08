@@ -5346,6 +5346,13 @@ fn image_data_depth(
             torcular_render::icc::IccTransform::parse(&data).map(Arc::new)
         });
 
+    let interpolate = stream
+        .dict
+        .get_deref(b"Interpolate", doc)
+        .ok()
+        .and_then(|object| object.as_bool().ok())
+        .unwrap_or(false);
+
     let smask_stream = stream
         .dict
         .get_deref(b"SMask", doc)
@@ -5413,6 +5420,7 @@ fn image_data_depth(
             .map(Arc::new),
         matte,
         icc,
+        interpolate,
     })
 }
 
@@ -6308,6 +6316,73 @@ end
             green[1] > 240 && green[0] < 16 && green[2] < 16,
             "{green:?}"
         );
+    }
+
+    #[test]
+    fn interpolate_flag_reaches_the_image_data() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image = |doc: &mut Document, interpolate: bool| {
+            let mut dict = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            };
+            if interpolate {
+                dict.set("Interpolate", Object::Boolean(true));
+            }
+            doc.add_object(Stream::new(dict, vec![255, 0, 0, 0, 255, 0]))
+        };
+        let interpolated = image(&mut doc, true);
+        let nearest = image(&mut doc, false);
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Im1" => Object::Reference(interpolated),
+                "Im2" => Object::Reference(nearest),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q q 100 0 0 100 100 0 cm /Im2 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let images = display_list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(images.len(), 2, "{display_list:?}");
+        assert!(images[0].interpolate);
+        assert!(!images[1].interpolate);
     }
 
     #[test]
