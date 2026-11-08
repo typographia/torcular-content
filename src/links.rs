@@ -143,13 +143,97 @@ fn destination_target(
     destination: &Object,
     page_by_id: &std::collections::BTreeMap<torcular_syntax::ObjectId, u32>,
 ) -> LinkTarget {
-    if let Some(page) = page_from_destination(document, destination, page_by_id) {
+    // A name/string destination resolves through /Names /Dests first, then
+    // the catalog /Dests dictionary (pdfium cpdf_nametree.cpp:592-606;
+    // pdf.js catalog.js:92-102,751-778).
+    let resolved = match destination {
+        Object::String(name, _) | Object::Name(name) => {
+            let Some(target) = lookup_named_destination(document, name) else {
+                return LinkTarget::Named(decode_pdf_string(name));
+            };
+            target
+        }
+        Object::Reference(id) => match document.get_object(*id) {
+            Ok(object) => object.clone(),
+            Err(_) => return LinkTarget::None,
+        },
+        other => other.clone(),
+    };
+    if let Ok(dict) = resolved.as_dict() {
+        if let Ok(inner) = dict.get_deref(b"D", document) {
+            return destination_target(document, inner, page_by_id);
+        }
+    }
+    if let Some(page) = page_from_destination(document, &resolved, page_by_id) {
         return LinkTarget::Page(page);
     }
-    match destination {
-        Object::String(name, _) | Object::Name(name) => LinkTarget::Named(decode_pdf_string(name)),
-        _ => LinkTarget::None,
+    LinkTarget::None
+}
+
+fn lookup_named_destination(document: &Document, name: &[u8]) -> Option<Object> {
+    let wanted = decode_pdf_string(name);
+    let catalog = document.catalog().ok()?;
+    if let Ok(names) = catalog
+        .get_deref(b"Names", document)
+        .and_then(Object::as_dict)
+    {
+        if let Ok(dests) = names
+            .get_deref(b"Dests", document)
+            .and_then(Object::as_dict)
+        {
+            if let Some(target) = lookup_name_tree(document, dests, &wanted, 0) {
+                return Some(target);
+            }
+        }
     }
+    if let Ok(dests) = catalog
+        .get_deref(b"Dests", document)
+        .and_then(Object::as_dict)
+    {
+        for (key, value) in dests.iter() {
+            if decode_pdf_string(key) == wanted {
+                return Some(value.clone());
+            }
+        }
+    }
+    None
+}
+
+fn lookup_name_tree(
+    document: &Document,
+    node: &torcular_syntax::Dictionary,
+    wanted: &str,
+    depth: usize,
+) -> Option<Object> {
+    if depth > 32 {
+        return None;
+    }
+    if let Ok(names) = node
+        .get_deref(b"Names", document)
+        .and_then(Object::as_array)
+    {
+        for pair in names.chunks(2) {
+            let key = pair.first()?.as_str().ok()?;
+            if decode_pdf_string(key) == wanted {
+                return pair.get(1).cloned();
+            }
+        }
+    }
+    if let Ok(kids) = node.get_deref(b"Kids", document).and_then(Object::as_array) {
+        for kid in kids {
+            let dict = match kid {
+                Object::Reference(id) => document.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            if let Some(dict) = dict {
+                if let Some(target) = lookup_name_tree(document, dict, wanted, depth + 1) {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn page_from_destination(
@@ -178,6 +262,78 @@ fn page_from_destination(
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Document, Object};
+
+    #[test]
+    fn resolves_named_destinations_name_tree_first() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let dest = || {
+            Object::Array(vec![
+                Object::Reference(page_id),
+                Object::Name(b"Fit".to_vec()),
+            ])
+        };
+        let name_link = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 20.into(), 110.into(), 40.into()],
+            "Dest" => Object::string_literal(b"intro".to_vec()),
+        });
+        let old_link = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 50.into(), 110.into(), 70.into()],
+            "Dest" => Object::Name(b"old".to_vec()),
+        });
+        let missing_link = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 80.into(), 110.into(), 100.into()],
+            "Dest" => Object::string_literal(b"missing".to_vec()),
+        });
+        document.get_dictionary_mut(page_id).unwrap().set(
+            "Annots",
+            vec![
+                Object::Reference(name_link),
+                Object::Reference(old_link),
+                Object::Reference(missing_link),
+            ],
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Names" => dictionary! {
+                "Dests" => dictionary! {
+                    "Names" => vec![
+                        Object::string_literal(b"intro".to_vec()),
+                        dest(),
+                    ],
+                },
+            },
+            "Dests" => dictionary! {
+                "old" => dest(),
+            },
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let links = document_links(&document);
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].target, LinkTarget::Page(1));
+        assert_eq!(links[1].target, LinkTarget::Page(1));
+        assert_eq!(links[2].target, LinkTarget::Named("missing".to_string()));
+    }
 
     #[test]
     fn reads_uri_and_internal_links() {

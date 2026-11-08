@@ -150,6 +150,65 @@ mod tests {
     }
 
     #[test]
+    fn resolves_a_named_outline_destination() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let outlines_id = document.new_object_id();
+        let first_id = document.new_object_id();
+        document.objects.insert(
+            first_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(b"Chapter".to_vec()),
+                "Parent" => Object::Reference(outlines_id),
+                "Dest" => Object::string_literal(b"chapter".to_vec()),
+            }),
+        );
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(first_id),
+                "Last" => Object::Reference(first_id),
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Outlines" => Object::Reference(outlines_id),
+            "Names" => dictionary! {
+                "Dests" => dictionary! {
+                    "Names" => vec![
+                        Object::string_literal(b"chapter".to_vec()),
+                        Object::Array(vec![
+                            Object::Reference(page_id),
+                            Object::Name(b"Fit".to_vec()),
+                        ]),
+                    ],
+                },
+            },
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let items = document_outlines(&document).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Chapter");
+        assert_eq!(items[0].page, Some(1));
+    }
+
+    #[test]
     fn cyclic_next_chain_terminates() {
         let mut document = Document::new();
         let pages_id = document.new_object_id();
