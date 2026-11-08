@@ -472,7 +472,17 @@ impl Font {
             }
             return 0.0;
         }
-        if !self.has_widths && !self.composite {
+        if !self.composite {
+            if self.has_widths {
+                // pdfium fills every code with /MissingWidth and then lets
+                // the /Widths array override it; a zero entry stays zero.
+                let index = (code as u16).wrapping_sub(self.first_char) as usize;
+                return self
+                    .widths
+                    .get(index)
+                    .copied()
+                    .unwrap_or(self.missing_width);
+            }
             if let Some(substitute) = &self.substitute {
                 let name = self.base_name.to_ascii_lowercase();
                 if name.contains("zapfdingbats") || name.contains("symbol") {
@@ -495,24 +505,31 @@ impl Font {
                             return width;
                         }
                     }
+                    // A missing glyph in a non-embedded font takes the space
+                    // advance (cpdf_facebasedsimplefont.cpp:55-64).
+                    if let Some(width) = substitute.width(' ') {
+                        return width;
+                    }
                 }
             }
-        }
-        if self.widths.is_empty() && !self.composite {
+            // No /Widths: use the embedded face's own advance
+            // (cpdf_facebasedsimplefont.cpp:106-166).
+            if let Some(data) = &self.font_data {
+                if let Ok(font) = FontRef::new(data) {
+                    if let Some(gid) = self.glyph_id(&font, code, self.code_len) {
+                        let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+                        if let Some(width) = metrics.advance_width(skrifa::GlyphId::new(gid)) {
+                            return f64::from(width);
+                        }
+                    }
+                }
+            }
             return standard_width(&self.base_name, code, self.win_ansi);
         }
-        if self.composite {
-            self.cid_widths
-                .get(&self.cid(code))
-                .copied()
-                .unwrap_or(self.default_width)
-        } else {
-            let index = (code as u16).wrapping_sub(self.first_char) as usize;
-            self.widths
-                .get(index)
-                .copied()
-                .unwrap_or(self.missing_width)
-        }
+        self.cid_widths
+            .get(&self.cid(code))
+            .copied()
+            .unwrap_or(self.default_width)
     }
 
     /// The vertical displacement (`w1`) for a CID.
@@ -973,10 +990,22 @@ impl Font {
                 return font.charmap().map(ch).map(|gid| gid.to_u32());
             }
             let cid = self.cid(code);
-            return match &self.cid_to_gid {
-                Some(map) => map.get(cid as usize).copied().map(u32::from),
-                None => Some(cid),
-            };
+            if let Some(map) = &self.cid_to_gid {
+                return map.get(cid as usize).copied().map(u32::from);
+            }
+            // An embedded TrueType CID font with a predefined non-Identity
+            // CMap and no CIDToGIDMap selects through the face's charmap,
+            // not through CID=GID (cpdf_cidfont.cpp:817-846).
+            if self.cid_from_code.is_some()
+                && font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf)
+            {
+                if let Some(ch) = self.decode(code, code_len).chars().next() {
+                    if let Some(gid) = font.charmap().map(ch) {
+                        return Some(gid.to_u32());
+                    }
+                }
+            }
+            return Some(cid);
         }
         // A symbolic TrueType face selects glyphs through its Windows
         // Symbol (3,0) or MacRoman (1,0) cmap, not through Unicode text
@@ -2381,6 +2410,106 @@ mod tests {
         assert_eq!(first_char_glyph(33, 33), 3);
         assert_eq!(first_char_glyph(33, 34), 4);
         assert_eq!(first_char_glyph(33, 32), 0);
+    }
+
+    #[test]
+    fn missing_widths_use_face_advance_and_missing_width() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! {},
+            include_bytes!("../data/fonts/LiberationSans-Regular.ttf").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "EmbeddedNoWidths",
+            "Flags" => 32,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+            "MissingWidth" => 500,
+            "FontFile2" => file_id,
+        });
+        let no_widths = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "EmbeddedNoWidths",
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Encoding" => "WinAnsiEncoding",
+            "FontDescriptor" => descriptor_id,
+        });
+        let empty_widths = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "EmbeddedNoWidths",
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => Vec::<Object>::new(),
+            "Encoding" => "WinAnsiEncoding",
+            "FontDescriptor" => descriptor_id,
+        });
+        let load = |id| {
+            let dict = doc
+                .get_object(id)
+                .and_then(Object::as_dict)
+                .unwrap()
+                .clone();
+            Font::from_dict(&doc, &dict)
+        };
+        let no_widths = load(no_widths);
+        // Liberation Sans "A": 1366/2048 em, in 1/1000 units.
+        assert!((no_widths.width(65) - 667.0).abs() < 0.01);
+        // An empty /Widths array is not a licence for standard-14 metrics.
+        let empty_widths = load(empty_widths);
+        assert_eq!(empty_widths.width(65), 500.0);
+    }
+
+    #[test]
+    fn embedded_cid_truetype_with_predefined_cmap_uses_face_charmap() {
+        let data = include_bytes!("../data/fonts/LiberationSans-Regular.ttf");
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let file_id = doc.add_object(Stream::new(dictionary! {}, data.to_vec()));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "EmbeddedCID",
+            "Flags" => 32,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+            "FontFile2" => file_id,
+        });
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "EmbeddedCID",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Japan1".to_vec()),
+                "Supplement" => 6,
+            },
+            "FontDescriptor" => descriptor_id,
+        });
+        let mut make_font = |encoding: &[u8]| {
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type0",
+                "BaseFont" => "EmbeddedCID",
+                "Encoding" => Object::Name(encoding.to_vec()),
+                "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            });
+            let dict = doc
+                .get_object(font_id)
+                .and_then(Object::as_dict)
+                .unwrap()
+                .clone();
+            Font::from_dict(&doc, &dict)
+        };
+        let font_ref = FontRef::new(data).unwrap();
+        let expected = font_ref
+            .charmap()
+            .map('A')
+            .expect("Liberation Sans maps A")
+            .to_u32();
+        let predefined = make_font(b"UniJIS-UTF16-H");
+        assert_eq!(predefined.glyph_id(&font_ref, 0x41, 2), Some(expected));
+        let identity = make_font(b"Identity-H");
+        assert_eq!(identity.glyph_id(&font_ref, 0x41, 2), Some(0x41));
     }
 
     #[test]
