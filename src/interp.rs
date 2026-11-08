@@ -753,6 +753,51 @@ impl Interpreter {
         }
     }
 
+    /// Evaluates an OCMD `/VE` visibility expression: `/And`, `/Or` and
+    /// `/Not` arrays over OCG references or nested expressions
+    /// (pdfium `GetOCGVE`, cpdf_occontext.cpp:202-250).
+    fn ve_visible(&self, expression: &[Object], level: usize) -> Option<bool> {
+        if level > 32 {
+            return None;
+        }
+        let operator = expression.first()?.as_name().ok()?;
+        if operator == b"Not" {
+            let item = expression.get(1)?;
+            return self.ve_item_visible(item, level).map(|visible| !visible);
+        }
+        if operator != b"Or" && operator != b"And" {
+            return None;
+        }
+        let mut value = None;
+        for item in &expression[1..] {
+            let Some(item_visible) = self.ve_item_visible(item, level) else {
+                continue;
+            };
+            value = Some(match value {
+                None => item_visible,
+                Some(current) if operator == b"Or" => current || item_visible,
+                Some(current) => current && item_visible,
+            });
+        }
+        // An empty expression is hidden, as in pdfium.
+        Some(value.unwrap_or(false))
+    }
+
+    fn ve_item_visible(&self, item: &Object, level: usize) -> Option<bool> {
+        match item {
+            Object::Reference(id) => Some(self.ocg_states.get(id).copied().unwrap_or(true)),
+            Object::Dictionary(dict) => Some(
+                dict.get(b"Name")
+                    .and_then(Object::as_str)
+                    .ok()
+                    .map(|name| !self.hidden_ocg_names.contains(name))
+                    .unwrap_or(true),
+            ),
+            Object::Array(array) => self.ve_visible(array, level + 1),
+            _ => None,
+        }
+    }
+
     fn optional_content_is_hidden(
         &self,
         dict: &torcular_syntax::Dictionary,
@@ -760,6 +805,9 @@ impl Interpreter {
     ) -> bool {
         let node_type = dict.get(b"Type").and_then(Object::as_name).ok();
         if node_type == Some(b"OCMD") {
+            if let Ok(expression) = dict.get(b"VE").and_then(Object::as_array) {
+                return !self.ve_visible(expression, 0).unwrap_or(false);
+            }
             let policy = dict.get(b"P").and_then(Object::as_name).unwrap_or(b"AnyOn");
             let states = dict
                 .get(b"OCGs")
@@ -6066,6 +6114,113 @@ end
         assert_eq!(
             display_list.ops.len(),
             22,
+            "ops: {}",
+            display_list.ops.len()
+        );
+    }
+
+    #[test]
+    fn ocmd_ve_expressions_follow_boolean_operators() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let ocg_one = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"One".to_vec()),
+        });
+        let ocg_two = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Two".to_vec()),
+        });
+        let ve = |operator: &[u8], items: Vec<Object>| {
+            let mut expression = vec![Object::Name(operator.to_vec())];
+            expression.extend(items);
+            Object::Array(expression)
+        };
+        let ocmd_and = doc.add_object(dictionary! {
+            "Type" => "OCMD",
+            "VE" => ve(b"And", vec![
+                Object::Reference(ocg_one),
+                Object::Reference(ocg_two),
+            ]),
+        });
+        let ocmd_or = doc.add_object(dictionary! {
+            "Type" => "OCMD",
+            "VE" => ve(b"Or", vec![
+                Object::Reference(ocg_one),
+                Object::Reference(ocg_two),
+            ]),
+        });
+        let ocmd_not = doc.add_object(dictionary! {
+            "Type" => "OCMD",
+            "VE" => ve(b"Not", vec![Object::Reference(ocg_two)]),
+        });
+        let ocmd_nested = doc.add_object(dictionary! {
+            "Type" => "OCMD",
+            "VE" => ve(b"Or", vec![
+                ve(b"And", vec![
+                    Object::Reference(ocg_one),
+                    Object::Reference(ocg_one),
+                ]),
+                Object::Reference(ocg_two),
+            ]),
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Properties" => dictionary! {
+                "P1" => Object::Reference(ocmd_and),
+                "P2" => Object::Reference(ocmd_or),
+                "P3" => Object::Reference(ocmd_not),
+                "P4" => Object::Reference(ocmd_nested),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td               /OC /P1 BDC (and-hidden) Tj EMC               /OC /P2 BDC (or-visible) Tj EMC               /OC /P3 BDC (not-hidden) Tj EMC               /OC /P4 BDC (nested-visible) Tj EMC ET"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![
+                    Object::Reference(ocg_one),
+                    Object::Reference(ocg_two),
+                ],
+                "D" => dictionary! {
+                    "OFF" => vec![Object::Reference(ocg_one)],
+                },
+            },
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // Or ("or-visible", 10 glyphs) and the nested Or(And(off,off), on)
+        // ("nested-visible", 14 glyphs) stay visible; And(off,on) and
+        // Not(on) are hidden.
+        assert_eq!(
+            display_list.ops.len(),
+            24,
             "ops: {}",
             display_list.ops.len()
         );
