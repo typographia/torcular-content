@@ -78,6 +78,15 @@ struct ExtGState {
     font: Option<(Vec<u8>, f32)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FormGroup {
+    /// `/Group /I`: the group starts from an empty backdrop.
+    isolated: bool,
+    /// `/Group /K`: each child composites against the group's initial
+    /// backdrop instead of the running group result.
+    knockout: bool,
+}
+
 #[derive(Clone, Debug)]
 struct FormData {
     /// Stream object id when the form came from an indirect reference; used
@@ -86,8 +95,8 @@ struct FormData {
     content: Arc<Vec<u8>>,
     matrix: Matrix,
     bbox: Option<Rect>,
-    group_alpha: Option<f32>,
-    group_blend: BlendMode,
+    /// `/Group` with `/S /Transparency`; `None` for an ordinary form.
+    group: Option<FormGroup>,
     fonts: BTreeMap<Vec<u8>, Font>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
@@ -124,6 +133,10 @@ struct Frame {
     clip_even_odd: bool,
     alpha: Option<f32>,
     blend: BlendMode,
+    /// `/Group /I` for a transparency group frame.
+    isolated: bool,
+    /// `/Group /K` for a transparency group frame.
+    knockout: bool,
     soft_mask: Option<Arc<DisplayList>>,
     soft_mask_luminosity: bool,
     soft_mask_transfer: Option<Arc<[u8; 256]>>,
@@ -268,6 +281,8 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: false,
+                knockout: false,
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
@@ -435,6 +450,8 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: false,
+                knockout: false,
             });
             self.run_form_with_matrix(&form, extra);
             let frame = self.frames.pop().expect("pushed above");
@@ -476,6 +493,8 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: false,
+                knockout: false,
             }],
         );
         let saved_ctm = self.core.ctm;
@@ -659,28 +678,55 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: false,
+                knockout: false,
             });
         }
-        if let Some(alpha) = form.group_alpha.filter(|a| *a < 0.999) {
-            self.frames.push(Frame {
-                clip: None,
-                clip_segments: None,
-                clip_even_odd: false,
-                alpha: Some(alpha),
-                blend: if form.group_blend != BlendMode::Normal {
-                    form.group_blend
-                } else {
-                    self.blend
-                },
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                ops: Vec::new(),
-            });
-            let _ = self.run(&form.content);
-            let frame = self.frames.pop().expect("pushed above");
-            self.push_frame_to_parent(frame);
+        if let Some(group) = form.group {
+            // The invocation alpha (the fill constant of the graphics state
+            // at `Do`) belongs to the group as a whole; the group's contents
+            // start at full alpha and the blend mode does not carry in
+            // (pdfium cpdf_renderstatus.cpp:690-696,794 and
+            // cpdf_renderstatus.cpp:421-445; pdf.js canvas.js:3448-3468).
+            // A group with no visible effect (opaque, normal, not isolated
+            // or knockout) needs no buffer.
+            let invocation_alpha = self.fill_alpha.clamp(0.0, 1.0);
+            if invocation_alpha < 0.999
+                || self.blend != BlendMode::Normal
+                || group.isolated
+                || group.knockout
+            {
+                self.frames.push(Frame {
+                    clip: None,
+                    clip_segments: None,
+                    clip_even_odd: false,
+                    alpha: Some(invocation_alpha),
+                    blend: self.blend,
+                    isolated: group.isolated,
+                    knockout: group.knockout,
+                    soft_mask: None,
+                    soft_mask_luminosity: false,
+                    soft_mask_transfer: None,
+                    ops: Vec::new(),
+                });
+                let saved_fill_alpha = self.fill_alpha;
+                let saved_stroke_alpha = self.stroke_alpha;
+                let saved_blend = self.blend;
+                self.fill_alpha = 1.0;
+                self.stroke_alpha = 1.0;
+                self.blend = BlendMode::Normal;
+                let _ = self.run(&form.content);
+                self.fill_alpha = saved_fill_alpha;
+                self.stroke_alpha = saved_stroke_alpha;
+                self.blend = saved_blend;
+                let frame = self.frames.pop().expect("pushed above");
+                self.push_frame_to_parent(frame);
+            } else {
+                let _ = self.run(&form.content);
+            }
         } else {
+            // A form without /Group inherits the caller's alpha per object
+            // (ISO 32000-1 11.6.6); nothing is buffered.
             let _ = self.run(&form.content);
         }
         while self.frames.len() > saved_frame_depth {
@@ -869,6 +915,8 @@ impl Interpreter {
             DrawOp::Group {
                 alpha,
                 blend: frame.blend,
+                isolated: frame.isolated,
+                knockout: frame.knockout,
                 ops: frame.ops,
             }
         } else if let Some(clip) = frame.clip {
@@ -1107,6 +1155,8 @@ impl Interpreter {
                                     soft_mask_luminosity: state.soft_mask_luminosity,
                                     soft_mask_transfer: transfer,
                                     ops: Vec::new(),
+                                    isolated: false,
+                                    knockout: false,
                                 });
                             }
                         }
@@ -1327,6 +1377,8 @@ impl Interpreter {
                         soft_mask_luminosity: false,
                         soft_mask_transfer: None,
                         ops: Vec::new(),
+                        isolated: false,
+                        knockout: false,
                     });
                 }
                 self.path.clear();
@@ -1441,6 +1493,8 @@ impl Interpreter {
                                 soft_mask_luminosity: false,
                                 soft_mask_transfer: None,
                                 ops: Vec::new(),
+                                isolated: false,
+                                knockout: false,
                             });
                             depth += 1;
                         }
@@ -1457,6 +1511,8 @@ impl Interpreter {
                                     soft_mask_luminosity: false,
                                     soft_mask_transfer: None,
                                     ops: Vec::new(),
+                                    isolated: false,
+                                    knockout: false,
                                 });
                                 depth += 1;
                             }
@@ -1622,6 +1678,8 @@ impl Interpreter {
                             soft_mask_luminosity: false,
                             soft_mask_transfer: None,
                             ops: Vec::new(),
+                            isolated: false,
+                            knockout: false,
                         });
                     }
                 }
@@ -1867,6 +1925,8 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: false,
+                knockout: false,
             });
         }
         self.current_point = None;
@@ -1963,6 +2023,8 @@ impl Interpreter {
             soft_mask_luminosity: false,
             soft_mask_transfer: None,
             ops: Vec::new(),
+            isolated: false,
+            knockout: false,
         });
         let mut depth = 0usize;
         if let Some(clip) = shading_clip {
@@ -1976,6 +2038,8 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: false,
+                knockout: false,
             });
             depth += 1;
         }
@@ -2000,6 +2064,8 @@ impl Interpreter {
                     soft_mask_luminosity: false,
                     soft_mask_transfer: None,
                     ops: Vec::new(),
+                    isolated: false,
+                    knockout: false,
                 });
                 depth += 1;
             }
@@ -2075,7 +2141,11 @@ impl Interpreter {
         // single marking operation: the graphics-state blend mode and fill
         // alpha apply to the whole tiled result, not to the tile contents.
         // Wrap the tile expansion in a group when either is active so the
-        // composite happens against the true backdrop.
+        // composite happens against the true backdrop.  The pattern cell is
+        // its own (transparent) group and pdfium sets group knockout on the
+        // cell bitmap (cpdf_rendertiling.cpp:61); with an empty backdrop
+        // knockout is the identity of source-over, so the same flag is safe
+        // here.
         if self.blend != BlendMode::Normal || self.fill_alpha < 0.999 {
             self.frames.push(Frame {
                 clip: None,
@@ -2087,6 +2157,8 @@ impl Interpreter {
                 soft_mask_luminosity: false,
                 soft_mask_transfer: None,
                 ops: Vec::new(),
+                isolated: true,
+                knockout: true,
             });
         }
         self.frames.push(Frame {
@@ -2099,6 +2171,8 @@ impl Interpreter {
             soft_mask_luminosity: false,
             soft_mask_transfer: None,
             ops: Vec::new(),
+            isolated: false,
+            knockout: false,
         });
         for tile_y in first_y..=last_y {
             for tile_x in first_x..=last_x {
@@ -3094,32 +3168,30 @@ fn form_data(
             })
         })
         .unwrap_or(Matrix::IDENTITY);
-    let group_alpha = stream
+    // `/Group` is a transparency group only for `/S /Transparency`
+    // (ISO 32000-1 table 143); `/I` isolates it from the page backdrop and
+    // `/K` makes its children knock out against the initial backdrop.
+    let group = stream
         .dict
         .get_deref(b"Group", doc)
         .and_then(Object::as_dict)
         .ok()
-        .and_then(|group| {
+        .filter(|group| {
             group
-                .get_deref(b"ca", doc)
-                .and_then(Object::as_float)
-                .ok()
-                .or_else(|| group.get_deref(b"CA", doc).and_then(Object::as_float).ok())
-        })
-        .filter(|value| *value < 0.999);
-    let group_blend = stream
-        .dict
-        .get_deref(b"Group", doc)
-        .and_then(Object::as_dict)
-        .ok()
-        .and_then(|group| {
-            group
-                .get_deref(b"BM", doc)
+                .get_deref(b"S", doc)
                 .and_then(Object::as_name)
-                .ok()
-                .map(BlendMode::from_pdf_name)
+                .is_ok_and(|subtype| subtype == b"Transparency")
         })
-        .unwrap_or_default();
+        .map(|group| FormGroup {
+            isolated: group
+                .get_deref(b"I", doc)
+                .and_then(Object::as_bool)
+                .unwrap_or(false),
+            knockout: group
+                .get_deref(b"K", doc)
+                .and_then(Object::as_bool)
+                .unwrap_or(false),
+        });
     let bbox = stream
         .dict
         .get_deref(b"BBox", doc)
@@ -3170,8 +3242,7 @@ fn form_data(
         content: Arc::new(content),
         matrix,
         bbox,
-        group_alpha,
-        group_blend,
+        group,
         fonts: resources.fonts,
         images: resources.images,
         extgstates: resources.extgstates,
@@ -4946,6 +5017,27 @@ fn image_data_depth(
             torcular_render::icc::IccTransform::parse(&data).map(Arc::new)
         });
 
+    let smask_stream = stream
+        .dict
+        .get_deref(b"SMask", doc)
+        .ok()
+        .and_then(|object| object.as_stream().ok());
+    // `/Matte` lives in the soft-mask dictionary but is expressed in this
+    // image's colour space; it tells the renderer the samples were
+    // preblended with the mask alpha (ISO 32000-1 11.6.5.3).
+    let matte = smask_stream
+        .and_then(|smask| smask.dict.get_deref(b"Matte", doc).ok())
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            Arc::new(
+                array
+                    .iter()
+                    .filter_map(|object| object.as_float().ok())
+                    .collect::<Vec<f32>>(),
+            )
+        })
+        .filter(|values: &Arc<Vec<f32>>| !values.is_empty());
+
     Some(ImageData {
         width: width as u32,
         height: height as u32,
@@ -4987,13 +5079,10 @@ fn image_data_depth(
                 )
             })
             .filter(|values: &Arc<Vec<f32>>| !values.is_empty()),
-        smask: stream
-            .dict
-            .get_deref(b"SMask", doc)
-            .ok()
-            .and_then(|object| object.as_stream().ok())
+        smask: smask_stream
             .and_then(|smask| image_data_depth(doc, smask, depth + 1))
             .map(Arc::new),
+        matte,
         icc,
     })
 }
@@ -5483,6 +5572,308 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    /// A page whose `/Fm1` form carries `group` as its `/Group` dictionary.
+    /// The form and page resources expose `/GS1` (50% fill and stroke alpha)
+    /// and `/GS2` (`/BM /Multiply`).
+    fn page_with_group_form(
+        group: Option<torcular_syntax::Dictionary>,
+        form_content: &str,
+        content: &str,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let half_alpha = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "ca" => 0.5,
+            "CA" => 0.5,
+        });
+        let multiply = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let states = Object::Dictionary(dictionary! {
+            "GS1" => half_alpha,
+            "GS2" => multiply,
+        });
+        let mut form_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! {
+                "ExtGState" => states.clone(),
+            },
+        };
+        if let Some(group) = group {
+            form_dict.set("Group", group);
+        }
+        let form_id = doc.add_object(Stream::new(form_dict, form_content.as_bytes().to_vec()));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Fm1" => form_id,
+            },
+            "ExtGState" => states,
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn find_group(ops: &[DrawOp]) -> Option<&DrawOp> {
+        for op in ops {
+            match op {
+                DrawOp::Group { .. } => return Some(op),
+                DrawOp::Clip { ops, .. } | DrawOp::SoftMask { ops, .. } => {
+                    if let Some(group) = find_group(ops) {
+                        return Some(group);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn find_image(ops: &[DrawOp]) -> Option<&ImageData> {
+        for op in ops {
+            match op {
+                DrawOp::Image { image, .. } => return Some(image),
+                DrawOp::Group { ops, .. }
+                | DrawOp::Clip { ops, .. }
+                | DrawOp::SoftMask { ops, .. } => {
+                    if let Some(image) = find_image(ops) {
+                        return Some(image);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn path_alpha(ops: &[DrawOp]) -> Vec<f32> {
+        let mut alphas = Vec::new();
+        for op in ops {
+            match op {
+                DrawOp::Path {
+                    fill: Some(fill), ..
+                } => alphas.push(fill[3]),
+                DrawOp::Group { ops, .. }
+                | DrawOp::Clip { ops, .. }
+                | DrawOp::SoftMask { ops, .. } => alphas.extend(path_alpha(ops)),
+                _ => {}
+            }
+        }
+        alphas
+    }
+
+    fn centre_pixel(display_list: &DisplayList) -> [u8; 4] {
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(display_list, &viewport).expect("renders");
+        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        pixmap.data()[offset..offset + 4]
+            .try_into()
+            .expect("four channels")
+    }
+
+    #[test]
+    fn group_alpha_is_applied_once_to_the_form_buffer() {
+        let (doc, page_id) = page_with_group_form(
+            Some(dictionary! { "S" => "Transparency" }),
+            "1 0 0 rg 0 0 100 100 re f 0 0 100 100 re f",
+            "q /GS1 gs /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Group {
+            alpha,
+            isolated,
+            knockout,
+            ops,
+            ..
+        }) = find_group(&display_list.ops)
+        else {
+            panic!("expected a transparency group");
+        };
+        assert!((alpha - 0.5).abs() < 1e-6, "group alpha {}", alpha);
+        assert!(!*isolated && !*knockout);
+        // The invocation alpha belongs to the buffer, so the marks inside
+        // paint at full alpha.
+        assert!(path_alpha(ops).iter().all(|alpha| *alpha == 1.0));
+        // Two overlapping full marks faded once by 0.5, not twice to 0.75.
+        let pixel = centre_pixel(&display_list);
+        assert!(
+            pixel[0] > 240 && (118..=136).contains(&pixel[1]),
+            "{pixel:?}"
+        );
+    }
+
+    #[test]
+    fn a_form_without_group_inherits_alpha_per_object() {
+        let (doc, page_id) = page_with_group_form(
+            None,
+            "1 0 0 rg 0 0 100 100 re f 0 0 100 100 re f",
+            "q /GS1 gs /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(find_group(&display_list.ops).is_none());
+        // Each marking operation inherits the caller's alpha.
+        let alphas = path_alpha(&display_list.ops);
+        assert_eq!(alphas.len(), 2);
+        assert!(alphas.iter().all(|alpha| (*alpha - 0.5).abs() < 1e-6));
+        // Two 50% marks over each other reach 75%.
+        let pixel = centre_pixel(&display_list);
+        assert!((55..=72).contains(&pixel[1]), "{pixel:?}");
+    }
+
+    #[test]
+    fn transparency_group_flags_reach_the_display_list() {
+        let (doc, page_id) = page_with_group_form(
+            Some(dictionary! { "S" => "Transparency", "I" => true, "K" => true }),
+            "0 0 10 10 re f",
+            "q /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Group {
+            isolated, knockout, ..
+        }) = find_group(&display_list.ops)
+        else {
+            panic!("expected a transparency group");
+        };
+        assert!(*isolated);
+        assert!(*knockout);
+    }
+
+    #[test]
+    fn a_non_transparency_group_is_not_a_transparency_group() {
+        let (doc, page_id) = page_with_group_form(
+            Some(dictionary! { "S" => "Other", "I" => true }),
+            "0 0 10 10 re f",
+            "q /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(find_group(&display_list.ops).is_none());
+    }
+
+    #[test]
+    fn isolated_group_starts_from_an_empty_backdrop() {
+        // A multiply blue mark inside the group: against the red page it
+        // turns black, against an empty backdrop it stays blue.
+        for (isolated, blue) in [(true, true), (false, false)] {
+            let (doc, page_id) = page_with_group_form(
+                Some(dictionary! { "S" => "Transparency", "I" => isolated }),
+                "q /GS2 gs 0 0 1 rg 0 0 100 100 re f Q",
+                "1 0 0 rg 0 0 100 100 re f q /Fm1 Do Q",
+            );
+            let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+            interpreter.run_page(&doc, page_id).unwrap();
+            let (_layout, display_list) = interpreter.finish_page();
+            let pixel = centre_pixel(&display_list);
+            if blue {
+                assert!(pixel[2] > 240 && pixel[0] < 16, "{pixel:?}");
+            } else {
+                assert!(pixel[..3].iter().all(|channel| *channel < 16), "{pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn smask_matte_reaches_the_image_data() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let smask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceGray",
+                "Matte" => vec![0.5.into(), 0.5.into(), 0.5.into()],
+            },
+            vec![128],
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+                "SMask" => smask_id,
+            },
+            vec![64, 64, 64],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Im1" => image_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("the image is painted");
+        assert!(image.smask.is_some());
+        assert_eq!(
+            image.matte.as_deref().map(Vec::as_slice),
+            Some([0.5, 0.5, 0.5].as_slice())
+        );
     }
 
     #[test]
