@@ -16,13 +16,14 @@ use skrifa::outline::{
 };
 use skrifa::{FontRef, MetadataProvider};
 use stet_fonts::cff_parser::CffFont;
-use stet_fonts::charstring::execute_charstring;
+use stet_fonts::charstring::execute_charstring_ex;
+use stet_fonts::encoding::STANDARD_ENCODING as TYPE1_STANDARD_ENCODING;
 use stet_fonts::type1_parser::Type1Font;
 use stet_fonts::type2_charstring::execute_type2_charstring;
 use stet_fonts::{PathSegment as StetSegment, PsPath};
 
 use torcular_syntax::lopdf::content::Content;
-use torcular_syntax::lopdf::encodings::Glyph;
+use torcular_syntax::lopdf::encodings::{Glyph, STANDARD_ENCODING};
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
@@ -122,6 +123,9 @@ pub struct Font {
     pub type3: bool,
     pub type3_encoding: Vec<String>,
     pub type3_charprocs: BTreeMap<String, Arc<Vec<u8>>>,
+    /// Widths from each Type3 CharProc's `d0`/`d1` operator, keyed by the
+    /// CharProc name.  Used when `/Widths` is absent, zero or out of range.
+    pub type3_char_widths: BTreeMap<String, f64>,
     /// A non-embedded font resolved to an installed or bundled program.
     pub substitute: Option<Arc<SubstituteFont>>,
     /// An Identity-H standard-font Type0 font without a font program or
@@ -188,6 +192,7 @@ impl Default for Font {
             type3: false,
             type3_encoding: Vec::new(),
             type3_charprocs: BTreeMap::new(),
+            type3_char_widths: BTreeMap::new(),
             substitute: None,
             standard_font_cid: false,
             has_descriptor: false,
@@ -276,6 +281,31 @@ impl Font {
             font.type3 = subtype == b"Type3";
         }
 
+        if let Ok(matrix) = dict
+            .get_deref(b"FontMatrix", doc)
+            .and_then(Object::as_array)
+        {
+            let values = matrix
+                .iter()
+                .filter_map(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .and_then(|(_, object)| object.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            if values.len() == 6 && values[0].is_finite() && values[0] != 0.0 {
+                font.font_matrix = [
+                    f64::from(values[0]),
+                    f64::from(values[1]),
+                    f64::from(values[2]),
+                    f64::from(values[3]),
+                    f64::from(values[4]),
+                    f64::from(values[5]),
+                ];
+                font.font_matrix_a = f64::from(values[0]);
+            }
+        }
+
         if font.type3 {
             font.read_type3(doc, dict);
         }
@@ -321,31 +351,6 @@ impl Font {
                         }
                     })
                     .collect();
-            }
-        }
-
-        if let Ok(matrix) = dict
-            .get_deref(b"FontMatrix", doc)
-            .and_then(Object::as_array)
-        {
-            let values = matrix
-                .iter()
-                .filter_map(|object| {
-                    doc.dereference(object)
-                        .ok()
-                        .and_then(|(_, object)| object.as_float().ok())
-                })
-                .collect::<Vec<_>>();
-            if values.len() == 6 && values[0].is_finite() && values[0] != 0.0 {
-                font.font_matrix = [
-                    f64::from(values[0]),
-                    f64::from(values[1]),
-                    f64::from(values[2]),
-                    f64::from(values[3]),
-                    f64::from(values[4]),
-                    f64::from(values[5]),
-                ];
-                font.font_matrix_a = f64::from(values[0]);
             }
         }
 
@@ -406,6 +411,23 @@ impl Font {
 
     /// The glyph width in glyph space (1/1000 em for ordinary fonts).
     pub fn width(&self, code: u32) -> f64 {
+        if self.type3 {
+            // pdfium uses a non-zero /Widths entry first, then the CharProc's
+            // d0/d1 width, and 0 when neither exists
+            // (cpdf_type3font.cpp:186-198, cpdf_type3char.cpp:58-84).
+            let index = (code as u16).wrapping_sub(self.first_char) as usize;
+            if let Some(value) = self.widths.get(index) {
+                if *value != 0.0 {
+                    return *value;
+                }
+            }
+            if let Some(name) = self.type3_encoding.get(code as usize) {
+                if let Some(value) = self.type3_char_widths.get(name) {
+                    return (value * 1000.0).round() / 1000.0;
+                }
+            }
+            return 0.0;
+        }
         if !self.has_widths && !self.composite {
             if let Some(substitute) = &self.substitute {
                 let name = self.base_name.to_ascii_lowercase();
@@ -582,12 +604,6 @@ impl Font {
             }
         }
         if let Some(substitute) = &self.substitute {
-            eprintln!(
-                "DBG subst [{}] font_ref={} cff={}",
-                self.base_name,
-                substitute.font_ref().is_some(),
-                substitute.cff_font().is_some()
-            );
             if let Some(font) = substitute.font_ref() {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
                     if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
@@ -600,33 +616,10 @@ impl Font {
                 }
             }
             if let Some(font) = substitute.cff_font() {
-                let text = self.decode(code, code_len);
-                let ch = text.chars().next();
-                let gid_probe = substitute.cff_gid(ch, code);
-                eprintln!(
-                    "DBG cff glyph [{}] ch={ch:?} gid={gid_probe:?} charset_has_H={}",
-                    self.base_name,
-                    font.charset.iter().any(|name| name == "H")
-                );
-                if let Some(gid) = gid_probe {
-                    if let Some(charstring) = font.char_strings.get(gid as usize) {
-                        if let Ok(result) = execute_type2_charstring(
-                            charstring,
-                            &font.local_subrs,
-                            &font.global_subrs,
-                            font.default_width_x,
-                            font.nominal_width_x,
-                            false,
-                        ) {
-                            emit_stet_path(
-                                &result.path,
-                                font.font_matrix[0],
-                                font.font_matrix[3],
-                                size,
-                                pen,
-                            );
-                            return true;
-                        }
+                let ch = self.decode(code, code_len).chars().next();
+                if let Some(gid) = substitute.cff_gid(ch, code) {
+                    if self.cff_outline_to(font, u32::from(gid), size, pen) {
+                        return true;
                     }
                 }
             }
@@ -708,6 +701,153 @@ impl Font {
                 }
             }
         }
+        for (name, data) in &self.type3_charprocs {
+            if let Some(width) = type3_charproc_width(data) {
+                self.type3_char_widths.insert(name.clone(), width);
+            }
+        }
+        // A CharProc may be reachable only through the base encoding when
+        // `/Differences` does not name its code (pdfium
+        // cpdf_simplefont.cpp:66-120, cpdf_type3font.cpp:116-126).
+        let names_by_unicode: HashMap<char, String> = self
+            .type3_charprocs
+            .keys()
+            .filter_map(|name| glyph_name_unicode(name).map(|ch| (ch, name.clone())))
+            .collect();
+        let encoding = dict
+            .get_font_encoding(doc)
+            .unwrap_or(Encoding::OneByteEncoding(&STANDARD_ENCODING));
+        for code in 0u16..=255 {
+            if !self.type3_encoding[code as usize].is_empty() {
+                continue;
+            }
+            let Ok(text) = encoding.bytes_to_string(&[code as u8]) else {
+                continue;
+            };
+            let Some(ch) = text.chars().next() else {
+                continue;
+            };
+            if let Some(name) = names_by_unicode.get(&ch) {
+                self.type3_encoding[code as usize] = name.clone();
+            }
+        }
+        // Type3 glyph space is FontMatrix-scaled; its ink box follows the
+        // font dictionary's /FontBBox (cpdf_type3font.cpp:76-86).
+        if let Ok(bbox) = dict.get_deref(b"FontBBox", doc).and_then(Object::as_array) {
+            let mut values = [0.0f64; 4];
+            let mut found = 0;
+            for (slot, object) in values.iter_mut().zip(bbox.iter()) {
+                if let Ok((_, object)) = doc.dereference(object) {
+                    if let Ok(value) = object.as_float() {
+                        *slot = f64::from(value);
+                        found += 1;
+                    }
+                }
+            }
+            if found == 4 {
+                let fm = self.font_matrix;
+                let corners = [
+                    (values[0], values[1]),
+                    (values[2], values[1]),
+                    (values[0], values[3]),
+                    (values[2], values[3]),
+                ];
+                let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+                let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for (x, y) in corners {
+                    let tx = fm[0] * x + fm[2] * y + fm[4];
+                    let ty = fm[1] * x + fm[3] * y + fm[5];
+                    min_x = min_x.min(tx);
+                    min_y = min_y.min(ty);
+                    max_x = max_x.max(tx);
+                    max_y = max_y.max(ty);
+                }
+                if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()
+                {
+                    self.bbox = [min_x, min_y, max_x, max_y];
+                }
+            }
+        }
+    }
+
+    /// Draws one CFF glyph, composing the deprecated four-argument `endchar`
+    /// seac from its StandardEncoding base and accent components
+    /// (Type 2 charstring spec, `endchar`; stet reports both codes).
+    fn cff_outline_to(
+        &self,
+        font: &CffFont,
+        gid: u32,
+        size: f64,
+        pen: &mut impl OutlinePen,
+    ) -> bool {
+        let Some(charstring) = font.char_strings.get(gid as usize) else {
+            return false;
+        };
+        let Ok(result) = execute_type2_charstring(
+            charstring,
+            &font.local_subrs,
+            &font.global_subrs,
+            font.default_width_x,
+            font.nominal_width_x,
+            false,
+        ) else {
+            return false;
+        };
+        if let Some((adx, ady, bchar, achar)) = result.seac {
+            let base_gid = type1_standard_name(bchar)
+                .and_then(|name| font.charset.iter().position(|candidate| candidate == name));
+            let accent_gid = type1_standard_name(achar)
+                .and_then(|name| font.charset.iter().position(|candidate| candidate == name));
+            let (Some(base_gid), Some(accent_gid)) = (base_gid, accent_gid) else {
+                // A component is genuinely unresolvable: draw nothing.
+                return false;
+            };
+            let base = execute_type2_charstring(
+                &font.char_strings[base_gid],
+                &font.local_subrs,
+                &font.global_subrs,
+                font.default_width_x,
+                font.nominal_width_x,
+                false,
+            );
+            let accent = execute_type2_charstring(
+                &font.char_strings[accent_gid],
+                &font.local_subrs,
+                &font.global_subrs,
+                font.default_width_x,
+                font.nominal_width_x,
+                false,
+            );
+            let (Ok(base), Ok(accent)) = (base, accent) else {
+                return false;
+            };
+            emit_stet_path(
+                &base.path,
+                font.font_matrix[0],
+                font.font_matrix[3],
+                size,
+                (0.0, 0.0),
+                pen,
+            );
+            emit_stet_path(
+                &accent.path,
+                font.font_matrix[0],
+                font.font_matrix[3],
+                size,
+                (adx, ady),
+                pen,
+            );
+            return true;
+        }
+        emit_stet_path(
+            &result.path,
+            font.font_matrix[0],
+            font.font_matrix[3],
+            size,
+            (0.0, 0.0),
+            pen,
+        );
+        true
     }
 
     fn stet_outline_to(&self, code: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
@@ -724,7 +864,10 @@ impl Font {
             let Some(charstring) = font.charstrings.get(&name) else {
                 return false;
             };
-            let Ok(result) = execute_charstring(charstring, &font.subrs, font.len_iv, false) else {
+            let lookup = |name: &str| font.charstrings.get(name).cloned();
+            let Ok(result) =
+                execute_charstring_ex(charstring, &font.subrs, font.len_iv, false, Some(&lookup))
+            else {
                 return false;
             };
             emit_stet_path(
@@ -732,6 +875,7 @@ impl Font {
                 font.font_matrix[0],
                 font.font_matrix[3],
                 size,
+                (0.0, 0.0),
                 pen,
             );
             return true;
@@ -770,27 +914,7 @@ impl Font {
             let Some(gid) = gid else {
                 return false;
             };
-            let Some(charstring) = font.char_strings.get(gid as usize) else {
-                return false;
-            };
-            let Ok(result) = execute_type2_charstring(
-                charstring,
-                &font.local_subrs,
-                &font.global_subrs,
-                font.default_width_x,
-                font.nominal_width_x,
-                false,
-            ) else {
-                return false;
-            };
-            emit_stet_path(
-                &result.path,
-                font.font_matrix[0],
-                font.font_matrix[3],
-                size,
-                pen,
-            );
-            return true;
+            return self.cff_outline_to(font, u32::from(gid), size, pen);
         }
         false
     }
@@ -1293,25 +1417,44 @@ impl Font {
         {
             self.descent = f64::from(descent) / 1000.0;
         }
-        if let Ok(bbox) = descriptor
-            .get_deref(b"FontBBox", doc)
-            .and_then(Object::as_array)
-        {
-            let mut values = [0.0; 4];
-            let mut found = 0;
-            for (slot, object) in values.iter_mut().zip(bbox.iter()) {
-                if let Ok((_, object)) = doc.dereference(object) {
-                    if let Ok(value) = object.as_float() {
-                        *slot = f64::from(value) / 1000.0;
-                        found += 1;
+        if !self.type3 {
+            if let Ok(bbox) = descriptor
+                .get_deref(b"FontBBox", doc)
+                .and_then(Object::as_array)
+            {
+                let mut values = [0.0; 4];
+                let mut found = 0;
+                for (slot, object) in values.iter_mut().zip(bbox.iter()) {
+                    if let Ok((_, object)) = doc.dereference(object) {
+                        if let Ok(value) = object.as_float() {
+                            *slot = f64::from(value) / 1000.0;
+                            found += 1;
+                        }
                     }
                 }
-            }
-            if found == 4 {
-                self.bbox = values;
+                if found == 4 {
+                    self.bbox = values;
+                }
             }
         }
     }
+}
+
+/// The `wx` operand of a Type3 CharProc's first `d0`/`d1` operator.
+fn type3_charproc_width(data: &[u8]) -> Option<f64> {
+    let content = Content::decode(data).ok()?;
+    for operation in &content.operations {
+        let expected = match operation.operator.as_str() {
+            "d0" => 2,
+            "d1" => 6,
+            _ => continue,
+        };
+        if operation.operands.len() < expected {
+            continue;
+        }
+        return operation.operands[0].as_float().ok().map(f64::from);
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1467,14 +1610,20 @@ fn emit_stet_path(
     matrix_a: f64,
     matrix_d: f64,
     size: f64,
+    offset: (f64, f64),
     pen: &mut impl OutlinePen,
 ) {
     let sx = matrix_a * size;
     let sy = matrix_d * size;
+    let (ox, oy) = offset;
     for segment in &path.segments {
         match segment {
-            StetSegment::MoveTo(x, y) => pen.move_to((x * sx) as f32, (y * sy) as f32),
-            StetSegment::LineTo(x, y) => pen.line_to((x * sx) as f32, (y * sy) as f32),
+            StetSegment::MoveTo(x, y) => {
+                pen.move_to(((x + ox) * sx) as f32, ((y + oy) * sy) as f32)
+            }
+            StetSegment::LineTo(x, y) => {
+                pen.line_to(((x + ox) * sx) as f32, ((y + oy) * sy) as f32)
+            }
             StetSegment::CurveTo {
                 x1,
                 y1,
@@ -1483,16 +1632,22 @@ fn emit_stet_path(
                 x3,
                 y3,
             } => pen.curve_to(
-                (x1 * sx) as f32,
-                (y1 * sy) as f32,
-                (x2 * sx) as f32,
-                (y2 * sy) as f32,
-                (x3 * sx) as f32,
-                (y3 * sy) as f32,
+                ((x1 + ox) * sx) as f32,
+                ((y1 + oy) * sy) as f32,
+                ((x2 + ox) * sx) as f32,
+                ((y2 + oy) * sy) as f32,
+                ((x3 + ox) * sx) as f32,
+                ((y3 + oy) * sy) as f32,
             ),
             StetSegment::ClosePath => pen.close(),
         }
     }
+}
+
+/// A StandardEncoding glyph name for a Type1/Type2 `seac` component code.
+fn type1_standard_name(code: u8) -> Option<&'static str> {
+    let name = TYPE1_STANDARD_ENCODING[code as usize];
+    (name != ".notdef").then_some(name)
 }
 
 // Helvetica advance widths for codes 32..=126, in 1/1000 em.  Arial is
@@ -2020,6 +2175,157 @@ mod tests {
         assert_eq!(font.vertical_origin(7), (250.0, 750.0));
     }
 
+    #[derive(Default)]
+    struct RecordingPen {
+        points: Vec<(f32, f32)>,
+        segments: usize,
+    }
+
+    impl skrifa::outline::OutlinePen for RecordingPen {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.points.push((x, y));
+            self.segments += 1;
+        }
+
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.points.push((x, y));
+            self.segments += 1;
+        }
+
+        fn quad_to(&mut self, _cx: f32, _cy: f32, x: f32, y: f32) {
+            self.points.push((x, y));
+            self.segments += 1;
+        }
+
+        fn curve_to(&mut self, _cx0: f32, _cy0: f32, _cx1: f32, _cy1: f32, x: f32, y: f32) {
+            self.points.push((x, y));
+            self.segments += 1;
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn cff_endchar_seac_draws_base_and_accent_at_its_offset() {
+        // Type 2 charstrings: base "A" is a triangle, accent "acute" a small
+        // triangle, and "Aacute" is the four-argument endchar seac.
+        let base = vec![139, 139, 21, 239, 139, 5, 139, 239, 5, 39, 39, 5, 14];
+        let accent = vec![139, 139, 21, 159, 139, 5, 139, 159, 5, 14];
+        // adx=100, ady=200, bchar='A' (65), achar=194 (StandardEncoding acute).
+        let composite = vec![239, 28, 0, 200, 204, 28, 0, 194, 14];
+        let cff = CffFont {
+            name: "SeacTest".to_string(),
+            font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+            font_bbox: [0.0, 0.0, 1.0, 1.0],
+            char_strings: vec![Vec::new(), base, accent, composite],
+            charset: vec![
+                ".notdef".to_string(),
+                "A".to_string(),
+                "acute".to_string(),
+                "Aacute".to_string(),
+            ],
+            encoding: vec![0; 256],
+            default_width_x: 0.0,
+            nominal_width_x: 0.0,
+            local_subrs: Vec::new(),
+            global_subrs: Vec::new(),
+            is_cid: false,
+            fd_array: Vec::new(),
+            fd_select: Vec::new(),
+            ros: None,
+            cid_to_gid: Vec::new(),
+        };
+        let font = Font {
+            parsed_cff: Some(Arc::new(cff)),
+            ..Font::default()
+        };
+        let cff = font.parsed_cff.as_ref().unwrap();
+        let mut pen = RecordingPen::default();
+        assert!(font.cff_outline_to(cff, 3, 1000.0, &mut pen));
+        assert_eq!(pen.segments, 7);
+        assert!(pen.points.contains(&(100.0, 200.0)));
+    }
+
+    #[test]
+    fn type1_seac_composes_base_and_accent() {
+        // Plain (lenIV -1) Type 1 charstrings: "A" and "acute" triangles, and
+        // "Aacute" with `0 100 200 65 194 seac`.
+        let base = vec![
+            139, 239, 13, 139, 139, 21, 239, 139, 5, 139, 239, 5, 39, 39, 5, 14,
+        ];
+        let accent = vec![139, 239, 13, 139, 139, 21, 159, 139, 5, 139, 159, 5, 14];
+        let composite = vec![139, 239, 247, 92, 204, 247, 86, 12, 6];
+        let mut encoding = vec![String::new(); 256];
+        encoding[0] = "Aacute".to_string();
+        let type1 = stet_fonts::type1_parser::Type1Font {
+            font_name: "SeacTest".to_string(),
+            font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+            font_bbox: [0.0, 0.0, 1.0, 1.0],
+            paint_type: 0,
+            encoding,
+            charstrings: [
+                ("A".to_string(), base),
+                ("acute".to_string(), accent),
+                ("Aacute".to_string(), composite),
+            ]
+            .into_iter()
+            .collect(),
+            subrs: Vec::new(),
+            len_iv: usize::MAX,
+            weight_vector: None,
+        };
+        let font = Font {
+            parsed_type1: Some(Arc::new(type1)),
+            ..Font::default()
+        };
+        let mut pen = RecordingPen::default();
+        assert!(font.stet_outline_to(0, 1000.0, &mut pen));
+        assert_eq!(pen.segments, 7);
+        assert!(pen.points.contains(&(100.0, 200.0)));
+    }
+
+    #[test]
+    fn type3_width_falls_back_to_charproc_d0_and_font_bbox() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let a = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 0 0 100 100 re f".to_vec(),
+        ));
+        let b = doc.add_object(Stream::new(
+            dictionary! {},
+            b"600 0 0 0 200 200 d1 0 0 200 200 re f".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => a, "B" => b },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "FirstChar" => 65,
+            // A's /Widths entry is zero, so its d0 width wins; B is outside
+            // the array and resolves through StandardEncoding's "B".
+            "Widths" => vec![0.into()],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.width(65), 500.0);
+        assert_eq!(font.width(66), 600.0);
+        assert!((font.bbox[0] - 0.0).abs() < 1e-6);
+        assert!((font.bbox[1] - 0.0).abs() < 1e-6);
+        assert!((font.bbox[2] - 1.0).abs() < 1e-6);
+        assert!((font.bbox[3] - 1.0).abs() < 1e-6);
+    }
+
     #[test]
     fn differences_names_drive_cff_outline_lookup() {
         // A FontFile3/Type1C (bare CFF) simple font whose PDF `/Encoding
@@ -2031,7 +2337,7 @@ mod tests {
         let mut doc = torcular_syntax::lopdf::Document::new();
         let cff_id = doc.add_object(Stream::new(
             dictionary! {},
-            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+            include_bytes!("../data/fonts/FoxitFixed.cff").to_vec(),
         ));
         let descriptor_id = doc.add_object(dictionary! {
             "Type" => "FontDescriptor",
@@ -2084,7 +2390,7 @@ mod tests {
         let mut doc = torcular_syntax::lopdf::Document::new();
         let cff_id = doc.add_object(Stream::new(
             Dictionary::default(),
-            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+            include_bytes!("../data/fonts/FoxitFixed.cff").to_vec(),
         ));
         let descriptor_id = doc.add_object(dictionary! {
             "Type" => "FontDescriptor",
@@ -2439,7 +2745,7 @@ end"
         let mut doc = torcular_syntax::lopdf::Document::new();
         let cff_id = doc.add_object(Stream::new(
             Dictionary::default(),
-            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+            include_bytes!("../data/fonts/FoxitFixed.cff").to_vec(),
         ));
         let descriptor_id = doc.add_object(dictionary! {
             "Type" => "FontDescriptor",
