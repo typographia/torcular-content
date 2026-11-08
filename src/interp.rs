@@ -1535,24 +1535,29 @@ impl Interpreter {
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     if let Some(image) = self.images.get(name).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
-                        let tint = image
-                            .image_mask
-                            .then(|| with_alpha(self.fill, self.fill_alpha));
-                        self.push_op(DrawOp::Image {
-                            bbox,
-                            matrix: [
-                                self.core.ctm.a as f32,
-                                self.core.ctm.b as f32,
-                                self.core.ctm.c as f32,
-                                self.core.ctm.d as f32,
-                                self.core.ctm.e as f32,
-                                self.core.ctm.f as f32,
-                            ],
-                            image,
-                            tint,
-                            alpha: self.fill_alpha,
-                            blend: self.blend,
-                        });
+                        let matrix = [
+                            self.core.ctm.a as f32,
+                            self.core.ctm.b as f32,
+                            self.core.ctm.c as f32,
+                            self.core.ctm.d as f32,
+                            self.core.ctm.e as f32,
+                            self.core.ctm.f as f32,
+                        ];
+                        if self.emit_stencil_pattern(&image, matrix, bbox) {
+                            // Painted through the stencil below.
+                        } else {
+                            let tint = image
+                                .image_mask
+                                .then(|| with_alpha(self.fill, self.fill_alpha));
+                            self.push_op(DrawOp::Image {
+                                bbox,
+                                matrix,
+                                image,
+                                tint,
+                                alpha: self.fill_alpha,
+                                blend: self.blend,
+                            });
+                        }
                     } else if let Some(form) = self.forms.get(name).cloned() {
                         let identity = form
                             .object_id
@@ -2083,6 +2088,72 @@ impl Interpreter {
         }
         let frame = self.frames.pop().expect("pushed above");
         self.push_frame_to_parent(frame);
+        true
+    }
+
+    /// An `/ImageMask` painted while a fill pattern is selected uses the
+    /// stencil as the pattern's mask instead of tinting with the last solid
+    /// colour (pdfium cpdf_imagerenderer.cpp:330-390 `DrawPatternImage`;
+    /// pdf.js canvas.js:4080-4120 fills the mask canvas with the pattern
+    /// using `source-in`).
+    fn emit_stencil_pattern(
+        &mut self,
+        image: &Arc<ImageData>,
+        matrix: [f32; 6],
+        bbox: Rect,
+    ) -> bool {
+        if !image.image_mask {
+            return false;
+        }
+        let pattern = self.fill_pattern.clone();
+        let shading_pattern = self.fill_shading_pattern.clone();
+        if pattern.is_none() && shading_pattern.is_none() {
+            return false;
+        }
+        let segments = unit_square_segments(self.core.ctm);
+        let saved_fill_alpha = self.fill_alpha;
+        let saved_blend = self.blend;
+        self.frames.push(Frame {
+            clip: None,
+            clip_segments: None,
+            clip_even_odd: false,
+            alpha: None,
+            blend: BlendMode::Normal,
+            soft_mask: None,
+            soft_mask_luminosity: false,
+            soft_mask_transfer: None,
+            ops: Vec::new(),
+            isolated: false,
+            knockout: false,
+        });
+        // The pattern is painted at full alpha and Normal blend; the stencil
+        // op applies the graphics-state alpha and blend to the result once.
+        self.fill_alpha = 1.0;
+        self.blend = BlendMode::Normal;
+        let mut drawn = false;
+        if let Some(shading) = &shading_pattern {
+            drawn = self.emit_shading_pattern(shading, &segments, bbox);
+        }
+        if !drawn {
+            if let Some(pattern) = &pattern {
+                self.emit_tiling_pattern(pattern, &segments, bbox);
+                drawn = true;
+            }
+        }
+        self.fill_alpha = saved_fill_alpha;
+        self.blend = saved_blend;
+        let frame = self.frames.pop().expect("pushed above");
+        if !drawn {
+            return false;
+        }
+        self.push_op(DrawOp::StencilMask {
+            mask: image.clone(),
+            matrix,
+            bbox,
+            alpha: saved_fill_alpha,
+            blend: saved_blend,
+            ops: frame.ops,
+        });
         true
     }
 
@@ -5087,6 +5158,26 @@ fn image_data_depth(
     })
 }
 
+/// The image unit square as a page-space path, used when the image stencil
+/// masks a fill pattern.
+fn unit_square_segments(ctm: Matrix) -> Vec<PathSegment> {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let mut points = corners.iter().map(|(x, y)| {
+        let (px, py) = ctm.apply_xy(*x, *y);
+        Point::new(
+            (px * 1_000_000.0).round() as i64,
+            (py * 1_000_000.0).round() as i64,
+        )
+    });
+    let first = points.next().expect("four corners");
+    let mut segments = vec![PathSegment::MoveTo(first)];
+    for point in points {
+        segments.push(PathSegment::LineTo(point));
+    }
+    segments.push(PathSegment::Close);
+    segments
+}
+
 fn unit_square_bbox(ctm: Matrix) -> Rect {
     let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
     let mut min_x = f64::INFINITY;
@@ -5685,7 +5776,24 @@ end
         alphas
     }
 
-    fn centre_pixel(display_list: &DisplayList) -> [u8; 4] {
+    fn find_stencil(ops: &[DrawOp]) -> Option<&DrawOp> {
+        for op in ops {
+            match op {
+                DrawOp::StencilMask { .. } => return Some(op),
+                DrawOp::Group { ops, .. }
+                | DrawOp::Clip { ops, .. }
+                | DrawOp::SoftMask { ops, .. } => {
+                    if let Some(stencil) = find_stencil(ops) {
+                        return Some(stencil);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn pixel_at(display_list: &DisplayList, x: usize, y: usize) -> [u8; 4] {
         let viewport = torcular_render::Viewport {
             x: 0.0,
             y: 0.0,
@@ -5695,10 +5803,14 @@ end
             rotate: 0,
         };
         let pixmap = torcular_render::render(display_list, &viewport).expect("renders");
-        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        let offset = (y * pixmap.width() as usize + x) * 4;
         pixmap.data()[offset..offset + 4]
             .try_into()
             .expect("four channels")
+    }
+
+    fn centre_pixel(display_list: &DisplayList) -> [u8; 4] {
+        pixel_at(display_list, 50, 50)
     }
 
     #[test]
@@ -5752,6 +5864,83 @@ end
         // Two 50% marks over each other reach 75%.
         let pixel = centre_pixel(&display_list);
         assert!((55..=72).contains(&pixel[1]), "{pixel:?}");
+    }
+
+    #[test]
+    fn an_image_mask_is_tinted_with_the_fill_pattern() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+                "Resources" => dictionary! {},
+            },
+            b"0 0 10 10 re 0 1 0 rg f".to_vec(),
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 1,
+                "BitsPerComponent" => 1,
+                "ImageMask" => true,
+            },
+            vec![0b1000_0000],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! {
+                "P1" => pattern_id,
+            },
+            "XObject" => dictionary! {
+                "Im1" => image_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P1 scn q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::StencilMask { mask, ops, .. }) = find_stencil(&display_list.ops) else {
+            panic!("expected a pattern-tinted stencil");
+        };
+        assert!(mask.image_mask);
+        assert!(!ops.is_empty(), "the pattern marks are inside the stencil");
+        // Sample 0 (left half) paints, sample 1 (right half) is transparent;
+        // the pattern paints green.
+        assert_eq!(pixel_at(&display_list, 25, 50), [255, 255, 255, 255]);
+        let green = pixel_at(&display_list, 75, 50);
+        assert!(
+            green[1] > 240 && green[0] < 16 && green[2] < 16,
+            "{green:?}"
+        );
     }
 
     #[test]
