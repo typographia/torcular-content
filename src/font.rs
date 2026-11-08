@@ -82,6 +82,10 @@ pub struct Font {
     pub shift_jis: bool,
     /// GBK/GB18030 variable-length source codes.
     pub gbk: bool,
+    /// A simple `/Subtype /TrueType` font with one of the five Chinese
+    /// family names but no `/FontFile2`; pdfium treats it as GBK-EUC-H over
+    /// Adobe-GB1 (`cpdf_font.cpp:316-330`, `cpdf_cidfont.cpp:887-901`).
+    pub gb2312: bool,
     /// `/DW`, in 1/1000 em.
     pub default_width: f64,
     /// Vertical metrics from `/W2`, keyed by CID.  Each entry is
@@ -173,6 +177,7 @@ impl Default for Font {
             cid_unicode: None,
             shift_jis: false,
             gbk: false,
+            gb2312: false,
             default_width: 1000.0,
             vertical_widths: BTreeMap::new(),
             default_vertical_width: -1000.0,
@@ -235,6 +240,23 @@ fn glyph_name_unicode(name: &str) -> Option<char> {
     char::decode_utf16([glyph.utf16_code_unit()])
         .next()
         .and_then(Result::ok)
+}
+
+/// The five GBK-encoded Chinese family names pdfium promotes to a GBK CID
+/// font when a simple TrueType font has no `/FontFile2`
+/// (`cpdf_font.cpp:43-50,316-330`).
+fn chinese_gb2312_name(bytes: &[u8]) -> Option<&'static str> {
+    const NAMES: [(&[u8], &str); 5] = [
+        (b"\xCB\xCE\xCC\xE5", "SimSun"),
+        (b"\xBF\xAC\xCC\xE5", "KaiTi"),
+        (b"\xBA\xDA\xCC\xE5", "SimHei"),
+        (b"\xB7\xC2\xCB\xCE", "FangSong"),
+        (b"\xD0\xC2\xCB\xCE", "NSimSun"),
+    ];
+    NAMES
+        .iter()
+        .find(|(prefix, _)| bytes.starts_with(prefix))
+        .map(|(_, name)| *name)
 }
 
 /// pdfium's Windows Symbol mapping: try the 0x00/0xF0/0xF1/0xF2 high-byte
@@ -316,13 +338,32 @@ impl Font {
     pub fn from_dict_with_search(doc: &Document, dict: &Dictionary, search: &FontSearch) -> Self {
         let mut font = Self::default();
 
+        let mut base_bytes: &[u8] = b"";
         if let Ok(name) = dict.get_deref(b"BaseFont", doc).and_then(Object::as_name) {
+            base_bytes = name;
             font.base_name = String::from_utf8_lossy(name).into_owned();
         }
 
         if let Ok(subtype) = dict.get_deref(b"Subtype", doc).and_then(Object::as_name) {
             font.composite = subtype == b"Type0";
             font.type3 = subtype == b"Type3";
+            if subtype == b"TrueType" {
+                if let Some(name) = chinese_gb2312_name(base_bytes) {
+                    let has_font_file2 = dict
+                        .get_deref(b"FontDescriptor", doc)
+                        .and_then(Object::as_dict)
+                        .is_ok_and(|descriptor| descriptor.get(b"FontFile2").is_ok());
+                    if !has_font_file2 {
+                        font.composite = true;
+                        font.gb2312 = true;
+                        font.code_len = 2;
+                        font.gbk = true;
+                        font.cid_from_code = cmap::predefined(b"GBK-EUC-H");
+                        font.cid_unicode = cmap::adobe_gb1_ucs2();
+                        font.base_name = name.to_string();
+                    }
+                }
+            }
         }
 
         if let Ok(matrix) = dict
@@ -354,7 +395,9 @@ impl Font {
             font.read_type3(doc, dict);
         }
 
-        if font.composite {
+        if font.gb2312 {
+            // Configured as GBK-EUC-H above; there is no descendant dict.
+        } else if font.composite {
             font.code_len = 2;
             let encoding = dict
                 .get_deref(b"Encoding", doc)
@@ -525,6 +568,15 @@ impl Font {
                 }
             }
             return standard_width(&self.base_name, code, self.win_ansi);
+        }
+        if self.gb2312 && code < 0x80 {
+            // LoadGB2312 sets ansi_widths_fixed_: ASCII is 500, controls 0
+            // (cpdf_cidfont.cpp:573-586).
+            return if (0x20..=0x7e).contains(&code) {
+                500.0
+            } else {
+                0.0
+            };
         }
         self.cid_widths
             .get(&self.cid(code))
@@ -2510,6 +2562,34 @@ mod tests {
         assert_eq!(predefined.glyph_id(&font_ref, 0x41, 2), Some(expected));
         let identity = make_font(b"Identity-H");
         assert_eq!(identity.glyph_id(&font_ref, 0x41, 2), Some(0x41));
+    }
+
+    #[test]
+    fn chinese_truetype_without_program_becomes_gbk_cid_font() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        // GBK-encoded "宋体" (Song typeface).
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => Object::Name(vec![0xCB, 0xCE, 0xCC, 0xE5]),
+            "FirstChar" => 0,
+            "LastChar" => 255,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert!(font.composite);
+        assert!(font.gb2312);
+        assert_eq!(font.base_name, "SimSun");
+        assert_eq!(font.width(0x20), 500.0);
+        assert_eq!(font.width(0x41), 500.0);
+        assert_eq!(font.width(0x1f), 0.0);
+        // GBK 0xBABA is 汉; GB1 supplies the Unicode value.
+        assert_eq!(font.decode(0xbaba, 2), "汉");
+        assert_eq!(font.code_chunks(&[0xba, 0xba]).len(), 1);
     }
 
     #[test]
