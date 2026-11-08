@@ -11,7 +11,7 @@ use std::sync::Arc;
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
-    BlendMode, ClipStroke, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter,
+    BlendMode, ClipStroke, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, ImageData, ImageFilter,
     PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
 };
 use torcular_syntax::lopdf::content::Content;
@@ -1990,7 +1990,7 @@ impl Interpreter {
                     width: self.line_width,
                     stroke_style: self.stroke_style(),
                     even_odd,
-                    glyph_origin: None,
+                    glyph: None,
                     blend: self.blend,
                 });
             }
@@ -2010,7 +2010,7 @@ impl Interpreter {
                     width: self.line_width,
                     stroke_style: self.stroke_style(),
                     even_odd,
-                    glyph_origin: None,
+                    glyph: None,
                     blend: self.blend,
                 });
             }
@@ -2024,7 +2024,7 @@ impl Interpreter {
                 width: self.line_width,
                 stroke_style: self.stroke_style(),
                 even_odd,
-                glyph_origin: None,
+                glyph: None,
                 blend: self.blend,
             });
         }
@@ -2719,7 +2719,18 @@ impl Interpreter {
                     if (4..=7).contains(&mode) && self.hidden_depth == 0 {
                         self.text_clip.extend_from_slice(&pen.segments);
                     }
-                    let glyph_origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
+                    // pdfium only snaps bitmap glyph origins for fill-only
+                    // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
+                    // Type3/pattern text take the outline path, which keeps
+                    // the exact position.
+                    let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
+                        (mode == 0 && !font.type3).then_some(GlyphSnap {
+                            origin: glyph.origin,
+                            advance: glyph.advance,
+                            run: self.core.text_object,
+                            size: glyph.font_size as f32 / 1_000_000.0,
+                        })
+                    });
                     if matches!(mode, 0 | 2 | 4 | 6) {
                         let shading_pattern = self.fill_shading_pattern.clone();
                         let pattern = self.fill_pattern.clone();
@@ -2743,7 +2754,7 @@ impl Interpreter {
                                     width: 0.0,
                                     stroke_style: None,
                                     even_odd: false,
-                                    glyph_origin,
+                                    glyph: glyph_snap,
                                     blend: self.blend,
                                 });
                             }
@@ -2768,7 +2779,7 @@ impl Interpreter {
                                 width: self.line_width,
                                 stroke_style: self.stroke_style(),
                                 even_odd: false,
-                                glyph_origin,
+                                glyph: None,
                                 blend: self.blend,
                             });
                         }
@@ -5789,7 +5800,7 @@ fn fill_rect_op(rect: Rect, color: [f32; 4], blend: BlendMode) -> DrawOp {
         width: 0.0,
         stroke_style: None,
         even_odd: false,
-        glyph_origin: None,
+        glyph: None,
         blend,
     }
 }
@@ -6834,6 +6845,49 @@ end
         assert_eq!(glyph.origin.y, 200_000_000);
         assert_eq!(glyph.advance.x, 7_200_000);
         assert_eq!(glyph.advance.y, 0);
+    }
+
+    #[test]
+    fn fill_only_text_carries_glyph_snapping_data() {
+        let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td (AW) Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_page, display_list) = interpreter.finish_page();
+        let glyphs = display_list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Path {
+                    glyph: Some(glyph), ..
+                } => Some(*glyph),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(glyphs.len(), 2, "{display_list:?}");
+        // The unsnapped origin and advance come from the layout glyph, and
+        // both glyphs belong to the same text object's run.
+        assert_eq!(glyphs[0].origin.x, 100_000_000);
+        assert_eq!(glyphs[0].advance.x, 7_200_000);
+        assert_eq!(glyphs[0].run, glyphs[1].run);
+        assert_eq!(glyphs[1].origin.x, 107_200_000);
+        assert!((glyphs[0].size - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stroked_and_pattern_text_keeps_the_exact_outline_origin() {
+        // pdfium sends stroke/fill+stroke text through the outline path,
+        // which does not snap the bitmap glyph origin.
+        let (doc, page_id) = page_with_text("BT /F1 12 Tf 2 Tr 100 200 Td (A) Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_page, display_list) = interpreter.finish_page();
+        assert!(
+            display_list
+                .ops
+                .iter()
+                .all(|op| !matches!(op, DrawOp::Path { glyph: Some(_), .. })),
+            "{display_list:?}"
+        );
     }
 
     /// A page with one annotation whose `/AP /N` form draws `content`, for
