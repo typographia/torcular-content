@@ -13,10 +13,28 @@ pub enum LinkTarget {
     Uri(String),
     /// A named destination that was not resolved.
     Named(String),
-    /// A remote file destination or launch action.
+    /// A `/Named` action such as `NextPage`, `PrevPage` or `Print`.
+    NamedAction(String),
+    /// A JavaScript action; the script text, or a URL recovered from it.
+    JavaScript(String),
+    /// A remote file destination (`/GoToR`) or launch action.
     Remote {
         file: Option<String>,
         page: Option<u32>,
+    },
+    /// A `/GoToE` action targeting an embedded file.
+    Embedded {
+        /// Target name from `/T /N`.
+        name: Option<String>,
+        /// Target file specification from `/F`, when present.
+        file: Option<String>,
+        page: Option<u32>,
+    },
+    /// A `/SetOCGState` action.  Entries are `ON`/`OFF`/`Toggle` names and
+    /// object references formatted as `"object generation"`.
+    SetOcgState {
+        states: Vec<String>,
+        preserve_rb: bool,
     },
     /// A link with no usable action/destination.
     None,
@@ -93,49 +111,215 @@ fn rect_from_array(array: &[Object]) -> Option<Rect> {
     ))
 }
 
+/// Resolves a link's target, mirroring pdf.js `Catalog.parseDestDictionary`.
+///
+/// Precedence: `/A`; otherwise `/Dest` (which some generators write as an
+/// action dictionary); otherwise `/AA /D` (MouseDown) then `/AA /U`
+/// (MouseUp).  Every action form named by the rule is represented rather than
+/// silently becoming `None`.
 fn link_target(
     document: &Document,
     dict: &torcular_syntax::Dictionary,
     page_by_id: &std::collections::BTreeMap<torcular_syntax::ObjectId, u32>,
 ) -> LinkTarget {
     if let Ok(action) = dict.get_deref(b"A", document).and_then(Object::as_dict) {
-        let kind = action.get(b"S").and_then(Object::as_name).ok();
-        match kind {
-            Some(b"URI") => {
-                if let Ok(uri) = action.get(b"URI").and_then(Object::as_str) {
-                    return LinkTarget::Uri(decode_pdf_string(uri));
-                }
-            }
-            Some(b"GoTo") => {
-                if let Ok(dest) = action.get_deref(b"D", document) {
-                    return destination_target(document, dest, page_by_id);
-                }
-            }
-            Some(b"GoToR") | Some(b"Launch") => {
-                let file = action.get(b"F").ok().and_then(|object| {
-                    object.as_str().ok().map(decode_pdf_string).or_else(|| {
-                        object.as_dict().ok().and_then(|dict| {
-                            dict.get(b"UF")
-                                .or_else(|_| dict.get(b"F"))
-                                .ok()
-                                .and_then(|object| object.as_str().ok())
-                                .map(decode_pdf_string)
-                        })
-                    })
-                });
-                let page = action
-                    .get_deref(b"D", document)
-                    .ok()
-                    .and_then(|dest| page_from_destination(document, dest, page_by_id));
-                return LinkTarget::Remote { file, page };
-            }
-            _ => {}
-        }
+        // An action dictionary is authoritative: pdf.js does not fall back to
+        // /Dest after an unsupported or malformed /A.
+        return action_target(document, action, page_by_id);
     }
     if let Ok(dest) = dict.get_deref(b"Dest", document) {
+        // A /Dest that is a dictionary may be a malformed action dictionary
+        // (pdf.js treats it as one when it carries /S), or a destination
+        // dictionary whose /D is dereferenced below.
+        if let Ok(action) = dest.as_dict() {
+            if action.get(b"S").is_ok() {
+                return action_target(document, action, page_by_id);
+            }
+        }
         return destination_target(document, dest, page_by_id);
     }
+    if let Ok(actions) = dict.get_deref(b"AA", document).and_then(Object::as_dict) {
+        for key in [b"D".as_slice(), b"U".as_slice()] {
+            if let Ok(action) = actions.get_deref(key, document).and_then(Object::as_dict) {
+                let target = action_target(document, action, page_by_id);
+                if target != LinkTarget::None {
+                    return target;
+                }
+            }
+        }
+    }
     LinkTarget::None
+}
+
+fn action_target(
+    document: &Document,
+    action: &torcular_syntax::Dictionary,
+    page_by_id: &std::collections::BTreeMap<torcular_syntax::ObjectId, u32>,
+) -> LinkTarget {
+    let kind = action.get(b"S").and_then(Object::as_name).ok();
+    match kind {
+        Some(b"URI") => action
+            .get_deref(b"URI", document)
+            .ok()
+            .and_then(|object| uri_text(document, object))
+            .map(LinkTarget::Uri)
+            .unwrap_or(LinkTarget::None),
+        Some(b"GoTo") => action
+            .get_deref(b"D", document)
+            .map(|dest| destination_target(document, dest, page_by_id))
+            .unwrap_or(LinkTarget::None),
+        Some(b"GoToR") | Some(b"Launch") => {
+            let file = action
+                .get_deref(b"F", document)
+                .ok()
+                .and_then(|object| file_spec_name(document, object));
+            let page = action
+                .get_deref(b"D", document)
+                .ok()
+                .and_then(|dest| remote_page_from_destination(document, dest));
+            LinkTarget::Remote { file, page }
+        }
+        Some(b"GoToE") => {
+            let target = action
+                .get_deref(b"T", document)
+                .ok()
+                .and_then(|object| object.as_dict().ok());
+            let name = target
+                .and_then(|target| target.get_deref(b"N", document).ok())
+                .and_then(|object| name_or_string_text(document, object));
+            let file = action
+                .get_deref(b"F", document)
+                .ok()
+                .and_then(|object| file_spec_name(document, object));
+            let page = action
+                .get_deref(b"D", document)
+                .ok()
+                .and_then(|dest| remote_page_from_destination(document, dest));
+            LinkTarget::Embedded { name, file, page }
+        }
+        Some(b"Named") => action
+            .get_deref(b"N", document)
+            .ok()
+            .and_then(|object| name_or_string_text(document, object))
+            .map(LinkTarget::NamedAction)
+            .unwrap_or(LinkTarget::None),
+        Some(b"JavaScript") => action
+            .get_deref(b"JS", document)
+            .ok()
+            .and_then(javascript_text)
+            .filter(|script| !script.is_empty())
+            .map(LinkTarget::JavaScript)
+            .unwrap_or(LinkTarget::None),
+        Some(b"SetOCGState") => ocg_state_target(document, action),
+        _ => LinkTarget::None,
+    }
+}
+
+fn uri_text(document: &Document, object: &Object) -> Option<String> {
+    match object {
+        // Some bad PDFs write the URL as a name: pdf.js prefixes a slash.
+        Object::Name(bytes) => Some(format!("/{}", String::from_utf8_lossy(bytes))),
+        other => name_or_string_text(document, other),
+    }
+}
+
+fn name_or_string_text(document: &Document, object: &Object) -> Option<String> {
+    let object = resolve(document, object)?;
+    match object {
+        Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+        _ => None,
+    }
+}
+
+/// A file specification, either a plain string or a dictionary whose `/UF`
+/// (Unicode) name is preferred over `/F` (cpdf_filespec.cpp:95-155).
+fn file_spec_name(document: &Document, object: &Object) -> Option<String> {
+    match resolve(document, object)? {
+        Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+        Object::Dictionary(dict) => {
+            for key in [b"UF".as_slice(), b"F".as_slice()] {
+                if let Some(name) = dict
+                    .get_deref(key, document)
+                    .ok()
+                    .and_then(|value| name_or_string_text(document, value))
+                {
+                    return Some(name);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn javascript_text(object: &Object) -> Option<String> {
+    match object {
+        Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+        Object::Stream(stream) => {
+            // Scripts are small; a bounded decode keeps a hostile stream from
+            // turning link enumeration into a decompression bomb.
+            const MAX_SCRIPT_BYTES: usize = 1 << 20;
+            let data = stream
+                .decompressed_content_with_limit(MAX_SCRIPT_BYTES)
+                .ok()?;
+            match std::str::from_utf8(&data) {
+                Ok(text) => Some(text.to_string()),
+                Err(_) => Some(decode_pdf_string(&data)),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn ocg_state_target(document: &Document, action: &torcular_syntax::Dictionary) -> LinkTarget {
+    let Some(state) = action
+        .get_deref(b"State", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    else {
+        return LinkTarget::None;
+    };
+    if state.is_empty() {
+        return LinkTarget::None;
+    }
+    let mut states = Vec::with_capacity(state.len());
+    for entry in state {
+        match entry {
+            Object::Name(name) => {
+                let name = String::from_utf8_lossy(name).into_owned();
+                if matches!(name.as_str(), "ON" | "OFF" | "Toggle") {
+                    states.push(name);
+                } else {
+                    // One invalid entry invalidates the action, as pdf.js.
+                    return LinkTarget::None;
+                }
+            }
+            Object::Reference(id) => states.push(format!("{}/{}", id.0, id.1)),
+            _ => return LinkTarget::None,
+        }
+    }
+    let preserve_rb = action
+        .get(b"PreserveRB")
+        .ok()
+        .and_then(|object| object.as_bool().ok())
+        != Some(false);
+    LinkTarget::SetOcgState {
+        states,
+        preserve_rb,
+    }
+}
+
+/// Follows indirect references (bounded) for an action entry.
+fn resolve<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Object> {
+    let mut current = object;
+    for _ in 0..8 {
+        match current {
+            Object::Reference(id) => current = document.get_object(*id).ok()?,
+            other => return Some(other),
+        }
+    }
+    None
 }
 
 fn destination_target(
@@ -236,6 +420,20 @@ fn lookup_name_tree(
     None
 }
 
+/// An integer destination page in the *remote* document.  There is no local
+/// page count to bound it against (pdf.js `fetchRemoteDest`).
+fn remote_page_from_destination(document: &Document, destination: &Object) -> Option<u32> {
+    let destination = match destination {
+        Object::Reference(id) => document.get_object(*id).ok()?,
+        other => other,
+    };
+    let array = destination.as_array().ok()?;
+    match array.first()? {
+        Object::Integer(number) => u32::try_from(*number).ok()?.checked_add(1),
+        _ => None,
+    }
+}
+
 fn page_from_destination(
     document: &Document,
     destination: &Object,
@@ -262,6 +460,7 @@ fn page_from_destination(
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Document, Object};
+    use torcular_syntax::ObjectId;
 
     #[test]
     fn resolves_named_destinations_name_tree_first() {
@@ -396,5 +595,299 @@ mod tests {
         );
         assert_eq!(links[1].target, LinkTarget::Page(1));
         assert_eq!(links[2].target, LinkTarget::Page(1));
+    }
+
+    fn link_object(document: &mut Document, extra: torcular_syntax::Dictionary) -> ObjectId {
+        let mut dict = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        };
+        for (key, value) in extra.iter() {
+            dict.set(key.clone(), value.clone());
+        }
+        document.add_object(dict)
+    }
+
+    #[test]
+    fn covers_named_javascript_gotoe_and_ocg_state_actions() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let script_id = document.add_object(torcular_syntax::lopdf::Stream::new(
+            dictionary! {},
+            b"this.print();".to_vec(),
+        ));
+        let named = link_object(
+            &mut document,
+            dictionary! { "A" => dictionary! { "S" => "Named", "N" => "NextPage" } },
+        );
+        let javascript = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::string_literal(b"app.alert(1);".to_vec()),
+                },
+            },
+        );
+        let javascript_stream = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::Reference(script_id),
+                },
+            },
+        );
+        let gotoe = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "GoToE",
+                    "T" => dictionary! {
+                        "R" => "C",
+                        "N" => Object::string_literal(b"chapter.pdf".to_vec()),
+                    },
+                    "F" => Object::string_literal(b"container.pdf".to_vec()),
+                    "D" => vec![0.into(), Object::Name(b"Fit".to_vec())],
+                },
+            },
+        );
+        let ocg = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "SetOCGState",
+                    "State" => vec![
+                        Object::Name(b"ON".to_vec()),
+                        Object::Reference((42, 0)),
+                        Object::Name(b"OFF".to_vec()),
+                    ],
+                    "PreserveRB" => Object::Boolean(false),
+                },
+            },
+        );
+        let aa_uri = link_object(
+            &mut document,
+            dictionary! {
+                "AA" => dictionary! {
+                    "D" => dictionary! {
+                        "S" => "URI",
+                        "URI" => Object::string_literal(b"https://example.com".to_vec()),
+                    },
+                },
+            },
+        );
+        let aa_named = link_object(
+            &mut document,
+            dictionary! {
+                "AA" => dictionary! {
+                    "U" => dictionary! { "S" => "Named", "N" => "PrevPage" },
+                },
+            },
+        );
+        let dest_dict = link_object(
+            &mut document,
+            dictionary! {
+                "Dest" => dictionary! {
+                    "D" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+                },
+            },
+        );
+        let remote = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "GoToR",
+                    "F" => dictionary! { "UF" => Object::string_literal(b"other.pdf".to_vec()) },
+                    "D" => vec![2.into(), Object::Name(b"Fit".to_vec())],
+                },
+            },
+        );
+        let launch = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "Launch",
+                    "F" => Object::string_literal(b"launch.pdf".to_vec()),
+                },
+            },
+        );
+        document.get_dictionary_mut(page_id).unwrap().set(
+            "Annots",
+            vec![
+                named,
+                javascript,
+                javascript_stream,
+                gotoe,
+                ocg,
+                aa_uri,
+                aa_named,
+                dest_dict,
+                remote,
+                launch,
+            ]
+            .into_iter()
+            .map(Object::Reference)
+            .collect::<Vec<_>>(),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let links = document_links(&document);
+        let targets = links
+            .iter()
+            .map(|link| link.target.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(targets.len(), 10);
+        assert_eq!(targets[0], LinkTarget::NamedAction("NextPage".to_string()));
+        assert_eq!(
+            targets[1],
+            LinkTarget::JavaScript("app.alert(1);".to_string())
+        );
+        assert_eq!(
+            targets[2],
+            LinkTarget::JavaScript("this.print();".to_string())
+        );
+        assert_eq!(
+            targets[3],
+            LinkTarget::Embedded {
+                name: Some("chapter.pdf".to_string()),
+                file: Some("container.pdf".to_string()),
+                page: Some(1),
+            }
+        );
+        assert_eq!(
+            targets[4],
+            LinkTarget::SetOcgState {
+                states: vec!["ON".to_string(), "42/0".to_string(), "OFF".to_string()],
+                preserve_rb: false,
+            }
+        );
+        assert_eq!(
+            targets[5],
+            LinkTarget::Uri("https://example.com".to_string())
+        );
+        assert_eq!(targets[6], LinkTarget::NamedAction("PrevPage".to_string()));
+        assert_eq!(targets[7], LinkTarget::Page(1));
+        assert_eq!(
+            targets[8],
+            LinkTarget::Remote {
+                file: Some("other.pdf".to_string()),
+                page: Some(3),
+            }
+        );
+        assert_eq!(
+            targets[9],
+            LinkTarget::Remote {
+                file: Some("launch.pdf".to_string()),
+                page: None,
+            }
+        );
+        assert!(
+            targets.iter().all(|target| *target != LinkTarget::None),
+            "an action form became None: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn action_precedence_prefers_a_then_dest_then_aa() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let dest = || vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())];
+        // /A wins over /Dest and /AA.
+        let with_a = link_object(
+            &mut document,
+            dictionary! {
+                "A" => dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::string_literal(b"https://a.example".to_vec()),
+                },
+                "Dest" => dest(),
+                "AA" => dictionary! {
+                    "D" => dictionary! {
+                        "S" => "URI",
+                        "URI" => Object::string_literal(b"https://aa.example".to_vec()),
+                    },
+                },
+            },
+        );
+        // /Dest wins over /AA.
+        let with_dest = link_object(
+            &mut document,
+            dictionary! {
+                "Dest" => dest(),
+                "AA" => dictionary! {
+                    "D" => dictionary! {
+                        "S" => "URI",
+                        "URI" => Object::string_literal(b"https://aa.example".to_vec()),
+                    },
+                },
+            },
+        );
+        // /AA /D wins over /AA /U.
+        let with_aa = link_object(
+            &mut document,
+            dictionary! {
+                "AA" => dictionary! {
+                    "D" => dictionary! {
+                        "S" => "URI",
+                        "URI" => Object::string_literal(b"https://down.example".to_vec()),
+                    },
+                    "U" => dictionary! { "S" => "Named", "N" => "Print" },
+                },
+            },
+        );
+        document.get_dictionary_mut(page_id).unwrap().set(
+            "Annots",
+            vec![
+                Object::Reference(with_a),
+                Object::Reference(with_dest),
+                Object::Reference(with_aa),
+            ],
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let links = document_links(&document);
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://a.example".to_string())
+        );
+        assert_eq!(links[1].target, LinkTarget::Page(1));
+        assert_eq!(
+            links[2].target,
+            LinkTarget::Uri("https://down.example".to_string())
+        );
     }
 }
