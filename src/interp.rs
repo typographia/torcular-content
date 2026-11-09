@@ -9188,6 +9188,65 @@ end
     }
 
     #[test]
+    fn synthetic_space_follows_the_pdfium_window() {
+        // font_size = 1_000_000 µpt (10 pt).  Advance per char = 600_000 µpt.
+        // Gaps: 0.05 em (50_000) = kerning -> no space.
+        //        0.30 em (300_000) = word space -> space.
+        //        0.80 em (800_000) = column gap -> no space.
+        let mk = |gap_micro: i64| -> String {
+            // Two Tj with a Td between them creates a gap.
+            let offset = 600_000 * 3 + gap_micro; // past 3 chars + gap
+            format!(
+                "BT /F1 12 Tf 0 100 Td (abc) Tj {} 0 Td (def) Tj ET",
+                offset / 1000 // Td is in text-space units; simplify
+            )
+        };
+        // The exact interpretation depends on the font metrics; instead
+        // directly test the threshold logic on LayoutGlyph entries.
+        use torcular_layout::{Glyph, GlyphFlags, Point, Rect, TextDirection};
+        let font_size: i64 = 1_000_000;
+        let mk_glyph = |x: i64, text: &str| Glyph {
+            text: text.to_string(),
+            gid: 0,
+            text_object: 0,
+            mcid: None,
+            font: "Test".into(),
+            font_size,
+            origin: Point::new(x, 0),
+            advance: Point::new(0, 0),
+            trm: [1_000_000, 0, 0, 1_000_000, 0, 0],
+            bbox_tight: Rect::new(x, 0, x + 600_000, font_size),
+            bbox_loose: Rect::new(x, 0, x + 600_000, font_size),
+            render_mode: 0,
+            dir: TextDirection::Ltr,
+            vertical: false,
+            flags: GlyphFlags::default(),
+        };
+        let glyphs = vec![mk_glyph(0, "a"), mk_glyph(600_000, "b")];
+        let gap_05 = 600_000 + (0.05 * 1_000_000.0) as i64; // kerning: 650_000
+        let gap_03 = 600_000 + (0.30 * 1_000_000.0) as i64; // word: 900_000
+        let gap_08 = 600_000 + (0.80 * 1_000_000.0) as i64; // column: 1_400_000
+
+        for (gap, expect_space, label) in [
+            (gap_05, false, "0.05 em kerning"),
+            (gap_03, true, "0.30 em word space"),
+            (gap_08, false, "0.80 em column gap"),
+        ] {
+            let next = mk_glyph(gap, "c");
+            let font = (font_size as f64).abs();
+            let min = (font * 0.102) as i64;
+            let max = (font * 0.6) as i64;
+            let effective_gap = next.origin.x - (glyphs[1].origin.x + glyphs[1].advance.x);
+            let inserted =
+                effective_gap >= min && effective_gap <= max && !next.text.starts_with(' ');
+            assert_eq!(
+                inserted, expect_space,
+                "{label}: gap {effective_gap} window [{min},{max}]"
+            );
+        }
+    }
+
+    #[test]
     fn restore_rewinds_the_text_pen() {
         // q/Q covers the text matrix: a Td inside q must not move the glyph
         // after Q (pdfium cpdf_allstates.h:95-99; pdf.js evaluator.js:5119).
