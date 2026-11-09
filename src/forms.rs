@@ -64,6 +64,19 @@ pub struct ChoiceOption {
     pub display: String,
 }
 
+/// One widget control of a field (radio groups and checkboxes have one per
+/// choice; a text field normally has one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormWidget {
+    pub rect: Option<Rect>,
+    /// 1-based page carrying this widget, when resolved.
+    pub page: Option<u32>,
+    /// `/AP /N` on-state name (the export value when `/Opt` is absent).
+    pub on_state: Option<String>,
+    /// `/AS` current appearance state.
+    pub current_state: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormField {
     /// Fully qualified field name (`parent.child`).
@@ -92,6 +105,8 @@ pub struct FormField {
     /// 1-based page carrying the widget, when it can be resolved (`/P` or the
     /// page's `/Annots`).  A viewer uses it to overlay the field.
     pub page: Option<u32>,
+    /// Widget controls with their own rect/page/button states.
+    pub widgets: Vec<FormWidget>,
     pub flags: u32,
     pub read_only: bool,
     pub required: bool,
@@ -409,6 +424,60 @@ fn walk_field(
             })
         })
     });
+    // Controls for radio groups and checkboxes: each widget carries its own
+    // rect, page and `/AP /N` on-state; `/AS` is the current state.
+    let mut widget_dicts: Vec<(Option<ObjectId>, Dictionary)> = Vec::new();
+    if is_widget {
+        widget_dicts.push((object_id, dict.clone()));
+    }
+    if let Some(kids) = kids {
+        for kid in kids {
+            match kid {
+                Object::Reference(id) => {
+                    if let Ok(widget) = document.get_dictionary(*id) {
+                        if widget.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget")
+                        {
+                            widget_dicts.push((Some(*id), widget.clone()));
+                        }
+                    }
+                }
+                Object::Dictionary(widget)
+                    if widget.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget") =>
+                {
+                    widget_dicts.push((None, widget.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    if widget_dicts.is_empty() {
+        widget_dicts.push((object_id, dict.clone()));
+    }
+    let widgets = widget_dicts
+        .iter()
+        .map(|(id, widget)| FormWidget {
+            rect: field_rect(document, widget),
+            page: pages.widget_page(widget, *id),
+            on_state: widget
+                .get_deref(b"AP", document)
+                .ok()
+                .and_then(|ap| ap.as_dict().ok())
+                .and_then(|ap| ap.get_deref(b"N", document).ok())
+                .and_then(|normal| normal.as_dict().ok())
+                .and_then(|states| {
+                    states
+                        .iter()
+                        .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+                        .find(|name| name != "Off")
+                }),
+            current_state: widget
+                .get(b"AS")
+                .ok()
+                .and_then(|object| object.as_name().ok())
+                .map(|name| String::from_utf8_lossy(name).into_owned()),
+        })
+        .collect::<Vec<_>>();
+    let rect = rect.or_else(|| widgets.first().and_then(|widget| widget.rect));
     let widget_page = pages.widget_page(dict, object_id).or_else(|| {
         kids.and_then(|kids| {
             kids.iter().find_map(|kid| {
@@ -421,6 +490,7 @@ fn walk_field(
             })
         })
     });
+    let widget_page = widget_page.or_else(|| widgets.first().and_then(|widget| widget.page));
     fields.push(FormField {
         name,
         field_type: field_type.unwrap_or(FieldType::Unknown),
@@ -442,6 +512,7 @@ fn walk_field(
         choice_is_multi,
         rect,
         page: widget_page,
+        widgets,
         flags,
         read_only: flags & 1 != 0,
         required: flags & 2 != 0,
