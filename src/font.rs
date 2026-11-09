@@ -243,6 +243,56 @@ fn glyph_name_unicode(name: &str) -> Option<char> {
         .and_then(Result::ok)
 }
 
+/// The result of one /Differences glyph name for *text* extraction.
+enum DifferencesText {
+    /// An explicit text string (AGL name, uni/u prefix, ligature).
+    Unicode(String),
+    /// A char-code heuristic (Gxx/gxxxx/Cdd/cdd); may lose to the base
+    /// encoding when it equals the char code.
+    CharCode(u32),
+    /// A non-standard ligature spelled out ("f_h" → "fh").
+    Ligature(&'static str),
+}
+
+/// pdf.js `_simpleFontToUnicode` (evaluator.js:3861-3961): resolve a
+/// /Differences glyph name for text, using the standard AGL only and the
+/// documented char-code fallback heuristics.  Unlike `glyph_name_unicode`
+/// this must not consult the broader glyph-name superset: names unknown to
+/// the standard AGL (e.g. "triangle") leave the base-encoding text in place.
+fn differences_name_text(name: &str) -> Option<DifferencesText> {
+    // a) Standard AGL (pdf.js `getGlyphsUnicode`).
+    if let Some(unicode) = super::glyphnames_agl::agl_name_unicode(name.as_bytes()) {
+        return char::from_u32(unicode).map(|ch| DifferencesText::Unicode(ch.to_string()));
+    }
+
+    // c) pdf.js's undocumented heuristics for unknown glyph names.
+    match name.as_bytes().first() {
+        Some(b'G') if name.len() == 3 => u32::from_str_radix(&name[1..], 16)
+            .ok()
+            .map(DifferencesText::CharCode),
+        Some(b'g') if name.len() == 5 => u32::from_str_radix(&name[1..], 16)
+            .ok()
+            .map(DifferencesText::CharCode),
+        // Normally base-10 char codes; some generators emit base 16 (pdf.js
+        // evaluator.js:3907-3925).
+        Some(b'C') | Some(b'c') if (3..=4).contains(&name.len()) => {
+            name[1..]
+                .parse::<u32>()
+                .or_else(|_| u32::from_str_radix(&name[1..], 16))
+                .ok()
+                .map(DifferencesText::CharCode)
+        }
+        Some(b'u') => glyph_name_unicode(name).map(|ch| DifferencesText::Unicode(ch.to_string())),
+        Some(_) => match name {
+            "f_h" => Some(DifferencesText::Ligature("fh")),
+            "f_t" => Some(DifferencesText::Ligature("ft")),
+            "T_h" => Some(DifferencesText::Ligature("Th")),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
 /// Scales and/or shifts a substitute glyph's x coordinates so its natural
 /// advance matches the PDF `/Widths` entry (pdfium
 /// `cpdf_font.cpp:451-475`).
@@ -1597,12 +1647,23 @@ impl Font {
                 // *text*, but a partial ToUnicode map must fall back to the
                 // encoding for the codes it omits (pdfium
                 // cpdf_simplefont.cpp:123-133, pdf.js evaluator.js:3973-3981).
-                // Build the base/Differences text map unconditionally; decode
-                // consults ToUnicode first.  The /Differences glyph-name parse
-                // below is independent and feeds outlines.
+                // Build the base text map unconditionally; decode consults
+                // ToUnicode first.  The /Differences glyph-name parse below
+                // is independent and feeds outlines.
+                //
+                // When the encoding carries /Differences, build the text map
+                // from the *base* encoding only: Differences names enter text
+                // through the standard-AGL/heuristic rule in the loop below.
+                // Mapping them here through the broader glyph-name table
+                // would turn an unknown name like "triangle" into U+25B3
+                // where both pdf.js and pdfium keep the char-code text "b".
+                let text_encoding: &Encoding = match &other {
+                    Encoding::Differences(diffs) => diffs.base.as_ref(),
+                    _ => &other,
+                };
                 if !self.composite {
                     for code in 0u8..=255 {
-                        if let Ok(text) = other.bytes_to_string(&[code]) {
+                        if let Ok(text) = text_encoding.bytes_to_string(&[code]) {
                             if !text.is_empty() {
                                 self.simple_text.insert(code, text);
                             }
@@ -1633,6 +1694,17 @@ impl Font {
                 .get_deref(b"Differences", doc)
                 .and_then(Object::as_array)
             {
+                // pdf.js `_simpleFontToUnicode` (evaluator.js:3861): when a
+                // /Differences name is not in the standard AGL, text falls
+                // back through Gxx/gxxxx/Cdd/cdd char-code heuristics and
+                // then to the base encoding — it does *not* consult the
+                // broader glyph-name superset.  A name like "triangle" is
+                // unknown to both pdf.js and pdfium, so code 98 must stay
+                // "b" (pdf.js ContentStream*Type3insideType3.pdf).
+                let base_encoding_name = encoding
+                    .get_deref(b"BaseEncoding", doc)
+                    .and_then(Object::as_name)
+                    .is_ok();
                 let mut code = 0usize;
                 for item in differences {
                     if let Ok(value) = item.as_i64() {
@@ -1640,8 +1712,34 @@ impl Font {
                     } else if let Ok(name) = item.as_name() {
                         let name = String::from_utf8_lossy(name).into_owned();
                         self.simple_glyph_names[code] = name.clone();
-                        if let Some(ch) = glyph_name_unicode(&name) {
-                            self.simple_text.insert(code as u8, ch.to_string());
+                        // ".notdef" is skipped for text so boxes do not
+                        // replace spaces (pdf.js evaluator.js:3868-3871).
+                        if name != ".notdef" {
+                            if let Some(text) = differences_name_text(&name) {
+                                match text {
+                                    DifferencesText::Unicode(text) => {
+                                        self.simple_text.insert(code as u8, text);
+                                    }
+                                    DifferencesText::CharCode(fallback) => {
+                                        // If the fallback code equals the char
+                                        // code and a /BaseEncoding is present,
+                                        // the base encoding's glyph wins (pdf.js
+                                        // evaluator.js:3943-3954).
+                                        let keeps_base = base_encoding_name
+                                            && fallback == code as u32
+                                            && self.simple_text.contains_key(&(code as u8));
+                                        if !keeps_base {
+                                            if let Some(ch) = char::from_u32(fallback) {
+                                                self.simple_text
+                                                    .insert(code as u8, ch.to_string());
+                                            }
+                                        }
+                                    }
+                                    DifferencesText::Ligature(text) => {
+                                        self.simple_text.insert(code as u8, text.to_string());
+                                    }
+                                }
+                            }
                         }
                         code = (code + 1).min(255);
                     }
@@ -3530,5 +3628,53 @@ end"
             !font.outline_to(30, 1, 12.0, &mut pen),
             "lessequal does not exist in FoxitSans: no glyph, like pdfium"
         );
+    }
+}
+
+#[cfg(test)]
+mod type3_differences_tests {
+    use super::*;
+    use torcular_syntax::lopdf::dictionary;
+    use torcular_syntax::lopdf::Dictionary;
+    use torcular_syntax::Stream;
+
+    // pdf.js ContentStream*Type3insideType3.pdf: /Differences [97/rect/triangle]
+    // — neither name is in the standard AGL, so text must keep the char-code
+    // identity ("a"/"b"), not map "triangle" to U+25B3.
+    #[test]
+    fn type3_unknown_differences_names_keep_char_code_text() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let rect_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"1000 0 d0".to_vec(),
+        ));
+        let triangle_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"1000 0 d0".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "Name" => "FType3A",
+            "Widths" => vec![1000.into(), 1000.into()],
+            "FontBBox" => vec![0.into(), 0.into(), 750.into(), 750.into()],
+            "FontMatrix" => vec![0.01.into(), 0.0.into(), 0.0.into(), 0.01.into(), 0.0.into(), 0.0.into()],
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![97.into(), Object::Name(b"rect".to_vec()), Object::Name(b"triangle".to_vec())],
+            },
+            "CharProcs" => dictionary! {
+                "rect" => Object::Reference(rect_id),
+                "triangle" => Object::Reference(triangle_id),
+            },
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(97, 1), "a");
+        assert_eq!(font.decode(98, 1), "b");
     }
 }

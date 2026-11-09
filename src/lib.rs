@@ -8,6 +8,7 @@ pub mod annotations;
 pub mod attachments;
 pub mod cmap;
 pub mod font;
+mod glyphnames_agl;
 pub mod forms;
 pub mod interp;
 pub mod labels;
