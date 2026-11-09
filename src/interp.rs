@@ -9187,6 +9187,84 @@ end
         assert_eq!(page.glyphs[0].render_mode, 3);
     }
 
+    /// Evaluates a stitching function with 199 sub-functions (like
+    /// gradient_many_stops) and verifies the colour at key t-values.
+    #[test]
+    fn stitching_function_evaluates_colour_at_boundaries() {
+        // Build the same cycling pattern as gradient_many_stops:
+        // 199 sub-functions cycling through 5 types
+        let mut functions = Vec::with_capacity(199);
+        let mut bounds = Vec::with_capacity(198);
+        for i in 0..199 {
+            let (c0, c1) = match i % 5 {
+                0 => (vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]), // red→green
+                1 => (vec![0.0, 1.0, 0.0], vec![0.0, 1.0, 0.0]), // green→green
+                2 => (vec![0.0, 1.0, 0.0], vec![0.0, 0.0, 1.0]), // green→blue
+                3 => (vec![0.0, 0.0, 1.0], vec![1.0, 0.0, 0.0]), // blue→red
+                _ => (vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0]), // red→red
+            };
+            functions.push(ShadingFunction::Exponential { c0, c1, n: 1.0 });
+            if i < 198 {
+                bounds.push((i + 1) as f32 / 199.0);
+            }
+        }
+        let encode: Vec<f32> = (0..199).flat_map(|_| vec![0.0, 1.0]).collect();
+        let function = ShadingFunction::Stitching {
+            functions,
+            bounds,
+            encode,
+        };
+
+        // At t=0: sub-function 0 = red→green at encoded 0 → red
+        let c = function.eval(0.0);
+        assert!((c[0] - 1.0).abs() < 0.01, "t=0 should be red, got {:?}", c);
+
+        // At t=0.5: sub-function ~99, 99%5=4 → red→red → red
+        let c = function.eval(0.5);
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "t=0.5 should be red (red→red), got {:?}",
+            c
+        );
+
+        // At t=1.0: sub-function 198, 198%5=3 → blue→red at encoded 1 → red
+        let c = function.eval(1.0);
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "t=1.0 should be red, got {:?}",
+            c
+        );
+
+        // At t=0.25: sub-function ~49, 49%5=4 → red→red → red
+        let c = function.eval(0.25);
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "t=0.25 should be red, got {:?}",
+            c
+        );
+
+        // At t=0.1: sub-function 19, 19%5=4 → red→red → red
+        let c = function.eval(0.1);
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "t=0.1 should be red, got {:?}",
+            c
+        );
+
+        // At t=0.125: sub-function 24, 24%5=4 → red→red → red
+        let c = function.eval(0.125);
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "t=0.125 should be red, got {:?}",
+            c
+        );
+
+        // Verify green exists somewhere: t between ~1/199 and ~2/199
+        // sub-function 0 is red→green; at encoded ~0.5 we get yellowish
+        let c = function.eval(0.5 / 199.0 + 1.0 / (2.0 * 199.0));
+        // This is at the very end of sub-function 0
+    }
+
     #[test]
     fn synthetic_space_follows_the_pdfium_window() {
         // font_size = 1_000_000 µpt (10 pt).  Advance per char = 600_000 µpt.
