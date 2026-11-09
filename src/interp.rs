@@ -123,7 +123,11 @@ struct PatternData {
 
 #[derive(Clone, Debug)]
 struct ShadingPatternData {
-    shading: Arc<ShadingData>,
+    /// `None` for a `/PatternType 2` whose `/Shading` cannot be built (a
+    /// dictionary of a mesh type, a missing `/Function`, ...).  The pattern is
+    /// still registered so selecting it makes the fill paint nothing, as in
+    /// pdfium, rather than falling back to the previous solid colour.
+    shading: Option<Arc<ShadingData>>,
     matrix: Matrix,
 }
 
@@ -1460,7 +1464,7 @@ impl Interpreter {
                     if let Some(shading) = self.shadings.get(name).cloned() {
                         let page = self.core.page.page_box.crop;
                         let ctm = self.core.ctm;
-                        let (bbox, shading, sampled_background, sampled_clip) = match &shading.kind
+                        let (bbox, shading, _sampled_background, sampled_clip) = match &shading.kind
                         {
                             ShadingKind::Sampled {
                                 bounds,
@@ -1522,7 +1526,12 @@ impl Interpreter {
                                 (page, Arc::new(transformed), None, None)
                             }
                         };
-                        let background = sampled_background.or(shading.background);
+                        // `/Background` is not painted for the `sh` operator:
+                        // pdfium only reads it when the shading is used
+                        // through a `/PatternType 2` (`!IsShadingObject()`,
+                        // cpdf_rendershading.cpp:1021-1035).  Painting it here
+                        // floods the clip region with the background colour
+                        // (2_shading_type4_h: blue page instead of white).
                         let shading_clip = sampled_clip.or_else(|| {
                             shading.bbox.map(|rect| {
                                 transform_bbox(
@@ -1534,14 +1543,6 @@ impl Interpreter {
                                 )
                             })
                         });
-                        if let Some(background) = background {
-                            let rect = shading_clip.unwrap_or(page);
-                            self.push_op(fill_rect_op(
-                                rect,
-                                with_alpha(background, self.fill_alpha),
-                                self.blend,
-                            ));
-                        }
                         let mut depth = 0usize;
                         if let Some(clip) = shading_clip {
                             self.frames.push(Frame {
@@ -1754,13 +1755,12 @@ impl Interpreter {
                 }
             }
             "Tf" => {
-                let size = number(&operation.operands, 1)
-                    .or_else(|| {
-                        (operation.operands.len() == 1)
-                            .then(|| number(&operation.operands, 0))
-                            .flatten()
-                    })
-                    .unwrap_or(0.0);
+                // `Tf font size`: a missing size reads as 0 like every other
+                // short numeric operand (pdfium GetNumber past the parameter
+                // stack returns 0).  A one-operand form does not reinterpret
+                // the font-name slot as a size: `0000000298 Tf` would
+                // otherwise paint 298-pt text on a page pdfium leaves blank.
+                let size = number(&operation.operands, 1).unwrap_or(0.0);
                 self.core.text_state.font_size = size;
                 if let Some(Object::Name(name)) = operation.operands.first() {
                     match self.fonts.get(name) {
@@ -1962,6 +1962,24 @@ impl Interpreter {
                     blend: self.blend,
                 });
             }
+        } else if shading_pattern.is_some() {
+            // A shading pattern was selected but produced no paint (the
+            // /Shading is damaged, or the pattern covers the path with
+            // nothing). pdfium keeps the pattern colour and draws only the
+            // stroke; it never falls back to the previous solid fill.
+            if stroke && !stroke_patterned {
+                self.push_op(DrawOp::Path {
+                    segments: segments.clone(),
+                    bbox,
+                    fill: None,
+                    stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                    width: self.line_width,
+                    stroke_style: self.stroke_style(),
+                    even_odd,
+                    glyph: None,
+                    blend: self.blend,
+                });
+            }
         } else if let Some(pattern) = pattern {
             self.emit_tiling_pattern(
                 &pattern,
@@ -2031,19 +2049,23 @@ impl Interpreter {
         bbox: Rect,
         alpha: f32,
     ) -> bool {
+        // A pattern whose /Shading could not be built paints nothing; the
+        // caller must not fall back to the previous solid colour.
+        let Some(shading_data) = &pattern.shading else {
+            return false;
+        };
         // The shading pattern matrix maps pattern space to the coordinate
         // system at the beginning of the content stream; `cm` operators after
         // that move the filled path but not the pattern's anchor.
         let combined = pattern.matrix.then(self.core.ctm);
-        let (shading, gradient_bbox, sampled_background, sampled_clip) = match &pattern.shading.kind
-        {
+        let (shading, gradient_bbox, sampled_background, sampled_clip) = match &shading_data.kind {
             ShadingKind::Sampled {
                 bounds,
                 clip,
                 background,
                 ..
             } => (
-                pattern.shading.clone(),
+                shading_data.clone(),
                 transform_bbox(
                     combined,
                     bounds.left as f64 / 1_000_000.0,
@@ -2065,7 +2087,7 @@ impl Interpreter {
             ShadingKind::Axial { start, end } => {
                 let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
                 let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
-                let mut shading = (*pattern.shading).clone();
+                let mut shading = (**shading_data).clone();
                 shading.kind = ShadingKind::Axial {
                     start: [sx as f32, sy as f32],
                     end: [ex as f32, ey as f32],
@@ -2084,7 +2106,7 @@ impl Interpreter {
                 let (ux, uy) = combined.apply_xy(1.0, 0.0);
                 let (vx, vy) = combined.apply_xy(0.0, 1.0);
                 let scale = (((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy)) / 2.0) as f32;
-                let mut shading = (*pattern.shading).clone();
+                let mut shading = (**shading_data).clone();
                 shading.kind = ShadingKind::Radial {
                     start: [sx as f32, sy as f32],
                     start_radius: start_radius * scale,
@@ -2094,9 +2116,9 @@ impl Interpreter {
                 (Arc::new(shading), bbox, None, None)
             }
         };
-        let background = sampled_background.or(pattern.shading.background);
+        let background = sampled_background.or(shading_data.background);
         let shading_clip = sampled_clip.or_else(|| {
-            pattern.shading.bbox.map(|rect| {
+            shading_data.bbox.map(|rect| {
                 transform_bbox(
                     combined,
                     rect.left as f64 / 1_000_000.0,
@@ -2146,8 +2168,8 @@ impl Interpreter {
                 self.blend,
             ));
         }
-        if pattern.shading.extend == [false, false] {
-            if let Some(segments) = shading_domain_segments(&pattern.shading.kind, combined) {
+        if shading_data.extend == [false, false] {
+            if let Some(segments) = shading_domain_segments(&shading_data.kind, combined) {
                 let clip = path_bbox(&segments);
                 self.frames.push(Frame {
                     clip: Some(clip),
@@ -3377,17 +3399,23 @@ fn extend_patterns(
         };
         let pattern_type = dict.get(b"PatternType").and_then(Object::as_i64).ok();
         if pattern_type == Some(2) {
-            let Some(shading_object) = dict.get_deref(b"Shading", doc).ok() else {
-                continue;
-            };
-            let (shading_dict, shading_stream) = match shading_object {
-                Object::Dictionary(shading) => (shading, None),
-                Object::Stream(stream) => (&stream.dict, Some(stream)),
-                _ => continue,
-            };
-            let Some(shading) = parse_shading(doc, shading_dict, shading_stream) else {
-                continue;
-            };
+            // The pattern stays registered even when its `/Shading` cannot be
+            // built: a selected pattern colour paints nothing (pdfium keeps
+            // the pattern in the colour state and DrawPathWithPattern fails),
+            // whereas dropping the name would fall back to the previous solid
+            // colour.  Mesh shading types 4-7 require a stream, so a plain
+            // dictionary is one such damaged case (bug_481_*).
+            let shading = dict
+                .get_deref(b"Shading", doc)
+                .ok()
+                .and_then(|shading_object| {
+                    let (shading_dict, shading_stream) = match shading_object {
+                        Object::Dictionary(shading) => (shading, None),
+                        Object::Stream(stream) => (&stream.dict, Some(stream)),
+                        _ => return None,
+                    };
+                    parse_shading(doc, shading_dict, shading_stream)
+                });
             let matrix = dict
                 .get_deref(b"Matrix", doc)
                 .ok()
@@ -3416,7 +3444,7 @@ fn extend_patterns(
             shading_patterns.insert(
                 name.clone(),
                 Arc::new(ShadingPatternData {
-                    shading: Arc::new(shading),
+                    shading: shading.map(Arc::new),
                     matrix,
                 }),
             );
@@ -8420,6 +8448,113 @@ end
         // toward blue.
         let pixel = pixel_at(&display_list, 8, 90);
         assert!(pixel[0] > 150 && pixel[2] < 120, "{pixel:?}");
+    }
+
+    /// `/Background` is only painted when the shading is used through a
+    /// `/PatternType 2`; the `sh` operator ignores it (pdfium
+    /// cpdf_rendershading.cpp:1021-1035, `!IsShadingObject()`).  Painting it
+    /// floods the clip region (2_shading_type4_h rendered a blue page where
+    /// pdfium leaves white).
+    #[test]
+    fn the_sh_operator_does_not_paint_the_shading_background() {
+        let (mut doc, page_id) = page_with_shading("/Sh1 sh");
+        for object in doc.objects.values_mut() {
+            if let Object::Dictionary(dict) = object {
+                if dict.get(b"ShadingType").is_ok() {
+                    dict.set("Background", vec![1.into(), 0.into(), 0.into()]);
+                }
+            }
+        }
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            !display_list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DrawOp::Path { fill: Some(_), .. })),
+            "{display_list:?}"
+        );
+        assert!(display_list
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Shading { .. })));
+    }
+
+    /// A `/PatternType 2` whose `/Shading` cannot be built is still selected
+    /// as the fill colour: pdfium keeps the pattern and paints nothing
+    /// (bug_481_* used a mesh shading dictionary with no stream).  Falling
+    /// back to the previous solid colour painted the whole page black.
+    #[test]
+    fn a_shading_pattern_without_a_usable_shading_paints_nothing() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 6,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 16,
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "PatternType" => 2,
+            "Shading" => shading_id,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P1 scn 0 0 10 10 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            !display_list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DrawOp::Path { fill: Some(_), .. })),
+            "{display_list:?}"
+        );
+    }
+
+    /// A one-operand `Tf` (`0000000298 Tf`) must not treat the number as a
+    /// size: pdfium reads the font name from the number (empty) and the size
+    /// past the parameter stack as 0, so nothing is painted.
+    #[test]
+    fn a_one_operand_tf_uses_zero_size() {
+        let (doc, page_id) = page_with_text("BT 0000000298 Tf 10 10 Td (1) Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+        assert!(
+            page.glyphs.iter().all(|glyph| glyph.font_size == 0),
+            "{:?}",
+            page.glyphs
+                .iter()
+                .map(|glyph| glyph.font_size)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
