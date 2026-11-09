@@ -5725,8 +5725,10 @@ fn operand_arity(operator: &str) -> OperandArity {
         "q" | "Q" | "h" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" | "W"
         | "W*" | "BT" | "ET" | "T*" | "EMC" | "BX" | "EX" => fixed(0, 0),
         "w" | "J" | "j" | "M" | "gs" | "g" | "G" | "cs" | "CS" | "sh" | "Do" | "BMC" | "MP"
-        | "Tc" | "Tw" | "Tz" | "TL" | "Ts" | "Tr" | "Tj" | "TJ" | "'" | "BI" => fixed(1, 1),
-        "Td" | "TD" | "d" | "BDC" | "DP" | "m" | "l" | "d0" => fixed(2, 2),
+        | "Tc" | "Tw" | "Tz" | "TL" | "Ts" | "Tr" | "Tj" | "TJ" | "'" | "BI" | "i" | "ri" => {
+            fixed(1, 1)
+        }
+        "Td" | "TD" | "d" | "BDC" | "DP" | "m" | "l" | "d0" | "Tf" => fixed(2, 2),
         "rg" | "RG" | "\"" => fixed(3, 3),
         "k" | "K" | "re" | "v" | "y" => fixed(4, 4),
         "c" | "cm" | "Tm" | "d1" => fixed(6, 6),
@@ -7588,6 +7590,28 @@ end
         assert_eq!(glyph.text, "中");
         assert_eq!(glyph.gid, 1);
         assert_eq!(glyph.advance.x, 6_000_000);
+    }
+
+    /// `Tf font size` and the one-operand graphics-state operators (`i`
+    /// flatness, `ri` rendering intent) are standard (ISO 32000-1 Table 103);
+    /// they must not be reported as unknown while diagnostics are otherwise
+    /// empty.
+    #[test]
+    fn standard_state_operators_are_not_unknown() {
+        assert!(matches!(operand_arity("Tf"), OperandArity::Fixed(2, 2)));
+        assert!(matches!(operand_arity("i"), OperandArity::Fixed(1, 1)));
+        assert!(matches!(operand_arity("ri"), OperandArity::Fixed(1, 1)));
+        let (doc, page_id) =
+            page_with_text("1 i /RelativeColorimetric ri BT /F1 12 Tf 100 200 Td (A) Tj ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let diagnostics = interpreter.diagnostics().to_vec();
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|line| line.contains("unknown content operator")),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]
