@@ -1755,14 +1755,26 @@ impl Interpreter {
                 }
             }
             "Tf" => {
-                // `Tf font size`: a missing size reads as 0 like every other
-                // short numeric operand (pdfium GetNumber past the parameter
-                // stack returns 0).  A one-operand form does not reinterpret
-                // the font-name slot as a size: `0000000298 Tf` would
-                // otherwise paint 298-pt text on a page pdfium leaves blank.
-                let size = number(&operation.operands, 1).unwrap_or(0.0);
+                // pdfium reads its parameter stack from the top: the size is
+                // the last operand (`GetNumber(0)`) and the resource name is
+                // the one before it (`GetString(1)`).  `14 Tf` is a 14-point
+                // font with no usable resource; pdfium keeps the current font
+                // (or none) and still reports text-page glyphs, while nothing
+                // is painted.
+                let size = operation
+                    .operands
+                    .last()
+                    .and_then(|object| object.as_float().ok())
+                    .map(f64::from)
+                    .unwrap_or(0.0);
                 self.core.text_state.font_size = size;
-                if let Some(Object::Name(name)) = operation.operands.first() {
+                let name = operation
+                    .operands
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|index| operation.operands.get(index))
+                    .and_then(|object| object.as_name().ok());
+                if let Some(name) = name {
                     match self.fonts.get(name) {
                         Some(font) => self.current_font = Some(font.clone()),
                         None => {
@@ -2703,85 +2715,77 @@ impl Interpreter {
             if font.type3 && mode != 3 {
                 mode = 0;
             }
-            if mode != 3 {
-                if has_outline && !pen.segments.is_empty() {
-                    let bbox = path_bbox(&pen.segments);
-                    if (4..=7).contains(&mode) && self.hidden_depth == 0 {
-                        self.text_clip.extend_from_slice(&pen.segments);
-                    }
-                    // pdfium only snaps bitmap glyph origins for fill-only
-                    // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
-                    // Type3/pattern text take the outline path, which keeps
-                    // the exact position.
-                    let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
-                        (mode == 0 && !font.type3).then_some(GlyphSnap {
-                            origin: glyph.origin,
-                            advance: glyph.advance,
-                            run: self.core.text_object,
-                            size: glyph.font_size as f32 / 1_000_000.0,
-                        })
+            // No outline means nothing is painted here.  pdfium has no
+            // placeholder marks for a missing font or glyph: a diagnostic
+            // layout box would be visible output no reference produces
+            // (bug_481_*: a malformed `Tf` at 298 pt).  The glyph is still in
+            // the layout for text extraction and selection.
+            if mode != 3 && has_outline && !pen.segments.is_empty() {
+                let bbox = path_bbox(&pen.segments);
+                if (4..=7).contains(&mode) && self.hidden_depth == 0 {
+                    self.text_clip.extend_from_slice(&pen.segments);
+                }
+                // pdfium only snaps bitmap glyph origins for fill-only
+                // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
+                // Type3/pattern text take the outline path, which keeps
+                // the exact position.
+                let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
+                    (mode == 0 && !font.type3).then_some(GlyphSnap {
+                        origin: glyph.origin,
+                        advance: glyph.advance,
+                        run: self.core.text_object,
+                        size: glyph.font_size as f32 / 1_000_000.0,
+                    })
+                });
+                if matches!(mode, 0 | 2 | 4 | 6) {
+                    let shading_pattern = self.fill_shading_pattern.clone();
+                    let pattern = self.fill_pattern.clone();
+                    let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
+                        self.emit_shading_pattern(shading, &pen.segments, bbox, self.fill_alpha)
                     });
-                    if matches!(mode, 0 | 2 | 4 | 6) {
-                        let shading_pattern = self.fill_shading_pattern.clone();
-                        let pattern = self.fill_pattern.clone();
-                        let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
-                            self.emit_shading_pattern(shading, &pen.segments, bbox, self.fill_alpha)
-                        });
-                        if !shading_drawn {
-                            if let Some(pattern) = pattern {
-                                self.emit_tiling_pattern(
-                                    &pattern,
-                                    &pen.segments,
-                                    bbox,
-                                    with_alpha(self.fill, self.fill_alpha),
-                                );
-                            } else {
-                                self.push_op(DrawOp::Path {
-                                    segments: pen.segments.clone(),
-                                    bbox,
-                                    fill: Some(with_alpha(self.fill, self.fill_alpha)),
-                                    stroke: None,
-                                    width: 0.0,
-                                    stroke_style: None,
-                                    even_odd: false,
-                                    glyph: glyph_snap,
-                                    blend: self.blend,
-                                });
-                            }
-                        }
-                    }
-                    if matches!(mode, 1 | 2 | 5 | 6) {
-                        let stroke_shading = self.stroke_shading_pattern.clone();
-                        let stroke_tiling = self.stroke_pattern.clone();
-                        if stroke_shading.is_some() || stroke_tiling.is_some() {
-                            self.emit_stroke_pattern(
-                                stroke_shading.as_ref(),
-                                stroke_tiling.as_ref(),
+                    if !shading_drawn {
+                        if let Some(pattern) = pattern {
+                            self.emit_tiling_pattern(
+                                &pattern,
                                 &pen.segments,
                                 bbox,
+                                with_alpha(self.fill, self.fill_alpha),
                             );
                         } else {
                             self.push_op(DrawOp::Path {
-                                segments: pen.segments,
+                                segments: pen.segments.clone(),
                                 bbox,
-                                fill: None,
-                                stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                                width: self.line_width,
-                                stroke_style: self.stroke_style(),
+                                fill: Some(with_alpha(self.fill, self.fill_alpha)),
+                                stroke: None,
+                                width: 0.0,
+                                stroke_style: None,
                                 even_odd: false,
-                                glyph: None,
+                                glyph: glyph_snap,
                                 blend: self.blend,
                             });
                         }
                     }
-                } else if matches!(mode, 0..=2) && !glyph_text.trim().is_empty() {
-                    if let Some(glyph) = self.core.page.glyphs.last() {
-                        self.push_op(DrawOp::GlyphRun {
-                            font: glyph.font.clone(),
-                            size: glyph.font_size as f64 / 1_000_000.0,
-                            origin: glyph.origin,
-                            text: glyph_text,
-                            bbox: glyph.bbox_tight,
+                }
+                if matches!(mode, 1 | 2 | 5 | 6) {
+                    let stroke_shading = self.stroke_shading_pattern.clone();
+                    let stroke_tiling = self.stroke_pattern.clone();
+                    if stroke_shading.is_some() || stroke_tiling.is_some() {
+                        self.emit_stroke_pattern(
+                            stroke_shading.as_ref(),
+                            stroke_tiling.as_ref(),
+                            &pen.segments,
+                            bbox,
+                        );
+                    } else {
+                        self.push_op(DrawOp::Path {
+                            segments: pen.segments,
+                            bbox,
+                            fill: None,
+                            stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                            width: self.line_width,
+                            stroke_style: self.stroke_style(),
+                            even_odd: false,
+                            glyph: None,
                             blend: self.blend,
                         });
                     }
@@ -8540,22 +8544,31 @@ end
         );
     }
 
-    /// A one-operand `Tf` (`0000000298 Tf`) must not treat the number as a
-    /// size: pdfium reads the font name from the number (empty) and the size
-    /// past the parameter stack as 0, so nothing is painted.
+    /// A one-operand `Tf` (`0000000298 Tf`) takes the number as the size
+    /// (pdfium reads its stack from the top) but has no font resource, so it
+    /// contributes text-page glyphs without painting outlines.
     #[test]
-    fn a_one_operand_tf_uses_zero_size() {
+    fn a_one_operand_tf_reads_the_last_number_and_paints_nothing() {
         let (doc, page_id) = page_with_text("BT 0000000298 Tf 10 10 Td (1) Tj ET");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
-        let page = interpreter.finish();
+        let (page, display_list) = interpreter.finish_page();
         assert!(
-            page.glyphs.iter().all(|glyph| glyph.font_size == 0),
+            page.glyphs
+                .iter()
+                .all(|glyph| glyph.font_size == 298_000_000),
             "{:?}",
             page.glyphs
                 .iter()
                 .map(|glyph| glyph.font_size)
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            !display_list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DrawOp::Path { fill: Some(_), .. })),
+            "{display_list:?}"
         );
     }
 
