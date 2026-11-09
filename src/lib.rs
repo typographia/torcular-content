@@ -28,7 +28,7 @@ pub use links::{document_links, Link, LinkTarget};
 pub use metadata::{document_metadata, DocumentMetadata};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
-pub use substitute::{FontRequest, FontSearch, SubstituteFont};
+pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
 use torcular_layout::{Glyph, LayoutPage, Point, Rect, TextDirection};
 

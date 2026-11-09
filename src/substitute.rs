@@ -458,9 +458,23 @@ impl FontRequest {
 /// How a substitute font was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubstituteSource {
+    /// An explicit font directory (`TORCULAR_FONT_DIRS` / `--font-dir`).
     ConfigDirectory(PathBuf),
     System(PathBuf),
     Bundled,
+    /// A font supplied by the embedder (`FontSearch::with_host_fonts`), for
+    /// browsers where the wasm module has no filesystem or system fonts.
+    Host,
+}
+
+/// A font supplied by the embedding application.
+#[derive(Clone, Debug)]
+pub struct HostFont {
+    /// Family name used to resolve `/BaseFont` / `/FontName` requests.
+    pub family: String,
+    pub data: Vec<u8>,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 struct BundledFont {
@@ -690,6 +704,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
 enum EntryData {
     Bundled(&'static [u8]),
     File(PathBuf),
+    Host(Arc<Vec<u8>>),
 }
 
 #[derive(Clone)]
@@ -713,6 +728,10 @@ impl FontEntry {
                     + &format!(":{:p}", data)
             }
             EntryData::File(path) => format!("file:{}:{}", path.display(), self.index),
+            EntryData::Host(data) => format!(
+                "host:{}:{}:{}:{:p}",
+                self.family, self.bold, self.italic, data
+            ),
         }
     }
 }
@@ -728,6 +747,7 @@ struct SearchInner {
     directories: Vec<PathBuf>,
     system: bool,
     bundled: bool,
+    host_fonts: Vec<HostFont>,
     state: Mutex<SearchState>,
 }
 
@@ -759,11 +779,28 @@ impl FontSearch {
     /// Builds a search over explicit directories, the platform font
     /// directories, and/or the bundled fonts.
     pub fn new(directories: Vec<PathBuf>, system: bool, bundled: bool) -> Self {
+        Self::new_with_host(directories, system, bundled, Vec::new())
+    }
+
+    /// Bundled faces plus embedder-supplied fonts.  The host fonts take
+    /// precedence over scanned/bundled faces with the same family name, and
+    /// are the only fonts a wasm build has available.
+    pub fn with_host_fonts(host_fonts: Vec<HostFont>) -> Self {
+        Self::new_with_host(Vec::new(), false, true, host_fonts)
+    }
+
+    fn new_with_host(
+        directories: Vec<PathBuf>,
+        system: bool,
+        bundled: bool,
+        host_fonts: Vec<HostFont>,
+    ) -> Self {
         Self {
             inner: Arc::new(SearchInner {
                 directories,
                 system,
                 bundled,
+                host_fonts,
                 state: Mutex::new(SearchState::default()),
             }),
         }
@@ -819,9 +856,10 @@ impl FontSearch {
                 continue;
             };
             let source_rank = match &entry.source {
-                SubstituteSource::ConfigDirectory(_) => 0,
-                SubstituteSource::System(_) => 1,
-                SubstituteSource::Bundled => 2,
+                SubstituteSource::Host => 0,
+                SubstituteSource::ConfigDirectory(_) => 1,
+                SubstituteSource::System(_) => 2,
+                SubstituteSource::Bundled => 3,
             };
             let style = style_penalty(entry, request);
             let key = (rank, source_rank, style, entry_index);
@@ -861,6 +899,7 @@ impl FontSearch {
         let data = match &entry.data {
             EntryData::Bundled(bytes) => Arc::new(bytes.to_vec()),
             EntryData::File(path) => Arc::new(std::fs::read(path).ok()?),
+            EntryData::Host(data) => data.clone(),
         };
         let font = SubstituteFont::read(
             FaceSpec {
@@ -881,6 +920,20 @@ impl FontSearch {
 
     fn scan_entries(&self) -> Vec<FontEntry> {
         let mut entries = Vec::new();
+        for font in &self.inner.host_fonts {
+            let classified = FontRequest::from_base_font(&font.family);
+            entries.push(FontEntry {
+                data: EntryData::Host(Arc::new(font.data.clone())),
+                index: 0,
+                family: font.family.clone(),
+                normalized: normalize_name(&classified.family),
+                bold: font.bold,
+                italic: font.italic,
+                serif: classified.serif,
+                monospace: classified.monospace,
+                source: SubstituteSource::Host,
+            });
+        }
         if self.inner.bundled {
             for font in BUNDLED_FONTS {
                 entries.push(FontEntry {
@@ -1206,6 +1259,38 @@ mod tests {
         assert!(request.bold);
         assert!(request.italic);
         assert!(request.monospace);
+    }
+
+    #[test]
+    fn host_fonts_resolve_before_bundled_faces() {
+        let data = include_bytes!("../data/fonts/LiberationSans-Regular.ttf").to_vec();
+        let search = FontSearch::with_host_fonts(vec![
+            HostFont {
+                family: "SimSun".to_string(),
+                data: data.clone(),
+                bold: false,
+                italic: false,
+            },
+            HostFont {
+                family: "Liberation Sans".to_string(),
+                data,
+                bold: false,
+                italic: false,
+            },
+        ]);
+        let host = search
+            .resolve(&FontRequest::from_base_font("ABCDEE+SimSun"))
+            .expect("host CJK family");
+        assert!(matches!(host.source, SubstituteSource::Host));
+        assert_eq!(host.family, "SimSun");
+
+        // An embedder-supplied family also wins over the bundled face with
+        // the same name, so a browser can replace a fallback wholesale.
+        let sans = search
+            .resolve(&FontRequest::from_base_font("LiberationSans"))
+            .expect("host Liberation Sans");
+        assert_eq!(sans.family, "Liberation Sans");
+        assert!(matches!(sans.source, SubstituteSource::Host));
     }
 
     #[test]
