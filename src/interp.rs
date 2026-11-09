@@ -2097,18 +2097,12 @@ impl Interpreter {
                 // Shading /Coords are in PDF user-space points; scale to
                 // micro-points to match the display list coordinate system
                 // (the viewport transform maps micro-points → device pixels).
-                let (sx, sy) = combined.apply_xy(
-                    f64::from(start[0]) * 1_000_000.0,
-                    f64::from(start[1]) * 1_000_000.0,
-                );
-                let (ex, ey) = combined.apply_xy(
-                    f64::from(end[0]) * 1_000_000.0,
-                    f64::from(end[1]) * 1_000_000.0,
-                );
+                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
+                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
                 let mut shading = (**shading_data).clone();
                 shading.kind = ShadingKind::Axial {
-                    start: [sx as f32, sy as f32],
-                    end: [ex as f32, ey as f32],
+                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
+                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
                 };
                 (Arc::new(shading), bbox, None, None)
             }
@@ -2118,14 +2112,8 @@ impl Interpreter {
                 end,
                 end_radius,
             } => {
-                let (sx, sy) = combined.apply_xy(
-                    f64::from(start[0]) * 1_000_000.0,
-                    f64::from(start[1]) * 1_000_000.0,
-                );
-                let (ex, ey) = combined.apply_xy(
-                    f64::from(end[0]) * 1_000_000.0,
-                    f64::from(end[1]) * 1_000_000.0,
-                );
+                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
+                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
                 let (ox, oy) = combined.apply_xy(0.0, 0.0);
                 let (ux, uy) = combined.apply_xy(1.0, 0.0);
                 let (vx, vy) = combined.apply_xy(0.0, 1.0);
