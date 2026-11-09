@@ -2066,9 +2066,6 @@ impl Interpreter {
         let Some(shading_data) = &pattern.shading else {
             return false;
         };
-        // The shading pattern matrix maps pattern space to the coordinate
-        // system at the beginning of the content stream; `cm` operators after
-        // that move the filled path but not the pattern's anchor.
         let combined = pattern.matrix.then(self.core.ctm);
         let (shading, gradient_bbox, sampled_background, sampled_clip) = match &shading_data.kind {
             ShadingKind::Sampled {
@@ -2097,8 +2094,17 @@ impl Interpreter {
                 }),
             ),
             ShadingKind::Axial { start, end } => {
-                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
-                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
+                // Shading /Coords are in PDF user-space points; scale to
+                // micro-points to match the display list coordinate system
+                // (the viewport transform maps micro-points → device pixels).
+                let (sx, sy) = combined.apply_xy(
+                    f64::from(start[0]) * 1_000_000.0,
+                    f64::from(start[1]) * 1_000_000.0,
+                );
+                let (ex, ey) = combined.apply_xy(
+                    f64::from(end[0]) * 1_000_000.0,
+                    f64::from(end[1]) * 1_000_000.0,
+                );
                 let mut shading = (**shading_data).clone();
                 shading.kind = ShadingKind::Axial {
                     start: [sx as f32, sy as f32],
@@ -2112,8 +2118,14 @@ impl Interpreter {
                 end,
                 end_radius,
             } => {
-                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
-                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
+                let (sx, sy) = combined.apply_xy(
+                    f64::from(start[0]) * 1_000_000.0,
+                    f64::from(start[1]) * 1_000_000.0,
+                );
+                let (ex, ey) = combined.apply_xy(
+                    f64::from(end[0]) * 1_000_000.0,
+                    f64::from(end[1]) * 1_000_000.0,
+                );
                 let (ox, oy) = combined.apply_xy(0.0, 0.0);
                 let (ux, uy) = combined.apply_xy(1.0, 0.0);
                 let (vx, vy) = combined.apply_xy(0.0, 1.0);
