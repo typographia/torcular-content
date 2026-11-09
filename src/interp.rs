@@ -16,6 +16,7 @@ use torcular_render::{
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
+use torcular_syntax::lopdf::dictionary;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
 use crate::font::Font;
@@ -354,6 +355,18 @@ impl Interpreter {
         let Ok(annots) = page.get_deref(b"Annots", doc).and_then(Object::as_array) else {
             return Ok(());
         };
+        let acroform = doc
+            .catalog()
+            .ok()
+            .and_then(|catalog| catalog.get_deref(b"AcroForm", doc).ok())
+            .and_then(|object| object.as_dict().ok());
+        let need_appearances = acroform.is_some_and(|acroform| {
+            acroform
+                .get(b"NeedAppearances")
+                .ok()
+                .and_then(|object| object.as_bool().ok())
+                .unwrap_or(false)
+        });
         for object in annots {
             let annotation = match object {
                 Object::Reference(id) => doc.get_dictionary(*id).ok(),
@@ -393,63 +406,14 @@ impl Interpreter {
             }) else {
                 continue;
             };
-            let Some(appearance) = annotation
-                .get_deref(b"AP", doc)
-                .ok()
-                .and_then(|object| object.as_dict().ok())
-            else {
-                continue;
-            };
-            let Ok(normal) = appearance.get_deref(b"N", doc) else {
-                continue;
-            };
-            let stream = match normal {
-                Object::Dictionary(states) => appearance_state(doc, annotation)
-                    .and_then(|state| states.get(&state).ok())
-                    .and_then(|value| dereference_stream(doc, value))
-                    .or_else(|| {
-                        states
-                            .get(b"Off")
-                            .ok()
-                            .and_then(|value| dereference_stream(doc, value))
-                    })
-                    .or_else(|| {
-                        states
-                            .iter()
-                            .find_map(|(_, value)| dereference_stream(doc, value))
-                    }),
-                _ => dereference_stream(doc, normal),
-            };
-            let Some(stream) = stream else {
-                continue;
-            };
-            let Some(form) = form_data(doc, stream, 0, search) else {
-                continue;
-            };
-            let bbox = stream
-                .dict
-                .get_deref(b"BBox", doc)
-                .ok()
-                .and_then(|object| object.as_array().ok())
-                .and_then(|array| {
-                    let values = array
-                        .iter()
-                        .filter_map(|value| {
-                            doc.dereference(value)
-                                .ok()
-                                .and_then(|(_, value)| value.as_float().ok())
-                        })
-                        .collect::<Vec<_>>();
-                    (values.len() == 4).then(|| {
-                        Rect::new(
-                            (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                            (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                            (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                            (f64::from(values[3]) * 1_000_000.0).round() as i64,
-                        )
-                    })
-                });
-            let Some(bbox) = bbox else {
+            let (form, bbox) = if need_appearances {
+                generated_annotation_appearance(doc, annotation, rect, acroform, search)
+            } else {
+                None
+            }
+            .or_else(|| stored_annotation_appearance(doc, annotation, search))
+            .map_or((None, None), |(form, bbox)| (Some(form), Some(bbox)));
+            let (Some(form), Some(bbox)) = (form, bbox) else {
                 continue;
             };
             // pdfium's `CFX_Matrix::MatchRect` (fx_coordinates.cpp:438-449):
@@ -3694,6 +3658,177 @@ fn form_data(
     })
 }
 
+/// The widget's stored `/AP` normal appearance and its `/BBox`.
+fn stored_annotation_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
+) -> Option<(FormData, Rect)> {
+    let appearance = annotation
+        .get_deref(b"AP", doc)
+        .ok()
+        .and_then(|object| object.as_dict().ok())?;
+    let normal = appearance.get_deref(b"N", doc).ok()?;
+    let stream = match normal {
+        Object::Dictionary(states) => appearance_state(doc, annotation)
+            .and_then(|state| states.get(&state).ok())
+            .and_then(|value| dereference_stream(doc, value))
+            .or_else(|| {
+                states
+                    .get(b"Off")
+                    .ok()
+                    .and_then(|value| dereference_stream(doc, value))
+            })
+            .or_else(|| {
+                states
+                    .iter()
+                    .find_map(|(_, value)| dereference_stream(doc, value))
+            }),
+        _ => dereference_stream(doc, normal),
+    }?;
+    let form = form_data(doc, stream, 0, search)?;
+    let bbox = stream
+        .dict
+        .get_deref(b"BBox", doc)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|value| {
+                    doc.dereference(value)
+                        .ok()
+                        .and_then(|(_, value)| value.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() == 4).then(|| {
+                Rect::new(
+                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
+                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                )
+            })
+        })?;
+    Some((form, bbox))
+}
+
+/// The reader's regenerated appearance for `/NeedAppearances true`: a simple
+/// single-line text field drawn from `/V` and the field/default `/DA`.
+fn generated_annotation_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    acroform: Option<&torcular_syntax::Dictionary>,
+    search: &crate::substitute::FontSearch,
+) -> Option<(FormData, Rect)> {
+    let mut current = Some(annotation);
+    let (mut field_type, mut value, mut da) = (None, None, None);
+    let mut depth = 0;
+    while let Some(dict) = current {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        if field_type.is_none() {
+            field_type = dict
+                .get(b"FT")
+                .ok()
+                .and_then(|object| object.as_name().ok());
+        }
+        if value.is_none() {
+            value = dict
+                .get_deref(b"V", doc)
+                .ok()
+                .and_then(|object| object.as_str().ok())
+                .map(crate::metadata::decode_pdf_string);
+        }
+        if da.is_none() {
+            da = dict
+                .get_deref(b"DA", doc)
+                .ok()
+                .and_then(|object| object.as_str().ok())
+                .map(crate::metadata::decode_pdf_string);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+            .and_then(|id| doc.get_dictionary(id).ok());
+    }
+    if !matches!(field_type, Some(b"Tx") | Some(b"Ch")) {
+        return None;
+    }
+    let value = value.filter(|value| !value.is_empty())?;
+    let da = da.or_else(|| {
+        acroform
+            .and_then(|acroform| acroform.get_deref(b"DA", doc).ok())
+            .and_then(|object| object.as_str().ok())
+            .map(crate::metadata::decode_pdf_string)
+    })?;
+    let width = rect.width() as f64 / 1_000_000.0;
+    let height = rect.height() as f64 / 1_000_000.0;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    // Escape the PDF literal string.
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '(' => escaped.push_str("\\("),
+            ')' => escaped.push_str("\\)"),
+            '\r' | '\n' => escaped.push(' '),
+            _ => escaped.push(ch),
+        }
+    }
+    // Use the field's font size from `/DA`; a missing or zero size fits the
+    // box (the writer's generator has the full auto-size rules).
+    let mut font_size = da
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|window| window[1] == "Tf")
+        .and_then(|window| window[0].parse::<f64>().ok())
+        .unwrap_or(0.0);
+    if font_size <= 0.0 {
+        font_size = (height * 0.7).clamp(4.0, 12.0);
+    }
+    let baseline = (height - font_size).max(1.0) * 0.15 + font_size * 0.2;
+    let da = if da.trim().is_empty() {
+        format!("/Helv {font_size:.2} Tf 0 g")
+    } else {
+        da
+    };
+    let content = format!("q BT {da} 1 0 0 1 2 {baseline:.2} Tm ({escaped}) Tj ET Q");
+    let resources = acroform
+        .and_then(|acroform| acroform.get_deref(b"DR", doc).ok())
+        .cloned()
+        .unwrap_or_else(|| Object::Dictionary(Dictionary::default()));
+    let stream = torcular_syntax::lopdf::Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(width as f32),
+                Object::Real(height as f32),
+            ],
+            "Resources" => resources,
+        },
+        content.into_bytes(),
+    );
+    let form = form_data(doc, &stream, 0, search)?;
+    let bbox = Rect::new(
+        0,
+        0,
+        (width * 1_000_000.0).round() as i64,
+        (height * 1_000_000.0).round() as i64,
+    );
+    Some((form, bbox))
+}
+
 /// The appearance state a widget selects: `/AS`, then `/V` on the widget or
 /// its `/Parent` chain, then nothing (the caller falls back to `Off`).  pdfium
 /// `cpdf_annot.cpp:133-142`; pdf.js requires `/AS` and paints nothing without
@@ -6759,6 +6894,68 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    #[test]
+    fn need_appearances_generates_a_text_widget_on_the_read_path() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "Rect" => vec![10.into(), 10.into(), 210.into(), 40.into()],
+            "DA" => Object::string_literal(b"/F1 10 Tf 0 g".to_vec()),
+            "V" => Object::string_literal(b"Regenerated".to_vec()),
+        });
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(widget_id)],
+            "NeedAppearances" => true,
+            "DA" => Object::string_literal(b"/F1 10 Tf 0 g".to_vec()),
+            "DR" => Object::Reference(resources_id),
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => vec![Object::Reference(widget_id)],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let page = interpreter.finish();
+        let text = page
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.text.as_str())
+            .collect::<String>();
+        assert_eq!(text, "Regenerated");
     }
 
     #[test]
