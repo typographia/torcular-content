@@ -4,6 +4,8 @@
 //! resolves the field tree, inherited `/FT`/`/Ff` values and widget rectangles
 //! so a reader can list or inspect form fields.
 
+use std::collections::BTreeMap;
+
 use torcular_layout::Rect;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
@@ -87,6 +89,9 @@ pub struct FormField {
     pub choice_is_multi: bool,
     /// Widget rectangle, when the field has one.
     pub rect: Option<Rect>,
+    /// 1-based page carrying the widget, when it can be resolved (`/P` or the
+    /// page's `/Annots`).  A viewer uses it to overlay the field.
+    pub page: Option<u32>,
     pub flags: u32,
     pub read_only: bool,
     pub required: bool,
@@ -126,6 +131,7 @@ pub struct FormInfo {
 
 pub fn document_form_fields(document: &Document) -> Vec<FormField> {
     let mut fields = Vec::new();
+    let pages = FormPages::collect(document);
     let Some(acroform) = acroform(document) else {
         return fields;
     };
@@ -145,6 +151,7 @@ pub fn document_form_fields(document: &Document) -> Vec<FormField> {
             &Inherited::default(),
             &xfa_values,
             0,
+            &pages,
             &mut fields,
         );
     }
@@ -249,6 +256,47 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Page lookup for widgets: page object ids and annotation object ids.
+#[derive(Default)]
+struct FormPages {
+    by_id: BTreeMap<ObjectId, u32>,
+    annots: BTreeMap<ObjectId, u32>,
+}
+
+impl FormPages {
+    fn collect(document: &Document) -> Self {
+        let mut pages = Self::default();
+        for (number, id) in document.get_pages() {
+            pages.by_id.insert(id, number);
+            let Ok(page) = document.get_dictionary(id) else {
+                continue;
+            };
+            let Ok(annots) = page
+                .get_deref(b"Annots", document)
+                .and_then(Object::as_array)
+            else {
+                continue;
+            };
+            for annot in annots {
+                if let Object::Reference(id) = annot {
+                    pages.annots.entry(*id).or_insert(number);
+                }
+            }
+        }
+        pages
+    }
+
+    fn widget_page(&self, dict: &Dictionary, id: Option<ObjectId>) -> Option<u32> {
+        if let Ok(Object::Reference(page)) = dict.get(b"P") {
+            if let Some(number) = self.by_id.get(page) {
+                return Some(*number);
+            }
+        }
+        id.and_then(|id| self.annots.get(&id).copied())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_field(
     document: &Document,
     object: &Object,
@@ -256,6 +304,7 @@ fn walk_field(
     inherited: &Inherited,
     xfa_values: &[(String, String)],
     depth: usize,
+    pages: &FormPages,
     fields: &mut Vec<FormField>,
 ) {
     if depth > 32 {
@@ -302,7 +351,16 @@ fn walk_field(
             if current_is_field && is_widget_object(document, kid) {
                 continue;
             }
-            walk_field(document, kid, &name, &merged, xfa_values, depth + 1, fields);
+            walk_field(
+                document,
+                kid,
+                &name,
+                &merged,
+                xfa_values,
+                depth + 1,
+                pages,
+                fields,
+            );
         }
         // A field with kids may also carry a value (parent value, widget kids).
     }
@@ -351,6 +409,18 @@ fn walk_field(
             })
         })
     });
+    let widget_page = pages.widget_page(dict, object_id).or_else(|| {
+        kids.and_then(|kids| {
+            kids.iter().find_map(|kid| {
+                let (dict, id) = match kid {
+                    Object::Reference(id) => (document.get_dictionary(*id).ok()?, Some(*id)),
+                    Object::Dictionary(dict) => (dict, None),
+                    _ => return None,
+                };
+                pages.widget_page(dict, id)
+            })
+        })
+    });
     fields.push(FormField {
         name,
         field_type: field_type.unwrap_or(FieldType::Unknown),
@@ -371,6 +441,7 @@ fn walk_field(
         choice_is_combo,
         choice_is_multi,
         rect,
+        page: widget_page,
         flags,
         read_only: flags & 1 != 0,
         required: flags & 2 != 0,
