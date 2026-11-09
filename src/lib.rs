@@ -4,6 +4,7 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
+pub mod annotations;
 pub mod attachments;
 pub mod cmap;
 pub mod font;
@@ -19,6 +20,7 @@ pub mod structure;
 pub mod substitute;
 mod symbol_encoding;
 
+pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::Font;
 pub use forms::{document_form_fields, FieldActions, FieldType, FormField};
