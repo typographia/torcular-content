@@ -3638,12 +3638,14 @@ fn form_data(
                 })
                 .collect::<Vec<_>>();
             (values.len() == 4).then(|| {
-                Rect::new(
-                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
-                )
+                // BabelDOC and some generators write an inverted BBox
+                // (`[0 799 595 0]`); pdfium normalises the rectangle, and an
+                // unnormalised box makes the whole form's clip empty.
+                let x0 = (f64::from(values[0]) * 1_000_000.0).round() as i64;
+                let y0 = (f64::from(values[1]) * 1_000_000.0).round() as i64;
+                let x1 = (f64::from(values[2]) * 1_000_000.0).round() as i64;
+                let y1 = (f64::from(values[3]) * 1_000_000.0).round() as i64;
+                Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
             })
         });
     let mut resources = ResourceMaps::default();

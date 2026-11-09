@@ -380,16 +380,27 @@ fn first_char_glyph(first_char: u16, code: u32) -> u32 {
 /// `uniXXXX`/`uXXXXX` glyph-name convention (PDFlib-style subsets name their
 /// entries that way while the PDF /Differences uses AGL names).
 fn charset_pos_by_unicode(charset: &[String], scalar: u32) -> Option<u16> {
+    let uni = charset.iter().position(|candidate| {
+        candidate
+            .strip_prefix("uni")
+            .or_else(|| candidate.strip_prefix("u"))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(|value| value == scalar)
+            .unwrap_or(false)
+    });
+    if uni.is_some() {
+        return uni.map(|pos| pos as u16);
+    }
+    // Subset charsets normally spell glyphs with their AGL names (`A`,
+    // `percent`, `parenleft`), not `uniXXXX`.  A font whose PDF /Encoding is
+    // a base encoding with sparse /Differences (for example only the fi/ff
+    // ligatures) has no /Differences name for the ASCII codes, so resolve the
+    // decoded character through the charset's own names (Shaker2Lancet in the
+    // BabelDOC dual-page fixtures).
+    let character = char::from_u32(scalar)?;
     charset
         .iter()
-        .position(|candidate| {
-            candidate
-                .strip_prefix("uni")
-                .or_else(|| candidate.strip_prefix("u"))
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                .map(|value| value == scalar)
-                .unwrap_or(false)
-        })
+        .position(|name| glyph_name_unicode(name) == Some(character))
         .map(|pos| pos as u16)
 }
 
@@ -3417,6 +3428,49 @@ end"
         let font = Font::from_dict(&doc, dict);
         assert_eq!(font.decode(0x41, 1), "H");
         assert_eq!(font.decode(0x42, 1), "A");
+    }
+
+    /// A subset CFF whose charset spells glyphs with plain AGL names (`A`,
+    /// `percent`) and whose /Differences defines only the fi/ff ligatures has
+    /// no glyph name for the ASCII codes.  The decoded character must resolve
+    /// through the charset's names; otherwise the whole page falls back to
+    /// layout boxes (BabelDOC's Shaker2Lancet pages).
+    #[test]
+    fn plain_agl_charset_names_resolve_without_differences() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let cff_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            include_bytes!("../data/fonts/FoxitFixed.cff").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "AAAAAA+Subset",
+            "FontFile3" => cff_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![
+                Object::Integer(29),
+                Object::Name(b"fi".to_vec()),
+                Object::Name(b"ff".to_vec()),
+                Object::Name(b"ffi".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "AAAAAA+Subset",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+        });
+        let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
+            panic!("font object is a dict");
+        };
+        let font = Font::from_dict(&doc, dict);
+        let mut pen = CountingPen::default();
+        assert!(font.outline_to(u32::from(b'A'), 1, 12.0, &mut pen));
+        assert!(pen.segments > 0);
     }
 
     #[test]
