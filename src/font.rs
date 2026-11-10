@@ -32,7 +32,7 @@ use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
 use crate::cmap::EmbeddedCmap;
-use crate::standard_font_cid::unicode_for_cid;
+use crate::standard_font_cid::{is_arial_black, unicode_for_cid};
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, Matrix};
@@ -1430,7 +1430,10 @@ impl Font {
             return self.decode_legacy(&bytes[start..]);
         }
         if self.standard_font_cid {
-            if let Some(ch) = unicode_for_cid(code) {
+            // Arial Black descendants diverge from the Helvetica glyph
+            // order at three slots; pdf.js overlays a supplemental map
+            // (issue5801.pdf: 'Rozkład', 'poniedziałek', 'ą', 'Ś').
+            if let Some(ch) = unicode_for_cid(code, is_arial_black(&self.base_name)) {
                 return ch.to_string();
             }
         }
@@ -3183,7 +3186,7 @@ end"
         assert!(font.standard_font_cid);
         // ToUnicode overrides code 1; code 2 keeps the standard-font table.
         assert_eq!(font.decode(1, 2), "A");
-        let base = unicode_for_cid(2).expect("standard-font CID 2");
+        let base = unicode_for_cid(2, false).expect("standard-font CID 2");
         assert_eq!(font.decode(2, 2), base.to_string());
     }
 

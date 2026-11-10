@@ -9,8 +9,21 @@
 //! Copyright 2012 Mozilla Foundation.  Licensed under the Apache License,
 //! Version 2.0; see the repository `NOTICE`.
 
-/// Returns the Unicode scalar for a standard-font glyph index.
-pub(crate) fn unicode_for_cid(cid: u32) -> Option<char> {
+/// True for the /Arial-?Black descendants (pdf.js `/Arial-?Black/i.test(name)`
+/// in the standard-font CID path): their glyph order diverges from Helvetica
+/// at three slots, so pdf.js overlays a supplemental map after the standard
+/// glyph map (getSupplementalGlyphMapForArialBlack, standard_fonts.js).
+pub(crate) fn is_arial_black(base_name: &str) -> bool {
+    let name = base_name.to_ascii_lowercase();
+    name.contains("arialblack") || name.contains("arial-black")
+}
+
+/// Returns the Unicode scalar for a standard-font glyph index.  `arial_black`
+/// selects pdf.js's supplemental Arial Black overlay, applied after the
+/// standard glyph map: issue5801.pdf (non-embedded Identity-H
+/// 'ArialBlack,Bold') needs 227→ł, 264→ą and 291→Ś where the Helvetica order
+/// gives š, ĉ and nothing.
+pub(crate) fn unicode_for_cid(cid: u32, arial_black: bool) -> Option<char> {
     const MAP: &[(u32, u32)] = &[
         (2, 10),
         (3, 32),
@@ -509,19 +522,46 @@ pub(crate) fn unicode_for_cid(cid: u32) -> Option<char> {
         (3393, 1159),
         (3416, 8377),
     ];
+    if arial_black {
+        // getSupplementalGlyphMapForArialBlack (standard_fonts.js): applied
+        // AFTER the standard map, so these override its entries.
+        const SUPPLEMENT: &[(u32, u32)] = &[(227, 322), (264, 261), (291, 346)];
+        if let Ok(index) = SUPPLEMENT.binary_search_by_key(&cid, |&(key, _)| key) {
+            return char::from_u32(SUPPLEMENT[index].1);
+        }
+    }
     let index = MAP.binary_search_by_key(&cid, |&(key, _)| key).ok()?;
     char::from_u32(MAP[index].1)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::unicode_for_cid;
+    use super::{is_arial_black, unicode_for_cid};
 
     #[test]
     fn maps_standard_font_glyph_order() {
-        assert_eq!(unicode_for_cid(0x35), Some('R'));
-        assert_eq!(unicode_for_cid(0x48), Some('e'));
-        assert_eq!(unicode_for_cid(0x02), Some('\n'));
-        assert_eq!(unicode_for_cid(0xFFFF), None);
+        assert_eq!(unicode_for_cid(0x35, false), Some('R'));
+        assert_eq!(unicode_for_cid(0x48, false), Some('e'));
+        assert_eq!(unicode_for_cid(0x02, false), Some('\n'));
+        assert_eq!(unicode_for_cid(0xFFFF, false), None);
+    }
+
+    #[test]
+    fn arial_black_supplement_overrides_the_standard_order() {
+        // issue5801.pdf: non-embedded Identity-H 'ArialBlack,Bold'.
+        // The Helvetica order maps 227 to š; Arial Black draws ł there.
+        assert_eq!(unicode_for_cid(227, false), Some('š'));
+        assert_eq!(unicode_for_cid(227, true), Some('ł'));
+        // 264 is unmapped in the standard order too.
+        assert_eq!(unicode_for_cid(264, false), None);
+        assert_eq!(unicode_for_cid(264, true), Some('ą'));
+        // 291 is unmapped in the standard order entirely.
+        assert_eq!(unicode_for_cid(291, false), None);
+        assert_eq!(unicode_for_cid(291, true), Some('Ś'));
+        // Non-overlapping slots stay on the standard map.
+        assert_eq!(unicode_for_cid(0x35, true), Some('R'));
+        assert_eq!(is_arial_black("ArialBlack,Bold"), true);
+        assert_eq!(is_arial_black("Arial-Black"), true);
+        assert_eq!(is_arial_black("Arial"), false);
     }
 }
