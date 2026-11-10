@@ -596,6 +596,10 @@ impl Font {
         {
             font.read_descriptor(doc, descriptor);
         }
+        // Parse the embedded Type1/CFF program before the encoding so
+        // read_encoding's built-in-encoding overlay (pdf.js
+        // adjustType1ToUnicode) can consult the parsed program.
+        font.parse_legacy_program();
         font.read_encoding(doc, dict);
         font.win_ansi = uses_win_ansi(doc, dict);
 
@@ -618,7 +622,6 @@ impl Font {
             && !font.is_embedded()
             && font.cid_to_gid.is_none()
             && is_standard_base_name(&font.base_name);
-        font.parse_legacy_program();
         font.apply_builtin_encoding(dict);
         font.resolve_substitute(search);
         font
@@ -1536,6 +1539,44 @@ impl Font {
         }
     }
 
+    /// Overlays the embedded Type1/CFF font program's built-in encoding onto
+    /// the text map for codes `/Differences` does not name (pdf.js
+    /// `adjustType1ToUnicode`, worker 25204).  Only names the standard AGL
+    /// resolves apply — pdf.js skips unmappable names here — and the overlay
+    /// overwrites the base-encoding text, matching `CharCodeMap.amend`.
+    fn overlay_type1_builtin_encoding(&mut self, named_codes: &[bool; 256]) {
+        if let Some(font) = &self.parsed_type1 {
+            for (code, name) in font.encoding.iter().enumerate() {
+                if named_codes[code] || name.is_empty() {
+                    continue;
+                }
+                if let Some(DifferencesText::Unicode(text)) = differences_name_text(name) {
+                    self.simple_text.insert(code as u8, text);
+                }
+            }
+            return;
+        }
+        if let Some(font) = &self.parsed_cff {
+            if font.is_cid {
+                return;
+            }
+            for code in 0..=255usize {
+                if named_codes[code] {
+                    continue;
+                }
+                let Some(gid) = font.encoding.get(code).copied().map(usize::from) else {
+                    continue;
+                };
+                let Some(name) = font.charset.get(gid) else {
+                    continue;
+                };
+                if let Some(DifferencesText::Unicode(text)) = differences_name_text(name) {
+                    self.simple_text.insert(code as u8, text);
+                }
+            }
+        }
+    }
+
     fn read_descendant(&mut self, doc: &Document, dict: &Dictionary) {
         let Ok(descendants) = dict
             .get_deref(b"DescendantFonts", doc)
@@ -1660,9 +1701,21 @@ impl Font {
         // fallbackToUnicode on hasEncoding).  Without an /Encoding the
         // codes the ToUnicode omits extract as the raw char — issue6721:
         // code 0xE0 stays U+00E0, not MacRoman's dagger-double.
+        // The gate is the map's size, not its presence
+        // (hasIncludedToUnicodeMap = !!properties.toUnicode?.size,
+        // evaluator.js:36929): an empty shell CMap — producers emit
+        // `0 beginbfchar` headers with no entries — does not suppress the
+        // ladder.  issue1350: embedded symbolic Arial subsets with an empty
+        // ToUnicode extracted raw Latin-1 code points (0xA5 '¥', 0xD5 'Õ')
+        // where pdf.js and pdfium resolve the codes through the symbolic
+        // default (MacRoman: 0xA5 -> U+2022 bullet, 0xD5 -> U+2019).
+        let to_unicode_maps = self
+            .to_unicode
+            .as_ref()
+            .is_some_and(|map| !map.is_empty());
         if !self.composite
             && dict.get(b"Encoding").is_err()
-            && self.to_unicode.is_none()
+            && !to_unicode_maps
         {
             let symbolic = self.flags & 0x4 != 0;
             let nonsymbolic = self.flags & 0x20 != 0;
@@ -1789,6 +1842,34 @@ impl Font {
                             }
                         }
                     }
+                }
+                // pdf.js `adjustType1ToUnicode` (worker 25204-25230): an
+                // embedded Type1/CFF font program carries its own /Encoding;
+                // when the font dict's /Encoding dictionary has /Differences
+                // but names no /BaseEncoding, the codes the Differences do
+                // not name take their text from the font program's built-in
+                // encoding, and the amend overwrites the default-encoding
+                // text.  issue6132: TeX cmr ligature slots (0x0B ff, 0x0C fi,
+                // 0x0D fl, 0x0E ffi, 0x0F ffl) sit outside both the
+                // /Differences array [0 /Gamma 9 /Psi 10 /Omega 13 /fl 127
+                // /dieresis] and StandardEncoding, so code 0x0E extracted as
+                // the raw char where pdf.js maps it through the built-in
+                // encoding to U+FB03.  Only mappable names apply — pdf.js's
+                // `getUnicodeForGlyph` returns -1 for the Gxx/gxx/Cdd
+                // heuristics and those codes keep the base text.
+                let differences_without_base = dict
+                    .get_deref(b"Encoding", doc)
+                    .and_then(Object::as_dict)
+                    .is_ok_and(|encoding_dict| {
+                        encoding_dict.get(b"BaseEncoding").is_err()
+                            && encoding_dict.get(b"Differences").is_ok()
+                    });
+                if !self.composite
+                    && !applied_default_encoding
+                    && !to_unicode_maps
+                    && differences_without_base
+                {
+                    self.overlay_type1_builtin_encoding(&named_codes);
                 }
             }
         }
@@ -3849,5 +3930,228 @@ mod differences_base_suppression_tests {
             .clone();
         let font = Font::from_dict(&doc, &dict);
         assert_eq!(font.decode(166, 1), "\u{de}"); // Thorn
+    }
+
+    #[test]
+    fn empty_to_unicode_does_not_suppress_the_default_ladder() {
+        // issue1350: the embedded symbolic Arial subsets carry a shell
+        // /ToUnicode CMap (`0 beginbfchar` — no entries).  pdf.js gates on
+        // the map's size, so the codes fall to the symbolic default
+        // (MacRoman: 0xA5 -> U+2022 bullet, 0xD5 -> U+2019); the raw
+        // Latin-1 code points '¥'/'Õ' would be the presence-gated result.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00><ff>
+endcodespacerange
+0 beginbfchar
+
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+                .to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "AACADT+ArialMT",
+            "FirstChar" => 32,
+            "LastChar" => 255,
+            "Widths" => vec![500.into()],
+            "FontDescriptor" => dictionary! {
+                "Type" => "FontDescriptor",
+                "FontName" => "AACADT+ArialMT",
+                "Flags" => 4, // symbolic
+                "FontBBox" => vec![0.into(), (-200).into(), 600.into(), 800.into()],
+            },
+            "ToUnicode" => to_unicode_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(0xA5, 1), "\u{2022}"); // bullet, not '¥'
+        assert_eq!(font.decode(0xD5, 1), "\u{2019}"); // quoteright, not 'Õ'
+        // A ToUnicode that maps something still suppresses the ladder
+        // (issue6721: codes it omits stay at the raw char).
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00><ff>
+endcodespacerange
+1 beginbfchar
+<41><0041>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+                .to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "AACADT+ArialMT",
+            "FontDescriptor" => dictionary! {
+                "Type" => "FontDescriptor",
+                "FontName" => "AACADT+ArialMT",
+                "Flags" => 4,
+                "FontBBox" => vec![0.into(), (-200).into(), 600.into(), 800.into()],
+            },
+            "ToUnicode" => to_unicode_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(0xE0, 1), "\u{e0}"); // raw, not MacRoman dagger-double
+    }
+
+    #[test]
+    fn type1_builtin_encoding_overlays_differences_base() {
+        // issue6132: TeX cmr fonts with an /Encoding dict that names
+        // /Differences but no /BaseEncoding.  The ligature slots
+        // (0x0E ffi, 0x0D fl, ...) are absent from both the Differences
+        // array and StandardEncoding; pdf.js's adjustType1ToUnicode fills
+        // them from the font program's built-in encoding.
+        let type1_program = b"%!PS-AdobeFont-1.0: TeXLigTest 001.001
+/FontName /TeXLigTest def
+/Encoding 256 array
+0 1 255 {1 index exch /.notdef put} for
+dup 13 /fl put
+dup 14 /ffi put
+readonly def
+currentfile eexec
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+cleartomark
+";
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Length1" => type1_program.len() as i64,
+            },
+            type1_program.to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "TeXLigTest",
+            "Flags" => 4,
+            "FontFile" => file_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(0),
+                Object::Name(b"Gamma".to_vec()),
+                Object::Integer(13),
+                Object::Name(b"fl".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "TeXLigTest",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        // Differences name still wins on its own codes.
+        assert_eq!(font.decode(13, 1), "\u{fb02}"); // fl via the Differences AGL name
+        // 0x0E comes from the font program's built-in encoding, not
+        // StandardEncoding (empty) or the raw char.
+        assert_eq!(font.decode(0x0E, 1), "\u{fb03}"); // ffi
+        // Codes the built-in encoding leaves at .notdef keep the base text.
+        assert_eq!(font.decode(0x41, 1), "A"); // base StandardEncoding
+    }
+
+    #[test]
+    fn type1_differences_with_base_encoding_keep_the_explicit_base() {
+        // adjustType1ToUnicode only fills from the built-in encoding when
+        // the /Encoding dict names no /BaseEncoding; an explicit base keeps
+        // its text for codes the Differences do not name.
+        let type1_program = b"%!PS-AdobeFont-1.0: TeXLigTest 001.001
+/FontName /TeXLigTest def
+/Encoding 256 array
+0 1 255 {1 index exch /.notdef put} for
+dup 14 /ffi put
+readonly def
+currentfile eexec
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000
+cleartomark
+";
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Length1" => type1_program.len() as i64,
+            },
+            type1_program.to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "TeXLigTest",
+            "FontFile" => file_id,
+        });
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![
+                Object::Integer(0),
+                Object::Name(b"Gamma".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "TeXLigTest",
+            "FontDescriptor" => descriptor_id,
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        // WinAnsi 0x0E is unmapped too — the code stays raw rather than
+        // taking the built-in 'ffi'.
+        assert_eq!(font.decode(0x0E, 1), "\u{0e}");
     }
 }
