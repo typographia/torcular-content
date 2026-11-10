@@ -1636,10 +1636,18 @@ impl Font {
             Encoding::SimpleEncoding(name)
                 if name.starts_with(b"UniGB-UCS2")
                     || name.starts_with(b"UniGB-UTF16")
+                    || name.starts_with(b"UniJIS-UCS2")
                     || name.starts_with(b"UniJIS-UTF16")
+                    || name.starts_with(b"UniCNS-UCS2")
                     || name.starts_with(b"UniCNS-UTF16")
+                    || name.starts_with(b"UniKR-UCS2")
                     || name.starts_with(b"UniKR-UTF16") =>
             {
+                // Predefined Uni* UCS2/UTF16 CMaps carry the unicode value
+                // itself in the 2-byte codes: decode is identity (pdf.js
+                // treats UniJIS-UCS2 as unicode-capable the same way; the
+                // CID round-trip through Japan1-UCS2 drops CIDs whose UCS2
+                // entry is absent — pdf.js perf_text_cjk_nonembedded.pdf).
                 self.unicode_utf16 = true;
             }
             other => {
