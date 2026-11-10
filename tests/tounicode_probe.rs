@@ -35,6 +35,47 @@ fn font_of(name: &str) -> Font {
 }
 
 #[test]
+fn probe_simple_font_encoding_source() {
+    let name = std::env::var("TORCULAR_PROBE_PDF").unwrap_or_else(|_| String::new());
+    if name.is_empty() {
+        return;
+    }
+    let path = format!(
+        "{}/../../../refs/engines/pdf.js/test/pdfs/{}",
+        env!("CARGO_MANIFEST_DIR"),
+        name
+    );
+    let bytes = std::fs::read(&path).expect("fixture");
+    let doc = PdfFile::from_bytes(bytes).document().expect("parse");
+    for (_, object) in &doc.objects {
+        let Ok(dict) = object.as_dict() else { continue };
+        let is_font = dict
+            .get(b"Type")
+            .and_then(Object::as_name)
+            .is_ok_and(|name| name == b"Font");
+        if !is_font {
+            continue;
+        }
+        let font = Font::from_dict(&doc, dict);
+        eprintln!(
+            "font: base={:?} type1={} cff={} simple_text@0xA6={:?} @0x1A={:?} @0xE8={:?}",
+            font.base_name,
+            font.type1_data.is_some(),
+            font.parsed_cff.is_some(),
+            font.simple_text.get(&0xA6),
+            font.simple_text.get(&0x1A),
+            font.simple_text.get(&0xE8),
+        );
+        let encoding = dict
+            .get(b"Encoding")
+            .map(|object| format!("{object:?}"))
+            .unwrap_or_else(|_| "none".to_string());
+        let truncated: String = encoding.chars().take(240).collect();
+        eprintln!("  PDF /Encoding: {}", truncated);
+    }
+}
+
+#[test]
 fn currendict_misspelling_still_parses_tounicode() {
     let font = font_of("bug921409.pdf");
     assert!(font.to_unicode.is_some(), "ToUnicode must parse");

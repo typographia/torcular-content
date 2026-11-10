@@ -1669,8 +1669,40 @@ impl Font {
                     Encoding::Differences(diffs) => diffs.base.as_ref(),
                     _ => &other,
                 };
+                // Codes named by /Differences take their text from the
+                // Differences name (standard-AGL rule below) or from
+                // char-code identity — never from the base encoding.  pdf.js
+                // merges the Differences over the default encoding, so an
+                // unmappable name like "LW010000" leaves the code unmapped
+                // and the raw char shows; keeping the base entry would print
+                // StandardEncoding[0xA6]="florin" where both pdf.js and
+                // pdfium show U+00A6 (pdf.js bug1011159.pdf).  Scan the raw
+                // array: lopdf's merged map drops unknown names, but pdf.js
+                // keeps their codes.
+                let mut named_codes = [false; 256];
+                if let Ok(encoding_dict) =
+                    dict.get_deref(b"Encoding", doc).and_then(Object::as_dict)
+                {
+                    if let Ok(differences) = encoding_dict
+                        .get_deref(b"Differences", doc)
+                        .and_then(Object::as_array)
+                    {
+                        let mut code = 0usize;
+                        for item in differences {
+                            if let Ok(value) = item.as_i64() {
+                                code = value.clamp(0, 255) as usize;
+                            } else if item.as_name().is_ok() {
+                                named_codes[code] = true;
+                                code = (code + 1).min(255);
+                            }
+                        }
+                    }
+                }
                 if !self.composite {
                     for code in 0u8..=255 {
+                        if named_codes[code as usize] {
+                            continue;
+                        }
                         if let Ok(text) = text_encoding.bytes_to_string(&[code]) {
                             if !text.is_empty() {
                                 self.simple_text.insert(code, text);
@@ -3684,5 +3716,62 @@ mod type3_differences_tests {
         let font = Font::from_dict(&doc, &dict);
         assert_eq!(font.decode(97, 1), "a");
         assert_eq!(font.decode(98, 1), "b");
+    }
+}
+
+#[cfg(test)]
+mod differences_base_suppression_tests {
+    use super::*;
+    use torcular_syntax::lopdf::dictionary;
+    use torcular_syntax::Stream;
+
+    // pdf.js bug1011159.pdf: /Differences names code 166 with a custom
+    // glyph name ("LW010000") that no glyph table knows.  pdf.js merges
+    // the name over the default encoding, leaving the code unmapped —
+    // the raw char U+00A6 shows, not StandardEncoding[0xA6]="florin".
+    #[test]
+    fn differences_named_code_suppresses_base_text() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![
+                    97.into(),
+                    Object::Name(b"LW010000".to_vec()),
+                    Object::Name(b"LX010000".to_vec()),
+                ],
+            },
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        // 97/98 are named (unmappable): char-code identity, no florin.
+        assert_eq!(font.decode(97, 1), "a");
+        assert_eq!(font.decode(98, 1), "b");
+        // 166 stays at its base StandardEncoding text.
+        assert_eq!(font.decode(166, 1), "\u{192}"); // florin, not named
+        // An AGL name in Differences still maps through the AGL.
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![166.into(), Object::Name(b"Thorn".to_vec())],
+            },
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(166, 1), "\u{de}"); // Thorn
     }
 }
