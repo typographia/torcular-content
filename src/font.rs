@@ -600,10 +600,15 @@ impl Font {
         // The base glyph-order table stays the text base even when a partial
         // /ToUnicode is present; `decode` consults ToUnicode per code first
         // and falls back here (pdfium cpdf_cidfont.cpp:318-333, pdf.js
-        // standard_fonts.js:getGlyphMapForStandardFonts).
+        // standard_fonts.js:getGlyphMapForStandardFonts).  A /CIDToGIDMap
+        // stream breaks the assumption: CIDs no longer index the standard
+        // glyph order, so the glyph-order text table would map them to
+        // unrelated chars (pdf.js issue11915.pdf — Arial-ItalicMT Identity-H
+        // with CIDToGIDMap extracts as the raw chars, like pdfium).
         font.standard_font_cid = font.composite
             && font.identity_encoding
             && !font.is_embedded()
+            && font.cid_to_gid.is_none()
             && is_standard_base_name(&font.base_name);
         font.parse_legacy_program();
         font.apply_builtin_encoding(dict);

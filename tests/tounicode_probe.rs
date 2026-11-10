@@ -58,13 +58,17 @@ fn probe_simple_font_encoding_source() {
         }
         let font = Font::from_dict(&doc, dict);
         eprintln!(
-            "font: base={:?} type1={} cff={} simple_text@0xA6={:?} @0x1A={:?} @0xE8={:?}",
+            "font: base={:?} type1={} cff={} flags={:#x} simple_text@0xA6={:?} @0x1A={:?} @0xE8={:?} @0x41={:?} @0x72={:?} names@0x41={:?}",
             font.base_name,
             font.type1_data.is_some(),
             font.parsed_cff.is_some(),
+            font.flags,
             font.simple_text.get(&0xA6),
             font.simple_text.get(&0x1A),
             font.simple_text.get(&0xE8),
+            font.simple_text.get(&0x41),
+            font.simple_text.get(&0x72),
+            font.simple_glyph_names.get(0x41usize),
         );
         let encoding = dict
             .get(b"Encoding")
@@ -72,6 +76,16 @@ fn probe_simple_font_encoding_source() {
             .unwrap_or_else(|_| "none".to_string());
         let truncated: String = encoding.chars().take(240).collect();
         eprintln!("  PDF /Encoding: {}", truncated);
+        eprintln!(
+            "  cid: utf16={} identity={} cid_from_code={} cid_unicode={} to_unicode={} decode(0x41,2)={:?} decode(0x72,2)={:?}",
+            font.unicode_utf16,
+            font.identity_encoding,
+            font.cid_from_code.is_some(),
+            font.cid_unicode.is_some(),
+            font.to_unicode.is_some(),
+            font.decode(0x41, 2),
+            font.decode(0x72, 2),
+        );
     }
 }
 
