@@ -86,6 +86,7 @@ fn probe_simple_font_encoding_source() {
             font.decode(0x41, 2),
             font.decode(0x72, 2),
         );
+
     }
 }
 

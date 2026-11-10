@@ -123,7 +123,7 @@ fn increment(value: u32, size: usize) -> u32 {
 
 /// Parses a binary CMap into `source code → CID`.  `base` supplies the
 /// mappings inherited through `usecmap`.
-pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u16>>) -> Option<BTreeMap<u32, u16>> {
+pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u32>>) -> Option<BTreeMap<u32, u32>> {
     let mut reader = Reader::new(data);
     let _header = reader.byte()?;
     let mut mapping = base.cloned().unwrap_or_default();
@@ -245,12 +245,12 @@ pub(crate) fn parse(data: &[u8], base: Option<&BTreeMap<u32, u16>>) -> Option<BT
 }
 
 /// Parsed predefined CMaps are shared by every font that uses them.
-pub(crate) type CidMap = Arc<BTreeMap<u32, u16>>;
+pub(crate) type CidMap = Arc<BTreeMap<u32, u32>>;
 
 fn cached(
     slot: &'static OnceLock<Option<CidMap>>,
     data: &'static [u8],
-    base: Option<&BTreeMap<u32, u16>>,
+    base: Option<&BTreeMap<u32, u32>>,
 ) -> Option<CidMap> {
     slot.get_or_init(|| parse(data, base).map(Arc::new)).clone()
 }
@@ -368,13 +368,24 @@ pub(crate) fn gbk_euc_h() -> Option<CidMap> {
     cached(&CELL, include_bytes!("../data/cmaps/GBK-EUC-H.bcmap"), None)
 }
 
-fn insert(mapping: &mut BTreeMap<u32, u16>, character: u32, code: u32) {
-    if let Ok(code) = u16::try_from(code) {
-        mapping.insert(character, code);
-    }
+fn insert(mapping: &mut BTreeMap<u32, u32>, character: u32, code: u32) {
+    // Full codepoints: the Adobe UCS2 CMaps carry non-BMP values too, and
+    // they pack astral codepoints as a UTF-16 surrogate pair inside the
+    // 32-bit value (Adobe-Japan1 CID 13706 stores D842 DFB7 = U+20BB7;
+    // pdf.js reads the pair as two UTF-16 units, which fixes
+    // pdf.js issue16176.pdf).  Truncating to u16 silently dropped those
+    // entries and left the CID unmapped.
+    let code = if (0xD800..0xDC00).contains(&(code >> 16))
+        && (0xDC00..0xE000).contains(&(code & 0xFFFF))
+    {
+        0x10000 + ((code >> 16) - 0xD800) * 0x400 + (code & 0xFFFF) - 0xDC00
+    } else {
+        code
+    };
+    mapping.insert(character, code);
 }
 
-fn insert_range(mapping: &mut BTreeMap<u32, u16>, start: u32, end: u32, code: u32) {
+fn insert_range(mapping: &mut BTreeMap<u32, u32>, start: u32, end: u32, code: u32) {
     if end < start {
         return;
     }
@@ -390,6 +401,23 @@ fn insert_range(mapping: &mut BTreeMap<u32, u16>, start: u32, end: u32, code: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Adobe-Japan1-UCS2 packs astral codepoints as UTF-16 surrogate pairs
+    // inside the 32-bit value: CID 13706 stores D842 DFB7 = U+20BB7.
+    // pdf.js reads the pair as two UTF-16 units (its multi-byte-entry fix
+    // for issue16176.pdf); truncating to u16 left the CID unmapped.
+    #[test]
+    fn japan1_ucs2_unpacks_surrogate_pairs() {
+        let map = parse(
+            include_bytes!("../data/cmaps/Adobe-Japan1-UCS2.bcmap"),
+            None,
+        )
+        .expect("Japan1-UCS2 parses");
+        assert_eq!(map.get(&13706), Some(&0x20BB7));
+        // BMP neighbours stay exact.
+        assert_eq!(map.get(&13705), Some(&0x98e2));
+        assert_eq!(map.get(&13707), Some(&0x55ab));
+    }
 
     #[test]
     fn remaining_standard_cmaps_load() {
@@ -549,8 +577,10 @@ impl EmbeddedCmap {
                 "usecmap" => {
                     if let Some(Object::Name(name)) = operation.operands.first() {
                         if let Some(base) = predefined(name) {
-                            cmap.cid_map
-                                .extend(base.iter().map(|(code, cid)| (*code, *cid)));
+                            cmap.cid_map.extend(base.iter().map(|(code, cid)| {
+                                let cid = u16::try_from(*cid).unwrap_or(0);
+                                (*code, cid)
+                            }));
                         }
                     }
                 }

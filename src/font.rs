@@ -76,10 +76,10 @@ pub struct Font {
     pub cid_widths: BTreeMap<u32, f64>,
     /// Source code → CID mapping for a predefined CMap (`UniGB-UTF16-H/V`,
     /// `90ms-RKSJ-H`).
-    pub cid_from_code: Option<Arc<BTreeMap<u32, u16>>>,
+    pub cid_from_code: Option<Arc<BTreeMap<u32, u32>>>,
     /// CID → Unicode mapping for an Adobe character collection.  Used when a
     /// composite font has no `/ToUnicode` map.
-    pub cid_unicode: Option<Arc<BTreeMap<u32, u16>>>,
+    pub cid_unicode: Option<Arc<BTreeMap<u32, u32>>>,
     /// Shift-JIS variable-length source codes.  The CMap maps the byte codes
     /// to CIDs; text extraction decodes the same bytes as Shift-JIS.
     pub shift_jis: bool,
@@ -1343,8 +1343,12 @@ impl Font {
         }
         if !self.unicode_utf16 {
             if let Some(map) = &self.cid_unicode {
+                // Values are full codepoints, including non-BMP
+                // (Adobe-Japan1 CID 13706 = U+20BB7; the Japan1-UCS2 CMap
+                // carries multi-unit entries that pdf.js reads as
+                // surrogate pairs — pdf.js issue16176.pdf).
                 if let Some(unicode) = map.get(&self.cid(code)) {
-                    if let Some(ch) = char::from_u32(u32::from(*unicode)) {
+                    if let Some(ch) = char::from_u32(*unicode) {
                         return ch.to_string();
                     }
                 }
@@ -3793,10 +3797,6 @@ mod differences_base_suppression_tests {
     use torcular_syntax::lopdf::dictionary;
     use torcular_syntax::Stream;
 
-    // pdf.js bug1011159.pdf: /Differences names code 166 with a custom
-    // glyph name ("LW010000") that no glyph table knows.  pdf.js merges
-    // the name over the default encoding, leaving the code unmapped —
-    // the raw char U+00A6 shows, not StandardEncoding[0xA6]="florin".
     #[test]
     fn differences_named_code_suppresses_base_text() {
         let mut doc = torcular_syntax::lopdf::Document::new();
