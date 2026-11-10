@@ -1637,7 +1637,16 @@ impl Font {
         // (code identity) where pdf.js and pdfium show MacRomanEncoding text
         // (pdf.js bug894572.pdf: 0xC0 -> "¿", 0xC3 -> "√", not "À"/"Ã").
         let mut applied_default_encoding = false;
-        if !self.composite && dict.get(b"Encoding").is_err() {
+        // A /ToUnicode CMap suppresses the default ladder entirely: pdf.js
+        // returns the ToUnicode as-is and only builds an encoding fallback
+        // when an explicit /Encoding exists (evaluator.js:3973-3981 gates
+        // fallbackToUnicode on hasEncoding).  Without an /Encoding the
+        // codes the ToUnicode omits extract as the raw char — issue6721:
+        // code 0xE0 stays U+00E0, not MacRoman's dagger-double.
+        if !self.composite
+            && dict.get(b"Encoding").is_err()
+            && self.to_unicode.is_none()
+        {
             let symbolic = self.flags & 0x4 != 0;
             let nonsymbolic = self.flags & 0x20 != 0;
             let truetype = dict
@@ -1749,7 +1758,10 @@ impl Font {
                         }
                     }
                 }
-                if !self.composite && !applied_default_encoding {
+                if !self.composite
+                    && !applied_default_encoding
+                    && !(self.to_unicode.is_some() && dict.get(b"Encoding").is_err())
+                {
                     for code in 0u8..=255 {
                         if named_codes[code as usize] {
                             continue;
