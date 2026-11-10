@@ -32,7 +32,7 @@ use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
 use crate::cmap::EmbeddedCmap;
-use crate::standard_font_cid::unicode_for_cid;
+use crate::standard_font_cid::{is_arial_black, unicode_for_cid};
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, Matrix};
@@ -269,7 +269,10 @@ enum DifferencesText {
 /// documented char-code fallback heuristics.  Unlike `glyph_name_unicode`
 /// this must not consult the broader glyph-name superset: names unknown to
 /// the standard AGL (e.g. "triangle") leave the base-encoding text in place.
-fn differences_name_text(name: &str) -> Option<DifferencesText> {
+/// `force_hex` selects pdf.js's retry mode: the whole simple-font text map
+/// re-parses its C/c char-code names as hex when any of them fails decimal
+/// (evaluator.js:3907-3925, `forceGlyphs`).
+fn differences_name_text(name: &str, force_hex: bool) -> Option<DifferencesText> {
     // a) Standard AGL (pdf.js `getGlyphsUnicode`).
     if let Some(unicode) = super::glyphnames_agl::agl_name_unicode(name.as_bytes()) {
         return char::from_u32(unicode).map(|ch| DifferencesText::Unicode(ch.to_string()));
@@ -283,14 +286,18 @@ fn differences_name_text(name: &str) -> Option<DifferencesText> {
         Some(b'g') if name.len() == 5 => u32::from_str_radix(&name[1..], 16)
             .ok()
             .map(DifferencesText::CharCode),
-        // Normally base-10 char codes; some generators emit base 16 (pdf.js
-        // evaluator.js:3907-3925).
+        // C/c names are char codes: decimal normally, hex throughout the
+        // font once a name proves hex-only (issue9655_reduced.pdf: a Type3
+        // font names every code Cxx with xx the code in hex — 'C2c' fails
+        // decimal, so 'C50' must read 0x50 'P', not decimal 50 '2').
         Some(b'C') | Some(b'c') if (3..=4).contains(&name.len()) => {
-            name[1..]
-                .parse::<u32>()
-                .or_else(|_| u32::from_str_radix(&name[1..], 16))
-                .ok()
-                .map(DifferencesText::CharCode)
+            let digits = &name[1..];
+            let code = if force_hex {
+                u32::from_str_radix(digits, 16).ok()
+            } else {
+                digits.parse::<u32>().ok()
+            };
+            code.map(DifferencesText::CharCode)
         }
         Some(b'u') => glyph_name_unicode(name).map(|ch| DifferencesText::Unicode(ch.to_string())),
         Some(_) => match name {
@@ -301,6 +308,20 @@ fn differences_name_text(name: &str) -> Option<DifferencesText> {
         },
         None => None,
     }
+}
+
+/// pdf.js `_simpleFontToUnicode`'s forceGlyphs trigger: any C/c char-code
+/// name (3-4 chars) that fails decimal but parses as hex flips the whole
+/// font's C/c names to hex (evaluator.js:3917-3922 — `+codeStr` is NaN and
+/// `parseInt(codeStr, 16)` is an integer, so the map is rebuilt in hex
+/// mode).
+fn differences_names_need_hex(names: &[String]) -> bool {
+    names.iter().any(|name| {
+        (3..=4).contains(&name.len())
+            && matches!(name.as_bytes().first(), Some(b'C') | Some(b'c'))
+            && name[1..].parse::<u32>().is_err()
+            && u32::from_str_radix(&name[1..], 16).is_ok()
+    })
 }
 
 /// Scales and/or shifts a substitute glyph's x coordinates so its natural
@@ -725,6 +746,44 @@ impl Font {
                             return f64::from(width);
                         }
                     }
+                }
+            }
+            // A /Differences name is authoritative for glyph identity, and
+            // both oracles measure standard-14 advances by glyph, not by raw
+            // code: pdf.js keys its built-in AFM width tables by glyph name
+            // and pdfium maps the code through the encoding before the
+            // base-14 lookup (cpdf_simplefont.cpp LoadGlyphMap).
+            // bug1815476.pdf: a non-embedded Times-Roman carries /Encoding
+            // /Differences [... 243 /oacute ...] with no /BaseEncoding, so
+            // the code 0xF3 width took the StandardEncoding slot
+            // (osuperior, 250) while the same code decodes 'oacute' (500).
+            // The one-space-width shortfall left the following glyph past
+            // the run-gap space threshold — extraction read 'abo nada'
+            // where both oracles read 'abonada'.
+            let named = self
+                .simple_glyph_names
+                .get(code.min(255) as usize)
+                .filter(|name| !name.is_empty())
+                .and_then(|name| glyph_name_unicode(name));
+            if let Some(ch) = named {
+                let text = ch.encode_utf8(&mut [0u8; 4]).to_owned();
+                let mut bytes = Vec::new();
+                torcular_syntax::lopdf::encodings::write_to_bytes(
+                    &WIN_ANSI_ENCODING,
+                    &text,
+                    &mut bytes,
+                );
+                if bytes.len() == 1 {
+                    return standard_width(&self.base_name, u32::from(bytes[0]), true);
+                }
+                bytes.clear();
+                torcular_syntax::lopdf::encodings::write_to_bytes(
+                    &STANDARD_ENCODING,
+                    &text,
+                    &mut bytes,
+                );
+                if bytes.len() == 1 {
+                    return standard_width(&self.base_name, u32::from(bytes[0]), false);
                 }
             }
             return standard_width(&self.base_name, code, self.win_ansi);
@@ -1371,7 +1430,10 @@ impl Font {
             return self.decode_legacy(&bytes[start..]);
         }
         if self.standard_font_cid {
-            if let Some(ch) = unicode_for_cid(code) {
+            // Arial Black descendants diverge from the Helvetica glyph
+            // order at three slots; pdf.js overlays a supplemental map
+            // (issue5801.pdf: 'Rozkład', 'poniedziałek', 'ą', 'Ś').
+            if let Some(ch) = unicode_for_cid(code, is_arial_black(&self.base_name)) {
                 return ch.to_string();
             }
         }
@@ -1562,7 +1624,7 @@ impl Font {
                 if named_codes[code] || name.is_empty() {
                     continue;
                 }
-                if let Some(DifferencesText::Unicode(text)) = differences_name_text(name) {
+                if let Some(DifferencesText::Unicode(text)) = differences_name_text(name, false) {
                     self.simple_text.insert(code as u8, text);
                 }
             }
@@ -1582,7 +1644,7 @@ impl Font {
                 let Some(name) = font.charset.get(gid) else {
                     continue;
                 };
-                if let Some(DifferencesText::Unicode(text)) = differences_name_text(name) {
+                if let Some(DifferencesText::Unicode(text)) = differences_name_text(name, false) {
                     self.simple_text.insert(code as u8, text);
                 }
             }
@@ -1918,43 +1980,52 @@ impl Font {
                     .get_deref(b"BaseEncoding", doc)
                     .and_then(Object::as_name)
                     .is_ok();
+                // Collect the names first: the C/c char-code heuristics are
+                // decided for the whole font, not per name — pdf.js retries
+                // the entire map in hex mode when any C/c name fails decimal
+                // (evaluator.js:3917-3922).
+                let mut named: Vec<(usize, String)> = Vec::new();
                 let mut code = 0usize;
                 for item in differences {
                     if let Ok(value) = item.as_i64() {
                         code = value.clamp(0, 255) as usize;
                     } else if let Ok(name) = item.as_name() {
-                        let name = String::from_utf8_lossy(name).into_owned();
-                        self.simple_glyph_names[code] = name.clone();
-                        // ".notdef" is skipped for text so boxes do not
-                        // replace spaces (pdf.js evaluator.js:3868-3871).
-                        if name != ".notdef" {
-                            if let Some(text) = differences_name_text(&name) {
-                                match text {
-                                    DifferencesText::Unicode(text) => {
-                                        self.simple_text.insert(code as u8, text);
-                                    }
-                                    DifferencesText::CharCode(fallback) => {
-                                        // If the fallback code equals the char
-                                        // code and a /BaseEncoding is present,
-                                        // the base encoding's glyph wins (pdf.js
-                                        // evaluator.js:3943-3954).
-                                        let keeps_base = base_encoding_name
-                                            && fallback == code as u32
-                                            && self.simple_text.contains_key(&(code as u8));
-                                        if !keeps_base {
-                                            if let Some(ch) = char::from_u32(fallback) {
-                                                self.simple_text
-                                                    .insert(code as u8, ch.to_string());
-                                            }
+                        named.push((code, String::from_utf8_lossy(name).into_owned()));
+                        code = (code + 1).min(255);
+                    }
+                }
+                let force_hex = differences_names_need_hex(
+                    &named.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(),
+                );
+                for (code, name) in named {
+                    self.simple_glyph_names[code] = name.clone();
+                    // ".notdef" is skipped for text so boxes do not
+                    // replace spaces (pdf.js evaluator.js:3868-3871).
+                    if name != ".notdef" {
+                        if let Some(text) = differences_name_text(&name, force_hex) {
+                            match text {
+                                DifferencesText::Unicode(text) => {
+                                    self.simple_text.insert(code as u8, text);
+                                }
+                                DifferencesText::CharCode(fallback) => {
+                                    // If the fallback code equals the char
+                                    // code and a /BaseEncoding is present,
+                                    // the base encoding's glyph wins (pdf.js
+                                    // evaluator.js:3943-3954).
+                                    let keeps_base = base_encoding_name
+                                        && fallback == code as u32
+                                        && self.simple_text.contains_key(&(code as u8));
+                                    if !keeps_base {
+                                        if let Some(ch) = char::from_u32(fallback) {
+                                            self.simple_text.insert(code as u8, ch.to_string());
                                         }
                                     }
-                                    DifferencesText::Ligature(text) => {
-                                        self.simple_text.insert(code as u8, text.to_string());
-                                    }
+                                }
+                                DifferencesText::Ligature(text) => {
+                                    self.simple_text.insert(code as u8, text.to_string());
                                 }
                             }
                         }
-                        code = (code + 1).min(255);
                     }
                 }
             }
@@ -3127,7 +3198,7 @@ end"
         assert!(font.standard_font_cid);
         // ToUnicode overrides code 1; code 2 keeps the standard-font table.
         assert_eq!(font.decode(1, 2), "A");
-        let base = unicode_for_cid(2).expect("standard-font CID 2");
+        let base = unicode_for_cid(2, false).expect("standard-font CID 2");
         assert_eq!(font.decode(2, 2), base.to_string());
     }
 
@@ -4204,5 +4275,146 @@ cleartomark
         // WinAnsi 0x0E is unmapped too — the code stays raw rather than
         // taking the built-in 'ffi'.
         assert_eq!(font.decode(0x0E, 1), "\u{0e}");
+    }
+
+    #[test]
+    fn differences_named_codes_take_the_named_advance() {
+        // bug1815476.pdf: a non-embedded Times-Roman declares /Encoding
+        // /Differences [... 243 /oacute ...] with no /BaseEncoding and no
+        // /Widths.  The text map decodes 0xF3 as 'oacute' through the
+        // Differences name, but the advance took the StandardEncoding slot
+        // for the same code (osuperior, 250) where both oracles measure the
+        // glyph (pdf.js AFM t.oacute = 500; pdfium resolves the code through
+        // the encoding before the base-14 lookup).  The one-space-width
+        // shortfall pushed the next glyph past the run-gap space threshold:
+        // extraction read 'abo nada' where both read 'abonada'.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(128),
+                Object::Name(b"Euro".to_vec()),
+                Object::Integer(186),
+                Object::Name(b"ordmasculine".to_vec()),
+                Object::Integer(225),
+                Object::Name(b"aacute".to_vec()),
+                Object::Integer(243),
+                Object::Name(b"oacute".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(243, 1), "\u{f3}"); // ó via the Differences name
+        // Width follows the glyph (oacute 500), not the StandardEncoding
+        // slot (osuperior 250).
+        assert_eq!(font.width(243), 500.0);
+        // aacute rides the same name-driven path (Times a = 444).
+        assert_eq!(font.width(225), 444.0);
+        // Codes the Differences do not name keep the StandardEncoding
+        // advances (0xF3's high-table neighbour osuperior stays 250 for its
+        // own code 242).
+        assert_eq!(font.width(242), 250.0);
+        // An explicit /BaseEncoding /WinAnsiEncoding keeps the plain
+        // WinAnsi-code behaviour.
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![
+                Object::Integer(243),
+                Object::Name(b"oacute".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.width(243), 500.0);
+    }
+
+    #[test]
+    fn hex_only_cxx_differences_switch_the_whole_font_to_hex() {
+        // issue9655_reduced.pdf: a Type3 font names every /Differences code
+        // Cxx with xx the code in hex (/C20 /C2c /C41 ... /C50).  pdf.js's
+        // _simpleFontToUnicode parses C/c names as decimal first, but when
+        // any one of them fails decimal while parsing as hex ('C2c'), it
+        // rebuilds the entire map in hex mode (evaluator.js:3917-3925
+        // forceGlyphs) — so /C50 at code 0x50 decodes 'P', not decimal 50
+        // '2'.  A per-name decimal-then-hex fallback cannot reproduce this:
+        // 'C50' decimal-parses and would stay '2' for every pure-hex name
+        // that has no hex-only sibling.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(32),
+                Object::Name(b"C20".to_vec()),
+                Object::Integer(44),
+                Object::Name(b"C2c".to_vec()),
+                Object::Integer(80),
+                Object::Name(b"C50".to_vec()),
+                Object::Integer(114),
+                Object::Name(b"C72".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "BaseFont" => "AH614E13",
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(80, 1), "P"); // 0x50, not decimal 50 '2'
+        assert_eq!(font.decode(32, 1), " "); // 0x20, not decimal 20 control
+        assert_eq!(font.decode(44, 1), ","); // 0x2c
+        assert_eq!(font.decode(114, 1), "r"); // 0x72
+
+        // Without a hex-only name the C/c names stay decimal (pdf.js only
+        // retries when a name actually fails decimal): 'C80' has no sibling
+        // forcing hex, so decimal 80 'P'... decodes as 'P' only because
+        // decimal and hex agree at this boundary-free value; use 'C33'
+        // where decimal 33 '!' differs from hex 0x33 '3'.
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(33),
+                Object::Name(b"C33".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "BaseFont" => "AH614E13",
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(33, 1), "!"); // decimal mode keeps 33 -> '!'
     }
 }
