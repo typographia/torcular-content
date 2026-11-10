@@ -25,7 +25,9 @@ use stet_fonts::type2_charstring::execute_type2_charstring;
 use stet_fonts::{PathSegment as StetSegment, PsPath};
 
 use torcular_syntax::lopdf::content::Content;
-use torcular_syntax::lopdf::encodings::{Glyph, STANDARD_ENCODING};
+use torcular_syntax::lopdf::encodings::{
+    Glyph, MAC_ROMAN_ENCODING, STANDARD_ENCODING, WIN_ANSI_ENCODING,
+};
 use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
@@ -1624,6 +1626,46 @@ impl Font {
                 }
             }
         }
+        // A simple font with no /Encoding entry falls back by construction:
+        // StandardEncoding normally, WinAnsiEncoding for a TrueType without
+        // the Nonsymbolic flag, and MacRomanEncoding for a symbolic font —
+        // the same ladder pdf.js applies (evaluator.js:3818-3839).  Without
+        // this, a symbolic TrueType like TSCInaimathi extracts Latin-1 chars
+        // (code identity) where pdf.js and pdfium show MacRomanEncoding text
+        // (pdf.js bug894572.pdf: 0xC0 -> "¿", 0xC3 -> "√", not "À"/"Ã").
+        let mut applied_default_encoding = false;
+        if !self.composite && dict.get(b"Encoding").is_err() {
+            let symbolic = self.flags & 0x4 != 0;
+            let nonsymbolic = self.flags & 0x20 != 0;
+            let truetype = dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .is_ok_and(|name| name == b"TrueType");
+            // The Symbol/Dingbats/Wingdings name heuristic applies only to
+            // non-embedded fonts (pdf.js evaluator.js:3827-3837).
+            let symbols_named = !self.is_embedded()
+                && (self.base_name.to_ascii_lowercase().contains("symbol")
+                    || self.base_name.to_ascii_lowercase().contains("dingbats")
+                    || self.base_name.to_ascii_lowercase().contains("wingdings"));
+            let default_table: &torcular_syntax::lopdf::encodings::CodedCharacterSet =
+                if symbolic || symbols_named {
+                &MAC_ROMAN_ENCODING
+            } else if truetype && !nonsymbolic {
+                &WIN_ANSI_ENCODING
+            } else {
+                &STANDARD_ENCODING
+            };
+            for (code, glyph) in default_table.iter().enumerate() {
+                if let Some(glyph) = glyph {
+                    if let Some(ch) =
+                        char::from_u32(u32::from(glyph.utf16_code_unit()))
+                    {
+                        self.simple_text.insert(code as u8, ch.to_string());
+                    }
+                }
+            }
+            applied_default_encoding = true;
+        }
         let Ok(encoding) = dict.get_font_encoding(doc) else {
             return;
         };
@@ -1658,6 +1700,12 @@ impl Font {
                 // Build the base text map unconditionally; decode consults
                 // ToUnicode first.  The /Differences glyph-name parse below
                 // is independent and feeds outlines.
+                //
+                // Skipped when the no-/Encoding default ladder above already
+                // populated the map — get_font_encoding would otherwise fall
+                // back to StandardEncoding and overwrite it.
+                // (the map stays when the default ladder above ran — the
+                // Symbol/ZapfDingbats builtin tables below still override).
                 //
                 // When the encoding carries /Differences, build the text map
                 // from the *base* encoding only: Differences names enter text
@@ -1698,7 +1746,7 @@ impl Font {
                         }
                     }
                 }
-                if !self.composite {
+                if !self.composite && !applied_default_encoding {
                     for code in 0u8..=255 {
                         if named_codes[code as usize] {
                             continue;
