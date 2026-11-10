@@ -1382,6 +1382,18 @@ impl Font {
                 .unwrap_or_else(|| "\u{FFFD}".to_string());
         }
         if !self.composite {
+            // /Differences explicitly names this code /.notdef: the font has
+            // no glyph here, so the code contributes no printable text.
+            // pdfium resolves the code to a space through the /Differences
+            // table; without this branch the raw-char fallback printed "Â"
+            // for code 0xC2 (pdf.js issue11403_reduced.pdf).
+            if self
+                .simple_glyph_names
+                .get(code as usize)
+                .is_some_and(|name| name == ".notdef")
+            {
+                return " ".to_string();
+            }
             if let Some(text) = self.simple_text.get(&(code as u8)) {
                 return text.clone();
             }
@@ -3930,6 +3942,45 @@ mod differences_base_suppression_tests {
             .clone();
         let font = Font::from_dict(&doc, &dict);
         assert_eq!(font.decode(166, 1), "\u{de}"); // Thorn
+    }
+
+    #[test]
+    fn differences_notdef_code_contributes_no_printable_text() {
+        // issue11403_reduced.pdf: /Differences names codes 0xC2 and 0xA0
+        // /.notdef.  pdfium resolves the codes to whitespace through the
+        // /Differences table (' 2. Eat a healthy diet.'); the raw-char
+        // fallback printed "Â" for 0xC2.  pdf.js alone shows "´2.".
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![
+                    160.into(),
+                    Object::Name(b".notdef".to_vec()),
+                    Object::Name(b".notdef".to_vec()),
+                    Object::Name(b".notdef".to_vec()),
+                    Object::Name(b".notdef".to_vec()),
+                    Object::Name(b".notdef".to_vec()),
+                    194.into(),
+                    Object::Name(b".notdef".to_vec()),
+                ],
+            },
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        // Both .notdef codes resolve to whitespace, not raw Latin-1 chars.
+        assert_eq!(font.decode(194, 1), " ");
+        assert_eq!(font.decode(160, 1), " ");
+        assert_eq!(font.decode(163, 1), " ");
+        // An unnamed neighbour keeps its base text.
+        assert_eq!(font.decode(97, 1), "a");
     }
 
     #[test]
