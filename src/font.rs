@@ -579,14 +579,17 @@ impl Font {
             }
         }
 
-        font.read_encoding(doc, dict);
-        font.win_ansi = uses_win_ansi(doc, dict);
+        // The descriptor's /Flags decide the no-/Encoding default ladder in
+        // read_encoding, so it must be parsed first (pdf.js
+        // evaluator.js:3818-3839 reads flags before defaulting the encoding).
         if let Ok(descriptor) = dict
             .get_deref(b"FontDescriptor", doc)
             .and_then(Object::as_dict)
         {
             font.read_descriptor(doc, descriptor);
         }
+        font.read_encoding(doc, dict);
+        font.win_ansi = uses_win_ansi(doc, dict);
 
         // A font with no descriptor still needs a sensible ink box; use the
         // ascent/descent rather than a zero-height box.
