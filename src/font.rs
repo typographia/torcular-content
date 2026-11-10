@@ -214,10 +214,18 @@ impl Default for Font {
 
 /// Resolves a ToUnicode scalar against a CFF charset using Adobe's
 fn builtin_symbol_table(base_name: &str) -> Option<&'static [u16; 256]> {
-    let name = base_name.to_ascii_lowercase();
+    let name = base_name
+        .split_once('+')
+        .map_or(base_name, |(_, rest)| rest)
+        .to_ascii_lowercase();
     if name.contains("zapfdingbats") || name.contains("dingbat") {
         Some(&ZAPF)
-    } else if name.contains("symbol") {
+    } else if name == "symbol" {
+        // Exact name only: pdfium's builtin Symbol table applies to the
+        // Adobe Symbol font itself (cpdf_fontencoding.cpp:1750-1790), not
+        // to Unicode fonts whose name merely contains "Symbol" — pdf.js
+        // issue8697.pdf's non-embedded 'SegoeUISymbol' with explicit
+        // /WinAnsiEncoding extracts Latin text, not the Symbol table.
         Some(&MSSYMBOL)
     } else {
         None
