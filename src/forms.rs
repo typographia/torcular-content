@@ -112,6 +112,9 @@ pub struct FormField {
     pub required: bool,
     /// Additional-actions scripts (`/AA`), if any.
     pub actions: FieldActions,
+    /// The activation action's object id (`/A`): a `/SubmitForm` action
+    /// rides here for button fields (ISO 32000-1 Table 201).
+    pub activate_action: Option<ObjectId>,
     /// Indirect object carrying the field dictionary (absent for a direct
     /// dictionary).  Calculation-order lookups compare this id.
     pub object_id: Option<ObjectId>,
@@ -517,6 +520,21 @@ fn walk_field(
         read_only: flags & 1 != 0,
         required: flags & 2 != 0,
         actions: read_actions(document, dict),
+        activate_action: dict
+            .get(b"A")
+            .ok()
+            .and_then(|object| document.dereference(object).ok())
+            .and_then(|(id, object)| {
+                let is_submit = object
+                    .as_dict()
+                    .ok()
+                    .and_then(|dict| dict.get(b"S").ok())
+                    .and_then(|object| object.as_name().ok())
+                    .is_some_and(|name| name == b"SubmitForm");
+                is_submit.then(|| id.unwrap_or_else(|| {
+                    object_id.unwrap_or((0, 0))
+                }))
+            }),
         object_id,
         default_appearance: merged.default_appearance.clone(),
         alignment: merged.alignment,
@@ -778,6 +796,208 @@ fn rect_object(document: &Document, object: &Object) -> Option<Rect> {
         values[0].max(values[2]),
         values[1].max(values[3]),
     ))
+}
+
+/// A submit-form request the embedder sends: the engine builds the
+/// payload, the host performs the HTTP transfer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubmitRequest {
+    /// The action's `/F` URL (empty when the action carries none).
+    pub url: String,
+    /// `application/vnd.fdf`, `application/x-www-form-urlencoded`, or
+    /// `application/xml` (XFDF).
+    pub content_type: String,
+    /// The encoded field values, ready to POST.
+    pub body: Vec<u8>,
+}
+
+/// Builds the payload for a `/S /SubmitForm` action (ISO 32000-1
+/// Table 238).  Exportable, non-read-only fields are encoded; the default
+/// format is FDF like Acrobat's, HTML or XFDF when `/Format` asks for
+/// them.  The embedder decides where the POST goes.
+pub fn build_submit_request(document: &Document, action: &Object) -> Option<SubmitRequest> {
+    let action = match action {
+        Object::Reference(id) => document.get_dictionary(*id).ok()?,
+        Object::Dictionary(dict) => dict,
+        _ => return None,
+    };
+    if action.get(b"S").and_then(Object::as_name).ok()? != b"SubmitForm" {
+        return None;
+    }
+    let url = action
+        .get(b"F")
+        .ok()
+        .and_then(|object| document.dereference(object).ok())
+        .map(|(_, object)| object)
+        .and_then(|object| match object {
+            Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+            Object::Dictionary(file_spec) => file_spec
+                .get(b"UF")
+                .or_else(|_| file_spec.get(b"F"))
+                .ok()
+                .and_then(|object| match object {
+                    Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+                    _ => None,
+                }),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let format = action
+        .get(b"Format")
+        .ok()
+        .and_then(|object| document.dereference(object).ok())
+        .map(|(_, object)| object)
+        .and_then(|object| object.as_name().ok())
+        .map(|name| name.to_ascii_lowercase())
+        .unwrap_or_else(|| b"fdf".to_vec());
+    let values: Vec<(String, Option<String>)> = document_form_fields(document)
+        .into_iter()
+        .filter(|field| !field.read_only)
+        .map(|field| (field.name, field.value))
+        .collect();
+    let (content_type, body) = match format.as_slice() {
+        b"html" | b"htmlform" => (
+            "application/x-www-form-urlencoded",
+            encode_html_form(&values),
+        ),
+        b"xfdf" | b"xml" => ("application/xml", encode_xfdf(&values)),
+        _ => ("application/vnd.fdf", encode_fdf(&values)),
+    };
+    Some(SubmitRequest {
+        url,
+        content_type: content_type.to_string(),
+        body,
+    })
+}
+
+/// HTML form encoding: `name=value` pairs, url-encoded; empty values are
+/// included (Acrobat sends empty fields too).
+fn encode_html_form(values: &[(String, Option<String>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, value) in values {
+        if !body.is_empty() {
+            body.push(b'&');
+        }
+        body.extend_from_slice(&url_encode(name));
+        body.push(b'=');
+        body.extend_from_slice(&url_encode(value.as_deref().unwrap_or("")));
+    }
+    body
+}
+
+/// XFDF: an `<xfdf>` document with one `<field>` per name.
+fn encode_xfdf(values: &[(String, Option<String>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    body.extend_from_slice(b"<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">");
+    body.extend_from_slice(b"<fields>");
+    for (name, value) in values {
+        body.extend_from_slice(b"<field name=\"");
+        body.extend_from_slice(&xml_escape(name));
+        body.extend_from_slice(b"\">");
+        if let Some(value) = value {
+            body.extend_from_slice(b"<value>");
+            body.extend_from_slice(&xml_escape(value));
+            body.extend_from_slice(b"</value>");
+        }
+        body.extend_from_slice(b"</field>");
+    }
+    body.extend_from_slice(b"</fields></xfdf>");
+    body
+}
+
+/// A PDF string literal with every byte escaped, so the payload survives
+/// any consumer.
+fn pdf_string(text: &str) -> String {
+    let escaped: String = text
+        .bytes()
+        .map(|byte| match byte {
+            b'(' => "\\(".to_string(),
+            b')' => "\\)".to_string(),
+            b'\\' => "\\\\".to_string(),
+            byte if (0x20..=0x7e).contains(&byte) => (byte as char).to_string(),
+            byte => format!("\\{byte:03o}"),
+        })
+        .collect();
+    format!("({escaped})")
+}
+
+/// FDF: a minimal PDF-like file — header, catalog, `/FDF` dict with
+/// `/Fields`, an xref table and trailer (ISO 32000-1 12.7.7).
+fn encode_fdf(values: &[(String, Option<String>)]) -> Vec<u8> {
+    let mut fields = String::new();
+    for (name, value) in values {
+        match value {
+            Some(value) => fields.push_str(&format!(
+                "<< /T {} /V {} >> ",
+                pdf_string(name),
+                pdf_string(value)
+            )),
+            None => fields.push_str(&format!("<< /T {} >> ", pdf_string(name))),
+        }
+    }
+    let mut out: Vec<(u32, String)> = Vec::new();
+    out.push((
+        1,
+        "<< /Type /Catalog /FDF 2 0 R >>".to_string(),
+    ));
+    let fields_ref = format!("[{fields}]");
+    out.push((
+        2,
+        format!("<< /Fields {fields_ref} >>"),
+    ));
+    let mut file: Vec<u8> = Vec::new();
+    file.extend_from_slice(b"%FDF-1.2\n%\xe2\xe3\xcf\xd3\n");
+    let mut offsets: Vec<(u32, usize)> = Vec::new();
+    for (number, body) in &out {
+        offsets.push((*number, file.len()));
+        file.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let start_xref = file.len();
+    file.extend_from_slice(format!("xref\n0 {}\n", out.len() + 1).as_bytes());
+    file.extend_from_slice(b"0000000000 65535 f \n");
+    for (number, offset) in &offsets {
+        let _ = number;
+        file.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    file.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start_xref}\n%%EOF\n",
+            out.len() + 1
+        )
+        .as_bytes(),
+    );
+    file
+}
+
+fn url_encode(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => out.push(byte),
+            b' ' => out.push(b'+'),
+            other => out.extend_from_slice(format!("%{other:02X}").as_bytes()),
+        }
+    }
+    out
+}
+
+fn xml_escape(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => out.extend_from_slice(b"&lt;"),
+            '>' => out.extend_from_slice(b"&gt;"),
+            '&' => out.extend_from_slice(b"&amp;"),
+            '"' => out.extend_from_slice(b"&quot;"),
+            '\'' => out.extend_from_slice(b"&apos;"),
+            other => {
+                let mut buffer = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1263,5 +1483,114 @@ mod tests {
         let info = document_form_info(&document);
         assert!(info.needs_appearances);
         assert_eq!(info.calculation_order, vec![second_id, first_id]);
+    }
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Stream};
+
+    fn fixture_document() -> Document {
+        let mut document = Document::new();
+        // One text field with a value, one read-only field.
+        let pages_id = document.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![],
+            "Count" => 1,
+        });
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let field_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Page" => page_id,
+            "T" => Object::string_literal(b"customer".to_vec()),
+            "V" => Object::string_literal(b"Acme".to_vec()),
+            "Rect" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+            "FT" => "Tx",
+        });
+        let readonly_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Page" => page_id,
+            "T" => Object::string_literal(b"locked".to_vec()),
+            "V" => Object::string_literal(b"fixed".to_vec()),
+            "Rect" => vec![0.into(), 30.into(), 100.into(), 50.into()],
+            "FT" => "Tx",
+            "Ff" => 1, // read-only
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![
+                torcular_syntax::Object::Reference(field_id),
+                torcular_syntax::Object::Reference(readonly_id),
+            ],
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => acroform_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        document
+    }
+
+    #[test]
+    fn submit_request_encodes_fdf_by_default() {
+        let document = fixture_document();
+        let action = dictionary! {
+            "S" => "SubmitForm",
+            "F" => Object::string_literal(b"https://example.test/submit".to_vec()),
+        };
+        let request = build_submit_request(&document, &Object::Dictionary(action))
+            .expect("submit request");
+        assert_eq!(request.url, "https://example.test/submit");
+        assert_eq!(request.content_type, "application/vnd.fdf");
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains("%FDF-1.2"), "{body}");
+        assert!(body.contains("/T (customer)"), "{body}");
+        assert!(body.contains("/V (Acme)"), "{body}");
+        // The read-only field is not exported.
+        assert!(!body.contains("locked"), "{body}");
+        assert!(body.starts_with("xref") || body.contains("xref"), "{body}");
+    }
+
+    #[test]
+    fn submit_request_encodes_html_form_on_format() {
+        let document = fixture_document();
+        let action = dictionary! {
+            "S" => "SubmitForm",
+            "F" => "https://example.test/submit",
+            "Format" => "HTML",
+        };
+        let request = build_submit_request(&document, &Object::Dictionary(action))
+            .expect("submit request");
+        assert_eq!(request.content_type, "application/x-www-form-urlencoded");
+        let body = String::from_utf8_lossy(&request.body);
+        assert_eq!(body, "customer=Acme");
+    }
+
+    #[test]
+    fn submit_request_encodes_xfdf_on_format() {
+        let document = fixture_document();
+        let action = dictionary! {
+            "S" => "SubmitForm",
+            "Format" => "XFDF",
+        };
+        let request = build_submit_request(&document, &Object::Dictionary(action))
+            .expect("submit request");
+        assert_eq!(request.content_type, "application/xml");
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains("<xfdf"), "{body}");
+        assert!(body.contains("<field name=\"customer\"><value>Acme</value></field>"), "{body}");
+    }
+
+    #[test]
+    fn non_submit_actions_are_rejected() {
+        let document = fixture_document();
+        let action = dictionary! { "S" => "JavaScript", "JS" => "x" };
+        assert!(build_submit_request(&document, &Object::Dictionary(action)).is_none());
     }
 }
