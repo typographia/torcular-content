@@ -727,6 +727,44 @@ impl Font {
                     }
                 }
             }
+            // A /Differences name is authoritative for glyph identity, and
+            // both oracles measure standard-14 advances by glyph, not by raw
+            // code: pdf.js keys its built-in AFM width tables by glyph name
+            // and pdfium maps the code through the encoding before the
+            // base-14 lookup (cpdf_simplefont.cpp LoadGlyphMap).
+            // bug1815476.pdf: a non-embedded Times-Roman carries /Encoding
+            // /Differences [... 243 /oacute ...] with no /BaseEncoding, so
+            // the code 0xF3 width took the StandardEncoding slot
+            // (osuperior, 250) while the same code decodes 'oacute' (500).
+            // The one-space-width shortfall left the following glyph past
+            // the run-gap space threshold — extraction read 'abo nada'
+            // where both oracles read 'abonada'.
+            let named = self
+                .simple_glyph_names
+                .get(code.min(255) as usize)
+                .filter(|name| !name.is_empty())
+                .and_then(|name| glyph_name_unicode(name));
+            if let Some(ch) = named {
+                let text = ch.encode_utf8(&mut [0u8; 4]).to_owned();
+                let mut bytes = Vec::new();
+                torcular_syntax::lopdf::encodings::write_to_bytes(
+                    &WIN_ANSI_ENCODING,
+                    &text,
+                    &mut bytes,
+                );
+                if bytes.len() == 1 {
+                    return standard_width(&self.base_name, u32::from(bytes[0]), true);
+                }
+                bytes.clear();
+                torcular_syntax::lopdf::encodings::write_to_bytes(
+                    &STANDARD_ENCODING,
+                    &text,
+                    &mut bytes,
+                );
+                if bytes.len() == 1 {
+                    return standard_width(&self.base_name, u32::from(bytes[0]), false);
+                }
+            }
             return standard_width(&self.base_name, code, self.win_ansi);
         }
         if self.gb2312 && code < 0x80 {
@@ -4153,5 +4191,77 @@ cleartomark
         // WinAnsi 0x0E is unmapped too — the code stays raw rather than
         // taking the built-in 'ffi'.
         assert_eq!(font.decode(0x0E, 1), "\u{0e}");
+    }
+
+    #[test]
+    fn differences_named_codes_take_the_named_advance() {
+        // bug1815476.pdf: a non-embedded Times-Roman declares /Encoding
+        // /Differences [... 243 /oacute ...] with no /BaseEncoding and no
+        // /Widths.  The text map decodes 0xF3 as 'oacute' through the
+        // Differences name, but the advance took the StandardEncoding slot
+        // for the same code (osuperior, 250) where both oracles measure the
+        // glyph (pdf.js AFM t.oacute = 500; pdfium resolves the code through
+        // the encoding before the base-14 lookup).  The one-space-width
+        // shortfall pushed the next glyph past the run-gap space threshold:
+        // extraction read 'abo nada' where both read 'abonada'.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(128),
+                Object::Name(b"Euro".to_vec()),
+                Object::Integer(186),
+                Object::Name(b"ordmasculine".to_vec()),
+                Object::Integer(225),
+                Object::Name(b"aacute".to_vec()),
+                Object::Integer(243),
+                Object::Name(b"oacute".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.decode(243, 1), "\u{f3}"); // ó via the Differences name
+        // Width follows the glyph (oacute 500), not the StandardEncoding
+        // slot (osuperior 250).
+        assert_eq!(font.width(243), 500.0);
+        // aacute rides the same name-driven path (Times a = 444).
+        assert_eq!(font.width(225), 444.0);
+        // Codes the Differences do not name keep the StandardEncoding
+        // advances (0xF3's high-table neighbour osuperior stays 250 for its
+        // own code 242).
+        assert_eq!(font.width(242), 250.0);
+        // An explicit /BaseEncoding /WinAnsiEncoding keeps the plain
+        // WinAnsi-code behaviour.
+        let encoding_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![
+                Object::Integer(243),
+                Object::Name(b"oacute".to_vec()),
+            ],
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+            "Encoding" => encoding_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.width(243), 500.0);
     }
 }
