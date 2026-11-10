@@ -1594,3 +1594,43 @@ mod submit_tests {
         assert!(build_submit_request(&document, &Object::Dictionary(action)).is_none());
     }
 }
+
+
+#[cfg(test)]
+mod name_tree_regression_tests {
+    use torcular_syntax::lopdf::{dictionary, Document, Object, Destination};
+
+    // Fuzz crash-5bbf3b1c: a name-tree value that is a dict WITHOUT /D
+    // panicked the parse (DictKey("D") unwrap).  Malformed entries must
+    // skip without aborting; the valid sibling entry still resolves.
+    #[test]
+    fn name_tree_dict_without_d_is_skipped() {
+        let mut doc = Document::new();
+        let page = doc.add_object(dictionary! { "Type" => "Page" });
+        let good_ref = doc.add_object(dictionary! {
+            "D" => vec![Object::Reference(page), Object::Name(b"Fit".to_vec())],
+        });
+        let bad_dict = doc.add_object(dictionary! { "NotADest" => 1 });
+        // The tree node carries /Names as the interleaved key/value array
+        // itself (pdf.js NameTree, pdfium CPDF_NameTree).
+        let tree_id = doc.add_object(dictionary! {
+            "Names" => vec![
+                Object::string_literal(b"good".to_vec()),
+                Object::Reference(good_ref),
+                Object::string_literal(b"bad".to_vec()),
+                Object::Reference(bad_dict),
+            ],
+        });
+        doc.trailer.set("Root", tree_id);
+        let tree = doc.get_dictionary(tree_id).unwrap().clone();
+        let mut destinations = indexmap::IndexMap::new();
+        let result = doc.get_named_destinations(&tree, &mut destinations);
+        if let Err(err) = &result {
+            panic!("parse must not fail: {err:?}");
+        }
+        assert!(
+            destinations.contains_key(b"good".as_slice()),
+            "valid sibling must resolve, got {destinations:?}"
+        );
+    }
+}
