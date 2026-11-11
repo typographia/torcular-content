@@ -242,6 +242,9 @@ pub struct GlyphInput {
     /// absent the caller falls back to zero and the glyph does not advance.
     pub vertical: bool,
     pub w_vertical: f64,
+    /// Text rise (Ts) in unscaled text space, threaded for the pdf.js
+    /// textRise-corrected line-jump delta (evaluator.js:2927-2934).
+    pub rise: f64,
 }
 
 /// The first slice of the content interpreter: text state, text matrix and the
@@ -320,11 +323,16 @@ impl ContentInterpreter {
             // moves by the ligature width.
             let characters = input.text.chars().collect::<Vec<_>>();
             let last = characters.len().saturating_sub(1);
+            // Device rise: the y displacement the rise contributes through
+            // the text-to-user matrix (the pen adds it to the glyph y).
+            let rise_device =
+                ((text_to_user.apply_xy(0.0, input.rise).1 - base_y) * 1_000_000.0).round() as i64;
             for (index, ch) in characters.into_iter().enumerate() {
                 self.page.glyphs.push(Glyph {
                     text: ch.to_string(),
                     gid: input.gid,
                     text_object: self.text_object,
+                    rise: rise_device,
                     mcid: input.mcid,
                     font: input.font.clone(),
                     // The effective size after the text matrix and CTM.  Text

@@ -2698,6 +2698,7 @@ impl Interpreter {
             self.core.record_glyph(GlyphInput {
                 text: glyph_text.clone(),
                 gid: code,
+                rise: self.core.text_state.rise,
                 mcid: self.mcid_stack.last().copied().flatten(),
                 font: font.base_name.clone(),
                 w_glyph,
