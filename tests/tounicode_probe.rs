@@ -196,3 +196,11 @@ fn one_byte_keys_resolve_two_byte_codes() {
         .collect::<String>();
     assert_eq!(word, "Canadian");
 }
+
+#[test]
+fn issue20930_identity_v_tounicode_decodes() {
+    let font = font_of("issue20930.pdf");
+    assert!(font.to_unicode.is_some(), "ToUnicode must parse");
+    assert_eq!(font.decode(0x24, 2), "A");
+    assert_eq!(font.decode(0x28, 2), "E");
+}
