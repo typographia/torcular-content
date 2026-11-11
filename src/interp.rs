@@ -1506,9 +1506,12 @@ impl Interpreter {
                                     ctm.apply_xy(f64::from(start[0]), f64::from(start[1]));
                                 let (ex, ey) = ctm.apply_xy(f64::from(end[0]), f64::from(end[1]));
                                 let mut transformed = (*shading).clone();
+                                // Display-list unit is micro-points; the
+                                // renderer divides the shading coordinates
+                                // by 1M exactly like the op bboxes.
                                 transformed.kind = ShadingKind::Axial {
-                                    start: [sx as f32, sy as f32],
-                                    end: [ex as f32, ey as f32],
+                                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
+                                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
                                 };
                                 (page, Arc::new(transformed), None, None)
                             }
@@ -1527,11 +1530,12 @@ impl Interpreter {
                                 let scale = (((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy))
                                     / 2.0) as f32;
                                 let mut transformed = (*shading).clone();
+                                // Micro-points, like the coordinates.
                                 transformed.kind = ShadingKind::Radial {
-                                    start: [sx as f32, sy as f32],
-                                    start_radius: start_radius * scale,
-                                    end: [ex as f32, ey as f32],
-                                    end_radius: end_radius * scale,
+                                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
+                                    start_radius: (start_radius * scale * 1_000_000.0) as f32,
+                                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
+                                    end_radius: (end_radius * scale * 1_000_000.0) as f32,
                                 };
                                 (page, Arc::new(transformed), None, None)
                             }
@@ -2129,11 +2133,13 @@ impl Interpreter {
                 let (vx, vy) = combined.apply_xy(0.0, 1.0);
                 let scale = (((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy)) / 2.0) as f32;
                 let mut shading = (**shading_data).clone();
+                // Micro-points, matching the Axial branch above and the
+                // renderer's /1M conversion.
                 shading.kind = ShadingKind::Radial {
-                    start: [sx as f32, sy as f32],
-                    start_radius: start_radius * scale,
-                    end: [ex as f32, ey as f32],
-                    end_radius: end_radius * scale,
+                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
+                    start_radius: (start_radius * scale * 1_000_000.0) as f32,
+                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
+                    end_radius: (end_radius * scale * 1_000_000.0) as f32,
                 };
                 (Arc::new(shading), bbox, None, None)
             }
