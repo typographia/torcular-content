@@ -302,6 +302,28 @@ impl ContentInterpreter {
         let text_to_user = self.text_matrix.then(self.ctm);
         let (base_x, base_y) = text_to_user.apply_xy(0.0, 0.0);
         let (next_x, next_y) = text_to_user.apply_xy(dx, dy);
+        // pdf.js's comparison anchor (prevTransform) is the pen after the
+        // glyph-width translate but BEFORE the charSpacing / wordSpacing /
+        // TJ application (evaluator.js:3098-3111) — the pure width.  The
+        // line walk must compare against this pen, not the full advance,
+        // or run gaps miss the space-in-flow window by the trailing Tc.
+        let (pen_x, pen_y) = text_to_user.apply_xy(
+            if input.vertical {
+                0.0
+            } else {
+                input.w_glyph * input.font_matrix_a * self.text_state.font_size
+                    * self.text_state.h_scale
+            },
+            if input.vertical {
+                input.w_vertical * input.font_matrix_a * self.text_state.font_size
+            } else {
+                0.0
+            },
+        );
+        let pen = Point::new(
+            ((pen_x - base_x) * 1_000_000.0).round() as i64,
+            ((pen_y - base_y) * 1_000_000.0).round() as i64,
+        );
         // pdfium's text page omits sub-visible text and zero-width format
         // characters.  The advance still has to be applied so the following
         // visible glyphs stay in place.
@@ -340,9 +362,18 @@ impl ContentInterpreter {
                     // appearances) otherwise looks one-point high to run and
                     // line grouping.
                     font_size: (effective_size * 1_000_000.0).round() as i64,
+                    // pdf.js's textState.fontSize: the raw Tfs, whose
+                    // change flushes the text chunk even when the device
+                    // size is identical (unit-scaled vs direct fonts).
+                    tfs: (self.text_state.font_size * 1_000_000.0).round() as i64,
                     origin,
                     advance: if index == last {
                         advance
+                    } else {
+                        Point::new(0, 0)
+                    },
+                    pen: if index == last {
+                        pen
                     } else {
                         Point::new(0, 0)
                     },
