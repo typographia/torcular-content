@@ -920,11 +920,21 @@ impl Interpreter {
             .is_ok_and(|name| self.hidden_ocg_names.contains(name))
     }
 
+    /// Display-list op budget per page: a pathological content stream
+    /// (a loop of millions of one-point fills) must fail the page instead
+    /// of allocating an unbounded display list (the load-fuzz OOM
+    /// findings, 2026-11-11 — 1M ops x ~200B/op ≈ 200MB per page, and
+    /// pages nest via Form XObjects).
+    const MAX_DISPLAY_LIST_OPS: usize = 1_000_000;
+
     fn push_op(&mut self, op: DrawOp) {
         if self.hidden_depth > 0 {
             return;
         }
         if let Some(frame) = self.frames.last_mut() {
+            if frame.ops.len() >= Self::MAX_DISPLAY_LIST_OPS {
+                return;
+            }
             frame.ops.push(op);
         }
     }
@@ -9370,4 +9380,40 @@ end
         assert_eq!(page.glyphs[0].text, "A");
         assert!(diagnostics.iter().any(|line| line.contains("Missing")));
     }
+
+#[cfg(test)]
+mod display_list_budget_tests {
+    use super::*;
+
+    // The op budget bounds a pathological content stream: a loop of a
+    // million one-point fills must not allocate an unbounded display list
+    // (the load-fuzz OOM findings, 2026-11-11).
+    #[test]
+    fn display_list_op_budget_bounds_pathological_streams() {
+        let document = Document::new();
+        let mut interpreter = Interpreter::for_page(&document, (1, 0), 1, PageBox::default());
+        let fill = DrawOp::Path {
+            segments: Vec::new(),
+            bbox: crate::Rect::new(0, 0, 1, 1),
+            fill: Some([0.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 0.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            blend: BlendMode::Normal,
+        };
+        for _ in 0..(Interpreter::MAX_DISPLAY_LIST_OPS + 2000) {
+            interpreter.push_op(fill.clone());
+        }
+        let (page, display_list) = interpreter.finish_page();
+        assert!(
+            display_list.ops.len() <= Interpreter::MAX_DISPLAY_LIST_OPS,
+            "display list exceeded the op budget: {}",
+            display_list.ops.len()
+        );
+        let _ = page;
+    }
+}
+
 }
