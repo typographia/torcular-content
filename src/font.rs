@@ -32,7 +32,7 @@ use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
 use crate::cmap::EmbeddedCmap;
-use crate::standard_font_cid::{is_arial_black, unicode_for_cid};
+use crate::standard_font_cid::{is_arial_black, unicode_for_cid, is_calibri};
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, Matrix};
@@ -1433,7 +1433,11 @@ impl Font {
             // Arial Black descendants diverge from the Helvetica glyph
             // order at three slots; pdf.js overlays a supplemental map
             // (issue5801.pdf: 'Rozkład', 'poniedziałek', 'ą', 'Ś').
-            if let Some(ch) = unicode_for_cid(code, is_arial_black(&self.base_name)) {
+            if let Some(ch) = unicode_for_cid(
+                code,
+                is_arial_black(&self.base_name),
+                is_calibri(&self.base_name),
+            ) {
                 return ch.to_string();
             }
         }
@@ -2658,6 +2662,21 @@ fn is_standard_base_name(base_name: &str) -> bool {
         || name.starts_with("courier")
         || name.starts_with("symbol")
         || name.starts_with("zapfdingbats")
+        // pdf.js's nonStdFontMap aliases that resolve to a standard font
+        // (standard_fonts.js getNonStdFontMap): the standard-glyph-map
+        // fallback covers them too (fonts.js:1292-1298,
+        // isMappedToStandardFont) — issue15443's non-embedded Calibri
+        // Identity-H extracts accented Latin through the same map.
+        || name.starts_with("calibri")
+        || name.starts_with("centurygothic")
+        || name.starts_with("gillsansmt")
+        || name.starts_with("impact")
+        || name.starts_with("itcsymbol")
+        || name.starts_with("lucidaconsole")
+        || name.starts_with("lucidasans")
+        || name.starts_with("nuptialscript")
+        || name.starts_with("segoeuisymbol")
+        || name.starts_with("trebuchetms")
 }
 
 fn standard_width(base_name: &str, code: u32, win_ansi: bool) -> f64 {
