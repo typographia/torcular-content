@@ -101,6 +101,14 @@ pub struct Font {
     pub default_vertical_origin_y: f64,
     /// An owned ToUnicode map, shared by cloned font handles.
     pub to_unicode: Option<Arc<ToUnicodeCMap>>,
+    /// The /BaseEncoding table the font dictionary names (a bare
+    /// /Encoding name or a dict /BaseEncoding, table-114 whitelist).
+    /// pdf.js's `baseEncodingName`: the default encoding replaces the
+    /// flags ladder with this table, and the /Differences char-code
+    /// fallback defers to it when the fallback code equals the char code
+    /// (evaluator.js:3943-3954).
+    base_encoding_table:
+        Option<&'static torcular_syntax::lopdf::encodings::CodedCharacterSet>,
     /// `/Encoding` as a CMap stream (codespace ranges + code->CID).
     pub(crate) embedded_cmap: Option<Arc<EmbeddedCmap>>,
     /// The predefined `UniGB-UCS2-*` / `UniGB-UTF16-*` CMaps store UTF-16BE
@@ -186,6 +194,7 @@ impl Default for Font {
             default_vertical_width: -1000.0,
             default_vertical_origin_y: 880.0,
             to_unicode: None,
+            base_encoding_table: None,
             embedded_cmap: None,
             unicode_utf16: false,
             identity_encoding: false,
@@ -1791,10 +1800,45 @@ impl Font {
             .to_unicode
             .as_ref()
             .is_some_and(|map| !map.is_empty());
-        if !self.composite
-            && dict.get(b"Encoding").is_err()
-            && !to_unicode_maps
-        {
+        // pdf.js's baseEncodingName (evaluator.js:3693-3737): a bare
+        // /Encoding name or a dict /BaseEncoding name counts only when it
+        // names a predefined encoding (table-114 whitelist); anything else
+        // (issue5070's sibling cNNN dicts, bug859204's /Encoding /NULL)
+        // normalizes to null and the flags ladder decides.  The base table
+        // REPLACES the ladder as the default encoding, and the base-rescue
+        // in the /Differences overlay consults it per code.
+        let base_table: Option<
+            &'static torcular_syntax::lopdf::encodings::CodedCharacterSet,
+        > = dict
+            .get_deref(b"Encoding", doc)
+            .ok()
+            .and_then(|object| match &object {
+                Object::Name(name) => Some(name.as_slice()),
+                Object::Dictionary(encoding_dict) => encoding_dict
+                    .get(b"BaseEncoding")
+                    .ok()
+                    .and_then(|base| Object::as_name(&base).ok()),
+                _ => None,
+            })
+            .and_then(|name| match name {
+                b"MacRomanEncoding" => Some(&MAC_ROMAN_ENCODING),
+                b"WinAnsiEncoding" => Some(&WIN_ANSI_ENCODING),
+                b"StandardEncoding" => Some(&STANDARD_ENCODING),
+                _ => None,
+            });
+
+        self.base_encoding_table = base_table;
+        let mut applied_default_encoding = false;
+        // Prefill only when a predefined base table replaces the ladder
+        // (issue5070: /BaseEncoding /WinAnsiEncoding behind a cNNN
+        // /Differences dict) or when the font has no /Encoding at all
+        // (the plain ladder).  A dict /Encoding with /Differences and no
+        // base name (Type3 specimen fonts naming glyphs aNN, or
+        // issue9655's Cxx-hex family) resolves through its own overlay —
+        // a default-table prefill would leak Standard/Latin text into
+        // codes the differences deliberately leave unmapped.
+        let prefill = base_table.is_some() || dict.get(b"Encoding").is_err();
+        if !self.composite && !self.type3 && prefill && !to_unicode_maps {
             let symbolic = self.flags & 0x4 != 0;
             let nonsymbolic = self.flags & 0x20 != 0;
             let truetype = dict
@@ -1808,13 +1852,15 @@ impl Font {
                     || self.base_name.to_ascii_lowercase().contains("dingbats")
                     || self.base_name.to_ascii_lowercase().contains("wingdings"));
             let default_table: &torcular_syntax::lopdf::encodings::CodedCharacterSet =
-                if symbolic || symbols_named {
-                &MAC_ROMAN_ENCODING
-            } else if truetype && !nonsymbolic {
-                &WIN_ANSI_ENCODING
-            } else {
-                &STANDARD_ENCODING
-            };
+                if let Some(table) = base_table {
+                    table
+                } else if symbolic || symbols_named {
+                    &MAC_ROMAN_ENCODING
+                } else if truetype && !nonsymbolic {
+                    &WIN_ANSI_ENCODING
+                } else {
+                    &STANDARD_ENCODING
+                };
             for (code, glyph) in default_table.iter().enumerate() {
                 if let Some(glyph) = glyph {
                     if let Some(ch) =
@@ -1956,10 +2002,31 @@ impl Font {
                         encoding_dict.get(b"BaseEncoding").is_err()
                             && encoding_dict.get(b"Differences").is_ok()
                     });
+                let has_differences_named = !named_codes.iter().all(|named| !*named);
+                // pdf.js adjustType1ToUnicode (fonts.js:189-221), called
+                // from CFF convert()/type1 checkAndRepair when the program
+                // carries a built-in encoding:
+                //   - isInternalFont only gates XFA substitutions — a
+                //     normal font is never "internal";
+                //   - a ToUnicode in the dict skips (to_unicode_maps);
+                //   - per code, the dictionary's own mapping wins when the
+                //     font names a predefined /BaseEncoding or the
+                //     /Differences names that code (hasEncoding branch) —
+                //     named_codes carries that;
+                //   - otherwise (no effective encoding — key absent, an
+                //     unrecognized name like bug859204's /Encoding /NULL,
+                //     or a non-whitelisted base) EVERY built-in code
+                //     amends, replacing the flags-ladder prefill
+                //     ('bullet' at 0x95 over MacRoman's idieresis).
+                // A standard-14 base name makes the font internal
+                // (fetchStandardFontData) only for the base-14 set —
+                // is_standard_base_name covers it, so those keep the
+                // ladder text (french_diacritics-class safety).
+                let amend_all = !(base_table.is_some() || has_differences_named);
                 if !self.composite
-                    && !applied_default_encoding
                     && !to_unicode_maps
-                    && differences_without_base
+                    && !is_standard_base_name(&self.base_name)
+                    && (differences_without_base || amend_all)
                 {
                     self.overlay_type1_builtin_encoding(&named_codes);
                 }
@@ -2026,16 +2093,41 @@ impl Font {
                                     self.simple_text.insert(code as u8, text);
                                 }
                                 DifferencesText::CharCode(fallback) => {
-                                    // If the fallback code equals the char
-                                    // code and a /BaseEncoding is present,
-                                    // the base encoding's glyph wins (pdf.js
-                                    // evaluator.js:3943-3954).
-                                    let keeps_base = base_encoding_name
-                                        && fallback == code as u32
-                                        && self.simple_text.contains_key(&(code as u8));
-                                    if !keeps_base {
-                                        if let Some(ch) = char::from_u32(fallback) {
-                                            self.simple_text.insert(code as u8, ch.to_string());
+                                    // pdf.js evaluator.js:3943-3954: when
+                                    // the fallback code equals the char
+                                    // code and the font names a predefined
+                                    // /BaseEncoding, the BASE table's glyph
+                                    // name at that code wins — resolved
+                                    // through the AGL fresh, not kept from
+                                    // a prefill (issue5070: /c128 with
+                                    // /BaseEncoding /WinAnsiEncoding
+                                    // extracts Euro, not the flags
+                                    // ladder's MacRoman Adieresis and not
+                                    // the raw U+0080).
+                                    // The table's entry IS the unicode
+                                    // (Glyph = UTF-16 code unit).
+                                    let base_rescue = (fallback == code as u32)
+                                        .then(|| {
+                                            self.base_encoding_table
+                                                .and_then(|table| table.get(code as usize))
+                                                .and_then(|glyph| glyph.as_ref())
+                                                .and_then(|glyph| {
+                                                    char::from_u32(u32::from(
+                                                        glyph.utf16_code_unit(),
+                                                    ))
+                                                    .map(|ch| ch.to_string())
+                                                })
+                                        })
+                                        .flatten();
+                                    match base_rescue {
+                                        Some(text) => {
+                                            self.simple_text.insert(code as u8, text);
+                                        }
+                                        None => {
+                                            if let Some(ch) = char::from_u32(fallback) {
+                                                self.simple_text
+                                                    .insert(code as u8, ch.to_string());
+                                            }
                                         }
                                     }
                                 }
