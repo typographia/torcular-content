@@ -439,6 +439,7 @@ mod tests {
             mcid: None,
             vertical: false,
             w_vertical: 0.0,
+            rise: 0.0,
         });
         assert_eq!(interp.page.glyphs[0].font_size, 12_000_000);
     }
@@ -461,6 +462,7 @@ mod tests {
             mcid: None,
             vertical: false,
             w_vertical: 0.0,
+            rise: 0.0,
         });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);

@@ -11,6 +11,81 @@ use torcular_content::Font;
 use torcular_syntax::lopdf::Object;
 use torcular_syntax::{Document, PdfFile};
 
+fn run_font_probe(pdf_name: &str) {
+    let path = format!(
+        "{}/../../../refs/engines/pdf.js/test/pdfs/{}",
+        env!("CARGO_MANIFEST_DIR"),
+        pdf_name
+    );
+    let bytes = std::fs::read(&path).expect("fixture");
+    let doc = PdfFile::from_bytes(bytes).document().expect("parse");
+    for (_, object) in &doc.objects {
+        let Ok(dict) = object.as_dict() else { continue };
+        let is_font = dict
+            .get(b"Type")
+            .and_then(Object::as_name)
+            .is_ok_and(|name| name == b"Font");
+        if !is_font { continue }
+        let font = Font::from_dict(&doc, dict);
+        eprintln!(
+            "font: base={:?} subtype={:?} flags={:#x} symbolic={}",
+            font.base_name,
+            dict
+                .get(b"Subtype")
+                .and_then(|o| o.as_name())
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .unwrap_or_default(),
+            font.flags,
+            font.flags & 0x4 != 0,
+        );
+        eprintln!(
+            "  cid_from_code={} cid_unicode={} to_unicode={} standard_font_cid={} utf16={} identity={}",
+            font.cid_from_code.is_some(),
+            font.cid_unicode.is_some(),
+            font.to_unicode.is_some(),
+            font.standard_font_cid,
+            font.unicode_utf16,
+            font.identity_encoding,
+        );
+        eprintln!("  simple_text@0x95: {:?}", font.simple_text.get(&0x95));
+        eprintln!("  decode(0x95,1) = {:?}", font.decode(0x95, 1));
+        eprintln!("  simple_text.len() = {}", font.simple_text.len());
+        eprintln!("  has_encoding_entry: {}", dict.get(b"Encoding").is_ok());
+        eprintln!("  has_tounicode: {}", dict.get(b"ToUnicode").is_ok());
+        eprintln!("  encoding value: {:?}", dict.get(b"Encoding").map(|o| format!("{o:?}")));
+        if let Ok(enc) = dict.get_deref(b"Encoding", &doc) {
+            if let Ok(enc_dict) = enc.as_dict() {
+                eprintln!("  enc dict keys: {:?}", {
+                    let mut keys = Vec::new();
+                    for (key, _) in enc_dict.iter() {
+                        keys.push(String::from_utf8_lossy(key).into_owned());
+                    }
+                    keys
+                });
+            }
+        }
+        eprintln!("  has_encoding_entry: {}", dict.get(b"Encoding").is_ok());
+        eprintln!("  has_tounicode: {}", dict.get(b"ToUnicode").is_ok());
+        eprintln!("  encoding value: {:?}", dict.get(b"Encoding").map(|o| format!("{o:?}")));
+        if let Ok(enc) = dict.get_deref(b"Encoding", &doc) {
+            if let Ok(enc_dict) = enc.as_dict() {
+                eprintln!("  enc dict keys: {:?}", {
+                    let mut keys = Vec::new();
+                    for (key, _) in enc_dict.iter() {
+                        keys.push(String::from_utf8_lossy(key).into_owned());
+                    }
+                    keys
+                });
+            }
+        }
+        if let Ok(desc) = dict.get_deref(b"FontDescriptor", &doc) {
+            if let Ok(desc_dict) = desc.as_dict() {
+                eprintln!("  desc /Flags: {:?}", desc_dict.get(b"Flags").and_then(|o| o.as_i64()));
+            }
+        }
+    }
+}
+
 fn font_of(name: &str) -> Font {
     let path = format!(
         "{}/../../../refs/engines/pdf.js/test/pdfs/{}",
@@ -38,6 +113,10 @@ fn font_of(name: &str) -> Font {
 fn probe_simple_font_encoding_source() {
     let name = std::env::var("TORCULAR_PROBE_PDF").unwrap_or_else(|_| String::new());
     if name.is_empty() {
+        return;
+    }
+    if name.ends_with(".pdf") {
+        run_font_probe(&name);
         return;
     }
     let path = format!(

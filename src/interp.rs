@@ -9310,6 +9310,7 @@ end
             dir: TextDirection::Ltr,
             vertical: false,
             flags: GlyphFlags::default(),
+            rise: 0,
         };
         let glyphs = vec![mk_glyph(0, "a"), mk_glyph(600_000, "b")];
         let gap_05 = 600_000 + (0.05 * 1_000_000.0) as i64; // kerning: 650_000

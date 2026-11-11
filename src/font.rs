@@ -1910,7 +1910,21 @@ impl Font {
                         if named_codes[code as usize] {
                             continue;
                         }
-                        if let Ok(text) = text_encoding.bytes_to_string(&[code]) {
+                        // A SimpleEncoding for an unrecognized name (e.g.
+                        // /NULL from a buggy producer) has no byte mapping;
+                        // fall back to Standard (pdfium's cpdf_fontencoding
+                        // falls to the default for unrecognized names too —
+                        // pdf.js issue8697).
+                        let text = text_encoding
+                            .bytes_to_string(&[code])
+                            .ok()
+                            .filter(|text| !text.is_empty())
+                            .or_else(|| {
+                                Encoding::OneByteEncoding(&STANDARD_ENCODING)
+                                    .bytes_to_string(&[code])
+                                    .ok()
+                            });
+                        if let Some(text) = text {
                             if !text.is_empty() {
                                 self.simple_text.insert(code, text);
                             }
