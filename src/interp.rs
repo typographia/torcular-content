@@ -4027,6 +4027,17 @@ enum ShadingFunction {
         c1: Vec<f32>,
         n: f32,
     },
+    /// FunctionType 0: a lattice of pre-decoded samples.  `samples[k]` holds
+    /// the k-th lattice point's output components (already mapped through
+    /// /Decode and clamped to /Range); evaluation normalises the input
+    /// through /Domain and interpolates linearly between the bracketing
+    /// lattice points (pdfium CPDF_SampledFunction; /Order 3 spline
+    /// interpolation stays linear, matching pdfium's linear fallback for
+    /// shading use).
+    Sampled {
+        samples: Arc<Vec<Vec<f32>>>,
+        domain: [f32; 2],
+    },
     Stitching {
         functions: Vec<ShadingFunction>,
         bounds: Vec<f32>,
@@ -4051,6 +4062,35 @@ impl ShadingFunction {
                 c0.iter()
                     .zip(c1.iter())
                     .map(|(start, end)| start + (end - start) * factor)
+                    .collect()
+            }
+            Self::Sampled { samples, domain } => {
+                let samples = samples.as_slice();
+                if samples.is_empty() {
+                    return Vec::new();
+                }
+                if samples.len() == 1 {
+                    return samples[0].clone();
+                }
+                // Normalise through /Domain, then interpolate along the
+                // single input axis between the bracketing lattice points
+                // (ISO 32000-1 7.10.4).
+                let span = domain[1] - domain[0];
+                let t = if span > 0.0 {
+                    (inputs.first().copied().unwrap_or(domain[0]).clamp(domain[0], domain[1])
+                        - domain[0])
+                        / span
+                } else {
+                    0.0
+                };
+                let scaled = t * (samples.len() - 1) as f32;
+                let index = (scaled as usize).min(samples.len() - 2);
+                let frac = scaled - index as f32;
+                let (start, end) = (&samples[index], &samples[index + 1]);
+                start
+                    .iter()
+                    .zip(end.iter())
+                    .map(|(a, b)| a + (b - a) * frac)
                     .collect()
             }
             Self::Stitching {
@@ -4287,6 +4327,20 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                         alternate: Box::new(alternate),
                         tint,
                     })
+                }
+                b"Pattern" => {
+                    // A pattern colour space carries the tint components in
+                    // its base space (ISO 32000-1 8.6.6.3): `[/Pattern
+                    // /DeviceRGB]` with `/P0 scn 0 0 1` keeps (0 0 1) as an
+                    // RGB colour alongside the pattern selection.  Reuse the
+                    // base for component conversion so an uncoloured
+                    // pattern's tint matches the colour state; a bare
+                    // /Pattern (no base) has no colour components and stays
+                    // unregistered.
+                    match array.get(1) {
+                        Some(base) => parse_color_space(doc, base),
+                        None => None,
+                    }
                 }
                 _ => None,
             }
@@ -5394,6 +5448,21 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
         _ => return None,
     };
     match dict.get(b"FunctionType").and_then(Object::as_i64).ok()? {
+        0 => {
+            // Sampled function (ISO 32000-1 7.10.4): an n-bit lattice in a
+            // stream, decoded per component through /Decode and clamped to
+            // /Range.  Only a single-input lattice is supported here; the
+            // shading callers are the only consumers and their functions are
+            // 1-input (a multi-input /Size fails the parse into the damaged
+            // path, like pdfium's CPDF_SampledFunction dimension check).
+            let stream = function_stream?;
+            let samples = parse_sampled_function(doc, dict, stream)?;
+            let domain = numeric_array(doc, dict.get(b"Domain").ok()?)
+                .filter(|values| values.len() >= 2)
+                .map(|values| [values[0], values[1]])
+                .unwrap_or([0.0, 1.0]);
+            Some(ShadingFunction::Sampled { samples, domain })
+        }
         2 => {
             let c0 = components(doc, dict.get(b"C0").ok());
             let c1 = components(doc, dict.get(b"C1").ok());
@@ -5431,6 +5500,89 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
         }
         _ => None,
     }
+}
+
+/// FunctionType 0 lattice: decode every sample through /Decode and clamp it
+/// to /Range up front, so evaluation is a plain linear interpolation
+/// (pdfium's CPDF_SampledFunction::Call precomputes the same tables).
+fn parse_sampled_function(
+    doc: &Document,
+    dict: &torcular_syntax::Dictionary,
+    stream: &torcular_syntax::lopdf::Stream,
+) -> Option<Arc<Vec<Vec<f32>>>> {
+    let size = numeric_array(doc, dict.get(b"Size").ok()?)?;
+    if size.len() != 1 {
+        return None;
+    }
+    let count = size[0];
+    if !(1.0..=32.0).contains(&count) {
+        return None;
+    }
+    let count = count as usize;
+    let bits = dict
+        .get_deref(b"BitsPerSample", doc)
+        .and_then(Object::as_i64)
+        .ok()?;
+    if !matches!(bits, 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32) {
+        return None;
+    }
+    let bits = bits as u32;
+    let range = numeric_array(doc, dict.get(b"Range").ok()?)?;
+    if range.len() < 2 || range.len() % 2 != 0 {
+        return None;
+    }
+    let components = range.len() / 2;
+    // /Decode defaults to /Range when absent (ISO 32000-1 7.10.4, table 58).
+    let decode = match dict.get(b"Decode") {
+        Ok(object) => numeric_array(doc, object)?,
+        Err(_) => range.clone(),
+    };
+    if decode.len() != range.len() {
+        return None;
+    }
+    let data = stream.get_plain_content().ok()?;
+    // One 1-D row of `count` samples; each row is byte-aligned
+    // (ISO 32000-1 7.10.4 pads samples to the end of the row).
+    let bytes_per_row = (count * components * bits as usize).div_ceil(8);
+    if data.len() < bytes_per_row {
+        return None;
+    }
+    let max_value = (1u64 << bits) - 1;
+    let mut cursor = 0usize; // bit position of the next field start
+    let mut samples = Vec::with_capacity(count);
+    let mut point = Vec::with_capacity(components);
+    for _ in 0..count {
+        point.clear();
+        for component in 0..components {
+            let raw = read_bits(&data, &mut cursor, bits)?;
+            let normalised = raw as f32 / max_value as f32;
+            let value = decode[component * 2]
+                + (decode[component * 2 + 1] - decode[component * 2]) * normalised;
+            point.push(value.clamp(range[component * 2], range[component * 2 + 1]));
+        }
+        samples.push(point.clone());
+    }
+    Some(Arc::new(samples))
+}
+
+/// MSB-first bit read at an arbitrary bit offset; samples pack continuously
+/// with no byte alignment between fields (a 12-bit sample may start mid-byte).
+fn read_bits(data: &[u8], cursor: &mut usize, bits: u32) -> Option<u64> {
+    let bits = bits as usize;
+    if bits == 0 {
+        return Some(0);
+    }
+    if *cursor + bits > data.len() * 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    for _ in 0..bits {
+        let byte = data[*cursor / 8];
+        let bit = 7 - (*cursor % 8);
+        value = (value << 1) | u64::from((byte >> bit) & 1);
+        *cursor += 1;
+    }
+    Some(value)
 }
 
 fn components(doc: &Document, object: Option<&Object>) -> Vec<f32> {
@@ -9441,4 +9593,81 @@ mod display_list_budget_tests {
     }
 }
 
+}
+
+#[cfg(test)]
+mod sampled_function_tests {
+    use super::*;
+    use torcular_syntax::lopdf::Stream;
+
+    #[test]
+    fn sampled_function_parses_and_interpolates() {
+        let mut doc = Document::new();
+        let samples: [u8; 6] = [255, 0, 0, 0, 128, 0];
+        let stream_id = doc.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 0,
+                "BitsPerSample" => 8,
+                "Domain" => vec![0.into(), 1.into()],
+                "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+                "Size" => vec![2.into()],
+            },
+            samples.to_vec(),
+        ));
+        let function = parse_function(
+            &doc,
+            &Object::Reference(stream_id),
+        );
+        let Some(function) = function else {
+            panic!("sampled function failed to parse");
+        };
+        assert_eq!(function.eval(0.0), vec![1.0, 0.0, 0.0]);
+        let half = function.eval(0.5);
+        assert!((half[0] - 0.5).abs() < 0.01, "{half:?}");
+        assert!((half[1] - 0.25).abs() < 0.01, "{half:?}");
+        let end = function.eval(1.0);
+        assert!((end[1] - 128.0 / 255.0).abs() < 0.01, "{end:?}");
+    }
+
+    #[test]
+    fn stitching_of_sampled_functions_evaluates() {
+        let mut doc = Document::new();
+        let a = doc.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 0,
+                "BitsPerSample" => 8,
+                "Domain" => vec![0.into(), 1.into()],
+                "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+                "Size" => vec![2.into()],
+            },
+            vec![255u8, 0, 0, 0, 128, 0],
+        ));
+        let b = doc.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 0,
+                "BitsPerSample" => 8,
+                "Domain" => vec![0.into(), 1.into()],
+                "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+                "Size" => vec![2.into()],
+            },
+            vec![0u8, 0, 255, 255, 0, 0],
+        ));
+        let stitch = parse_function(
+            &doc,
+            &Object::Dictionary(dictionary! {
+                "FunctionType" => 3,
+                "Domain" => vec![0.into(), 1.into()],
+                "Bounds" => vec![0.5.into()],
+                "Encode" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+                "Functions" => vec![Object::Reference(a), Object::Reference(b)],
+            }),
+        );
+        let Some(stitch) = stitch else {
+            panic!("stitching function failed to parse");
+        };
+        assert_eq!(stitch.eval(0.0), vec![1.0, 0.0, 0.0]);
+        assert_eq!(stitch.eval(1.0), vec![1.0, 0.0, 0.0]);
+        let mid = stitch.eval(0.25);
+        assert!((mid[1] - 0.25).abs() < 0.02, "{mid:?}");
+    }
 }
