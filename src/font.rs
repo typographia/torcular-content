@@ -227,6 +227,15 @@ fn builtin_symbol_table(base_name: &str) -> Option<&'static [u16; 256]> {
         .split_once('+')
         .map_or(base_name, |(_, rest)| rest)
         .to_ascii_lowercase();
+    // Wingdings joins the exact-name rule with a twist: pdf.js's ladder
+    // routes a non-embedded Wingdings-named font to WinAnsiEncoding
+    // (evaluator.js:3827-3837, the /Wingdings/i branch), so its codes are
+    // Latin/WinAnsi text (issue7454: Wingdings-Regular code 0xFE is 'þ',
+    // not the Wingdings glyph ˛).  The builtin table applies to nothing
+    // here — return None and let the ladder/encoding decide.
+    if name.contains("wingdings") {
+        return None;
+    }
     if name.contains("zapfdingbats") || name.contains("dingbat") {
         Some(&ZAPF)
     } else if name == "symbol" {
@@ -1852,7 +1861,16 @@ impl Font {
                     || self.base_name.to_ascii_lowercase().contains("dingbats")
                     || self.base_name.to_ascii_lowercase().contains("wingdings"));
             let default_table: &torcular_syntax::lopdf::encodings::CodedCharacterSet =
-                if let Some(table) = base_table {
+                if !self.is_embedded()
+                    && self.base_name.to_ascii_lowercase().contains("wingdings")
+                {
+                    // pdf.js's /Wingdings/i override (evaluator.js:3834-3836):
+                    // a non-embedded Wingdings-named font codes WinAnsi text
+                    // regardless of the dictionary's encoding or the flags —
+                    // issue7454: Wingdings-Regular code 0xFE extracts 'þ'
+                    // (WinAnsi thorn), not MacRoman's ogonek.
+                    &WIN_ANSI_ENCODING
+                } else if let Some(table) = base_table {
                     table
                 } else if symbolic || symbols_named {
                     &MAC_ROMAN_ENCODING
@@ -2108,6 +2126,9 @@ impl Font {
                                     // (Glyph = UTF-16 code unit).
                                     let base_rescue = (fallback == code as u32)
                                         .then(|| {
+                                            if self.base_name.to_ascii_lowercase().contains("wingdings") {
+                                                return None;
+                                            }
                                             self.base_encoding_table
                                                 .and_then(|table| table.get(code as usize))
                                                 .and_then(|glyph| glyph.as_ref())
