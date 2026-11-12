@@ -5903,6 +5903,14 @@ fn image_data_depth(
         .get_deref(b"SMask", doc)
         .ok()
         .and_then(|object| object.as_stream().ok());
+    // A /Mask stream is a stencil XObject clipping this image (ISO
+    // 32000-1 8.9.6.4); the array form carries colour ranges instead and is
+    // recorded in mask_ranges below.
+    let mask_stream = stream
+        .dict
+        .get_deref(b"Mask", doc)
+        .ok()
+        .and_then(|object| object.as_stream().ok());
     // `/Matte` lives in the soft-mask dictionary but is expressed in this
     // image's colour space; it tells the renderer the samples were
     // preblended with the mask alpha (ISO 32000-1 11.6.5.3).
@@ -5962,6 +5970,9 @@ fn image_data_depth(
             .filter(|values: &Arc<Vec<f32>>| !values.is_empty()),
         smask: smask_stream
             .and_then(|smask| image_data_depth(doc, smask, depth + 1))
+            .map(Arc::new),
+        mask_image: mask_stream
+            .and_then(|mask| image_data_depth(doc, mask, depth + 1))
             .map(Arc::new),
         matte,
         icc,
