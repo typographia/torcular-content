@@ -698,6 +698,29 @@ const BUNDLED_FONTS: &[BundledFont] = &[
         serif: false,
         monospace: true,
     },
+    // The CJK substitution class (SimSun/STKaiti/NSimSun/…): a serif CJK
+    // face resolves every known CJK family through the cjk_fallback_score
+    // path.  Bundled only behind `cjk-bundled-fonts` (native builds; the
+    // wasm target stays lean and relies on host fonts) — Noto Serif CJK SC,
+    // SIL OFL 1.1 (see data/fonts/LICENSE_NotoSerifCJKsc.txt).
+    #[cfg(feature = "cjk-bundled-fonts")]
+    BundledFont {
+        family: "Noto Serif CJK SC",
+        data: include_bytes!("../data/fonts/NotoSerifCJKsc-Regular.otf"),
+        bold: false,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
+    #[cfg(feature = "cjk-bundled-fonts")]
+    BundledFont {
+        family: "Noto Serif CJK SC",
+        data: include_bytes!("../data/fonts/NotoSerifCJKsc-Bold.otf"),
+        bold: true,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
 ];
 
 #[derive(Clone)]
@@ -1313,12 +1336,14 @@ mod tests {
         let substitute = search
             .resolve(&FontRequest::from_base_font("Calibri,Italic"))
             .expect("substitute");
+        println!("resolved family: {:?}", substitute.family);
         let font = crate::Font {
             base_name: "Calibri,Italic".to_string(),
             simple_text: HashMap::from([(b'f', "f".to_string()), (b'i', "i".to_string())]),
             substitute: Some(substitute),
             ..crate::Font::default()
         };
+        println!("width f = {}", font.width(u32::from(b'f')));
         assert!((font.width(u32::from(b'f')) - 277.832).abs() < 0.01);
         assert!((font.width(u32::from(b'i')) - 222.168).abs() < 0.01);
     }

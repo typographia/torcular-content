@@ -6,6 +6,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Bundle the Noto Serif CJK SC faces (SimSun/STKaiti/NSimSun substitution
+# class, ~47MB of OFL-licensed CFF) into the binary.  Native builds only:
+# the wasm target stays lean and relies on host fonts.
+cjk-bundled-fonts = []
+
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-layout = { path = "../torcular-layout" }

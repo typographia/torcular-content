@@ -675,26 +675,26 @@ mod tests {
 
     #[test]
     fn maps_standard_font_glyph_order() {
-        assert_eq!(unicode_for_cid(0x35, false), Some('R'));
-        assert_eq!(unicode_for_cid(0x48, false), Some('e'));
-        assert_eq!(unicode_for_cid(0x02, false), Some('\n'));
-        assert_eq!(unicode_for_cid(0xFFFF, false), None);
+        assert_eq!(unicode_for_cid(0x35, false, false), Some('R'));
+        assert_eq!(unicode_for_cid(0x48, false, false), Some('e'));
+        assert_eq!(unicode_for_cid(0x02, false, false), Some('\n'));
+        assert_eq!(unicode_for_cid(0xFFFF, false, false), None);
     }
 
     #[test]
     fn arial_black_supplement_overrides_the_standard_order() {
         // issue5801.pdf: non-embedded Identity-H 'ArialBlack,Bold'.
         // The Helvetica order maps 227 to š; Arial Black draws ł there.
-        assert_eq!(unicode_for_cid(227, false), Some('š'));
-        assert_eq!(unicode_for_cid(227, true), Some('ł'));
+        assert_eq!(unicode_for_cid(227, false, false), Some('š'));
+        assert_eq!(unicode_for_cid(227, true, false), Some('ł'));
         // 264 is unmapped in the standard order too.
-        assert_eq!(unicode_for_cid(264, false), None);
-        assert_eq!(unicode_for_cid(264, true), Some('ą'));
+        assert_eq!(unicode_for_cid(264, false, false), None);
+        assert_eq!(unicode_for_cid(264, true, false), Some('ą'));
         // 291 is unmapped in the standard order entirely.
-        assert_eq!(unicode_for_cid(291, false), None);
-        assert_eq!(unicode_for_cid(291, true), Some('Ś'));
+        assert_eq!(unicode_for_cid(291, false, false), None);
+        assert_eq!(unicode_for_cid(291, true, false), Some('Ś'));
         // Non-overlapping slots stay on the standard map.
-        assert_eq!(unicode_for_cid(0x35, true), Some('R'));
+        assert_eq!(unicode_for_cid(0x35, true, false), Some('R'));
         assert_eq!(is_arial_black("ArialBlack,Bold"), true);
         assert_eq!(is_arial_black("Arial-Black"), true);
         assert_eq!(is_arial_black("Arial"), false);

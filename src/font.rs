@@ -107,7 +107,7 @@ pub struct Font {
     /// flags ladder with this table, and the /Differences char-code
     /// fallback defers to it when the fallback code equals the char code
     /// (evaluator.js:3943-3954).
-    base_encoding_table:
+    pub(crate) base_encoding_table:
         Option<&'static torcular_syntax::lopdf::encodings::CodedCharacterSet>,
     /// `/Encoding` as a CMap stream (codespace ranges + code->CID).
     pub(crate) embedded_cmap: Option<Arc<EmbeddedCmap>>,
@@ -740,7 +740,7 @@ impl Font {
                         return width;
                     }
                 }
-                if !is_standard_base_name(&self.base_name) {
+                if !is_base14_width_name(&self.base_name) {
                     let text = self.decode(code, self.code_len);
                     if let Some(ch) = text.chars().next() {
                         if let Some(width) = substitute.width(ch) {
@@ -830,7 +830,7 @@ impl Font {
         if self.is_embedded()
             || self.vertical
             || !self.has_widths
-            || is_standard_base_name(&self.base_name)
+            || is_base14_width_name(&self.base_name)
         {
             return None;
         }
@@ -2764,6 +2764,41 @@ fn uses_win_ansi(doc: &Document, dict: &Dictionary) -> bool {
 /// have specification-defined metrics, and pdf.js builds its default metrics
 /// from those names; a substitute program must not replace the advances.
 fn is_standard_base_name(base_name: &str) -> bool {
+    is_base14_width_name(base_name)
+        // pdf.js's nonStdFontMap aliases that resolve to a standard font
+        // (standard_fonts.js getNonStdFontMap): the standard-glyph-map
+        // fallback covers them too (fonts.js:1292-1298,
+        // isMappedToStandardFont) — issue15443's non-embedded Calibri
+        // Identity-H extracts accented Latin through the same map.
+        || {
+            let name = base_name
+                .split_once('+')
+                .map_or(base_name, |(_, rest)| rest)
+                .to_ascii_lowercase();
+            let name = name.replace([' ', ',', '-', '_'], "");
+            [
+                "calibri",
+                "centurygothic",
+                "gillsansmt",
+                "impact",
+                "itcsymbol",
+                "lucidaconsole",
+                "lucidasans",
+                "nuptialscript",
+                "segoeuisymbol",
+                "trebuchetms",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        }
+}
+
+/// The base-14 width predicate: names whose widths pdf.js takes from the
+/// standard-font metrics rather than a substituted face's per-character
+/// advances.  Calibri and the other nonStdFontMap aliases keep the
+/// substituted face's fractional advances (issue15443's Calibri-Italic has
+/// no /Widths; its per-character advances feed spacing).
+fn is_base14_width_name(base_name: &str) -> bool {
     let name = base_name
         .split_once('+')
         .map_or(base_name, |(_, rest)| rest)
@@ -2775,21 +2810,6 @@ fn is_standard_base_name(base_name: &str) -> bool {
         || name.starts_with("courier")
         || name.starts_with("symbol")
         || name.starts_with("zapfdingbats")
-        // pdf.js's nonStdFontMap aliases that resolve to a standard font
-        // (standard_fonts.js getNonStdFontMap): the standard-glyph-map
-        // fallback covers them too (fonts.js:1292-1298,
-        // isMappedToStandardFont) — issue15443's non-embedded Calibri
-        // Identity-H extracts accented Latin through the same map.
-        || name.starts_with("calibri")
-        || name.starts_with("centurygothic")
-        || name.starts_with("gillsansmt")
-        || name.starts_with("impact")
-        || name.starts_with("itcsymbol")
-        || name.starts_with("lucidaconsole")
-        || name.starts_with("lucidasans")
-        || name.starts_with("nuptialscript")
-        || name.starts_with("segoeuisymbol")
-        || name.starts_with("trebuchetms")
 }
 
 fn standard_width(base_name: &str, code: u32, win_ansi: bool) -> f64 {
@@ -3344,7 +3364,7 @@ end"
         assert!(font.standard_font_cid);
         // ToUnicode overrides code 1; code 2 keeps the standard-font table.
         assert_eq!(font.decode(1, 2), "A");
-        let base = unicode_for_cid(2, false).expect("standard-font CID 2");
+        let base = unicode_for_cid(2, false, false).expect("standard-font CID 2");
         assert_eq!(font.decode(2, 2), base.to_string());
     }
 
