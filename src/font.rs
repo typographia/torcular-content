@@ -41,6 +41,13 @@ use crate::{cmap, Matrix};
 /// interpreter diverges from pdfium's FreeType build (see
 /// docs/notes/feature-gap-analysis.md), so unhinted outlines match the
 /// corpus better overall.
+/// The FreeType bridge gate: the `freetype-hinting` feature, flopped by
+/// TORCULAR_NO_FREETYPE=0 for comparison runs.
+#[cfg(feature = "freetype-hinting")]
+fn freetype_hinting_enabled() -> bool {
+    std::env::var_os("TORCULAR_NO_FREETYPE").is_none()
+}
+
 fn hinting_enabled() -> bool {
     std::env::var("TORCULAR_HINTING")
         .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
@@ -944,6 +951,7 @@ impl Font {
         if let Some(data) = &self.font_data {
             if let Ok(font) = FontRef::new(data) {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
+
                     // pdfium parity (`cfx_face.cpp`): TrueType faces load
                     // hinted through FreeType's interpreter, CFF/Type1 faces
                     // load with FT_LOAD_NO_HINTING.  skrifa's embedded
@@ -951,8 +959,57 @@ impl Font {
                     // from pdfium's FreeType build (two corpus fixtures flip
                     // to fail), so the unhinted outlines stay the default and
                     // TORCULAR_HINTING=1 opts in for comparison runs.
-                    if font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf)
-                        && hinting_enabled()
+                    let is_tt = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf);
+                    // The FreeType bridge behind `freetype-hinting` mirrors
+                    // pdfium's glyph pipeline exactly (64px face, the size
+                    // riding the transform, TT bytecode hinting).
+                    #[cfg(feature = "freetype-hinting")]
+                    if is_tt && freetype_hinting_enabled() {
+                        if std::env::var_os("TORCULAR_FT_DEBUG").is_some() {
+                            std::eprintln!("ft: gid={gid} size={size} len={}", data.len());
+                        }
+                        let events = torcular_freetype::glyph_outline_events(
+                            data,
+                            gid,
+                            size,
+                            true,
+                        );
+                        if let Some(events) = events {
+                            for event in events {
+                                match event {
+                                    torcular_freetype::OutlineEvent::MoveTo(x, y) => {
+                                        pen.move_to(x as f32, y as f32)
+                                    }
+                                    torcular_freetype::OutlineEvent::LineTo(x, y) => {
+                                        pen.line_to(x as f32, y as f32)
+                                    }
+                                    torcular_freetype::OutlineEvent::QuadTo(cx, cy, x, y) => {
+                                        pen.quad_to(cx as f32, cy as f32, x as f32, y as f32)
+                                    }
+                                    torcular_freetype::OutlineEvent::CubicTo(
+                                        c1x,
+                                        c1y,
+                                        c2x,
+                                        c2y,
+                                        x,
+                                        y,
+                                    ) => {
+                                        pen.curve_to(
+                                            c1x as f32,
+                                            c1y as f32,
+                                            c2x as f32,
+                                            c2y as f32,
+                                            x as f32,
+                                            y as f32,
+                                        )
+                                    }
+                                }
+                            }
+                            pen.close();
+                            return true;
+                        }
+                    }
+                    if is_tt && hinting_enabled()
                     {
                         if let Ok(instance) = HintingInstance::new(
                             &font.outline_glyphs(),
@@ -983,6 +1040,60 @@ impl Font {
             }
         }
         if let Some(substitute) = &self.substitute {
+            // The substitute faces (Foxit CFF) are the same files pdfium
+            // bundles, so the outline source matches; run it through the
+            // FreeType bridge for pdfium's 64px-face + 16.16-transform
+            // coordinate pipeline (CFF substitutes load unhinted, like
+            // pdfium's non-TT faces).
+            #[cfg(feature = "freetype-hinting")]
+            if freetype_hinting_enabled() {
+                let gid = match FontRef::from_index(substitute.raw_data(), substitute.face_index())
+                {
+                    Ok(font) => self
+                        .glyph_id(&font, code, code_len)
+                        .map(|gid| u32::from(gid)),
+                    Err(_) => substitute
+                        .cff_gid(self.decode(code, code_len).chars().next(), code)
+                        .map(|gid| u32::from(gid)),
+                };
+                if let Some(gid) = gid {
+                    let events = torcular_freetype::glyph_outline_events(
+                        substitute.raw_data(),
+                        gid,
+                        size,
+                        false,
+                    );
+                    if let Some(events) = events {
+                        for event in events {
+                            match event {
+                                torcular_freetype::OutlineEvent::MoveTo(x, y) => {
+                                    pen.move_to(x as f32, y as f32)
+                                }
+                                torcular_freetype::OutlineEvent::LineTo(x, y) => {
+                                    pen.line_to(x as f32, y as f32)
+                                }
+                                torcular_freetype::OutlineEvent::QuadTo(cx, cy, x, y) => {
+                                    pen.quad_to(cx as f32, cy as f32, x as f32, y as f32)
+                                }
+                                torcular_freetype::OutlineEvent::CubicTo(
+                                    c1x, c1y, c2x, c2y, x, y,
+                                ) => {
+                                    pen.curve_to(
+                                        c1x as f32,
+                                        c1y as f32,
+                                        c2x as f32,
+                                        c2y as f32,
+                                        x as f32,
+                                        y as f32,
+                                    )
+                                }
+                            }
+                        }
+                        pen.close();
+                        return true;
+                    }
+                }
+            }
             if let Some(font) = substitute.font_ref() {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
                     if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {

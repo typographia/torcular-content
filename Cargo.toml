@@ -11,6 +11,10 @@ rust-version.workspace = true
 # class, ~47MB of OFL-licensed CFF) into the binary.  Native builds only:
 # the wasm target stays lean and relies on host fonts.
 cjk-bundled-fonts = []
+# Hint TrueType outlines through a linked FreeType (pdfium's own glyph
+# pipeline: 64px face, transform-matrix scaling, TT bytecode hinting).
+# Native builds only; the wasm target stays pure Rust.
+freetype-hinting = ["dep:torcular-freetype"]
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
@@ -22,6 +26,7 @@ torcular-xfa = { path = "../torcular-xfa" }
 encoding_rs = "0.8"
 indexmap = "2"
 skrifa = "0.45"
+torcular-freetype = { path = "../torcular-freetype", optional = true }
 stet-fonts = "0.8"
 
 [lints]

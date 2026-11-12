@@ -222,6 +222,17 @@ impl SubstituteFont {
         FontRef::from_index(&self.data, self.face_index).ok()
     }
 
+    /// The raw substitute face bytes for the FreeType bridge (FreeType
+    /// opens both sfnt and bare-CFF programs).
+    pub fn raw_data(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    /// The face index inside the raw program.
+    pub fn face_index(&self) -> u32 {
+        self.face_index
+    }
+
     /// The parsed bare-CFF program, when this is a Type 2 substitute.
     pub fn cff_font(&self) -> Option<&CffFont> {
         self.cff.as_ref().map(|face| face.font.as_ref())
