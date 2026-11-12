@@ -738,15 +738,19 @@ impl Interpreter {
                     soft_mask_backdrop: None,
                     ops: Vec::new(),
                 });
-                let saved_fill_alpha = self.fill_alpha;
-                let saved_stroke_alpha = self.stroke_alpha;
+                // pdfium paints the group's contents with the graphics
+                // state AS INHERITED at Do (CPDF_RenderStatus::
+                // ProcessTransparency renders the object with its own
+                // state; the fill inside carries ca) and then multiplies
+                // the buffer by group_alpha at composite
+                // (cpdf_renderstatus.cpp:796-798): a ca of 0.5 around a
+                // grouped form therefore composites 0.5 x 0.5 = 0.25.
+                // Only the blend resets — the composite applies the group's
+                // blend once and blending inside a (transparent) buffer is
+                // a no-op anyway.
                 let saved_blend = self.blend;
-                self.fill_alpha = 1.0;
-                self.stroke_alpha = 1.0;
                 self.blend = BlendMode::Normal;
                 let _ = self.run(&form.content);
-                self.fill_alpha = saved_fill_alpha;
-                self.stroke_alpha = saved_stroke_alpha;
                 self.blend = saved_blend;
                 let frame = self.frames.pop().expect("pushed above");
                 self.push_frame_to_parent(frame);
@@ -6732,7 +6736,7 @@ end
     }
 
     #[test]
-    fn group_alpha_is_applied_once_to_the_form_buffer() {
+    fn group_alpha_composite_matches_pdfium_double_application() {
         let (doc, page_id) = page_with_group_form(
             Some(dictionary! { "S" => "Transparency" }),
             "1 0 0 rg 0 0 100 100 re f 0 0 100 100 re f",
@@ -6753,13 +6757,17 @@ end
         };
         assert!((alpha - 0.5).abs() < 1e-6, "group alpha {}", alpha);
         assert!(!*isolated && !*knockout);
-        // The invocation alpha belongs to the buffer, so the marks inside
-        // paint at full alpha.
-        assert!(path_alpha(ops).iter().all(|alpha| *alpha == 1.0));
-        // Two overlapping full marks faded once by 0.5, not twice to 0.75.
+        // pdfium paints the marks with the inherited ca AND fades the
+        // buffer by group_alpha at composite (cpdf_renderstatus.cpp:796):
+        // each mark carries 0.5.
+        assert!(path_alpha(ops).iter().all(|alpha| (*alpha - 0.5).abs() < 1e-6));
+        // Two overlapping 0.5 marks stack to 0.75 inside the buffer, the
+        // composite fades to 0.375 — confirmed against pdfium's own output
+        // on the nested_form_alpha corpus fixture (nested_form_alpha, 192
+        // gray on white for the single-mark case).
         let pixel = centre_pixel(&display_list);
         assert!(
-            pixel[0] > 240 && (118..=136).contains(&pixel[1]),
+            pixel[0] > 240 && (150..=168).contains(&pixel[1]),
             "{pixel:?}"
         );
     }
