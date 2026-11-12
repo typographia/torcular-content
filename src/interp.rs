@@ -1601,6 +1601,7 @@ impl Interpreter {
                             alpha: self.fill_alpha,
                             flip_y: ctm.d < 0.0,
                             blend: self.blend,
+                            via_pattern: false,
                         });
                         for _ in 0..depth {
                             let frame = self.frames.pop().expect("pushed above");
@@ -2234,6 +2235,7 @@ impl Interpreter {
             alpha,
             flip_y: combined.d < 0.0,
             blend: self.blend,
+            via_pattern: true,
         });
         for _ in 0..depth {
             let frame = self.frames.pop().expect("pushed above");
