@@ -4126,6 +4126,11 @@ enum PdfColorSpace {
     Rgb,
     Cmyk,
     Lab,
+    /// CalRGB: the parametric CIE pipeline (Bradford to the D50 PCS), not
+    /// plain sRGB components.
+    CalRgb {
+        transform: Arc<torcular_render::icc::ParametricRgb>,
+    },
     Indexed {
         base: Box<PdfColorSpace>,
         palette: Arc<Vec<Vec<f32>>>,
@@ -4145,7 +4150,7 @@ impl PdfColorSpace {
     fn components(&self) -> usize {
         match self {
             Self::Gray => 1,
-            Self::Rgb | Self::Lab => 3,
+            Self::Rgb | Self::Lab | Self::CalRgb { .. } => 3,
             Self::Cmyk => 4,
             Self::Indexed { .. } | Self::Separation { .. } => 1,
             Self::DeviceN { count, .. } => *count,
@@ -4154,6 +4159,14 @@ impl PdfColorSpace {
 
     fn to_rgba(&self, values: &[f32]) -> [f32; 4] {
         match self {
+            Self::CalRgb { transform } => {
+                let rgb = transform.apply([
+                    values.first().copied().unwrap_or(0.0),
+                    values.get(1).copied().unwrap_or(0.0),
+                    values.get(2).copied().unwrap_or(0.0),
+                ]);
+                [rgb[0], rgb[1], rgb[2], 1.0]
+            }
             Self::Gray => {
                 let gray = values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 [gray, gray, gray, 1.0]
@@ -4215,27 +4228,36 @@ impl PdfColorSpace {
 }
 
 fn lab_to_rgba(values: &[f32]) -> [f32; 4] {
-    let lightness = values.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
-    let a = values.get(1).copied().unwrap_or(0.0).clamp(-128.0, 127.0);
-    let b = values.get(2).copied().unwrap_or(0.0).clamp(-128.0, 127.0);
-    let fy = (lightness + 16.0) / 116.0;
-    let fx = fy + a / 500.0;
-    let fz = fy - b / 200.0;
-    let inverse = |value: f32| {
-        let cube = value * value * value;
-        if cube > 0.008_856 {
-            cube
-        } else {
-            (116.0 * value - 16.0) / 903.3
-        }
+    // pdfium's CPDF_LabCS::GetRGB (cpdf_colorspace.cpp): the CIE L* cube
+    // with the hardcoded 0.957/1.0889 D65 axis factors — the space's
+    // WhitePoint never enters — then the plain D65 sRGB matrix and the
+    // sRGB encode (pdfium quantises through a 1023-entry table; the
+    // piecewise formula lands within one level).
+    let lightness = values.first().copied().unwrap_or(0.0);
+    let astar = values.get(1).copied().unwrap_or(0.0);
+    let bstar = values.get(2).copied().unwrap_or(0.0);
+    let m = (lightness + 16.0) / 116.0;
+    let l = m + astar / 500.0;
+    let n = m - bstar / 200.0;
+    let x = if l < 0.2069 {
+        0.957 * 0.12842 * (l - 0.1379)
+    } else {
+        0.957 * l * l * l
     };
-    let x = 0.9642 * inverse(fx);
-    let y = inverse(fy);
-    let z = 0.8249 * inverse(fz);
+    let y = if m < 0.2069 {
+        0.12842 * (m - 0.1379)
+    } else {
+        m * m * m
+    };
+    let z = if n < 0.2069 {
+        1.0889 * 0.12842 * (n - 0.1379)
+    } else {
+        1.0889 * n * n * n
+    };
     let linear = [
-        3.133_856 * x - 1.616_867 * y - 0.490_615 * z,
-        -0.978_768 * x + 1.928_142 * y + 0.033_454 * z,
-        0.071_945 * x - 0.228_991 * y + 1.405_243 * z,
+        3.2410 * x - 1.5374 * y - 0.4986 * z,
+        -0.9692 * x + 1.8760 * y + 0.0416 * z,
+        0.0556 * x - 0.2040 * y + 1.0570 * z,
     ];
     let encode = |value: f32| {
         let value = value.clamp(0.0, 1.0);
@@ -4302,8 +4324,62 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                         _ => PdfColorSpace::Rgb,
                     })
                 }
-                b"CalRGB" => Some(PdfColorSpace::Rgb),
-                b"CalGray" => Some(PdfColorSpace::Gray),
+                b"CalRGB" => {
+                    // A parametric CIE-based space: pdfium runs it through
+                    // its lcms-based colour management (Bradford adaptation
+                    // to the D50 PCS), not plain sRGB components.  Spec-
+                    // invalid parameters fall back to DeviceRGB.
+                    let dict = doc
+                        .dereference(array.get(1)?)
+                        .ok()
+                        .and_then(|(_, object)| object.as_dict().ok());
+                    let param = |key: &[u8]| -> Option<Vec<f64>> {
+                        let object = dict?.get_deref(key, doc).ok()?;
+                        let (_, object) = doc.dereference(object).ok()?;
+                        let array = object.as_array().ok()?;
+                        Some(
+                            array
+                                .iter()
+                                .filter_map(|value| {
+                                    doc.dereference(value)
+                                        .ok()
+                                        .and_then(|(_, value)| value.as_float().ok())
+                                })
+                                .map(f64::from)
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    let white_point = param(b"WhitePoint")
+                        .filter(|values| values.len() >= 3)
+                        .map(|values| [values[0], values[1], values[2]])
+                        .unwrap_or([0.9505, 1.0, 1.089]);
+                    let gamma = param(b"Gamma").filter(|values| values.len() >= 3);
+                    let matrix = param(b"Matrix").filter(|values| values.len() == 9);
+                    let gamma = gamma.unwrap_or_else(|| vec![1.0, 1.0, 1.0]);
+                    let matrix = matrix.map(|values| {
+                        [
+                            [values[0], values[1], values[2]],
+                            [values[3], values[4], values[5]],
+                            [values[6], values[7], values[8]],
+                        ]
+                    });
+                    let transform = torcular_render::icc::ParametricRgb::cal_rgb(
+                        white_point,
+                        [gamma[0], gamma[1], gamma[2]],
+                        matrix,
+                    );
+                    transform
+                        .map(|transform| PdfColorSpace::CalRgb {
+                            transform: Arc::new(transform),
+                        })
+                        .or(Some(PdfColorSpace::Rgb))
+                }
+                b"CalGray" => {
+                    // pdfium's CPDF_CalGray::GetRGB is the identity — the
+                    // gray component passes through and the dict's
+                    // WhitePoint/Gamma never apply (cpdf_colorspace.cpp).
+                    Some(PdfColorSpace::Gray)
+                }
                 b"Lab" => Some(PdfColorSpace::Lab),
                 b"Separation" => {
                     let alternate = parse_color_space(doc, array.get(2)?)?;
@@ -7026,12 +7102,15 @@ end
 
     #[test]
     fn lab_white_and_black_are_extremes() {
+        // pdfium's Lab conversion (CPDF_LabCS::GetRGB) maps L*=100 to
+        // near-white, not exactly 1.0: the green channel lands at 254.
         let white = PdfColorSpace::Lab.to_rgba(&[100.0, 0.0, 0.0]);
-        assert!(white[..3].iter().all(|value| *value > 0.999));
-        assert_eq!(
-            PdfColorSpace::Lab.to_rgba(&[0.0, 0.0, 0.0]),
-            [0.0, 0.0, 0.0, 1.0]
-        );
+        assert!(white[..3].iter().all(|value| *value > 0.99), "{white:?}");
+        // pdfium's 1023-entry table quantises the L*=0 residue to 0; the
+        // float formula keeps ~5e-5, far below one pixel level.
+        let black = PdfColorSpace::Lab.to_rgba(&[0.0, 0.0, 0.0]);
+        assert!(black[..3].iter().all(|value| *value < 0.001), "{black:?}");
+        assert_eq!(black[3], 1.0);
     }
 
     fn page_with_shading(content: &str) -> (Document, ObjectId) {
@@ -9669,5 +9748,78 @@ mod sampled_function_tests {
         assert_eq!(stitch.eval(1.0), vec![1.0, 0.0, 0.0]);
         let mid = stitch.eval(0.25);
         assert!((mid[1] - 0.25).abs() < 0.02, "{mid:?}");
+    }
+}
+
+#[cfg(test)]
+mod cal_rgb_tests {
+    use super::*;
+
+    #[test]
+    fn cal_rgb_matches_pdfium_native_conversion() {
+        // redact_inherited_colorspace: /CalRGB with the default-ish
+        // WhitePoint [0.9505 1 1.089]; pdfium renders (1 0 0) as
+        // (255, 0, 66) through its 1023-entry table — the piecewise
+        // formula lands one level above (67).
+        let space = parse_color_space(
+            &Document::new(),
+            &Object::Array(vec![
+                Object::Name(b"CalRGB".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![
+                        0.9505.into(),
+                        1.0.into(),
+                        1.089.into(),
+                    ],
+                }),
+            ]),
+        )
+        .expect("CalRGB must parse");
+        let rgb = space.to_rgba(&[1.0, 0.0, 0.0]);
+        assert!((rgb[2] * 255.0 - 67.0).abs() < 1.5, "{rgb:?}");
+        assert!(rgb[0] > 0.999);
+        assert!(rgb[1] < 0.001);
+    }
+
+    #[test]
+    fn cal_rgb_extreme_white_point_follows_pdfium() {
+        // colorspace.pdf: WhitePoint [0.5 1 0.5], Gamma [2.2 2.2 2.2];
+        // pdfium renders (0.4 0.3 0.2) as (0, 10, 73).
+        let space = parse_color_space(
+            &Document::new(),
+            &Object::Array(vec![
+                Object::Name(b"CalRGB".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.5.into(), 1.0.into(), 0.5.into()],
+                    "Gamma" => vec![
+                        2.2.into(),
+                        2.2.into(),
+                        2.2.into(),
+                    ],
+                }),
+            ]),
+        )
+        .expect("CalRGB must parse");
+        let rgb = space.to_rgba(&[0.4, 0.3, 0.2]);
+        let byte = |value: f32| (value * 255.0).round() as i32;
+        assert!((byte(rgb[0]) - 0).abs() <= 1, "{rgb:?}");
+        assert!((byte(rgb[1]) - 10).abs() <= 1, "{rgb:?}");
+        assert!((byte(rgb[2]) - 73).abs() <= 1, "{rgb:?}");
+    }
+
+    #[test]
+    fn invalid_cal_rgb_white_point_falls_back() {
+        // pdfium's GetWhitePoint rejects Yw != 1; the space falls back to
+        // DeviceRGB.
+        let space = parse_color_space(
+            &Document::new(),
+            &Object::Array(vec![
+                Object::Name(b"CalRGB".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.5.into(), 2.0.into(), 0.5.into()],
+                }),
+            ]),
+        );
+        assert!(matches!(space, Some(PdfColorSpace::Rgb)));
     }
 }
