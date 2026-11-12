@@ -2081,6 +2081,11 @@ impl Interpreter {
             return false;
         };
         let combined = pattern.matrix.then(self.core.ctm);
+        // The shading geometry stays in PATTERN space (raw /Coords scaled
+        // to micro-points); the pattern matrix rides on the op and the
+        // renderer composes the full inverse for its per-pixel evaluation
+        // — pdfium composes pattern.matrix into mtObject2Bitmap the same
+        // way (cpdf_rendershading.cpp DrawAxialShading).
         let (shading, gradient_bbox, sampled_background, sampled_clip) = match &shading_data.kind {
             ShadingKind::Sampled {
                 bounds,
@@ -2108,15 +2113,21 @@ impl Interpreter {
                 }),
             ),
             ShadingKind::Axial { start, end } => {
-                // Shading /Coords are in PDF user-space points; scale to
-                // micro-points to match the display list coordinate system
-                // (the viewport transform maps micro-points → device pixels).
-                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
-                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
                 let mut shading = (**shading_data).clone();
+                // pattern space -> page space (points), including the
+                // content-stream CTM at the scn.
+                let full = pattern.matrix.then(self.core.ctm);
+                shading.matrix = [
+                    full.a as f32,
+                    full.b as f32,
+                    full.c as f32,
+                    full.d as f32,
+                    full.e as f32,
+                    full.f as f32,
+                ];
                 shading.kind = ShadingKind::Axial {
-                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
-                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
+                    start: [(f64::from(start[0]) * 1_000_000.0) as f32, (f64::from(start[1]) * 1_000_000.0) as f32],
+                    end: [(f64::from(end[0]) * 1_000_000.0) as f32, (f64::from(end[1]) * 1_000_000.0) as f32],
                 };
                 (Arc::new(shading), bbox, None, None)
             }
@@ -2126,20 +2137,21 @@ impl Interpreter {
                 end,
                 end_radius,
             } => {
-                let (sx, sy) = combined.apply_xy(f64::from(start[0]), f64::from(start[1]));
-                let (ex, ey) = combined.apply_xy(f64::from(end[0]), f64::from(end[1]));
-                let (ox, oy) = combined.apply_xy(0.0, 0.0);
-                let (ux, uy) = combined.apply_xy(1.0, 0.0);
-                let (vx, vy) = combined.apply_xy(0.0, 1.0);
-                let scale = (((ux - ox).hypot(uy - oy) + (vx - ox).hypot(vy - oy)) / 2.0) as f32;
+                let full = pattern.matrix.then(self.core.ctm);
                 let mut shading = (**shading_data).clone();
-                // Micro-points, matching the Axial branch above and the
-                // renderer's /1M conversion.
+                shading.matrix = [
+                    full.a as f32,
+                    full.b as f32,
+                    full.c as f32,
+                    full.d as f32,
+                    full.e as f32,
+                    full.f as f32,
+                ];
                 shading.kind = ShadingKind::Radial {
-                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
-                    start_radius: (start_radius * scale * 1_000_000.0) as f32,
-                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
-                    end_radius: (end_radius * scale * 1_000_000.0) as f32,
+                    start: [(f64::from(start[0]) * 1_000_000.0) as f32, (f64::from(start[1]) * 1_000_000.0) as f32],
+                    start_radius: (f64::from(*start_radius) * 1_000_000.0) as f32,
+                    end: [(f64::from(end[0]) * 1_000_000.0) as f32, (f64::from(end[1]) * 1_000_000.0) as f32],
+                    end_radius: (f64::from(*end_radius) * 1_000_000.0) as f32,
                 };
                 (Arc::new(shading), bbox, None, None)
             }
@@ -4684,6 +4696,7 @@ fn parse_shading(
             })
         });
     Some(ShadingData {
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         kind,
         stops,
         extend,
@@ -5208,6 +5221,7 @@ fn parse_mesh_shading(
         }
     }
     Some(ShadingData {
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         kind: ShadingKind::Sampled {
             bounds,
             clip: bbox,
@@ -5356,6 +5370,7 @@ fn parse_sampled_shading(
         })
         .map(|components| color_space.to_rgba(&components));
     Some(ShadingData {
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         kind: ShadingKind::Sampled {
             bounds,
             clip,
