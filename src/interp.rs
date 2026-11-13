@@ -423,7 +423,22 @@ impl Interpreter {
             // pdfium's `CFX_Matrix::MatchRect` (fx_coordinates.cpp:438-449):
             // scale each axis by rect/aabb, but keep scale 1 for a degenerate
             // axis, and translate the transformed bbox's corner to the rect's.
-            let transformed = transformed_bbox(bbox, form.matrix);
+            // The form /Matrix is in POINTS while `bbox` is in µpt: scale
+            // the matrix's translation so the mapped BBox lands in µpt too
+            // (linear parts are unitless).  Without this the mapped box
+            // stays at the raw /Rect coordinates, `extra` collapses to a
+            // no-op and the whole appearance paints at the page origin —
+            // outside the /Rect clip, i.e. invisible (Acrobat freetext
+            // fixtures).
+            let matrix_micro = Matrix::new(
+                form.matrix.a,
+                form.matrix.b,
+                form.matrix.c,
+                form.matrix.d,
+                form.matrix.e * 1_000_000.0,
+                form.matrix.f * 1_000_000.0,
+            );
+            let transformed = transformed_bbox(bbox, matrix_micro);
             let scale_x = if transformed.width() == 0 {
                 1.0
             } else {
