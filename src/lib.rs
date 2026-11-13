@@ -21,6 +21,7 @@ pub mod metadata;
 pub mod outline;
 pub mod page;
 pub mod standard_font_cid;
+pub mod spans;
 pub mod structure;
 pub mod textpage;
 pub mod substitute;
@@ -36,6 +37,7 @@ pub use links::{document_links, Link, LinkTarget};
 pub use metadata::{document_metadata, DocumentMetadata};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
+pub use spans::{scan_text_spans, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
 use torcular_layout::{
