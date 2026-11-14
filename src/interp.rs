@@ -22,7 +22,7 @@ use torcular_syntax::lopdf::dictionary;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
 use crate::font::Font;
-use crate::{is_rtl_char, ContentInterpreter, GlyphInput, Matrix, TextState};
+use crate::{is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput, Matrix, TextState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterpretError {
@@ -2786,8 +2786,8 @@ impl Interpreter {
             // pdfium slices the first object's rect left-to-right, or from
             // the right edge with a negative step for RTL.
             let offset = placement_step * index as f64;
-            let left = (cell_left + offset).round() as i64;
-            let right = (cell_right + offset).round() as i64;
+            let left = round_to_i64(cell_left + offset);
+            let right = round_to_i64(cell_right + offset);
             glyph.bbox_tight = Rect::new(
                 left.min(right),
                 first_tight.bottom,
@@ -4243,10 +4243,10 @@ fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
         top = top.max(y);
     }
     Rect::new(
-        left.round() as i64,
-        bottom.round() as i64,
-        right.round() as i64,
-        top.round() as i64,
+        round_to_i64(left),
+        round_to_i64(bottom),
+        round_to_i64(right),
+        round_to_i64(top),
     )
 }
 

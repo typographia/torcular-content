@@ -74,6 +74,35 @@ fn is_ignorable_text(text: &str) -> bool {
         })
 }
 
+/// Convert a value to millionths, rounding half away from zero.
+///
+/// This is `(value * 1_000_000.0).round() as i64` without a libm `round`
+/// call on the common path: truncate toward zero, then move one step when
+/// the fraction reaches a half.  Non-finite and out-of-range values take the
+/// standard implementation.
+#[inline]
+pub(crate) fn round_to_i64(value: f64) -> i64 {
+    // 2^63: beyond this the cast saturates, and the fraction adjustment
+    // could overflow.
+    if !value.is_finite() || value.abs() >= 9_223_372_036_854_775_808.0 {
+        return value.round() as i64;
+    }
+    let truncated = value as i64;
+    let fraction = value - truncated as f64;
+    if fraction >= 0.5 {
+        truncated + 1
+    } else if fraction <= -0.5 {
+        truncated - 1
+    } else {
+        truncated
+    }
+}
+
+#[inline]
+pub(crate) fn to_micro(value: f64) -> i64 {
+    round_to_i64(value * 1_000_000.0)
+}
+
 /// A 2D affine matrix in PDF's `[a b c d e f]` convention.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix {
@@ -144,7 +173,7 @@ impl Matrix {
     }
 
     pub fn to_micro(self) -> [i64; 6] {
-        let q = |v: f64| (v * 1_000_000.0).round() as i64;
+        let q = to_micro;
         [
             q(self.a),
             q(self.b),
@@ -400,24 +429,15 @@ impl ContentInterpreter {
                 0.0
             },
         );
-        let pen = Point::new(
-            ((pen_x - base_x) * 1_000_000.0).round() as i64,
-            ((pen_y - base_y) * 1_000_000.0).round() as i64,
-        );
+        let pen = Point::new(to_micro(pen_x - base_x), to_micro(pen_y - base_y));
         // pdfium's text page omits sub-visible text and zero-width format
         // characters.  The advance still has to be applied so the following
         // visible glyphs stay in place.
         let effective_size = trm.a.hypot(trm.b).min(trm.c.hypot(trm.d));
         let visible = effective_size >= MIN_TEXT_SIZE && !input.text.is_ignorable();
         if visible {
-            let advance = Point::new(
-                ((next_x - base_x) * 1_000_000.0).round() as i64,
-                ((next_y - base_y) * 1_000_000.0).round() as i64,
-            );
-            let origin = Point::new(
-                (origin_x * 1_000_000.0).round() as i64,
-                (origin_y * 1_000_000.0).round() as i64,
-            );
+            let advance = Point::new(to_micro(next_x - base_x), to_micro(next_y - base_y));
+            let origin = Point::new(to_micro(origin_x), to_micro(origin_y));
             // A single glyph can map to several Unicode characters (a
             // ligature, or a multi-character ToUnicode destination).  pdfium
             // emits one text-page character per code point at the same origin;
@@ -429,11 +449,10 @@ impl ContentInterpreter {
             let mut font_name = Some(input.font);
             // Device rise: the y displacement the rise contributes through
             // the text-to-user matrix (the pen adds it to the glyph y).
-            let rise_device =
-                ((text_to_user.apply_xy(0.0, input.rise).1 - base_y) * 1_000_000.0).round() as i64;
+            let rise_device = to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y);
             // These are invariant across the characters of a ligature.
-            let font_size_micro = (effective_size * 1_000_000.0).round() as i64;
-            let tfs_micro = (self.text_state.font_size * 1_000_000.0).round() as i64;
+            let font_size_micro = to_micro(effective_size);
+            let tfs_micro = to_micro(self.text_state.font_size);
             let trm_micro = trm.to_micro();
             macro_rules! push_glyph {
                 ($ch:expr, $text:expr, $last:expr) => {
@@ -608,5 +627,45 @@ mod tests {
         });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod micro_rounding_tests {
+    use super::to_micro;
+
+    #[test]
+    fn to_micro_matches_standard_rounding() {
+        let mut values = vec![
+            0.0,
+            0.5,
+            -0.5,
+            1.0 / 3.0,
+            -1.0 / 3.0,
+            2.5,
+            -2.5,
+            123_456.789_012_345,
+            -123_456.789_012_345,
+            4.503_599_627_370_495e15,
+            -4.503_599_627_370_495e15,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9.3e18,
+            -9.3e18,
+        ];
+        // Deterministic pseudo-random mantissas across the useful range.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let unit = (state >> 11) as f64 / (1u64 << 53) as f64;
+            values.push((unit - 0.5) * 2.0e10);
+        }
+        for value in values {
+            let expected = (value * 1_000_000.0).round() as i64;
+            assert_eq!(to_micro(value), expected, "value = {value:?}");
+        }
     }
 }
