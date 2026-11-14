@@ -382,6 +382,22 @@ impl ContentInterpreter {
     /// dictionary.  The caller supplies the tight and loose boxes; a later
     /// slice derives them from the font program.
     pub fn record_glyph(&mut self, input: GlyphInput) {
+        let trm = self.text_state.rendering_matrix(self.text_matrix, self.ctm);
+        // The text-matrix translation is in user-space points; the text
+        // rendering matrix includes the font-size scale and must not be
+        // applied to the already-scaled advance.
+        let text_to_user = self.text_matrix.then(self.ctm);
+        self.record_glyph_prepared(input, trm, text_to_user);
+    }
+
+    /// [`ContentInterpreter::record_glyph`] with the rendering and
+    /// text-to-user matrices already computed by the caller.
+    pub(crate) fn record_glyph_prepared(
+        &mut self,
+        input: GlyphInput,
+        trm: Matrix,
+        text_to_user: Matrix,
+    ) {
         let (dx, dy) = if input.vertical {
             (
                 0.0,
@@ -403,12 +419,7 @@ impl ContentInterpreter {
                 0.0,
             )
         };
-        let trm = self.text_state.rendering_matrix(self.text_matrix, self.ctm);
         let (origin_x, origin_y) = trm.apply_xy(input.origin_offset.0, input.origin_offset.1);
-        // The text-matrix translation is in user-space points; the text
-        // rendering matrix includes the font-size scale and must not be
-        // applied to the already-scaled advance.
-        let text_to_user = self.text_matrix.then(self.ctm);
         let (base_x, base_y) = text_to_user.apply_xy(0.0, 0.0);
         let (next_x, next_y) = text_to_user.apply_xy(dx, dy);
         // pdf.js's comparison anchor (prevTransform) is the pen after the

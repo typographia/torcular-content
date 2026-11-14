@@ -2835,6 +2835,13 @@ impl Interpreter {
         let Some(font) = self.current_font.clone() else {
             return;
         };
+        // The glyph vector is the largest text-side allocation.  Reserve one
+        // slot per character code (the common one-code-one-glyph case) so a
+        // page with many show operations does not repeatedly reallocate it.
+        let estimate = bytes.len() / usize::from(font.code_len.max(1));
+        if estimate > 0 {
+            self.core.page.glyphs.reserve(estimate);
+        }
         for chunk in font.code_chunks(bytes) {
             let code = chunk
                 .iter()
@@ -2880,22 +2887,26 @@ impl Interpreter {
             let has_outline = !self.text_only
                 && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
             let glyph_text = font.decode_text(code, actual_len);
-            self.core.record_glyph(GlyphInput {
-                text: glyph_text,
-                gid: code,
-                rise: self.core.text_state.rise,
-                mcid: self.mcid_stack.last().copied().flatten(),
-                font: font.base_name.clone(),
-                w_glyph,
-                font_matrix_a: font.font_matrix_a,
-                tj: 0.0,
-                bbox_tight,
-                bbox_loose,
-                origin_offset,
-                word_space: !font.composite && code == 32,
-                vertical: font.vertical,
-                w_vertical: font.vertical_width(code),
-            });
+            self.core.record_glyph_prepared(
+                GlyphInput {
+                    text: glyph_text,
+                    gid: code,
+                    rise: self.core.text_state.rise,
+                    mcid: self.mcid_stack.last().copied().flatten(),
+                    font: font.base_name.clone(),
+                    w_glyph,
+                    font_matrix_a: font.font_matrix_a,
+                    tj: 0.0,
+                    bbox_tight,
+                    bbox_loose,
+                    origin_offset,
+                    word_space: !font.composite && code == 32,
+                    vertical: font.vertical,
+                    w_vertical: font.vertical_width(code),
+                },
+                trm,
+                text_to_user,
+            );
             // `ActualText` is positioned at the first glyph of the marked
             // span.  Capture that origin before the text matrix advances.
             if let Some(Some(span)) = self.marked_stack.last_mut() {
