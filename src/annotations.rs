@@ -193,8 +193,8 @@ mod tests {
             "Type" => "Annot",
             "Subtype" => "Text",
             "Rect" => vec![10.into(), 20.into(), 30.into(), 40.into()],
-            "Contents" => Object::String(b"note body".to_vec(), StringFormat::Literal),
-            "T" => Object::String(b"author".to_vec(), StringFormat::Literal),
+            "Contents" => Object::String(b"note body".to_vec().into(), StringFormat::Literal),
+            "T" => Object::String(b"author".to_vec().into(), StringFormat::Literal),
             "C" => vec![1.into(), 0.into(), 0.into()],
         });
         let link_id = doc.add_object(dictionary! {
@@ -203,7 +203,7 @@ mod tests {
             "Rect" => vec![50.into(), 20.into(), 90.into(), 40.into()],
             "A" => dictionary! {
                 "S" => "URI",
-                "URI" => Object::String(b"https://example.com".to_vec(), StringFormat::Literal),
+                "URI" => Object::String(b"https://example.com".to_vec().into(), StringFormat::Literal),
             },
         });
         doc.objects.insert(

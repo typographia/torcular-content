@@ -578,7 +578,7 @@ mod tests {
                 "K" => vec![Object::Integer(0)],
                 "A" => dictionary! {
                     "O" => Object::Name(b"Layout".to_vec().into()),
-                    "Alt" => Object::String(b"a paragraph".to_vec(), torcular_syntax::lopdf::StringFormat::Literal),
+                    "Alt" => Object::String(b"a paragraph".to_vec().into(), torcular_syntax::lopdf::StringFormat::Literal),
                 },
             }),
         );
@@ -796,7 +796,7 @@ mod tests {
         attributes.set(
             "ActualText",
             Object::String(
-                b"actual paragraph".to_vec(),
+                b"actual paragraph".to_vec().into(),
                 torcular_syntax::lopdf::StringFormat::Literal,
             ),
         );

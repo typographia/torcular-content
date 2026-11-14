@@ -4241,7 +4241,7 @@ fn appearance_state(doc: &Document, annotation: &Dictionary) -> Option<Vec<u8>> 
         match dict.get(b"V") {
             Ok(Object::Name(name)) if !name.is_empty() => return Some(name.to_vec()),
             Ok(Object::String(bytes, _)) if !bytes.is_empty() => {
-                return Some(bytes.clone());
+                return Some(bytes.to_vec());
             }
             _ => {}
         }
@@ -6255,9 +6255,9 @@ fn image_data_depth(
             .unwrap_or(0)
             .clamp(0, 65535) as usize;
         let lookup = array.get(3).and_then(|object| match object {
-            Object::String(data, _) => Some(data.clone()),
+            Object::String(data, _) => Some(data.to_vec()),
             Object::Reference(id) => match doc.get_object(*id).ok()? {
-                Object::String(data, _) => Some(data.clone()),
+                Object::String(data, _) => Some(data.to_vec()),
                 Object::Stream(stream) => stream.get_plain_content().ok(),
                 _ => None,
             },
