@@ -205,6 +205,9 @@ pub struct Interpreter {
     /// Layout-only mode: no image decoding, patterns, shadings or display
     /// list.  Text geometry is identical to a full run.
     text_only: bool,
+    /// Run the paint-duplicate pass in `finish_page`; only layout glyph
+    /// geometry consumers (layout-diff) read the flag.
+    flag_duplicates: bool,
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
@@ -403,6 +406,7 @@ impl Interpreter {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
             line_matrix: Matrix::IDENTITY,
             text_only,
+            flag_duplicates: true,
             fonts,
             properties,
             color_spaces,
@@ -467,6 +471,12 @@ impl Interpreter {
 
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    /// Skip the paint-duplicate marking pass when the caller does not read
+    /// `paint_duplicate` (plain text, search and translate).
+    pub fn set_duplicate_flags(&mut self, enabled: bool) {
+        self.flag_duplicates = enabled;
     }
 
     pub fn run(&mut self, content: &[u8]) -> Result<(), InterpretError> {
@@ -639,7 +649,11 @@ impl Interpreter {
     }
 
     pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
-        self.core.page.group();
+        if self.flag_duplicates {
+            self.core.page.group();
+        } else {
+            self.core.page.group_without_duplicate_flags();
+        }
         let display_list = self.take_display_list();
         (self.core.page, display_list)
     }
