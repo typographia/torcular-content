@@ -2843,160 +2843,173 @@ impl Interpreter {
         if estimate > 0 {
             self.core.page.glyphs.reserve(estimate);
         }
-        for chunk in font.code_chunks(bytes) {
-            let code = chunk
-                .iter()
-                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
-            let actual_len = chunk.len() as u8;
-            let w_glyph = font.width(code);
-            let w_text = w_glyph * font.font_matrix_a;
-            let trm = self
-                .core
-                .text_state
-                .rendering_matrix(self.core.text_matrix, self.core.ctm);
-
-            let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
-            let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
-
-            let origin_offset = if font.vertical {
-                let (v1x, v1y) = font.vertical_origin(code);
-                (-v1x / 1000.0, -v1y / 1000.0)
-            } else {
-                (0.0, 0.0)
-            };
-            let text_to_user = self.core.text_matrix.then(self.core.ctm);
-            // Vertical glyphs are centred on the text position: pdfium shifts
-            // the glyph origin by (-v1x, -v1y)*font_size/1000
-            // (`cpdf_font.cpp:479-481`).
-            let glyph_to_user = if font.vertical {
-                Matrix::translate(
-                    origin_offset.0 * self.core.text_state.font_size * self.core.text_state.h_scale,
-                    origin_offset.1 * self.core.text_state.font_size,
-                )
-                .then(text_to_user)
-            } else {
-                text_to_user
-            };
-            let mut pen = GlyphPen::new(
-                glyph_to_user,
-                self.core.text_state.h_scale,
-                self.core.text_state.rise,
-            );
-            // Outline execution is only needed to paint or clip the glyph.
-            // Layout metrics come from the font's /Widths and bbox, so text
-            // extraction must not pay for Type2/CFF charstring interpretation.
-            let has_outline = !self.text_only
-                && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
-            let glyph_text = font.decode_text(code, actual_len);
-            self.core.record_glyph_prepared(
-                GlyphInput {
-                    text: glyph_text,
-                    gid: code,
-                    rise: self.core.text_state.rise,
-                    mcid: self.mcid_stack.last().copied().flatten(),
-                    font: font.base_name.clone(),
-                    w_glyph,
-                    font_matrix_a: font.font_matrix_a,
-                    tj: 0.0,
-                    bbox_tight,
-                    bbox_loose,
-                    origin_offset,
-                    word_space: !font.composite && code == 32,
-                    vertical: font.vertical,
-                    w_vertical: font.vertical_width(code),
-                },
-                trm,
-                text_to_user,
-            );
-            // `ActualText` is positioned at the first glyph of the marked
-            // span.  Capture that origin before the text matrix advances.
-            if let Some(Some(span)) = self.marked_stack.last_mut() {
-                if span.origin.is_none() {
-                    span.origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
-                }
+        // Fixed-width simple fonts are the common case: iterate the byte
+        // slices directly instead of collecting them into a Vec first.
+        if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
+            let code_len = usize::from(font.code_len.max(1));
+            for chunk in bytes.chunks(code_len) {
+                self.show_code(&font, chunk);
             }
-
-            let mut mode = self.core.text_state.render_mode;
-            // Type3 glyphs are always painted as fills (except invisible):
-            // pdfium cpdf_streamcontentparser.cpp:1500-1502; pdf.js
-            // canvas.js:2817-2822,3116-3117.
-            if font.type3 && mode != 3 {
-                mode = 0;
+        } else {
+            for chunk in font.code_chunks(bytes) {
+                self.show_code(&font, chunk);
             }
-            // No outline means nothing is painted here.  pdfium has no
-            // placeholder marks for a missing font or glyph: a diagnostic
-            // layout box would be visible output no reference produces
-            // (bug_481_*: a malformed `Tf` at 298 pt).  The glyph is still in
-            // the layout for text extraction and selection.
-            if mode != 3 && has_outline && !pen.segments.is_empty() {
-                let bbox = path_bbox(&pen.segments);
-                if (4..=7).contains(&mode) && self.hidden_depth == 0 {
-                    self.text_clip.extend_from_slice(&pen.segments);
-                }
-                // pdfium only snaps bitmap glyph origins for fill-only
-                // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
-                // Type3/pattern text take the outline path, which keeps
-                // the exact position.
-                let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
-                    (mode == 0 && !font.type3).then_some(GlyphSnap {
-                        origin: glyph.origin,
-                        advance: glyph.advance,
-                        run: self.core.text_object,
-                        size: glyph.font_size as f32 / 1_000_000.0,
-                    })
+        }
+    }
+
+    fn show_code(&mut self, font: &Font, chunk: &[u8]) {
+        let code = chunk
+            .iter()
+            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+        let actual_len = chunk.len() as u8;
+        let w_glyph = font.width(code);
+        let w_text = w_glyph * font.font_matrix_a;
+        let trm = self
+            .core
+            .text_state
+            .rendering_matrix(self.core.text_matrix, self.core.ctm);
+
+        let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
+        let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
+
+        let origin_offset = if font.vertical {
+            let (v1x, v1y) = font.vertical_origin(code);
+            (-v1x / 1000.0, -v1y / 1000.0)
+        } else {
+            (0.0, 0.0)
+        };
+        let text_to_user = self.core.text_matrix.then(self.core.ctm);
+        // Vertical glyphs are centred on the text position: pdfium shifts
+        // the glyph origin by (-v1x, -v1y)*font_size/1000
+        // (`cpdf_font.cpp:479-481`).
+        let glyph_to_user = if font.vertical {
+            Matrix::translate(
+                origin_offset.0 * self.core.text_state.font_size * self.core.text_state.h_scale,
+                origin_offset.1 * self.core.text_state.font_size,
+            )
+            .then(text_to_user)
+        } else {
+            text_to_user
+        };
+        let mut pen = GlyphPen::new(
+            glyph_to_user,
+            self.core.text_state.h_scale,
+            self.core.text_state.rise,
+        );
+        // Outline execution is only needed to paint or clip the glyph.
+        // Layout metrics come from the font's /Widths and bbox, so text
+        // extraction must not pay for Type2/CFF charstring interpretation.
+        let has_outline = !self.text_only
+            && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+        let glyph_text = font.decode_text(code, actual_len);
+        self.core.record_glyph_prepared(
+            GlyphInput {
+                text: glyph_text,
+                gid: code,
+                rise: self.core.text_state.rise,
+                mcid: self.mcid_stack.last().copied().flatten(),
+                font: font.base_name.clone(),
+                w_glyph,
+                font_matrix_a: font.font_matrix_a,
+                tj: 0.0,
+                bbox_tight,
+                bbox_loose,
+                origin_offset,
+                word_space: !font.composite && code == 32,
+                vertical: font.vertical,
+                w_vertical: font.vertical_width(code),
+            },
+            trm,
+            text_to_user,
+        );
+        // `ActualText` is positioned at the first glyph of the marked
+        // span.  Capture that origin before the text matrix advances.
+        if let Some(Some(span)) = self.marked_stack.last_mut() {
+            if span.origin.is_none() {
+                span.origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
+            }
+        }
+
+        let mut mode = self.core.text_state.render_mode;
+        // Type3 glyphs are always painted as fills (except invisible):
+        // pdfium cpdf_streamcontentparser.cpp:1500-1502; pdf.js
+        // canvas.js:2817-2822,3116-3117.
+        if font.type3 && mode != 3 {
+            mode = 0;
+        }
+        // No outline means nothing is painted here.  pdfium has no
+        // placeholder marks for a missing font or glyph: a diagnostic
+        // layout box would be visible output no reference produces
+        // (bug_481_*: a malformed `Tf` at 298 pt).  The glyph is still in
+        // the layout for text extraction and selection.
+        if mode != 3 && has_outline && !pen.segments.is_empty() {
+            let bbox = path_bbox(&pen.segments);
+            if (4..=7).contains(&mode) && self.hidden_depth == 0 {
+                self.text_clip.extend_from_slice(&pen.segments);
+            }
+            // pdfium only snaps bitmap glyph origins for fill-only
+            // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
+            // Type3/pattern text take the outline path, which keeps
+            // the exact position.
+            let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
+                (mode == 0 && !font.type3).then_some(GlyphSnap {
+                    origin: glyph.origin,
+                    advance: glyph.advance,
+                    run: self.core.text_object,
+                    size: glyph.font_size as f32 / 1_000_000.0,
+                })
+            });
+            if matches!(mode, 0 | 2 | 4 | 6) {
+                let shading_pattern = self.fill_shading_pattern.clone();
+                let pattern = self.fill_pattern.clone();
+                let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
+                    self.emit_shading_pattern(shading, &pen.segments, bbox, self.fill_alpha)
                 });
-                if matches!(mode, 0 | 2 | 4 | 6) {
-                    let shading_pattern = self.fill_shading_pattern.clone();
-                    let pattern = self.fill_pattern.clone();
-                    let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
-                        self.emit_shading_pattern(shading, &pen.segments, bbox, self.fill_alpha)
-                    });
-                    if !shading_drawn {
-                        if let Some(pattern) = pattern {
-                            self.emit_tiling_pattern(
-                                &pattern,
-                                &pen.segments,
-                                bbox,
-                                with_alpha(self.fill, self.fill_alpha),
-                            );
-                        } else {
-                            self.push_op(DrawOp::Path {
-                                segments: pen.segments.clone(),
-                                bbox,
-                                fill: Some(with_alpha(self.fill, self.fill_alpha)),
-                                stroke: None,
-                                width: 0.0,
-                                stroke_style: None,
-                                even_odd: false,
-                                glyph: glyph_snap,
-                                blend: self.blend,
-                            });
-                        }
-                    }
-                }
-                if matches!(mode, 1 | 2 | 5 | 6) {
-                    let stroke_shading = self.stroke_shading_pattern.clone();
-                    let stroke_tiling = self.stroke_pattern.clone();
-                    if stroke_shading.is_some() || stroke_tiling.is_some() {
-                        self.emit_stroke_pattern(
-                            stroke_shading.as_ref(),
-                            stroke_tiling.as_ref(),
+                if !shading_drawn {
+                    if let Some(pattern) = pattern {
+                        self.emit_tiling_pattern(
+                            &pattern,
                             &pen.segments,
                             bbox,
+                            with_alpha(self.fill, self.fill_alpha),
                         );
                     } else {
                         self.push_op(DrawOp::Path {
-                            segments: pen.segments,
+                            segments: pen.segments.clone(),
                             bbox,
-                            fill: None,
-                            stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                            width: self.line_width,
-                            stroke_style: self.stroke_style(),
+                            fill: Some(with_alpha(self.fill, self.fill_alpha)),
+                            stroke: None,
+                            width: 0.0,
+                            stroke_style: None,
                             even_odd: false,
-                            glyph: None,
+                            glyph: glyph_snap,
                             blend: self.blend,
                         });
                     }
+                }
+            }
+            if matches!(mode, 1 | 2 | 5 | 6) {
+                let stroke_shading = self.stroke_shading_pattern.clone();
+                let stroke_tiling = self.stroke_pattern.clone();
+                if stroke_shading.is_some() || stroke_tiling.is_some() {
+                    self.emit_stroke_pattern(
+                        stroke_shading.as_ref(),
+                        stroke_tiling.as_ref(),
+                        &pen.segments,
+                        bbox,
+                    );
+                } else {
+                    self.push_op(DrawOp::Path {
+                        segments: pen.segments,
+                        bbox,
+                        fill: None,
+                        stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                        width: self.line_width,
+                        stroke_style: self.stroke_style(),
+                        even_odd: false,
+                        glyph: None,
+                        blend: self.blend,
+                    });
                 }
             }
         }
