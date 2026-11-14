@@ -6,6 +6,8 @@
 //! space, ready for the pdfium/pdf.js diff harness.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
@@ -81,6 +83,8 @@ struct ExtGState {
     dash: Option<(Vec<f32>, f32)>,
     font: Option<(Vec<u8>, f32)>,
 }
+
+type ExtGStateMap = FxHashMap<Vec<u8>, ExtGState>;
 
 #[derive(Clone, Copy, Debug)]
 struct FormGroup {
@@ -184,7 +188,7 @@ pub struct Interpreter {
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
-    extgstates: BTreeMap<Vec<u8>, ExtGState>,
+    extgstates: Arc<ExtGStateMap>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
     ocg_states: BTreeMap<ObjectId, bool>,
@@ -338,7 +342,7 @@ impl Interpreter {
             stack: Vec::new(),
             diagnostics: Vec::new(),
             images,
-            extgstates,
+            extgstates: Arc::new(extgstates),
             shadings,
             forms,
             ocg_states,
@@ -632,7 +636,8 @@ impl Interpreter {
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
         let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
-        let merged_extgstates = merge_resources(&self.extgstates, &form.resources.extgstates);
+        let merged_extgstates =
+            merge_extgstates(&self.extgstates, &form.resources.extgstates);
         let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
         let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
@@ -743,7 +748,8 @@ impl Interpreter {
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
         let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
-        let merged_extgstates = merge_resources(&self.extgstates, &form.resources.extgstates);
+        let merged_extgstates =
+            merge_extgstates(&self.extgstates, &form.resources.extgstates);
         let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
         let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
@@ -3285,8 +3291,8 @@ fn collect_extgstates(
     page_id: ObjectId,
     search: &crate::substitute::FontSearch,
     text_only: bool,
-) -> BTreeMap<Vec<u8>, ExtGState> {
-    let mut states = BTreeMap::new();
+) -> ExtGStateMap {
+    let mut states = ExtGStateMap::default();
     let mut cache = ResourceCache::default();
     for resource in page_resource_dicts(doc, page_id) {
         extend_extgstates(doc, resource, search, &mut states, text_only, &mut cache);
@@ -3298,7 +3304,7 @@ fn extend_extgstates(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
     search: &crate::substitute::FontSearch,
-    states: &mut BTreeMap<Vec<u8>, ExtGState>,
+    states: &mut ExtGStateMap,
     text_only: bool,
     cache: &mut ResourceCache,
 ) {
@@ -3776,14 +3782,16 @@ fn build_resource_maps(
         );
         extend_color_spaces(doc, resource, &mut maps.color_spaces);
     }
+    let mut extgstates = ExtGStateMap::default();
     extend_extgstates(
         doc,
         resource,
         search,
-        &mut maps.extgstates,
+        &mut extgstates,
         text_only,
         cache,
     );
+    maps.extgstates = Arc::new(extgstates);
     extend_properties(doc, resource, &mut maps.properties);
     extend_forms(
         doc,
@@ -4160,7 +4168,7 @@ struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
-    extgstates: BTreeMap<Vec<u8>, ExtGState>,
+    extgstates: Arc<ExtGStateMap>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
     shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
@@ -4302,6 +4310,23 @@ fn merge_resources<K: Ord + Clone, V: Clone>(
         merged.insert(name.clone(), value.clone());
     }
     merged
+}
+
+/// The ExtGState map can be huge (PGF repeats 2,296 entries on every glyph
+/// form).  When the parent map is empty, share the child's map instead of
+/// cloning thousands of entries on every form entry.
+fn merge_extgstates(
+    parent: &ExtGStateMap,
+    child: &Arc<ExtGStateMap>,
+) -> Arc<ExtGStateMap> {
+    if parent.is_empty() {
+        return Arc::clone(child);
+    }
+    let mut merged = parent.clone();
+    for (name, value) in child.iter() {
+        merged.insert(name.clone(), value.clone());
+    }
+    Arc::new(merged)
 }
 
 fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
