@@ -645,7 +645,31 @@ impl Interpreter {
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
         let content = doc.get_page_content(page_id);
-        self.run(&content)
+        self.run_streaming(&content)
+    }
+
+    /// Page content is interpreted one operation at a time with a reused
+    /// operand vector.  A decode error aborts the page exactly like the
+    /// eager path; callers discard the interpreter on error.
+    fn run_streaming(&mut self, content: &[u8]) -> Result<(), InterpretError> {
+        let saved_stream_ctm = self.stream_ctm;
+        self.stream_ctm = self.core.ctm;
+        let mut operands = Vec::new();
+        let mut operations = Content::decode_iter(content);
+        let mut result = Ok(());
+        while let Some(item) = operations.next_into(&mut operands) {
+            match item {
+                Ok(operator) => self.run_operation_parts(operator.as_ref(), &operands),
+                Err(err) => {
+                    result = Err(InterpretError {
+                        message: format!("content stream decode failed: {err}"),
+                    });
+                    break;
+                }
+            }
+        }
+        self.stream_ctm = saved_stream_ctm;
+        result
     }
 
     pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
@@ -1192,9 +1216,8 @@ impl Interpreter {
     /// handlers), which is pdfium's tolerance model: `GetNumber` returns 0
     /// past the end of the parameter stack and unknown operators are skipped
     /// (cpdf_streamcontentparser.cpp:574-597, 1700).
-    fn check_operands(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
-        let operator = operation.operator.as_ref();
-        let count = operation.operands.len();
+    fn check_operands(&mut self, operator: &str, operands: &[Object]) {
+        let count = operands.len();
         match operand_arity(operator) {
             OperandArity::Fixed(min, max) => {
                 if count < min {
@@ -1218,9 +1241,13 @@ impl Interpreter {
     }
 
     fn run_operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
-        self.check_operands(operation);
+        self.run_operation_parts(operation.operator.as_ref(), &operation.operands);
+    }
+
+    fn run_operation_parts(&mut self, operator: &str, operands: &[Object]) {
+        self.check_operands(operator, operands);
         if self.hidden_depth > 0 {
-            match operation.operator.as_ref() {
+            match operator {
                 "BDC" | "BMC" => {
                     self.hidden_depth += 1;
                     return;
@@ -1232,7 +1259,7 @@ impl Interpreter {
                 _ => {}
             }
         }
-        match operation.operator.as_ref() {
+        match operator {
             "q" => self.stack.push(GraphicsState {
                 ctm: self.core.ctm,
                 text_state: self.core.text_state,
@@ -1289,36 +1316,36 @@ impl Interpreter {
                 }
             }
             "cm" => {
-                if let Some(matrix) = matrix_from_operands(&operation.operands) {
+                if let Some(matrix) = matrix_from_operands(&operands) {
                     self.core.ctm = matrix.then(self.core.ctm);
                 }
             }
             "w" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.line_width = value.max(0.0) as f32;
                 }
             }
-            "J" => match number(&operation.operands, 0).map(|value| value as i64) {
+            "J" => match number(&operands, 0).map(|value| value as i64) {
                 Some(0) => self.line_cap = StrokeCap::Butt,
                 Some(1) => self.line_cap = StrokeCap::Round,
                 Some(2) => self.line_cap = StrokeCap::Square,
                 _ => {}
             },
-            "j" => match number(&operation.operands, 0).map(|value| value as i64) {
+            "j" => match number(&operands, 0).map(|value| value as i64) {
                 Some(0) => self.line_join = StrokeJoin::Miter,
                 Some(1) => self.line_join = StrokeJoin::Round,
                 Some(2) => self.line_join = StrokeJoin::Bevel,
                 _ => {}
             },
             "M" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     if value >= 1.0 && value.is_finite() {
                         self.miter_limit = value as f32;
                     }
                 }
             }
             "d" => {
-                if let Some(Object::Array(array)) = operation.operands.first() {
+                if let Some(Object::Array(array)) = operands.first() {
                     let mut values = Vec::with_capacity(array.len());
                     let mut valid = !array.is_empty();
                     for item in array {
@@ -1334,7 +1361,7 @@ impl Interpreter {
                             }
                         }
                     }
-                    let phase = number(&operation.operands, 1).unwrap_or(0.0);
+                    let phase = number(&operands, 1).unwrap_or(0.0);
                     if valid && phase.is_finite() && phase >= 0.0 {
                         self.dash = values;
                         self.dash_offset = phase as f32;
@@ -1342,7 +1369,7 @@ impl Interpreter {
                 }
             }
             "gs" => {
-                if let Some(Object::Name(name)) = operation.operands.first() {
+                if let Some(Object::Name(name)) = operands.first() {
                     if let Some(state) = self.extgstate_lookup(name) {
                         self.fill_alpha = state.fill_alpha.clamp(0.0, 1.0);
                         self.stroke_alpha = state.stroke_alpha.clamp(0.0, 1.0);
@@ -1413,9 +1440,9 @@ impl Interpreter {
                 }
             }
             "g" | "G" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     let color = [value as f32, value as f32, value as f32, 1.0];
-                    if operation.operator == "g" {
+                    if operator == "g" {
                         self.fill = color;
                     } else {
                         self.stroke = color;
@@ -1424,12 +1451,12 @@ impl Interpreter {
             }
             "rg" | "RG" => {
                 let color = [
-                    number(&operation.operands, 0).unwrap_or(0.0) as f32,
-                    number(&operation.operands, 1).unwrap_or(0.0) as f32,
-                    number(&operation.operands, 2).unwrap_or(0.0) as f32,
+                    number(&operands, 0).unwrap_or(0.0) as f32,
+                    number(&operands, 1).unwrap_or(0.0) as f32,
+                    number(&operands, 2).unwrap_or(0.0) as f32,
                     1.0,
                 ];
-                if operation.operator == "rg" {
+                if operator == "rg" {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Rgb;
                     self.fill_pattern = None;
@@ -1442,10 +1469,10 @@ impl Interpreter {
                 }
             }
             "k" | "K" => {
-                let c = number(&operation.operands, 0).unwrap_or(0.0) as f32;
-                let m = number(&operation.operands, 1).unwrap_or(0.0) as f32;
-                let y = number(&operation.operands, 2).unwrap_or(0.0) as f32;
-                let k = number(&operation.operands, 3).unwrap_or(0.0) as f32;
+                let c = number(&operands, 0).unwrap_or(0.0) as f32;
+                let m = number(&operands, 1).unwrap_or(0.0) as f32;
+                let y = number(&operands, 2).unwrap_or(0.0) as f32;
+                let k = number(&operands, 3).unwrap_or(0.0) as f32;
                 let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
                 let color = [
                     f32::from(rgb[0]) / 255.0,
@@ -1453,7 +1480,7 @@ impl Interpreter {
                     f32::from(rgb[2]) / 255.0,
                     1.0,
                 ];
-                if operation.operator == "k" {
+                if operator == "k" {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Cmyk;
                     self.fill_pattern = None;
@@ -1466,7 +1493,7 @@ impl Interpreter {
                 }
             }
             "cs" | "CS" => {
-                if let Some(Object::Name(name)) = operation.operands.first() {
+                if let Some(Object::Name(name)) = operands.first() {
                     let space = match name.as_slice() {
                         b"DeviceGray" => Some(PdfColorSpace::Gray),
                         b"DeviceRGB" => Some(PdfColorSpace::Rgb),
@@ -1474,7 +1501,7 @@ impl Interpreter {
                         _ => self.color_spaces.get(name.as_slice()).cloned(),
                     };
                     if let Some(space) = space {
-                        if operation.operator == "cs" {
+                        if operator == "cs" {
                             self.fill_space = space;
                         } else {
                             self.stroke_space = space;
@@ -1483,8 +1510,7 @@ impl Interpreter {
                 }
             }
             "sc" | "scn" | "SC" | "SCN" => {
-                let components = operation
-                    .operands
+                let components = operands
                     .iter()
                     .take_while(|object| !matches!(object, Object::Name(_)))
                     .filter_map(|object| match object {
@@ -1493,7 +1519,7 @@ impl Interpreter {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                let is_fill = matches!(operation.operator.as_ref(), "sc" | "scn");
+                let is_fill = matches!(operator, "sc" | "scn");
                 if !components.is_empty() {
                     let space = if is_fill {
                         &self.fill_space
@@ -1507,8 +1533,7 @@ impl Interpreter {
                         self.stroke = color;
                     }
                 }
-                let name = operation
-                    .operands
+                let name = operands
                     .iter()
                     .rev()
                     .find_map(|object| object.as_name().ok());
@@ -1544,22 +1569,22 @@ impl Interpreter {
                 }
             }
             "m" => {
-                if let Some(point) = self.path_point(&operation.operands, 0) {
+                if let Some(point) = self.path_point(&operands, 0) {
                     self.path.push(PathSegment::MoveTo(point));
                     self.current_point = Some(point);
                     self.subpath_start = Some(point);
                 }
             }
             "l" => {
-                if let Some(point) = self.path_point(&operation.operands, 0) {
+                if let Some(point) = self.path_point(&operands, 0) {
                     self.path.push(PathSegment::LineTo(point));
                     self.current_point = Some(point);
                 }
             }
             "c" => {
-                let control1 = self.path_point(&operation.operands, 0);
-                let control2 = self.path_point(&operation.operands, 2);
-                let to = self.path_point(&operation.operands, 4);
+                let control1 = self.path_point(&operands, 0);
+                let control2 = self.path_point(&operands, 2);
+                let to = self.path_point(&operands, 4);
                 if let (Some(control1), Some(control2), Some(to)) = (control1, control2, to) {
                     self.path.push(PathSegment::CubicTo {
                         control1,
@@ -1570,8 +1595,8 @@ impl Interpreter {
                 }
             }
             "v" => {
-                let control2 = self.path_point(&operation.operands, 0);
-                let to = self.path_point(&operation.operands, 2);
+                let control2 = self.path_point(&operands, 0);
+                let to = self.path_point(&operands, 2);
                 if let (Some(control1), Some(control2), Some(to)) =
                     (self.current_point, control2, to)
                 {
@@ -1584,8 +1609,8 @@ impl Interpreter {
                 }
             }
             "y" => {
-                let control1 = self.path_point(&operation.operands, 0);
-                let to = self.path_point(&operation.operands, 2);
+                let control1 = self.path_point(&operands, 0);
+                let to = self.path_point(&operands, 2);
                 if let (Some(control1), Some(to)) = (control1, to) {
                     self.path.push(PathSegment::CubicTo {
                         control1,
@@ -1596,7 +1621,7 @@ impl Interpreter {
                 }
             }
             "h" => self.close_path(),
-            "re" => self.rectangle_path(&operation.operands),
+            "re" => self.rectangle_path(&operands),
             "S" => self.emit_path(false, true, false),
             "s" => {
                 self.close_path();
@@ -1640,12 +1665,12 @@ impl Interpreter {
                     self.pending_clip = Some((
                         path_bbox(&self.path),
                         self.path.clone(),
-                        operation.operator == "W*",
+                        operator == "W*",
                     ));
                 }
             }
             "sh" => {
-                if let Some(Object::Name(name)) = operation.operands.first() {
+                if let Some(Object::Name(name)) = operands.first() {
                     if let Some(shading) = self.shadings.get(name.as_slice()).cloned() {
                         let page = self.core.page.page_box.crop;
                         let ctm = self.core.ctm;
@@ -1786,7 +1811,7 @@ impl Interpreter {
                 }
             }
             "Do" => {
-                if let Some(Object::Name(name)) = operation.operands.first() {
+                if let Some(Object::Name(name)) = operands.first() {
                     if let Some(image) = self.images.get(name.as_slice()).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
                         let matrix = [
@@ -1836,7 +1861,7 @@ impl Interpreter {
             "BI" => {
                 if self.text_only {
                     // Layout extraction does not decode images.
-                } else if let Some(Object::Stream(stream)) = operation.operands.first() {
+                } else if let Some(Object::Stream(stream)) = operands.first() {
                     // Inline image dictionaries contain direct values; a
                     // scratch document lets the shared decoder dereference
                     // them without threading the page document through.
@@ -1865,7 +1890,7 @@ impl Interpreter {
                 }
             }
             "BDC" | "BMC" => {
-                let (property, property_id) = match operation.operands.get(1) {
+                let (property, property_id) = match operands.get(1) {
                     Some(Object::Dictionary(dict)) => (Some(dict), None),
                     Some(Object::Name(name)) => (
                         self.properties.get(name.as_slice()),
@@ -1877,8 +1902,7 @@ impl Interpreter {
                     self.enter_hidden();
                     return;
                 }
-                let actual = operation
-                    .operands
+                let actual = operands
                     .iter()
                     .rev()
                     .find_map(|object| {
@@ -1891,8 +1915,7 @@ impl Interpreter {
                             .and_then(|object| decode_text_string(object).ok())
                     })
                     .filter(|text| !text.is_empty());
-                let mcid = operation
-                    .operands
+                let mcid = operands
                     .get(1)
                     .and_then(|object| match object {
                         Object::Dictionary(dict) => Some(dict),
@@ -1953,18 +1976,16 @@ impl Interpreter {
                 // font with no usable resource; pdfium keeps the current font
                 // (or none) and still reports text-page glyphs, while nothing
                 // is painted.
-                let size = operation
-                    .operands
+                let size = operands
                     .last()
                     .and_then(|object| object.as_float().ok())
                     .map(f64::from)
                     .unwrap_or(0.0);
                 self.core.text_state.font_size = size;
-                let name = operation
-                    .operands
+                let name = operands
                     .len()
                     .checked_sub(2)
-                    .and_then(|index| operation.operands.get(index))
+                    .and_then(|index| operands.get(index))
                     .and_then(|object| object.as_name().ok());
                 if let Some(name) = name {
                     match self.fonts.get(name) {
@@ -1988,32 +2009,32 @@ impl Interpreter {
                 }
             }
             "Tc" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.core.text_state.char_spacing = value;
                 }
             }
             "Tw" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.core.text_state.word_spacing = value;
                 }
             }
             "Tz" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.core.text_state.h_scale = value / 100.0;
                 }
             }
             "TL" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.core.text_state.leading = value;
                 }
             }
             "Ts" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.core.text_state.rise = value;
                 }
             }
             "Tr" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     // An out-of-range render mode is ignored (pdfium
                     // cpdf_textstate.cpp:142-148); clamping 9 to 7 would turn
                     // it into clip-only text.
@@ -2023,48 +2044,48 @@ impl Interpreter {
                 }
             }
             "Td" => {
-                let tx = number(&operation.operands, 0).unwrap_or(0.0);
-                let ty = number(&operation.operands, 1).unwrap_or(0.0);
+                let tx = number(&operands, 0).unwrap_or(0.0);
+                let ty = number(&operands, 1).unwrap_or(0.0);
                 self.move_text_line(tx, ty);
             }
             "TD" => {
-                let tx = number(&operation.operands, 0).unwrap_or(0.0);
-                let ty = number(&operation.operands, 1).unwrap_or(0.0);
+                let tx = number(&operands, 0).unwrap_or(0.0);
+                let ty = number(&operands, 1).unwrap_or(0.0);
                 self.core.text_state.leading = -ty;
                 self.move_text_line(tx, ty);
             }
             "Tm" => {
-                if let Some(matrix) = matrix_from_operands(&operation.operands) {
+                if let Some(matrix) = matrix_from_operands(&operands) {
                     self.line_matrix = matrix;
                     self.core.text_matrix = matrix;
                 }
             }
             "T*" => self.next_line(),
             "Tj" => {
-                if let Some(Object::String(bytes, _)) = operation.operands.first() {
+                if let Some(Object::String(bytes, _)) = operands.first() {
                     self.show_string(bytes);
                 }
             }
             "TJ" => {
-                if let Some(Object::Array(items)) = operation.operands.first() {
+                if let Some(Object::Array(items)) = operands.first() {
                     self.show_array(items);
                 }
             }
             "'" => {
                 self.next_line();
-                if let Some(Object::String(bytes, _)) = operation.operands.first() {
+                if let Some(Object::String(bytes, _)) = operands.first() {
                     self.show_string(bytes);
                 }
             }
             "\"" => {
-                if let Some(value) = number(&operation.operands, 0) {
+                if let Some(value) = number(&operands, 0) {
                     self.core.text_state.word_spacing = value;
                 }
-                if let Some(value) = number(&operation.operands, 1) {
+                if let Some(value) = number(&operands, 1) {
                     self.core.text_state.char_spacing = value;
                 }
                 self.next_line();
-                if let Some(Object::String(bytes, _)) = operation.operands.get(2) {
+                if let Some(Object::String(bytes, _)) = operands.get(2) {
                     self.show_string(bytes);
                 }
             }
