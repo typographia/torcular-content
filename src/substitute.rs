@@ -19,6 +19,8 @@
 //! substitutions stable on machines without those commercial fonts.
 
 use std::collections::{HashMap, HashSet};
+
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,8 +38,8 @@ use torcular_syntax::lopdf::encodings::Glyph;
 #[derive(Clone)]
 pub struct CffFace {
     font: Arc<CffFont>,
-    chars: HashMap<char, u16>,
-    widths: HashMap<char, f64>,
+    chars: FxHashMap<char, u16>,
+    widths: FxHashMap<char, f64>,
     gid_widths: Vec<f64>,
 }
 
@@ -55,8 +57,8 @@ impl CffFace {
     fn parse(data: &[u8]) -> Option<Self> {
         let mut fonts = cff_parser::parse_cff(data).ok()?;
         let font = Arc::new(fonts.drain(..).next()?);
-        let mut chars = HashMap::new();
-        let mut widths = HashMap::new();
+        let mut chars = FxHashMap::default();
+        let mut widths = FxHashMap::default();
         let mut gid_widths = Vec::with_capacity(font.char_strings.len());
         for (gid, name) in font.charset.iter().enumerate() {
             let character = match name.as_str() {
@@ -119,7 +121,7 @@ pub struct SubstituteFont {
     /// Bounding box in em units: `[left, bottom, right, top]`.
     pub bbox: [f64; 4],
     /// Unicode scalar value → advance width in 1/1000 em.
-    widths: HashMap<char, f64>,
+    widths: FxHashMap<char, f64>,
     /// Bare-CFF substitute program, when this face is not OpenType.
     cff: Option<Arc<CffFace>>,
 }
@@ -158,7 +160,7 @@ impl SubstituteFont {
                     });
                 let charmap = font.charmap();
                 let glyph_metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
-                let mut widths = HashMap::new();
+                let mut widths = FxHashMap::default();
                 for (code_point, glyph_id) in charmap.mappings() {
                     let Some(ch) = char::from_u32(code_point) else {
                         continue;
@@ -1350,7 +1352,9 @@ mod tests {
         println!("resolved family: {:?}", substitute.family);
         let font = crate::Font {
             base_name: "Calibri,Italic".into(),
-            simple_text: HashMap::from([(b'f', "f".into()), (b'i', "i".into())]),
+            simple_text: [(b'f', "f".into()), (b'i', "i".into())]
+                .into_iter()
+                .collect(),
             substitute: Some(substitute),
             ..crate::Font::default()
         };

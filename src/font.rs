@@ -7,7 +7,9 @@
 //! still positioned correctly, but its text is marked with U+FFFD rather than
 //! guessed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use skrifa::instance::{LocationRef, Size};
@@ -125,7 +127,7 @@ pub struct Font {
     /// present, pdfium extracts the CID value itself as a UTF-16 code unit.
     pub identity_encoding: bool,
     /// A simple-font code → text map built from its encoding.
-    pub simple_text: HashMap<u8, Arc<str>>,
+    pub simple_text: FxHashMap<u8, Arc<str>>,
     /// A simple-font code → glyph-name map from `/Encoding /Differences`.
     /// The PDF encoding is authoritative over the font program's built-in
     /// encoding, and outline lookups need the names, not just the text.
@@ -205,7 +207,7 @@ impl Default for Font {
             embedded_cmap: None,
             unicode_utf16: false,
             identity_encoding: false,
-            simple_text: HashMap::new(),
+            simple_text: FxHashMap::default(),
 
             simple_glyph_names: vec![String::new(); 256],
             win_ansi: false,
@@ -1232,7 +1234,7 @@ impl Font {
         // A CharProc may be reachable only through the base encoding when
         // `/Differences` does not name its code (pdfium
         // cpdf_simplefont.cpp:66-120, cpdf_type3font.cpp:116-126).
-        let names_by_unicode: HashMap<char, String> = self
+        let names_by_unicode: FxHashMap<char, String> = self
             .type3_charprocs
             .keys()
             .filter_map(|name| glyph_name_unicode(name).map(|ch| (ch, name.clone())))
