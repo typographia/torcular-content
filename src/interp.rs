@@ -3204,7 +3204,7 @@ fn collect_property_ids(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, 
         };
         for (name, value) in properties.iter() {
             if let Ok(id) = value.as_reference() {
-                ids.entry(name.clone()).or_insert(id);
+                ids.entry(name.to_vec()).or_insert(id);
             }
         }
     }
@@ -3234,7 +3234,7 @@ fn extend_properties(
         return;
     };
     for (name, value) in entries.iter() {
-        if properties.contains_key(name) {
+        if properties.contains_key(name.as_slice()) {
             continue;
         }
         let dict = match value {
@@ -3243,7 +3243,7 @@ fn extend_properties(
             _ => None,
         };
         if let Some(dict) = dict {
-            properties.insert(name.clone(), dict);
+            properties.insert(name.to_vec(), dict);
         }
     }
 }
@@ -3324,7 +3324,7 @@ fn extend_fonts(
         return;
     };
     for (name, value) in entries.iter() {
-        if fonts.contains_key(name) {
+        if fonts.contains_key(name.as_slice()) {
             continue;
         }
         let dict = match value {
@@ -3333,7 +3333,7 @@ fn extend_fonts(
             _ => None,
         };
         if let Some(dict) = dict {
-            fonts.insert(name.clone(), Font::from_dict_with_search(doc, dict, search));
+            fonts.insert(name.to_vec(), Font::from_dict_with_search(doc, dict, search));
         }
     }
 }
@@ -3349,7 +3349,7 @@ fn extend_fonts_arc(
         return;
     };
     for (name, value) in entries.iter() {
-        if fonts.contains_key(name) {
+        if fonts.contains_key(name.as_slice()) {
             continue;
         }
         let (dict, cached_id) = match value {
@@ -3370,7 +3370,7 @@ fn extend_fonts_arc(
                 font
             }
         };
-        fonts.insert(name.clone(), font);
+        fonts.insert(name.to_vec(), font);
     }
 }
 
@@ -3406,7 +3406,7 @@ fn extend_images(
             continue;
         }
         if let Some(image) = image_data(doc, stream) {
-            images.insert(name.clone(), Arc::new(image));
+            images.insert(name.to_vec(), Arc::new(image));
         }
     }
 }
@@ -3564,7 +3564,7 @@ fn extend_extgstates(
                 Some((name, size))
             });
         states.insert(
-            name.clone(),
+            name.to_vec(),
             ExtGState {
                 fill_alpha: fill_alpha.clamp(0.0, 1.0),
                 stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
@@ -3695,7 +3695,7 @@ fn extend_patterns(
         return;
     };
     for (name, value) in entries.iter() {
-        if patterns.contains_key(name) {
+        if patterns.contains_key(name.as_slice()) {
             continue;
         }
         let object = match value {
@@ -3755,7 +3755,7 @@ fn extend_patterns(
                 })
                 .unwrap_or(Matrix::IDENTITY);
             shading_patterns.insert(
-                name.clone(),
+                name.to_vec(),
                 Arc::new(ShadingPatternData {
                     shading: shading.map(Arc::new),
                     matrix,
@@ -3817,7 +3817,7 @@ fn extend_patterns(
             .map(|paint_type| paint_type == 1)
             .unwrap_or(false);
         patterns.insert(
-            name.clone(),
+            name.to_vec(),
             Arc::new(PatternData {
                 form: Arc::new(form),
                 bbox,
@@ -3862,7 +3862,7 @@ fn extend_forms(
         return;
     };
     for (name, value) in xobjects.iter() {
-        if forms.contains_key(name) {
+        if forms.contains_key(name.as_slice()) {
             continue;
         }
         let stream = match value {
@@ -3878,7 +3878,7 @@ fn extend_forms(
         }
         if let Some(mut form) = form_data(doc, stream, depth, search, text_only, cache) {
             form.object_id = value.as_reference().ok();
-            forms.insert(name.clone(), Arc::new(form));
+            forms.insert(name.to_vec(), Arc::new(form));
         }
     }
 }
@@ -4485,7 +4485,7 @@ fn extend_shadings(
             _ => continue,
         };
         if let Some(shading) = parse_shading(doc, dict, stream) {
-            shadings.insert(name.clone(), Arc::new(shading));
+            shadings.insert(name.to_vec(), Arc::new(shading));
         }
     }
 }
@@ -4915,11 +4915,11 @@ fn extend_color_spaces(
         return;
     };
     for (name, value) in entries.iter() {
-        if spaces.contains_key(name) {
+        if spaces.contains_key(name.as_slice()) {
             continue;
         }
         if let Some(space) = parse_color_space(doc, value) {
-            spaces.insert(name.clone(), space);
+            spaces.insert(name.to_vec(), space);
         }
     }
 }
