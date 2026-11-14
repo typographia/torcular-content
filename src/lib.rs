@@ -353,6 +353,17 @@ pub struct GlyphInput {
     pub rise: f64,
 }
 
+/// Per-show-string values that do not change while a text matrix advances by
+/// pure translation: the effective font size, raw Tfs, and the first four
+/// (linear) components of the rendering matrix.
+#[derive(Clone, Copy)]
+pub(crate) struct GlyphMetrics {
+    effective_size: f64,
+    font_size_micro: i64,
+    tfs_micro: i64,
+    trm_abcd_micro: [i64; 4],
+}
+
 /// The first slice of the content interpreter: text state, text matrix and the
 /// glyphs emitted so far.  Graphics operators land in M2.
 #[derive(Clone, Debug)]
@@ -397,7 +408,30 @@ impl ContentInterpreter {
         // rendering matrix includes the font-size scale and must not be
         // applied to the already-scaled advance.
         let text_to_user = self.text_matrix.then(self.ctm);
-        self.record_glyph_prepared(input, trm, text_to_user);
+        let metrics = self.prepare_glyph_metrics(trm);
+        self.record_glyph_prepared(input, trm, text_to_user, metrics);
+    }
+
+    /// Values shared by every glyph of one show operation.  `None` for a
+    /// non-finite linear part, where pure translation can change it.
+    pub(crate) fn prepare_glyph_metrics(&self, trm: Matrix) -> Option<GlyphMetrics> {
+        if !(trm.a.is_finite() && trm.b.is_finite() && trm.c.is_finite() && trm.d.is_finite())
+        {
+            return None;
+        }
+        let effective_size =
+            column_length(trm.a, trm.b).min(column_length(trm.c, trm.d));
+        Some(GlyphMetrics {
+            effective_size,
+            font_size_micro: to_micro(effective_size),
+            tfs_micro: to_micro(self.text_state.font_size),
+            trm_abcd_micro: [
+                to_micro(trm.a),
+                to_micro(trm.b),
+                to_micro(trm.c),
+                to_micro(trm.d),
+            ],
+        })
     }
 
     /// [`ContentInterpreter::record_glyph`] with the rendering and
@@ -407,6 +441,7 @@ impl ContentInterpreter {
         input: GlyphInput,
         trm: Matrix,
         text_to_user: Matrix,
+        metrics: Option<GlyphMetrics>,
     ) {
         let (dx, dy) = if input.vertical {
             (
@@ -454,7 +489,10 @@ impl ContentInterpreter {
         // pdfium's text page omits sub-visible text and zero-width format
         // characters.  The advance still has to be applied so the following
         // visible glyphs stay in place.
-        let effective_size = column_length(trm.a, trm.b).min(column_length(trm.c, trm.d));
+        let effective_size = metrics.map_or_else(
+            || column_length(trm.a, trm.b).min(column_length(trm.c, trm.d)),
+            |metrics| metrics.effective_size,
+        );
         let visible = effective_size >= MIN_TEXT_SIZE && !input.text.is_ignorable();
         if visible {
             let advance = Point::new(to_micro(next_x - base_x), to_micro(next_y - base_y));
@@ -472,9 +510,25 @@ impl ContentInterpreter {
             // the text-to-user matrix (the pen adds it to the glyph y).
             let rise_device = to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y);
             // These are invariant across the characters of a ligature.
-            let font_size_micro = to_micro(effective_size);
-            let tfs_micro = to_micro(self.text_state.font_size);
-            let trm_micro = trm.to_micro();
+            let font_size_micro = metrics.map_or_else(
+                || to_micro(effective_size),
+                |metrics| metrics.font_size_micro,
+            );
+            let tfs_micro = metrics
+                .map_or_else(|| to_micro(self.text_state.font_size), |metrics| metrics.tfs_micro);
+            let trm_micro = metrics.map_or_else(
+                || trm.to_micro(),
+                |metrics| {
+                    [
+                        metrics.trm_abcd_micro[0],
+                        metrics.trm_abcd_micro[1],
+                        metrics.trm_abcd_micro[2],
+                        metrics.trm_abcd_micro[3],
+                        to_micro(trm.e),
+                        to_micro(trm.f),
+                    ]
+                },
+            );
             macro_rules! push_glyph {
                 ($ch:expr, $text:expr, $last:expr) => {
                     self.page.glyphs.push(Glyph {

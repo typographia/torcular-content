@@ -23,7 +23,9 @@ use torcular_syntax::{Dictionary, Document, Object, ObjectId, PdfName};
 
 use crate::font::Font;
 use crate::to_micro;
-use crate::{is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput, Matrix, TextState};
+use crate::{
+    is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput, GlyphMetrics, Matrix, TextState,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterpretError {
@@ -2878,21 +2880,29 @@ impl Interpreter {
         if estimate > 0 {
             self.core.page.glyphs.reserve(estimate);
         }
+        // The rendering matrix's linear part only changes if the text matrix
+        // rotates/scales, and Tj advances by translation; compute the shared
+        // font-size/matrix micro values once per show operation.
+        let first_trm = self
+            .core
+            .text_state
+            .rendering_matrix(self.core.text_matrix, self.core.ctm);
+        let metrics = self.core.prepare_glyph_metrics(first_trm);
         // Fixed-width simple fonts are the common case: iterate the byte
         // slices directly instead of collecting them into a Vec first.
         if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
             let code_len = usize::from(font.code_len.max(1));
             for chunk in bytes.chunks(code_len) {
-                self.show_code(&font, chunk);
+                self.show_code(&font, chunk, metrics);
             }
         } else {
             for chunk in font.code_chunks(bytes) {
-                self.show_code(&font, chunk);
+                self.show_code(&font, chunk, metrics);
             }
         }
     }
 
-    fn show_code(&mut self, font: &Font, chunk: &[u8]) {
+    fn show_code(&mut self, font: &Font, chunk: &[u8], metrics: Option<GlyphMetrics>) {
         let code = chunk
             .iter()
             .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
@@ -2956,6 +2966,7 @@ impl Interpreter {
             },
             trm,
             text_to_user,
+            metrics,
         );
         // `ActualText` is positioned at the first glyph of the marked
         // span.  Capture that origin before the text matrix advances.
