@@ -5,7 +5,7 @@
 //! flagged rather than guessed at.  The output is a [`LayoutPage`] in PDF user
 //! space, ready for the pdfium/pdf.js diff harness.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
@@ -42,7 +42,7 @@ struct GraphicsState {
     /// 8.4.4/9.3.1): `Q` restores the pen position, not just the font.
     text_matrix: Matrix,
     line_matrix: Matrix,
-    font: Option<Font>,
+    font: Option<Arc<Font>>,
     fill: [f32; 4],
     stroke: [f32; 4],
     fill_alpha: f32,
@@ -101,15 +101,10 @@ struct FormData {
     bbox: Option<Rect>,
     /// `/Group` with `/S /Transparency`; `None` for an ordinary form.
     group: Option<FormGroup>,
-    fonts: BTreeMap<Vec<u8>, Font>,
-    images: BTreeMap<Vec<u8>, Arc<ImageData>>,
-    extgstates: BTreeMap<Vec<u8>, ExtGState>,
-    shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
-    patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
-    shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
-    properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
-    color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
-    forms: BTreeMap<Vec<u8>, Arc<FormData>>,
+    /// The form's resource maps.  PGF/TikZ output can repeat one huge
+    /// `/Resources` dictionary on thousands of glyph forms; interning the
+    /// parsed maps keeps that to one copy.
+    resources: Arc<ResourceMaps>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +166,10 @@ enum FormKey {
 pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
-    fonts: BTreeMap<Vec<u8>, Font>,
+    /// Layout-only mode: no image decoding, patterns, shadings or display
+    /// list.  Text geometry is identical to a full run.
+    text_only: bool,
+    fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
@@ -182,7 +180,7 @@ pub struct Interpreter {
     stroke_shading_pattern: Option<Arc<ShadingPatternData>>,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
-    current_font: Option<Font>,
+    current_font: Option<Arc<Font>>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
@@ -250,20 +248,81 @@ impl Interpreter {
         page_box: PageBox,
         search: &crate::substitute::FontSearch,
     ) -> Self {
-        let fonts = page_fonts_with_search(doc, page_id, search);
-        let properties = collect_properties(doc, page_id);
-        let color_spaces = collect_color_spaces(doc, page_id);
+        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, false)
+    }
 
-        let images = collect_images(doc, page_id);
-        let extgstates = collect_extgstates(doc, page_id, search);
-        let shadings = collect_shadings(doc, page_id);
-        let forms = collect_forms(doc, page_id, search);
-        let (patterns, shading_patterns) = collect_patterns(doc, page_id, search);
+    /// Builds a layout-only interpreter for text extraction.
+    ///
+    /// Text and layout commands need glyph origins and metrics, not pixels:
+    /// this mode skips image decoding, shadings, patterns and the display
+    /// list, while still executing Form XObjects so their text is included.
+    /// It produces the same [`LayoutPage`] as [`Interpreter::for_page`].
+    pub fn for_text(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+    ) -> Self {
+        Self::for_text_with_search(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            &crate::substitute::FontSearch::default(),
+        )
+    }
+
+    /// [`Interpreter::for_text`] with an explicit substitute-font search
+    /// configuration.
+    pub fn for_text_with_search(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+    ) -> Self {
+        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, true)
+    }
+
+    fn for_page_in_mode(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+        text_only: bool,
+    ) -> Self {
+        let fonts = page_fonts_arc_with_search(doc, page_id, search);
+        let properties = collect_properties(doc, page_id);
+        let color_spaces = if text_only {
+            BTreeMap::new()
+        } else {
+            collect_color_spaces(doc, page_id)
+        };
+
+        let images = if text_only {
+            BTreeMap::new()
+        } else {
+            collect_images(doc, page_id)
+        };
+        let extgstates = collect_extgstates(doc, page_id, search, text_only);
+        let shadings = if text_only {
+            BTreeMap::new()
+        } else {
+            collect_shadings(doc, page_id)
+        };
+        let forms = collect_forms(doc, page_id, search, text_only);
+        let (patterns, shading_patterns) = if text_only {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            collect_patterns(doc, page_id, search)
+        };
         let (ocg_states, hidden_ocg_names) = ocg_visibility(doc);
 
         Self {
             core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
             line_matrix: Matrix::IDENTITY,
+            text_only,
             fonts,
             properties,
             color_spaces,
@@ -569,25 +628,25 @@ impl Interpreter {
         let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
         let saved_form_depth = self.form_depth;
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
-        let merged_fonts = merge_resources(&self.fonts, &form.fonts);
+        let merged_fonts = merge_resources(&self.fonts, &form.resources.fonts);
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
-        let merged_images = merge_resources(&self.images, &form.images);
+        let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
-        let merged_extgstates = merge_resources(&self.extgstates, &form.extgstates);
+        let merged_extgstates = merge_resources(&self.extgstates, &form.resources.extgstates);
         let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
-        let merged_shadings = merge_resources(&self.shadings, &form.shadings);
+        let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
-        let merged_patterns = merge_resources(&self.patterns, &form.patterns);
+        let merged_patterns = merge_resources(&self.patterns, &form.resources.patterns);
         let saved_patterns = std::mem::replace(&mut self.patterns, merged_patterns);
         let merged_shading_patterns =
-            merge_resources(&self.shading_patterns, &form.shading_patterns);
+            merge_resources(&self.shading_patterns, &form.resources.shading_patterns);
         let saved_shading_patterns =
             std::mem::replace(&mut self.shading_patterns, merged_shading_patterns);
-        let merged_properties = merge_resources(&self.properties, &form.properties);
+        let merged_properties = merge_resources(&self.properties, &form.resources.properties);
         let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
-        let merged_color_spaces = merge_resources(&self.color_spaces, &form.color_spaces);
+        let merged_color_spaces = merge_resources(&self.color_spaces, &form.resources.color_spaces);
         let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
-        let merged_forms = merge_resources(&self.forms, &form.forms);
+        let merged_forms = merge_resources(&self.forms, &form.resources.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.run_form_with_ctm(form, ctm);
@@ -680,25 +739,25 @@ impl Interpreter {
         let saved_frame_depth = self.frames.len();
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
 
-        let merged_fonts = merge_resources(&self.fonts, &form.fonts);
+        let merged_fonts = merge_resources(&self.fonts, &form.resources.fonts);
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
-        let merged_images = merge_resources(&self.images, &form.images);
+        let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
-        let merged_extgstates = merge_resources(&self.extgstates, &form.extgstates);
+        let merged_extgstates = merge_resources(&self.extgstates, &form.resources.extgstates);
         let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
-        let merged_shadings = merge_resources(&self.shadings, &form.shadings);
+        let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
-        let merged_patterns = merge_resources(&self.patterns, &form.patterns);
+        let merged_patterns = merge_resources(&self.patterns, &form.resources.patterns);
         let saved_patterns = std::mem::replace(&mut self.patterns, merged_patterns);
         let merged_shading_patterns =
-            merge_resources(&self.shading_patterns, &form.shading_patterns);
+            merge_resources(&self.shading_patterns, &form.resources.shading_patterns);
         let saved_shading_patterns =
             std::mem::replace(&mut self.shading_patterns, merged_shading_patterns);
-        let merged_properties = merge_resources(&self.properties, &form.properties);
+        let merged_properties = merge_resources(&self.properties, &form.resources.properties);
         let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
-        let merged_color_spaces = merge_resources(&self.color_spaces, &form.color_spaces);
+        let merged_color_spaces = merge_resources(&self.color_spaces, &form.resources.color_spaces);
         let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
-        let merged_forms = merge_resources(&self.forms, &form.forms);
+        let merged_forms = merge_resources(&self.forms, &form.resources.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.core.ctm = ctm;
@@ -947,7 +1006,7 @@ impl Interpreter {
     const MAX_DISPLAY_LIST_OPS: usize = 1_000_000;
 
     fn push_op(&mut self, op: DrawOp) {
-        if self.hidden_depth > 0 {
+        if self.hidden_depth > 0 || self.text_only {
             return;
         }
         if let Some(frame) = self.frames.last_mut() {
@@ -1678,7 +1737,9 @@ impl Interpreter {
                 }
             }
             "BI" => {
-                if let Some(Object::Stream(stream)) = operation.operands.first() {
+                if self.text_only {
+                    // Layout extraction does not decode images.
+                } else if let Some(Object::Stream(stream)) = operation.operands.first() {
                     // Inline image dictionaries contain direct values; a
                     // scratch document lets the shared decoder dereference
                     // them without threading the page document through.
@@ -1816,7 +1877,7 @@ impl Interpreter {
                             // null font resource.  pdfium falls back to
                             // Helvetica metrics; matching that keeps the text
                             // layer usable instead of dropping the whole run.
-                            self.current_font = Some(helvetica_font());
+                            self.current_font = Some(Arc::new(helvetica_font()));
                             self.diagnostics.push(format!(
                                 "font resource /{} is not in the page resources; using Helvetica",
                                 String::from_utf8_lossy(name)
@@ -1826,7 +1887,7 @@ impl Interpreter {
                 } else if self.current_font.is_none() {
                     self.diagnostics
                         .push("Tf without a font name; using Helvetica metrics".to_string());
-                    self.current_font = Some(helvetica_font());
+                    self.current_font = Some(Arc::new(helvetica_font()));
                 }
             }
             "Tc" => {
@@ -2731,8 +2792,11 @@ impl Interpreter {
                 self.core.text_state.h_scale,
                 self.core.text_state.rise,
             );
-            let has_outline =
-                font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+            // Outline execution is only needed to paint or clip the glyph.
+            // Layout metrics come from the font's /Widths and bbox, so text
+            // extraction must not pay for Type2/CFF charstring interpretation.
+            let has_outline = !self.text_only
+                && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
             let glyph_text = font.decode(code, actual_len);
             self.core.record_glyph(GlyphInput {
                 text: glyph_text.clone(),
@@ -3112,6 +3176,22 @@ pub fn page_fonts_with_search(
     fonts
 }
 
+/// Page fonts in the interpreter's shared form.  `Font` carries the full
+/// `/Widths`, `/ToUnicode` and encoding tables; copying one per `Tf` or `q`
+/// dominated text extraction on font-heavy documents, so the interpreter
+/// keeps every font behind one `Arc` and clones only the handle.
+fn page_fonts_arc_with_search(
+    doc: &Document,
+    page_id: ObjectId,
+    search: &crate::substitute::FontSearch,
+) -> BTreeMap<Vec<u8>, Arc<Font>> {
+    let mut fonts = BTreeMap::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        extend_fonts_arc(doc, resource, search, &mut fonts);
+    }
+    fonts
+}
+
 fn extend_fonts(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
@@ -3132,6 +3212,33 @@ fn extend_fonts(
         };
         if let Some(dict) = dict {
             fonts.insert(name.clone(), Font::from_dict_with_search(doc, dict, search));
+        }
+    }
+}
+
+fn extend_fonts_arc(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
+    fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
+) {
+    let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
+        return;
+    };
+    for (name, value) in entries.iter() {
+        if fonts.contains_key(name) {
+            continue;
+        }
+        let dict = match value {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        };
+        if let Some(dict) = dict {
+            fonts.insert(
+                name.clone(),
+                Arc::new(Font::from_dict_with_search(doc, dict, search)),
+            );
         }
     }
 }
@@ -3177,10 +3284,12 @@ fn collect_extgstates(
     doc: &Document,
     page_id: ObjectId,
     search: &crate::substitute::FontSearch,
+    text_only: bool,
 ) -> BTreeMap<Vec<u8>, ExtGState> {
     let mut states = BTreeMap::new();
+    let mut cache = ResourceCache::default();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_extgstates(doc, resource, search, &mut states);
+        extend_extgstates(doc, resource, search, &mut states, text_only, &mut cache);
     }
     states
 }
@@ -3190,6 +3299,8 @@ fn extend_extgstates(
     resource: &torcular_syntax::Dictionary,
     search: &crate::substitute::FontSearch,
     states: &mut BTreeMap<Vec<u8>, ExtGState>,
+    text_only: bool,
+    cache: &mut ResourceCache,
 ) {
     let Ok(extgstates) = resource
         .get_deref(b"ExtGState", doc)
@@ -3206,6 +3317,14 @@ fn extend_extgstates(
         let Some(dict) = dict else {
             continue;
         };
+        // Text extraction only needs the `/Font` override (PDF 2.0 text
+        // state in an ExtGState).  PGF/TikZ pages can name thousands of
+        // alpha-only states per Form XObject; building an `ExtGState` for
+        // each one dominated both time and memory while contributing
+        // nothing to glyph geometry.
+        if text_only && !dict.has(b"Font") {
+            continue;
+        }
         let fill_alpha = dict
             .get_deref(b"ca", doc)
             .and_then(Object::as_float)
@@ -3219,7 +3338,12 @@ fn extend_extgstates(
             .and_then(Object::as_name)
             .map(BlendMode::from_pdf_name)
             .unwrap_or_default();
-        let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = dict
+        let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only {
+            // A soft mask only affects pixels; skipping it also avoids
+            // decoding the mask form's images during text extraction.
+            (None, true, None, None)
+        } else {
+            dict
             .get_deref(b"SMask", doc)
             .and_then(Object::as_dict)
             .ok()
@@ -3233,7 +3357,7 @@ fn extend_extgstates(
                     .get_deref(b"G", doc)
                     .and_then(Object::as_stream)
                     .ok()
-                    .and_then(|stream| form_data(doc, stream, 0, search));
+                    .and_then(|stream| form_data(doc, stream, 0, search, false, cache));
                 let transfer = mask
                     .get(b"TR2")
                     .ok()
@@ -3245,7 +3369,8 @@ fn extend_extgstates(
                 let backdrop = luminosity.then(|| soft_mask_backdrop(doc, mask));
                 (form, luminosity, transfer, backdrop)
             })
-            .unwrap_or((None, true, None, None));
+            .unwrap_or((None, true, None, None))
+        };
         let line_width = dict
             .get_deref(b"LW", doc)
             .and_then(Object::as_float)
@@ -3405,6 +3530,7 @@ fn collect_patterns(
 ) -> PatternMaps {
     let mut patterns = BTreeMap::new();
     let mut shading_patterns = BTreeMap::new();
+    let mut cache = ResourceCache::default();
     for resource in page_resource_dicts(doc, page_id) {
         extend_patterns(
             doc,
@@ -3413,6 +3539,7 @@ fn collect_patterns(
             &mut patterns,
             &mut shading_patterns,
             0,
+            &mut cache,
         );
     }
     (patterns, shading_patterns)
@@ -3425,6 +3552,7 @@ fn extend_patterns(
     patterns: &mut BTreeMap<Vec<u8>, Arc<PatternData>>,
     shading_patterns: &mut BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
     depth: usize,
+    cache: &mut ResourceCache,
 ) {
     if depth > 8 {
         return;
@@ -3549,7 +3677,7 @@ fn extend_patterns(
         // pattern registered with zero steps and let the emit path decide.
         let x_step = step(b"XStep").unwrap_or(0.0);
         let y_step = step(b"YStep").unwrap_or(0.0);
-        let Some(form) = form_data(doc, stream, depth + 1, search) else {
+        let Some(form) = form_data(doc, stream, depth + 1, search, false, cache) else {
             continue;
         };
         let colored = dict
@@ -3574,10 +3702,12 @@ fn collect_forms(
     doc: &Document,
     page_id: ObjectId,
     search: &crate::substitute::FontSearch,
+    text_only: bool,
 ) -> BTreeMap<Vec<u8>, Arc<FormData>> {
     let mut forms = BTreeMap::new();
+    let mut cache = ResourceCache::default();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_forms(doc, resource, search, &mut forms, 0);
+        extend_forms(doc, resource, search, &mut forms, 0, text_only, &mut cache);
     }
     forms
 }
@@ -3588,6 +3718,8 @@ fn extend_forms(
     search: &crate::substitute::FontSearch,
     forms: &mut BTreeMap<Vec<u8>, Arc<FormData>>,
     depth: usize,
+    text_only: bool,
+    cache: &mut ResourceCache,
 ) {
     if depth > 8 {
         return;
@@ -3613,11 +3745,56 @@ fn extend_forms(
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
             continue;
         }
-        if let Some(mut form) = form_data(doc, stream, depth, search) {
+        if let Some(mut form) = form_data(doc, stream, depth, search, text_only, cache) {
             form.object_id = value.as_reference().ok();
             forms.insert(name.clone(), Arc::new(form));
         }
     }
+}
+
+fn build_resource_maps(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    search: &crate::substitute::FontSearch,
+    depth: usize,
+    text_only: bool,
+    cache: &mut ResourceCache,
+) -> ResourceMaps {
+    let mut maps = ResourceMaps::default();
+    extend_fonts_arc(doc, resource, search, &mut maps.fonts);
+    if !text_only {
+        extend_images(doc, resource, &mut maps.images);
+        extend_shadings(doc, resource, &mut maps.shadings);
+        extend_patterns(
+            doc,
+            resource,
+            search,
+            &mut maps.patterns,
+            &mut maps.shading_patterns,
+            depth,
+            cache,
+        );
+        extend_color_spaces(doc, resource, &mut maps.color_spaces);
+    }
+    extend_extgstates(
+        doc,
+        resource,
+        search,
+        &mut maps.extgstates,
+        text_only,
+        cache,
+    );
+    extend_properties(doc, resource, &mut maps.properties);
+    extend_forms(
+        doc,
+        resource,
+        search,
+        &mut maps.forms,
+        depth + 1,
+        text_only,
+        cache,
+    );
+    maps
 }
 
 fn form_data(
@@ -3625,6 +3802,8 @@ fn form_data(
     stream: &torcular_syntax::lopdf::Stream,
     depth: usize,
     search: &crate::substitute::FontSearch,
+    text_only: bool,
+    cache: &mut ResourceCache,
 ) -> Option<FormData> {
     let content = stream.get_plain_content().ok()?;
     let matrix = stream
@@ -3702,43 +3881,38 @@ fn form_data(
                 Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
             })
         });
-    let mut resources = ResourceMaps::default();
-    if let Ok(resource) = stream
+    let resource = stream
         .dict
         .get_deref(b"Resources", doc)
         .and_then(Object::as_dict)
-    {
-        extend_fonts(doc, resource, search, &mut resources.fonts);
-        extend_images(doc, resource, &mut resources.images);
-        extend_extgstates(doc, resource, search, &mut resources.extgstates);
-        extend_shadings(doc, resource, &mut resources.shadings);
-        extend_patterns(
-            doc,
-            resource,
-            search,
-            &mut resources.patterns,
-            &mut resources.shading_patterns,
-            depth,
-        );
-        extend_properties(doc, resource, &mut resources.properties);
-        extend_color_spaces(doc, resource, &mut resources.color_spaces);
-        extend_forms(doc, resource, search, &mut resources.forms, depth + 1);
-    }
+        .ok();
+    let resources = match resource {
+        Some(resource) => {
+            // Interning pays for the fingerprint scan only on the large
+            // dictionaries that TeX/PGF repeats on every glyph form; a small
+            // resource dictionary is cheaper to parse than to hash and share.
+            let intern = !text_only && resource_weight(doc, resource) >= 16;
+            let cached = if intern { cache.get(resource) } else { None };
+            if let Some(cached) = cached {
+                cached
+            } else {
+                let maps = build_resource_maps(doc, resource, search, depth, text_only, cache);
+                if intern {
+                    cache.intern(resource, maps)
+                } else {
+                    Arc::new(maps)
+                }
+            }
+        }
+        None => Arc::new(ResourceMaps::default()),
+    };
     Some(FormData {
         object_id: None,
         content: Arc::new(content),
         matrix,
         bbox,
         group,
-        fonts: resources.fonts,
-        images: resources.images,
-        extgstates: resources.extgstates,
-        shadings: resources.shadings,
-        patterns: resources.patterns,
-        shading_patterns: resources.shading_patterns,
-        properties: resources.properties,
-        color_spaces: resources.color_spaces,
-        forms: resources.forms,
+        resources,
     })
 }
 
@@ -3770,7 +3944,8 @@ fn stored_annotation_appearance(
             }),
         _ => dereference_stream(doc, normal),
     }?;
-    let form = form_data(doc, stream, 0, search)?;
+    let mut cache = ResourceCache::default();
+    let form = form_data(doc, stream, 0, search, false, &mut cache)?;
     let bbox = stream
         .dict
         .get_deref(b"BBox", doc)
@@ -3903,7 +4078,8 @@ fn generated_annotation_appearance(
         },
         content.into_bytes(),
     );
-    let form = form_data(doc, &stream, 0, search)?;
+    let mut cache = ResourceCache::default();
+    let form = form_data(doc, &stream, 0, search, false, &mut cache)?;
     let bbox = Rect::new(
         0,
         0,
@@ -3979,9 +4155,9 @@ fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
     )
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ResourceMaps {
-    fonts: BTreeMap<Vec<u8>, Font>,
+    fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: BTreeMap<Vec<u8>, ExtGState>,
@@ -3990,6 +4166,131 @@ struct ResourceMaps {
     shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
+}
+
+/// Parsed form-resource interning keyed by a structural fingerprint of the
+/// `/Resources` dictionary.
+///
+/// TeX/PGF figures can repeat one large resource dictionary on every glyph
+/// Form XObject (the DocLayNet `case_10` page has 2,296 forms sharing a
+/// 2,296-entry `/ExtGState` map).  Building one `ResourceMaps` per form made
+/// memory and CPU scale with forms × resources; sharing the parsed map keeps
+/// both linear in the number of *distinct* dictionaries.  Fingerprint hits
+/// are confirmed with `Dictionary`'s full equality, so collisions cannot
+/// merge different resources.
+#[derive(Default)]
+struct ResourceCache {
+    entries: HashMap<u64, Vec<(Dictionary, Arc<ResourceMaps>)>>,
+    stored: usize,
+}
+
+/// Cap the intern table so a document with many *distinct* large resource
+/// dictionaries cannot make the cache itself the memory problem.  A miss
+/// after the cap still builds a correct (unshared) map.
+const RESOURCE_CACHE_LIMIT: usize = 64;
+
+impl ResourceCache {
+    fn get(&self, resource: &Dictionary) -> Option<Arc<ResourceMaps>> {
+        let fingerprint = resource_fingerprint(resource);
+        self.entries.get(&fingerprint)?.iter().find_map(|(known, maps)| {
+            (known == resource).then(|| Arc::clone(maps))
+        })
+    }
+
+    fn intern(&mut self, resource: &Dictionary, maps: ResourceMaps) -> Arc<ResourceMaps> {
+        let fingerprint = resource_fingerprint(resource);
+        let maps = Arc::new(maps);
+        if self.stored >= RESOURCE_CACHE_LIMIT {
+            return maps;
+        }
+        self.entries
+            .entry(fingerprint)
+            .or_default()
+            .push((resource.clone(), Arc::clone(&maps)));
+        self.stored += 1;
+        maps
+    }
+}
+
+/// Rough size of a resource dictionary including its one-level children.
+/// The top-level `/Resources` usually has only four keys, while the
+/// `/ExtGState` child that makes interning worthwhile can have thousands.
+fn resource_weight(doc: &Document, resource: &Dictionary) -> usize {
+    let mut weight = resource.len();
+    for (_, value) in resource {
+        if let Ok((_, object)) = doc.dereference(value) {
+            match object {
+                Object::Dictionary(dict) => weight = weight.saturating_add(dict.len()),
+                Object::Stream(stream) => weight = weight.saturating_add(stream.dict.len()),
+                _ => {}
+            }
+        }
+    }
+    weight
+}
+
+fn resource_fingerprint(resource: &Dictionary) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_dictionary(resource, &mut hasher, 0);
+    hasher.finish()
+}
+
+fn hash_dictionary<H: std::hash::Hasher>(dict: &Dictionary, hasher: &mut H, depth: u8) {
+    use std::hash::Hash;
+    dict.len().hash(hasher);
+    for (key, value) in dict {
+        key.hash(hasher);
+        hash_object(value, hasher, depth);
+    }
+}
+
+fn hash_object<H: std::hash::Hasher>(object: &Object, hasher: &mut H, depth: u8) {
+    use std::hash::Hash;
+    if depth >= 8 {
+        0xFFu8.hash(hasher);
+        return;
+    }
+    match object {
+        Object::Null => 0u8.hash(hasher),
+        Object::Boolean(value) => {
+            1u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Object::Integer(value) => {
+            2u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Object::Real(value) => {
+            3u8.hash(hasher);
+            value.to_bits().hash(hasher);
+        }
+        Object::Name(name) | Object::String(name, _) => {
+            4u8.hash(hasher);
+            name.hash(hasher);
+        }
+        Object::Array(values) => {
+            5u8.hash(hasher);
+            values.len().hash(hasher);
+            for value in values {
+                hash_object(value, hasher, depth + 1);
+            }
+        }
+        Object::Dictionary(dict) => {
+            6u8.hash(hasher);
+            hash_dictionary(dict, hasher, depth + 1);
+        }
+        Object::Stream(stream) => {
+            7u8.hash(hasher);
+            hash_dictionary(&stream.dict, hasher, depth + 1);
+            stream.content.len().hash(hasher);
+        }
+        Object::Reference((id, generation)) => {
+            8u8.hash(hasher);
+            id.hash(hasher);
+            generation.hash(hasher);
+        }
+    }
 }
 
 fn merge_resources<K: Ord + Clone, V: Clone>(
@@ -8299,6 +8600,43 @@ end
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
         assert_eq!(page.glyphs[0].advance.x, 3_600_000);
+    }
+
+    #[test]
+    fn text_mode_preserves_layout_geometry() {
+        let content = "q 0 0 50 50 re 1 0 0 rg f Q \
+                       BT /F1 12 Tf 100 200 Td (A) Tj ET \
+                       q 2 w 0 0 m 100 100 l S Q \
+                       BT /F1 10 Tf 120 200 Td (A) Tj ET";
+        let (doc, page_id) = page_with_text(content);
+        let mut full = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        full.run_page(&doc, page_id).unwrap();
+        let full = full.finish();
+        let mut text = Interpreter::for_text(&doc, page_id, 1, PageBox::default());
+        text.run_page(&doc, page_id).unwrap();
+        let text = text.finish();
+        assert_eq!(full.glyphs, text.glyphs);
+        assert_eq!(full.blocks, text.blocks);
+    }
+
+    #[test]
+    fn resource_cache_interns_equal_dictionaries() {
+        let mut first = Dictionary::new();
+        for index in 0..32 {
+            first.set(
+                format!("State{index}").into_bytes(),
+                Object::Reference((index + 1, 0)),
+            );
+        }
+        let second = first.clone();
+        let mut cache = ResourceCache::default();
+        let interned = cache.intern(&first, ResourceMaps::default());
+        let reused = cache.get(&second).expect("equal resources must hit");
+        assert!(Arc::ptr_eq(&interned, &reused));
+        // Different content must not share the cached map.
+        let mut different = second;
+        different.set(b"Extra".to_vec(), Object::Integer(1));
+        assert!(cache.get(&different).is_none());
     }
 
     #[test]
