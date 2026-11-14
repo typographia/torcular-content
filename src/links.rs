@@ -4,6 +4,7 @@ use torcular_layout::Rect;
 use torcular_syntax::{Document, Object};
 
 use crate::metadata::decode_pdf_string;
+use crate::to_micro;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
@@ -101,7 +102,7 @@ fn rect_from_array(array: &[Object]) -> Option<Rect> {
     }
     let mut values = [0i64; 4];
     for (slot, object) in values.iter_mut().zip(array.iter()) {
-        *slot = (f64::from(object.as_float().ok()?) * 1_000_000.0).round() as i64;
+        *slot = to_micro(f64::from(object.as_float().ok()?));
     }
     Some(Rect::new(
         values[0].min(values[2]),

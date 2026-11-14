@@ -8,6 +8,7 @@ use torcular_layout::Rect;
 use torcular_syntax::{Document, Object};
 
 use crate::metadata::decode_pdf_string;
+use crate::to_micro;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Annotation {
@@ -149,8 +150,8 @@ fn annotation_from_dict(
                 .iter()
                 .map(|pair| {
                     [
-                        (f64::from(pair[0]) * 1_000_000.0).round() as i64,
-                        (f64::from(pair[1]) * 1_000_000.0).round() as i64,
+                        to_micro(f64::from(pair[0])),
+                        to_micro(f64::from(pair[1])),
                     ]
                 })
                 .collect()

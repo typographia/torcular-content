@@ -10,6 +10,7 @@ use torcular_layout::Rect;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
 use crate::metadata::decode_pdf_string;
+use crate::to_micro;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldType {
@@ -788,7 +789,7 @@ fn rect_object(document: &Document, object: &Object) -> Option<Rect> {
     }
     let mut values = [0i64; 4];
     for (slot, value) in values.iter_mut().zip(array.iter()) {
-        *slot = (f64::from(value.as_float().ok()?) * 1_000_000.0).round() as i64;
+        *slot = to_micro(f64::from(value.as_float().ok()?));
     }
     Some(Rect::new(
         values[0].min(values[2]),

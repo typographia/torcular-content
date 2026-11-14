@@ -6,6 +6,8 @@
 //! gives us objects; this module resolves the inheritance and produces the
 //! stable [`DocumentInfo`] the CLI and the layout layer consume.
 
+use crate::to_micro;
+
 use torcular_layout::{Coord, PageBox, Rect};
 use torcular_syntax::{Document, Object, ObjectId};
 
@@ -129,7 +131,7 @@ fn page_info(
             .as_float()
             .ok()
             .filter(|value| value.is_finite() && *value > 0.0)
-            .map(|value| (f64::from(value) * 1_000_000.0).round() as Coord)
+            .map(|value| to_micro(f64::from(value)))
             .unwrap_or_else(|| {
                 diagnostics.push(format!("page {index}: invalid /UserUnit, using 1.0"));
                 1_000_000
@@ -191,7 +193,7 @@ fn rect_from_object(
             diagnostics.push(format!("page {page}: /{key} contains a non-finite value"));
             return None;
         }
-        *slot = (f64::from(value) * 1_000_000.0).round() as Coord;
+        *slot = to_micro(f64::from(value));
     }
 
     // Some producers write the corners in the opposite order.  Normalise so

@@ -98,6 +98,17 @@ pub(crate) fn round_to_i64(value: f64) -> i64 {
     }
 }
 
+/// Magnitude of a matrix column.  IEEE `hypot(a, 0)` is exactly `|a|`, so
+/// unrotated text skips the libm call.
+#[inline]
+pub(crate) fn column_length(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        a.abs()
+    } else {
+        a.hypot(b)
+    }
+}
+
 #[inline]
 pub(crate) fn to_micro(value: f64) -> i64 {
     round_to_i64(value * 1_000_000.0)
@@ -444,7 +455,7 @@ impl ContentInterpreter {
         // pdfium's text page omits sub-visible text and zero-width format
         // characters.  The advance still has to be applied so the following
         // visible glyphs stay in place.
-        let effective_size = trm.a.hypot(trm.b).min(trm.c.hypot(trm.d));
+        let effective_size = column_length(trm.a, trm.b).min(column_length(trm.c, trm.d));
         let visible = effective_size >= MIN_TEXT_SIZE && !input.text.is_ignorable();
         if visible {
             let advance = Point::new(to_micro(next_x - base_x), to_micro(next_y - base_y));

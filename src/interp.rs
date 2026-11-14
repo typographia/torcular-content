@@ -22,6 +22,7 @@ use torcular_syntax::lopdf::dictionary;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
 use crate::font::Font;
+use crate::to_micro;
 use crate::{is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput, Matrix, TextState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,10 +541,10 @@ impl Interpreter {
                     let right = f64::from(values[0].max(values[2]));
                     let top = f64::from(values[1].max(values[3]));
                     Rect::new(
-                        (left * 1_000_000.0).round() as i64,
-                        (bottom * 1_000_000.0).round() as i64,
-                        (right * 1_000_000.0).round() as i64,
-                        (top * 1_000_000.0).round() as i64,
+                        to_micro(left),
+                        to_micro(bottom),
+                        to_micro(right),
+                        to_micro(top),
                     )
                 })
             }) else {
@@ -2071,8 +2072,8 @@ impl Interpreter {
         let y = number(operands, index + 1)?;
         let (x, y) = self.core.ctm.apply_xy(x, y);
         Some(Point::new(
-            (x * 1_000_000.0).round() as i64,
-            (y * 1_000_000.0).round() as i64,
+            to_micro(x),
+            to_micro(y),
         ))
     }
 
@@ -2106,8 +2107,8 @@ impl Interpreter {
         for (x, y) in points {
             let (x, y) = self.core.ctm.apply_xy(x, y);
             transformed.push(Point::new(
-                (x * 1_000_000.0).round() as i64,
-                (y * 1_000_000.0).round() as i64,
+                to_micro(x),
+                to_micro(y),
             ));
         }
         self.path.push(PathSegment::MoveTo(transformed[0]));
@@ -2589,7 +2590,7 @@ impl Interpreter {
         // The pattern only has to cover the stroke band; the miter limit is
         // the furthest a join can extend beyond the path's bbox.
         let half = f64::from(self.line_width) * f64::from(self.miter_limit.max(1.0)) * 0.5;
-        let half_micro = (half * 1_000_000.0).round() as i64;
+        let half_micro = to_micro(half);
         let extent = Rect::new(
             bbox.left - half_micro,
             bbox.bottom - half_micro,
@@ -3980,10 +3981,10 @@ fn form_data(
                 // BabelDOC and some generators write an inverted BBox
                 // (`[0 799 595 0]`); pdfium normalises the rectangle, and an
                 // unnormalised box makes the whole form's clip empty.
-                let x0 = (f64::from(values[0]) * 1_000_000.0).round() as i64;
-                let y0 = (f64::from(values[1]) * 1_000_000.0).round() as i64;
-                let x1 = (f64::from(values[2]) * 1_000_000.0).round() as i64;
-                let y1 = (f64::from(values[3]) * 1_000_000.0).round() as i64;
+                let x0 = to_micro(f64::from(values[0]));
+                let y0 = to_micro(f64::from(values[1]));
+                let x1 = to_micro(f64::from(values[2]));
+                let y1 = to_micro(f64::from(values[3]));
                 Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
             })
         });
@@ -4068,10 +4069,10 @@ fn stored_annotation_appearance(
                 .collect::<Vec<_>>();
             (values.len() == 4).then(|| {
                 Rect::new(
-                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                    to_micro(f64::from(values[0])),
+                    to_micro(f64::from(values[1])),
+                    to_micro(f64::from(values[2])),
+                    to_micro(f64::from(values[3])),
                 )
             })
         })?;
@@ -4189,8 +4190,8 @@ fn generated_annotation_appearance(
     let bbox = Rect::new(
         0,
         0,
-        (width * 1_000_000.0).round() as i64,
-        (height * 1_000_000.0).round() as i64,
+        to_micro(width),
+        to_micro(height),
     );
     Some((form, bbox))
 }
@@ -5256,10 +5257,10 @@ fn parse_shading(
                 .collect::<Vec<_>>();
             (values.len() == 4).then(|| {
                 Rect::new(
-                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                    to_micro(f64::from(values[0])),
+                    to_micro(f64::from(values[1])),
+                    to_micro(f64::from(values[2])),
+                    to_micro(f64::from(values[3])),
                 )
             })
         });
@@ -5640,10 +5641,10 @@ fn parse_mesh_shading(
                 .collect::<Vec<_>>();
             (values.len() == 4).then(|| {
                 Rect::new(
-                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                    to_micro(f64::from(values[0])),
+                    to_micro(f64::from(values[1])),
+                    to_micro(f64::from(values[2])),
+                    to_micro(f64::from(values[3])),
                 )
             })
         });
@@ -5659,10 +5660,10 @@ fn parse_mesh_shading(
             high_y = high_y.max(vertex.y);
         }
         Rect::new(
-            (f64::from(low_x) * 1_000_000.0).round() as i64,
-            (f64::from(low_y) * 1_000_000.0).round() as i64,
-            (f64::from(high_x) * 1_000_000.0).round() as i64,
-            (f64::from(high_y) * 1_000_000.0).round() as i64,
+            to_micro(f64::from(low_x)),
+            to_micro(f64::from(low_y)),
+            to_micro(f64::from(high_x)),
+            to_micro(f64::from(high_y)),
         )
     });
     if bounds.width() <= 0 || bounds.height() <= 0 {
@@ -5866,10 +5867,10 @@ fn parse_sampled_shading(
                 .collect::<Vec<_>>();
             (values.len() == 4).then(|| {
                 Rect::new(
-                    (f64::from(values[0]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[1]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[2]) * 1_000_000.0).round() as i64,
-                    (f64::from(values[3]) * 1_000_000.0).round() as i64,
+                    to_micro(f64::from(values[0])),
+                    to_micro(f64::from(values[1])),
+                    to_micro(f64::from(values[2])),
+                    to_micro(f64::from(values[3])),
                 )
             })
         });
@@ -6419,8 +6420,8 @@ fn unit_square_segments(ctm: Matrix) -> Vec<PathSegment> {
     let mut points = corners.iter().map(|(x, y)| {
         let (px, py) = ctm.apply_xy(*x, *y);
         Point::new(
-            (px * 1_000_000.0).round() as i64,
-            (py * 1_000_000.0).round() as i64,
+            to_micro(px),
+            to_micro(py),
         )
     });
     let first = points.next().expect("four corners");
@@ -6446,10 +6447,10 @@ fn unit_square_bbox(ctm: Matrix) -> Rect {
         max_y = max_y.max(py);
     }
     Rect::new(
-        (min_x * 1_000_000.0).round() as i64,
-        (min_y * 1_000_000.0).round() as i64,
-        (max_x * 1_000_000.0).round() as i64,
-        (max_y * 1_000_000.0).round() as i64,
+        to_micro(min_x),
+        to_micro(min_y),
+        to_micro(max_x),
+        to_micro(max_y),
     )
 }
 
@@ -6511,8 +6512,8 @@ impl GlyphPen {
             .matrix
             .apply_xy(f64::from(x) * self.x_scale, f64::from(y) + self.rise);
         Point::new(
-            (x * 1_000_000.0).round() as i64,
-            (y * 1_000_000.0).round() as i64,
+            to_micro(x),
+            to_micro(y),
         )
     }
 
@@ -6561,8 +6562,8 @@ impl OutlinePen for GlyphPen {
 
 fn micro_point(x: f64, y: f64) -> Point {
     Point::new(
-        (x * 1_000_000.0).round() as i64,
-        (y * 1_000_000.0).round() as i64,
+        to_micro(x),
+        to_micro(y),
     )
 }
 
@@ -6750,10 +6751,10 @@ fn transform_bbox(matrix: Matrix, left: f64, bottom: f64, right: f64, top: f64) 
         max_y = max_y.max(py);
     }
     Rect::new(
-        (min_x * 1_000_000.0).round() as i64,
-        (min_y * 1_000_000.0).round() as i64,
-        (max_x * 1_000_000.0).round() as i64,
-        (max_y * 1_000_000.0).round() as i64,
+        to_micro(min_x),
+        to_micro(min_y),
+        to_micro(max_x),
+        to_micro(max_y),
     )
 }
 
