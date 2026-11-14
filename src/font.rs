@@ -2404,7 +2404,7 @@ impl Font {
 fn type3_charproc_width(data: &[u8]) -> Option<f64> {
     let content = Content::decode(data).ok()?;
     for operation in &content.operations {
-        let expected = match operation.operator.as_str() {
+        let expected = match operation.operator.as_ref() {
             "d0" => 2,
             "d1" => 6,
             _ => continue,
@@ -2456,7 +2456,7 @@ impl Type3Path {
                 .and_then(|object| object.as_float().ok())
                 .map(f64::from)
         };
-        match operation.operator.as_str() {
+        match operation.operator.as_ref() {
             "q" => self.stack.push(self.ctm),
             "Q" => {
                 if let Some(matrix) = self.stack.pop() {
@@ -2519,7 +2519,7 @@ impl Type3Path {
                 }
             }
             "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
-                if matches!(operation.operator.as_str(), "s" | "b" | "b*") {
+                if matches!(operation.operator.as_ref(), "s" | "b" | "b*") {
                     self.close();
                 }
             }

@@ -570,7 +570,7 @@ impl EmbeddedCmap {
         }
         let mut mode: Option<Mode> = None;
         for operation in &content.operations {
-            match operation.operator.as_str() {
+            match operation.operator.as_ref() {
                 "begincodespacerange" => mode = Some(Mode::Codespace),
                 "begincidchar" => mode = Some(Mode::CidChar),
                 "begincidrange" => mode = Some(Mode::CidRange),

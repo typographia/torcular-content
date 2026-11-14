@@ -1179,7 +1179,7 @@ impl Interpreter {
     /// past the end of the parameter stack and unknown operators are skipped
     /// (cpdf_streamcontentparser.cpp:574-597, 1700).
     fn check_operands(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
-        let operator = operation.operator.as_str();
+        let operator = operation.operator.as_ref();
         let count = operation.operands.len();
         match operand_arity(operator) {
             OperandArity::Fixed(min, max) => {
@@ -1206,7 +1206,7 @@ impl Interpreter {
     fn run_operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
         self.check_operands(operation);
         if self.hidden_depth > 0 {
-            match operation.operator.as_str() {
+            match operation.operator.as_ref() {
                 "BDC" | "BMC" => {
                     self.hidden_depth += 1;
                     return;
@@ -1218,7 +1218,7 @@ impl Interpreter {
                 _ => {}
             }
         }
-        match operation.operator.as_str() {
+        match operation.operator.as_ref() {
             "q" => self.stack.push(GraphicsState {
                 ctm: self.core.ctm,
                 text_state: self.core.text_state,
@@ -1479,7 +1479,7 @@ impl Interpreter {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                let is_fill = matches!(operation.operator.as_str(), "sc" | "scn");
+                let is_fill = matches!(operation.operator.as_ref(), "sc" | "scn");
                 if !components.is_empty() {
                     let space = if is_fill {
                         &self.fill_space
