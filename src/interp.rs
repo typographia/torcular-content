@@ -19,7 +19,7 @@ use torcular_render::{
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
 use torcular_syntax::lopdf::dictionary;
-use torcular_syntax::{Dictionary, Document, Object, ObjectId};
+use torcular_syntax::{Dictionary, Document, Object, ObjectId, PdfName};
 
 use crate::font::Font;
 use crate::to_micro;
@@ -1471,7 +1471,7 @@ impl Interpreter {
                         b"DeviceGray" => Some(PdfColorSpace::Gray),
                         b"DeviceRGB" => Some(PdfColorSpace::Rgb),
                         b"DeviceCMYK" => Some(PdfColorSpace::Cmyk),
-                        _ => self.color_spaces.get(name).cloned(),
+                        _ => self.color_spaces.get(name.as_slice()).cloned(),
                     };
                     if let Some(space) = space {
                         if operation.operator == "cs" {
@@ -1646,7 +1646,7 @@ impl Interpreter {
             }
             "sh" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
-                    if let Some(shading) = self.shadings.get(name).cloned() {
+                    if let Some(shading) = self.shadings.get(name.as_slice()).cloned() {
                         let page = self.core.page.page_box.crop;
                         let ctm = self.core.ctm;
                         let (bbox, shading, _sampled_background, sampled_clip) = match &shading.kind
@@ -1787,7 +1787,7 @@ impl Interpreter {
             }
             "Do" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
-                    if let Some(image) = self.images.get(name).cloned() {
+                    if let Some(image) = self.images.get(name.as_slice()).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
                         let matrix = [
                             self.core.ctm.a as f32,
@@ -1812,7 +1812,7 @@ impl Interpreter {
                                 blend: self.blend,
                             });
                         }
-                    } else if let Some(form) = self.forms.get(name).cloned() {
+                    } else if let Some(form) = self.forms.get(name.as_slice()).cloned() {
                         let identity = form
                             .object_id
                             .map(FormKey::Object)
@@ -1868,8 +1868,8 @@ impl Interpreter {
                 let (property, property_id) = match operation.operands.get(1) {
                     Some(Object::Dictionary(dict)) => (Some(dict), None),
                     Some(Object::Name(name)) => (
-                        self.properties.get(name),
-                        self.property_ids.get(name).copied(),
+                        self.properties.get(name.as_slice()),
+                        self.property_ids.get(name.as_slice()).copied(),
                     ),
                     _ => (None, None),
                 };
@@ -1884,7 +1884,7 @@ impl Interpreter {
                     .find_map(|object| {
                         let dict = match object {
                             Object::Dictionary(dict) => Some(dict),
-                            Object::Name(name) => self.properties.get(name),
+                            Object::Name(name) => self.properties.get(name.as_slice()),
                             _ => None,
                         };
                         dict.and_then(|dict| dict.get_opt(b"ActualText"))
@@ -1896,7 +1896,7 @@ impl Interpreter {
                     .get(1)
                     .and_then(|object| match object {
                         Object::Dictionary(dict) => Some(dict),
-                        Object::Name(name) => self.properties.get(name),
+                        Object::Name(name) => self.properties.get(name.as_slice()),
                         _ => None,
                     })
                     .and_then(|dict| dict.get_opt(b"MCID"))
@@ -4239,7 +4239,7 @@ fn appearance_state(doc: &Document, annotation: &Dictionary) -> Option<Vec<u8>> 
             break;
         };
         match dict.get(b"V") {
-            Ok(Object::Name(name)) if !name.is_empty() => return Some(name.clone()),
+            Ok(Object::Name(name)) if !name.is_empty() => return Some(name.to_vec()),
             Ok(Object::String(bytes, _)) if !bytes.is_empty() => {
                 return Some(bytes.clone());
             }
@@ -4399,9 +4399,13 @@ fn hash_object<H: std::hash::Hasher>(object: &Object, hasher: &mut H, depth: u8)
             3u8.hash(hasher);
             value.to_bits().hash(hasher);
         }
-        Object::Name(name) | Object::String(name, _) => {
+        Object::Name(name) => {
             4u8.hash(hasher);
-            name.hash(hasher);
+            name.as_slice().hash(hasher);
+        }
+        Object::String(name, _) => {
+            4u8.hash(hasher);
+            name.as_slice().hash(hasher);
         }
         Object::Array(values) => {
             5u8.hash(hasher);
@@ -6224,7 +6228,7 @@ fn image_data_depth(
         Object::Array(array) => array
             .first()
             .and_then(|first| first.as_name().ok())
-            .map(Vec::from),
+            .map(PdfName::from),
         _ => None,
     });
     let mut palette = None;
@@ -7776,7 +7780,7 @@ end
             "Subtype" => "Widget",
             "FT" => "Btn",
             "Rect" => vec![10.into(), 10.into(), 110.into(), 30.into()],
-            "V" => Object::Name(b"On".to_vec()),
+            "V" => Object::Name(b"On".to_vec().into()),
             "AP" => Object::Reference(ap_id),
         });
         let page_id = doc.add_object(dictionary! {
@@ -8915,7 +8919,7 @@ end
             "Name" => Object::string_literal(b"Two".to_vec()),
         });
         let ve = |operator: &[u8], items: Vec<Object>| {
-            let mut expression = vec![Object::Name(operator.to_vec())];
+            let mut expression = vec![Object::Name(operator.to_vec().into())];
             expression.extend(items);
             Object::Array(expression)
         };
@@ -9815,7 +9819,7 @@ end
                 Object::Integer(0),
             ],
             "Font" => vec![
-                Object::Name(b"F2".to_vec()),
+                Object::Name(b"F2".to_vec().into()),
                 Object::Integer(20),
             ],
         });
@@ -9894,7 +9898,7 @@ end
             ],
             "CharProcs" => dictionary! { "A" => Object::Reference(proc_id) },
             "Encoding" => dictionary! {
-                "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec())],
+                "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec().into())],
             },
             "FirstChar" => 65,
             "LastChar" => 65,
@@ -10282,7 +10286,7 @@ mod cal_rgb_tests {
         let space = parse_color_space(
             &Document::new(),
             &Object::Array(vec![
-                Object::Name(b"CalRGB".to_vec()),
+                Object::Name(b"CalRGB".to_vec().into()),
                 Object::Dictionary(dictionary! {
                     "WhitePoint" => vec![
                         0.9505.into(),
@@ -10306,7 +10310,7 @@ mod cal_rgb_tests {
         let space = parse_color_space(
             &Document::new(),
             &Object::Array(vec![
-                Object::Name(b"CalRGB".to_vec()),
+                Object::Name(b"CalRGB".to_vec().into()),
                 Object::Dictionary(dictionary! {
                     "WhitePoint" => vec![0.5.into(), 1.0.into(), 0.5.into()],
                     "Gamma" => vec![
@@ -10332,7 +10336,7 @@ mod cal_rgb_tests {
         let space = parse_color_space(
             &Document::new(),
             &Object::Array(vec![
-                Object::Name(b"CalRGB".to_vec()),
+                Object::Name(b"CalRGB".to_vec().into()),
                 Object::Dictionary(dictionary! {
                     "WhitePoint" => vec![0.5.into(), 2.0.into(), 0.5.into()],
                 }),

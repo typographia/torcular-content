@@ -552,9 +552,9 @@ mod tests {
             b"BT /F1 12 Tf 10 100 Td /P <</MCID 0>> BDC (hello) Tj EMC ET".to_vec(),
         ));
         let font_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Type" => Object::Name(b"Font".to_vec().into()),
+            "Subtype" => Object::Name(b"Type1".to_vec().into()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
         });
         doc.objects.insert(
             page_id,
@@ -571,13 +571,13 @@ mod tests {
         doc.objects.insert(
             p_elem_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"StructElem".to_vec()),
-                "S" => Object::Name(b"P".to_vec()),
+                "Type" => Object::Name(b"StructElem".to_vec().into()),
+                "S" => Object::Name(b"P".to_vec().into()),
                 "P" => Object::Reference(part_id),
                 "Pg" => Object::Reference(page_id),
                 "K" => vec![Object::Integer(0)],
                 "A" => dictionary! {
-                    "O" => Object::Name(b"Layout".to_vec()),
+                    "O" => Object::Name(b"Layout".to_vec().into()),
                     "Alt" => Object::String(b"a paragraph".to_vec(), torcular_syntax::lopdf::StringFormat::Literal),
                 },
             }),
@@ -585,8 +585,8 @@ mod tests {
         doc.objects.insert(
             part_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"StructElem".to_vec()),
-                "S" => Object::Name(b"Custom".to_vec()),
+                "Type" => Object::Name(b"StructElem".to_vec().into()),
+                "S" => Object::Name(b"Custom".to_vec().into()),
                 "P" => Object::Reference(struct_root_id),
                 "K" => vec![Object::Reference(p_elem_id)],
             }),
@@ -594,10 +594,10 @@ mod tests {
         doc.objects.insert(
             struct_root_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"StructTreeRoot".to_vec()),
+                "Type" => Object::Name(b"StructTreeRoot".to_vec().into()),
                 "K" => vec![Object::Reference(part_id)],
                 "RoleMap" => dictionary! {
-                    "Custom" => Object::Name(b"Section".to_vec())
+                    "Custom" => Object::Name(b"Section".to_vec().into())
                 },
                 "ParentTree" => Object::Reference(parent_tree_id),
             }),
@@ -821,8 +821,8 @@ mod tests {
             .set(
                 "RoleMap",
                 dictionary! {
-                    "Custom" => Object::Name(b"Alias".to_vec()),
-                    "Alias" => Object::Name(b"Section".to_vec()),
+                    "Custom" => Object::Name(b"Alias".to_vec().into()),
+                    "Alias" => Object::Name(b"Section".to_vec().into()),
                 },
             );
         let tree = document_structure(&doc).expect("tagged document");
@@ -860,12 +860,12 @@ mod tests {
         doc.objects.insert(
             span_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"StructElem".to_vec()),
-                "S" => Object::Name(b"Span".to_vec()),
+                "Type" => Object::Name(b"StructElem".to_vec().into()),
+                "S" => Object::Name(b"Span".to_vec().into()),
                 "P" => Object::Reference(p_elem_id),
                 // No /Pg: it inherits the paragraph's page.
                 "K" => dictionary! {
-                    "Type" => Object::Name(b"MCR".to_vec()),
+                    "Type" => Object::Name(b"MCR".to_vec().into()),
                     "MCID" => Object::Integer(1),
                 },
             }),

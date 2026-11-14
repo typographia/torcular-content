@@ -1609,7 +1609,7 @@ mod name_tree_regression_tests {
         let mut doc = Document::new();
         let page = doc.add_object(dictionary! { "Type" => "Page" });
         let good_ref = doc.add_object(dictionary! {
-            "D" => vec![Object::Reference(page), Object::Name(b"Fit".to_vec())],
+            "D" => vec![Object::Reference(page), Object::Name(b"Fit".to_vec().into())],
         });
         let bad_dict = doc.add_object(dictionary! { "NotADest" => 1 });
         // The tree node carries /Names as the interleaved key/value array

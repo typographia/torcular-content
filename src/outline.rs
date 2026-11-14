@@ -205,7 +205,7 @@ mod tests {
                 "Next" => Object::Reference(second_id),
                 "Dest" => vec![
                     Object::Reference(page_id),
-                    Object::Name(b"Fit".to_vec()),
+                    Object::Name(b"Fit".to_vec().into()),
                 ],
             }),
         );
@@ -216,7 +216,7 @@ mod tests {
                 "Parent" => Object::Reference(outlines_id),
                 "Dest" => vec![
                     Object::Reference(page_id),
-                    Object::Name(b"Fit".to_vec()),
+                    Object::Name(b"Fit".to_vec().into()),
                 ],
             }),
         );
@@ -288,7 +288,7 @@ mod tests {
                         Object::string_literal(b"chapter".to_vec()),
                         Object::Array(vec![
                             Object::Reference(page_id),
-                            Object::Name(b"Fit".to_vec()),
+                            Object::Name(b"Fit".to_vec().into()),
                         ]),
                     ],
                 },
@@ -327,7 +327,7 @@ mod tests {
                 "Title" => Object::string_literal(b"Chapter".to_vec()),
                 "Parent" => Object::Reference(outlines_id),
                 "Next" => Object::Reference(second_id),
-                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec().into())],
             }),
         );
         document.objects.insert(
@@ -336,7 +336,7 @@ mod tests {
                 "Title" => Object::string_literal(b"Second".to_vec()),
                 "Parent" => Object::Reference(outlines_id),
                 "Next" => Object::Reference(first_id),
-                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec().into())],
             }),
         );
         document.objects.insert(

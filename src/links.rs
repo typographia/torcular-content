@@ -332,7 +332,14 @@ fn destination_target(
     // the catalog /Dests dictionary (pdfium cpdf_nametree.cpp:592-606;
     // pdf.js catalog.js:92-102,751-778).
     let resolved = match destination {
-        Object::String(name, _) | Object::Name(name) => {
+        Object::String(name, _) => {
+            let Some(target) = lookup_named_destination(document, name) else {
+                return LinkTarget::Named(decode_pdf_string(name));
+            };
+            target
+        }
+        Object::Name(name) => {
+            let name = name.as_slice();
             let Some(target) = lookup_named_destination(document, name) else {
                 return LinkTarget::Named(decode_pdf_string(name));
             };
@@ -474,7 +481,7 @@ mod tests {
         let dest = || {
             Object::Array(vec![
                 Object::Reference(page_id),
-                Object::Name(b"Fit".to_vec()),
+                Object::Name(b"Fit".to_vec().into()),
             ])
         };
         let name_link = document.add_object(dictionary! {
@@ -487,7 +494,7 @@ mod tests {
             "Type" => "Annot",
             "Subtype" => "Link",
             "Rect" => vec![10.into(), 50.into(), 110.into(), 70.into()],
-            "Dest" => Object::Name(b"old".to_vec()),
+            "Dest" => Object::Name(b"old".to_vec().into()),
         });
         let missing_link = document.add_object(dictionary! {
             "Type" => "Annot",
@@ -556,14 +563,14 @@ mod tests {
             "Type" => "Annot",
             "Subtype" => "Link",
             "Rect" => vec![10.into(), 50.into(), 110.into(), 70.into()],
-            "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+            "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec().into())],
         });
         let indexed_link = document.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Link",
             "Rect" => vec![10.into(), 80.into(), 110.into(), 100.into()],
             // Integer destinations are 0-based.
-            "Dest" => vec![0.into(), Object::Name(b"Fit".to_vec())],
+            "Dest" => vec![0.into(), Object::Name(b"Fit".to_vec().into())],
         });
         let page_dict = document.get_dictionary_mut(page_id).unwrap();
         page_dict.set(
@@ -654,7 +661,7 @@ mod tests {
                         "N" => Object::string_literal(b"chapter.pdf".to_vec()),
                     },
                     "F" => Object::string_literal(b"container.pdf".to_vec()),
-                    "D" => vec![0.into(), Object::Name(b"Fit".to_vec())],
+                    "D" => vec![0.into(), Object::Name(b"Fit".to_vec().into())],
                 },
             },
         );
@@ -664,9 +671,9 @@ mod tests {
                 "A" => dictionary! {
                     "S" => "SetOCGState",
                     "State" => vec![
-                        Object::Name(b"ON".to_vec()),
+                        Object::Name(b"ON".to_vec().into()),
                         Object::Reference((42, 0)),
-                        Object::Name(b"OFF".to_vec()),
+                        Object::Name(b"OFF".to_vec().into()),
                     ],
                     "PreserveRB" => Object::Boolean(false),
                 },
@@ -695,7 +702,7 @@ mod tests {
             &mut document,
             dictionary! {
                 "Dest" => dictionary! {
-                    "D" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+                    "D" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec().into())],
                 },
             },
         );
@@ -705,7 +712,7 @@ mod tests {
                 "A" => dictionary! {
                     "S" => "GoToR",
                     "F" => dictionary! { "UF" => Object::string_literal(b"other.pdf".to_vec()) },
-                    "D" => vec![2.into(), Object::Name(b"Fit".to_vec())],
+                    "D" => vec![2.into(), Object::Name(b"Fit".to_vec().into())],
                 },
             },
         );
@@ -814,7 +821,7 @@ mod tests {
             "Type" => "Page",
             "Parent" => pages_id,
         });
-        let dest = || vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())];
+        let dest = || vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec().into())];
         // /A wins over /Dest and /AA.
         let with_a = link_object(
             &mut document,

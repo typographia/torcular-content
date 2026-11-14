@@ -3397,7 +3397,7 @@ mod tests {
                 "Type" => "Font",
                 "Subtype" => "Type0",
                 "BaseFont" => "EmbeddedCID",
-                "Encoding" => Object::Name(encoding.to_vec()),
+                "Encoding" => Object::Name(encoding.to_vec().into()),
                 "DescendantFonts" => vec![Object::Reference(descendant_id)],
             });
             let dict = doc
@@ -3426,7 +3426,7 @@ mod tests {
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
             "Subtype" => "TrueType",
-            "BaseFont" => Object::Name(vec![0xCB, 0xCE, 0xCC, 0xE5]),
+            "BaseFont" => Object::Name(vec![0xCB, 0xCE, 0xCC, 0xE5].into()),
             "FirstChar" => 0,
             "LastChar" => 255,
         });
@@ -3484,7 +3484,7 @@ end"
             "Type" => "Font",
             "Subtype" => "Type0",
             "BaseFont" => "Arial",
-            "Encoding" => Object::Name(b"Identity-H".to_vec()),
+            "Encoding" => Object::Name(b"Identity-H".to_vec().into()),
             "DescendantFonts" => vec![Object::Reference(descendant_id)],
             "ToUnicode" => to_unicode_id,
         });
@@ -3588,7 +3588,7 @@ end"
             "Type" => "Font",
             "Subtype" => "Type0",
             "BaseFont" => "NotoSansSC",
-            "Encoding" => Object::Name(b"Identity-H".to_vec()),
+            "Encoding" => Object::Name(b"Identity-H".to_vec().into()),
             "DescendantFonts" => vec![Object::Reference(descendant_id)],
         });
         let dict = doc
@@ -3736,8 +3736,8 @@ end"
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(1),
-                Object::Name(b"H".to_vec()),
-                Object::Name(b"e".to_vec()),
+                Object::Name(b"H".to_vec().into()),
+                Object::Name(b"e".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -3789,7 +3789,7 @@ end"
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(2),
-                Object::Name(b"H".to_vec()),
+                Object::Name(b"H".to_vec().into()),
             ],
         });
         // A valid ToUnicode present alongside the Differences; the old early
@@ -3841,13 +3841,13 @@ end"
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(65),
-                Object::Name(b"A".to_vec()),
-                Object::Name(b"definitelyNotAGlyph".to_vec()),
-                Object::Name(b"B".to_vec()),
+                Object::Name(b"A".to_vec().into()),
+                Object::Name(b"definitelyNotAGlyph".to_vec().into()),
+                Object::Name(b"B".to_vec().into()),
                 Object::Integer(300),
-                Object::Name(b"C".to_vec()),
+                Object::Name(b"C".to_vec().into()),
                 Object::Integer(68),
-                Object::Name(b"D".to_vec()),
+                Object::Name(b"D".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -3886,7 +3886,7 @@ end"
             "Type" => "Font",
             "Subtype" => "Type0",
             "BaseFont" => "Test",
-            "Encoding" => Object::Name(b"UniJIS-UTF16-H".to_vec()),
+            "Encoding" => Object::Name(b"UniJIS-UTF16-H".to_vec().into()),
             "DescendantFonts" => vec![Object::Reference(descendant_id)],
         });
         let Object::Dictionary(dict) = doc.get_object(font_id).unwrap() else {
@@ -4020,7 +4020,7 @@ end"
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(65),
-                Object::Name(b"A".to_vec()),
+                Object::Name(b"A".to_vec().into()),
             ],
         });
         let to_unicode_id = doc.add_object(Stream::new(
@@ -4093,7 +4093,7 @@ end"
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(0x42),
-                Object::Name(b"A".to_vec()),
+                Object::Name(b"A".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4133,9 +4133,9 @@ end"
             "BaseEncoding" => "WinAnsiEncoding",
             "Differences" => vec![
                 Object::Integer(29),
-                Object::Name(b"fi".to_vec()),
-                Object::Name(b"ff".to_vec()),
-                Object::Name(b"ffi".to_vec()),
+                Object::Name(b"fi".to_vec().into()),
+                Object::Name(b"ff".to_vec().into()),
+                Object::Name(b"ffi".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4192,7 +4192,7 @@ end"
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(30),
-                Object::Name(b"lessequal".to_vec()),
+                Object::Name(b"lessequal".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4244,7 +4244,7 @@ mod type3_differences_tests {
             "FontMatrix" => vec![0.01.into(), 0.0.into(), 0.0.into(), 0.01.into(), 0.0.into(), 0.0.into()],
             "Encoding" => dictionary! {
                 "Type" => "Encoding",
-                "Differences" => vec![97.into(), Object::Name(b"rect".to_vec()), Object::Name(b"triangle".to_vec())],
+                "Differences" => vec![97.into(), Object::Name(b"rect".to_vec().into()), Object::Name(b"triangle".to_vec().into())],
             },
             "CharProcs" => dictionary! {
                 "rect" => Object::Reference(rect_id),
@@ -4279,8 +4279,8 @@ mod differences_base_suppression_tests {
                 "Type" => "Encoding",
                 "Differences" => vec![
                     97.into(),
-                    Object::Name(b"LW010000".to_vec()),
-                    Object::Name(b"LX010000".to_vec()),
+                    Object::Name(b"LW010000".to_vec().into()),
+                    Object::Name(b"LX010000".to_vec().into()),
                 ],
             },
         });
@@ -4302,7 +4302,7 @@ mod differences_base_suppression_tests {
             "BaseFont" => "Helvetica",
             "Encoding" => dictionary! {
                 "Type" => "Encoding",
-                "Differences" => vec![166.into(), Object::Name(b"Thorn".to_vec())],
+                "Differences" => vec![166.into(), Object::Name(b"Thorn".to_vec().into())],
             },
         });
         let dict = doc
@@ -4329,13 +4329,13 @@ mod differences_base_suppression_tests {
                 "Type" => "Encoding",
                 "Differences" => vec![
                     160.into(),
-                    Object::Name(b".notdef".to_vec()),
-                    Object::Name(b".notdef".to_vec()),
-                    Object::Name(b".notdef".to_vec()),
-                    Object::Name(b".notdef".to_vec()),
-                    Object::Name(b".notdef".to_vec()),
+                    Object::Name(b".notdef".to_vec().into()),
+                    Object::Name(b".notdef".to_vec().into()),
+                    Object::Name(b".notdef".to_vec().into()),
+                    Object::Name(b".notdef".to_vec().into()),
+                    Object::Name(b".notdef".to_vec().into()),
                     194.into(),
-                    Object::Name(b".notdef".to_vec()),
+                    Object::Name(b".notdef".to_vec().into()),
                 ],
             },
         });
@@ -4489,9 +4489,9 @@ cleartomark
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(0),
-                Object::Name(b"Gamma".to_vec()),
+                Object::Name(b"Gamma".to_vec().into()),
                 Object::Integer(13),
-                Object::Name(b"fl".to_vec()),
+                Object::Name(b"fl".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4555,7 +4555,7 @@ cleartomark
             "BaseEncoding" => "WinAnsiEncoding",
             "Differences" => vec![
                 Object::Integer(0),
-                Object::Name(b"Gamma".to_vec()),
+                Object::Name(b"Gamma".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4592,13 +4592,13 @@ cleartomark
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(128),
-                Object::Name(b"Euro".to_vec()),
+                Object::Name(b"Euro".to_vec().into()),
                 Object::Integer(186),
-                Object::Name(b"ordmasculine".to_vec()),
+                Object::Name(b"ordmasculine".to_vec().into()),
                 Object::Integer(225),
-                Object::Name(b"aacute".to_vec()),
+                Object::Name(b"aacute".to_vec().into()),
                 Object::Integer(243),
-                Object::Name(b"oacute".to_vec()),
+                Object::Name(b"oacute".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4630,7 +4630,7 @@ cleartomark
             "BaseEncoding" => "WinAnsiEncoding",
             "Differences" => vec![
                 Object::Integer(243),
-                Object::Name(b"oacute".to_vec()),
+                Object::Name(b"oacute".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4664,13 +4664,13 @@ cleartomark
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(32),
-                Object::Name(b"C20".to_vec()),
+                Object::Name(b"C20".to_vec().into()),
                 Object::Integer(44),
-                Object::Name(b"C2c".to_vec()),
+                Object::Name(b"C2c".to_vec().into()),
                 Object::Integer(80),
-                Object::Name(b"C50".to_vec()),
+                Object::Name(b"C50".to_vec().into()),
                 Object::Integer(114),
-                Object::Name(b"C72".to_vec()),
+                Object::Name(b"C72".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
@@ -4699,7 +4699,7 @@ cleartomark
             "Type" => "Encoding",
             "Differences" => vec![
                 Object::Integer(33),
-                Object::Name(b"C33".to_vec()),
+                Object::Name(b"C33".to_vec().into()),
             ],
         });
         let font_id = doc.add_object(dictionary! {
