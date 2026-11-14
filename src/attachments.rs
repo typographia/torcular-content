@@ -28,12 +28,12 @@ pub fn document_attachments(document: &Document) -> Vec<Attachment> {
 
 fn attachment_root(document: &Document) -> Option<&Dictionary> {
     let catalog = document.catalog().ok()?;
-    let names = match catalog.get(b"Names").ok()? {
+    let names = match catalog.get_opt(b"Names")? {
         Object::Reference(id) => document.get_dictionary(*id).ok()?,
         Object::Dictionary(dict) => dict,
         _ => return None,
     };
-    match names.get(b"EmbeddedFiles").ok()? {
+    match names.get_opt(b"EmbeddedFiles")? {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
         _ => None,
@@ -130,11 +130,11 @@ fn parse_filespec(document: &Document, name: &str, value: &Object) -> Option<Att
                 .ok()
                 .and_then(|object| object.as_dict().ok());
             let size = params
-                .and_then(|params| params.get(b"Size").ok())
+                .and_then(|params| params.get_opt(b"Size"))
                 .and_then(|object| object.as_i64().ok())
                 .and_then(|value| u64::try_from(value).ok());
             let modified = params
-                .and_then(|params| params.get(b"ModDate").ok())
+                .and_then(|params| params.get_opt(b"ModDate"))
                 .and_then(|object| object.as_str().ok())
                 .map(decode_pdf_string);
             (mime, size, modified)

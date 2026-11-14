@@ -166,7 +166,7 @@ fn page_marked_content_from_parent_tree(
 
 fn struct_parents(document: &Document, page: ObjectId) -> Option<u32> {
     let page = document.get_dictionary(page).ok()?;
-    u32::try_from(page.get(b"StructParents").ok()?.as_i64().ok()?).ok()
+    u32::try_from(page.get_opt(b"StructParents")?.as_i64().ok()?).ok()
 }
 
 /// Parses one parent-tree element and walks its `/P` chain.
@@ -239,7 +239,7 @@ fn collect_marked_content(
 
 fn structure_root(document: &Document) -> Option<&Dictionary> {
     let catalog = document.catalog().ok()?;
-    match catalog.get(b"StructTreeRoot").ok()? {
+    match catalog.get_opt(b"StructTreeRoot")? {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
         _ => None,
@@ -367,7 +367,7 @@ fn parse_element(
         .ok()
         .and_then(|value| value.as_reference().ok())
         .or(parent_page);
-    let attributes = match dict.get(b"A").ok() {
+    let attributes = match dict.get_opt(b"A") {
         Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
         Some(Object::Dictionary(dict)) => Some(dict),
         Some(Object::Array(array)) => array.iter().find_map(|item| match item {
@@ -380,10 +380,10 @@ fn parse_element(
     let actual_text = display_string(dict, attributes, b"ActualText");
     // pdf.js struct_tree.js `serializable`: Alt, then ActualText.
     let alt_text = display_string(dict, attributes, b"Alt").or_else(|| actual_text.clone());
-    let language = match dict.get(b"Lang").ok() {
+    let language = match dict.get_opt(b"Lang") {
         Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
         Some(Object::Name(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
-        _ => attributes.and_then(|attrs| match attrs.get(b"Lang").ok() {
+        _ => attributes.and_then(|attrs| match attrs.get_opt(b"Lang") {
             Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
             Some(Object::Name(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
             _ => None,
@@ -391,7 +391,7 @@ fn parse_element(
     };
     Some(StructureElement {
         structure_type,
-        title: dict.get(b"T").ok().and_then(|value| match value {
+        title: dict.get_opt(b"T").and_then(|value| match value {
             Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
             Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
             _ => None,

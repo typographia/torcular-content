@@ -343,8 +343,7 @@ impl ContentInterpreter {
             // emits one text-page character per code point at the same origin;
             // keep the whole advance on the last one so the text matrix still
             // moves by the ligature width.
-            let characters = input.text.chars().collect::<Vec<_>>();
-            let last = characters.len().saturating_sub(1);
+            let mut characters = input.text.chars().peekable();
             // Move the font name into a single-character glyph instead of
             // cloning it for every character; ligatures still need a clone
             // for all but their final character.
@@ -353,14 +352,19 @@ impl ContentInterpreter {
             // the text-to-user matrix (the pen adds it to the glyph y).
             let rise_device =
                 ((text_to_user.apply_xy(0.0, input.rise).1 - base_y) * 1_000_000.0).round() as i64;
-            for (index, ch) in characters.into_iter().enumerate() {
+            // These are invariant across the characters of a ligature.
+            let font_size_micro = (effective_size * 1_000_000.0).round() as i64;
+            let tfs_micro = (self.text_state.font_size * 1_000_000.0).round() as i64;
+            let trm_micro = trm.to_micro();
+            while let Some(ch) = characters.next() {
+                let last = characters.peek().is_none();
                 self.page.glyphs.push(Glyph {
                     text: ch.to_string(),
                     gid: input.gid,
                     text_object: self.text_object,
                     rise: rise_device,
                     mcid: input.mcid,
-                    font: if index == last {
+                    font: if last {
                         font_name.take().unwrap_or_default()
                     } else {
                         font_name.as_ref().cloned().unwrap_or_default()
@@ -369,23 +373,15 @@ impl ContentInterpreter {
                     // outside a scaled page (for example annotation
                     // appearances) otherwise looks one-point high to run and
                     // line grouping.
-                    font_size: (effective_size * 1_000_000.0).round() as i64,
+                    font_size: font_size_micro,
                     // pdf.js's textState.fontSize: the raw Tfs, whose
                     // change flushes the text chunk even when the device
                     // size is identical (unit-scaled vs direct fonts).
-                    tfs: (self.text_state.font_size * 1_000_000.0).round() as i64,
+                    tfs: tfs_micro,
                     origin,
-                    advance: if index == last {
-                        advance
-                    } else {
-                        Point::new(0, 0)
-                    },
-                    pen: if index == last {
-                        pen
-                    } else {
-                        Point::new(0, 0)
-                    },
-                    trm: trm.to_micro(),
+                    advance: if last { advance } else { Point::new(0, 0) },
+                    pen: if last { pen } else { Point::new(0, 0) },
+                    trm: trm_micro,
                     bbox_tight: input.bbox_tight,
                     bbox_loose: input.bbox_loose,
                     render_mode: self.text_state.render_mode,

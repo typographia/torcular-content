@@ -213,7 +213,7 @@ pub fn document_needs_appearances(document: &Document) -> bool {
 
 fn acroform(document: &Document) -> Option<&Dictionary> {
     let catalog = document.catalog().ok()?;
-    match catalog.get(b"AcroForm").ok()? {
+    match catalog.get_opt(b"AcroForm")? {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
         _ => None,
@@ -244,13 +244,13 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
     {
         merged.field_type = Some(field_type);
     }
-    if let Some(flags) = dict.get(b"Ff").ok().and_then(|object| object.as_i64().ok()) {
+    if let Some(flags) = dict.get_opt(b"Ff").and_then(|object| object.as_i64().ok()) {
         merged.flags = Some(flags as u32);
     }
-    if let Some(da) = string_value(dict.get(b"DA").ok()) {
+    if let Some(da) = string_value(dict.get_opt(b"DA")) {
         merged.default_appearance = Some(da);
     }
-    if let Some(alignment) = dict.get(b"Q").ok().and_then(|object| object.as_i64().ok()) {
+    if let Some(alignment) = dict.get_opt(b"Q").and_then(|object| object.as_i64().ok()) {
         merged.alignment = Some(alignment);
     }
     if let Some(max_len) = dict
@@ -261,10 +261,10 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
     {
         merged.max_len = Some(max_len as usize);
     }
-    if let Some(value) = field_value(document, dict.get(b"V").ok()) {
+    if let Some(value) = field_value(document, dict.get_opt(b"V")) {
         merged.value = Some(value);
     }
-    if let Some(value) = field_value(document, dict.get(b"DV").ok()) {
+    if let Some(value) = field_value(document, dict.get_opt(b"DV")) {
         merged.default_value = Some(value);
     }
     if let Some(options) = choice_options(document, dict) {
@@ -528,7 +528,7 @@ fn walk_field(
                 let is_submit = object
                     .as_dict()
                     .ok()
-                    .and_then(|dict| dict.get(b"S").ok())
+                    .and_then(|dict| dict.get_opt(b"S"))
                     .and_then(|object| object.as_name().ok())
                     .is_some_and(|name| name == b"SubmitForm");
                 is_submit.then(|| id.unwrap_or_else(|| {
@@ -645,10 +645,10 @@ fn read_actions(document: &Document, dict: &Dictionary) -> FieldActions {
         return FieldActions::default();
     };
     FieldActions {
-        calculate: action_script(document, actions.get(b"C").ok()),
-        format: action_script(document, actions.get(b"F").ok()),
-        validate: action_script(document, actions.get(b"V").ok()),
-        keystroke: action_script(document, actions.get(b"K").ok()),
+        calculate: action_script(document, actions.get_opt(b"C")),
+        format: action_script(document, actions.get_opt(b"F")),
+        validate: action_script(document, actions.get_opt(b"V")),
+        keystroke: action_script(document, actions.get_opt(b"K")),
     }
 }
 
@@ -657,12 +657,12 @@ fn action_script(document: &Document, entry: Option<&Object>) -> Option<String> 
     let dict = action.as_dict().ok()?;
     // Ignore non-JavaScript actions (sound, submit-form, …) rather than
     // trying to interpret their /JS key.
-    if let Some(subtype) = dict.get(b"S").ok().and_then(|object| object.as_name().ok()) {
+    if let Some(subtype) = dict.get_opt(b"S").and_then(|object| object.as_name().ok()) {
         if subtype != b"JavaScript" {
             return None;
         }
     }
-    javascript_text(document, dict.get(b"JS").ok()?)
+    javascript_text(document, dict.get_opt(b"JS")?)
 }
 
 fn javascript_text(document: &Document, object: &Object) -> Option<String> {

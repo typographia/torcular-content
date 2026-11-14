@@ -1800,7 +1800,7 @@ impl Interpreter {
                             Object::Name(name) => self.properties.get(name),
                             _ => None,
                         };
-                        dict.and_then(|dict| dict.get(b"ActualText").ok())
+                        dict.and_then(|dict| dict.get_opt(b"ActualText"))
                             .and_then(|object| decode_text_string(object).ok())
                     })
                     .filter(|text| !text.is_empty());
@@ -1812,7 +1812,7 @@ impl Interpreter {
                         Object::Name(name) => self.properties.get(name),
                         _ => None,
                     })
-                    .and_then(|dict| dict.get(b"MCID").ok())
+                    .and_then(|dict| dict.get_opt(b"MCID"))
                     .and_then(|value| value.as_i64().ok())
                     .filter(|value| *value >= 0)
                     .map(|value| value as u32);
@@ -3005,7 +3005,7 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
                     Object::Dictionary(dict) => dict,
                     _ => return None,
                 };
-                let intent = dict.get(b"Intent").ok()?;
+                let intent = dict.get_opt(b"Intent")?;
                 let has_view = match intent {
                     Object::Array(items) => items
                         .iter()
@@ -3074,7 +3074,7 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
         .filter_map(|(id, _)| {
             doc.get_dictionary(*id)
                 .ok()
-                .and_then(|dict| dict.get(b"Name").ok())
+                .and_then(|dict| dict.get_opt(b"Name"))
                 .and_then(|name| name.as_str().ok())
                 .map(Vec::from)
         })
@@ -3371,7 +3371,7 @@ fn extend_extgstates(
                 let transfer = mask
                     .get(b"TR2")
                     .ok()
-                    .or_else(|| mask.get(b"TR").ok())
+                    .or_else(|| mask.get_opt(b"TR"))
                     .and_then(|object| parse_function(doc, object));
                 // An alpha mask clears to transparent; a luminosity mask is
                 // cleared to /BC, default opaque black (pdfium
@@ -5087,7 +5087,7 @@ fn parse_shading(
             .ok()
             .and_then(|(_, object)| object.as_float().ok())?;
     }
-    let function = parse_function(doc, dict.get(b"Function").ok()?)?;
+    let function = parse_function(doc, dict.get_opt(b"Function")?)?;
     let color_space = dict
         .get(b"ColorSpace")
         .ok()
@@ -5296,7 +5296,7 @@ fn parse_mesh_shading(
     } else {
         color_space.components()
     };
-    let decode = numeric_array(doc, dict.get(b"Decode").ok()?)?;
+    let decode = numeric_array(doc, dict.get_opt(b"Decode")?)?;
     if decode.len() < 4 + color_components * 2 {
         return None;
     }
@@ -5779,7 +5779,7 @@ fn parse_sampled_shading(
                 )
             })
         });
-    let functions = match dict.get(b"Function").ok()? {
+    let functions = match dict.get_opt(b"Function")? {
         Object::Array(array) => array
             .iter()
             .filter_map(|function| parse_function(doc, function))
@@ -5877,15 +5877,15 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
             // path, like pdfium's CPDF_SampledFunction dimension check).
             let stream = function_stream?;
             let samples = parse_sampled_function(doc, dict, stream)?;
-            let domain = numeric_array(doc, dict.get(b"Domain").ok()?)
+            let domain = numeric_array(doc, dict.get_opt(b"Domain")?)
                 .filter(|values| values.len() >= 2)
                 .map(|values| [values[0], values[1]])
                 .unwrap_or([0.0, 1.0]);
             Some(ShadingFunction::Sampled { samples, domain })
         }
         2 => {
-            let c0 = components(doc, dict.get(b"C0").ok());
-            let c1 = components(doc, dict.get(b"C1").ok());
+            let c0 = components(doc, dict.get_opt(b"C0"));
+            let c1 = components(doc, dict.get_opt(b"C1"));
             let n = dict
                 .get_deref(b"N", doc)
                 .and_then(Object::as_float)
@@ -5900,8 +5900,8 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
                 .iter()
                 .filter_map(|function| parse_function(doc, function))
                 .collect::<Vec<_>>();
-            let bounds = numeric_array(doc, dict.get(b"Bounds").ok()?)?;
-            let encode = numeric_array(doc, dict.get(b"Encode").ok()?).unwrap_or_default();
+            let bounds = numeric_array(doc, dict.get_opt(b"Bounds")?)?;
+            let encode = numeric_array(doc, dict.get_opt(b"Encode")?).unwrap_or_default();
             Some(ShadingFunction::Stitching {
                 functions,
                 bounds,
@@ -5912,7 +5912,7 @@ fn parse_function(doc: &Document, object: &Object) -> Option<ShadingFunction> {
             let stream = function_stream?;
             let program =
                 parse_postscript(&String::from_utf8_lossy(&stream.get_plain_content().ok()?));
-            let range = numeric_array(doc, dict.get(b"Range").ok()?)?;
+            let range = numeric_array(doc, dict.get_opt(b"Range")?)?;
             Some(ShadingFunction::Type4 {
                 program,
                 outputs: range.len() / 2,
@@ -5930,7 +5930,7 @@ fn parse_sampled_function(
     dict: &torcular_syntax::Dictionary,
     stream: &torcular_syntax::lopdf::Stream,
 ) -> Option<Arc<Vec<Vec<f32>>>> {
-    let size = numeric_array(doc, dict.get(b"Size").ok()?)?;
+    let size = numeric_array(doc, dict.get_opt(b"Size")?)?;
     if size.len() != 1 {
         return None;
     }
@@ -5947,7 +5947,7 @@ fn parse_sampled_function(
         return None;
     }
     let bits = bits as u32;
-    let range = numeric_array(doc, dict.get(b"Range").ok()?)?;
+    let range = numeric_array(doc, dict.get_opt(b"Range")?)?;
     if range.len() < 2 || range.len() % 2 != 0 {
         return None;
     }
@@ -6058,7 +6058,7 @@ fn jbig2_globals(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Opt
         Object::Array(array) => array.iter().find_map(|object| {
             let (_, object) = doc.dereference(object).ok()?;
             let dict = object.as_dict().ok()?;
-            dict.get(b"JBIG2Globals").ok()?;
+            dict.get_opt(b"JBIG2Globals")?;
             Some(dict)
         })?,
         _ => return None,

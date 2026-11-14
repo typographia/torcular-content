@@ -123,7 +123,7 @@ fn page_info(
 
     // /UserUnit is page-local, not inherited (ISO 32000-1 Table 30; pdf.js
     // document.js:189-232).
-    let user_unit_micro = match page.get(b"UserUnit").ok() {
+    let user_unit_micro = match page.get_opt(b"UserUnit") {
         None => 1_000_000,
         Some(object) => object
             .as_float()

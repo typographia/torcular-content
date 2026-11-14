@@ -36,7 +36,7 @@ pub fn document_page_labels(document: &Document) -> Vec<PageLabel> {
 
 fn page_labels_root(document: &Document) -> Option<&Dictionary> {
     let catalog = document.catalog().ok()?;
-    match catalog.get(b"PageLabels").ok()? {
+    match catalog.get_opt(b"PageLabels")? {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
         _ => None,
@@ -92,7 +92,7 @@ fn format_label(entry_page: u32, page: u32, dict: &Dictionary) -> String {
         .and_then(|object| object.as_str().ok())
         .map(decode_pdf_string)
         .unwrap_or_default();
-    let style = dict.get(b"S").ok().and_then(|object| object.as_name().ok());
+    let style = dict.get_opt(b"S").and_then(|object| object.as_name().ok());
     let start = dict
         .get(b"St")
         .ok()

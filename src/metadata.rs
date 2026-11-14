@@ -52,7 +52,7 @@ pub fn document_metadata(document: &Document) -> DocumentMetadata {
 }
 
 fn info_dictionary(document: &Document) -> Option<&torcular_syntax::Dictionary> {
-    match document.trailer.get(b"Info").ok()? {
+    match document.trailer.get_opt(b"Info")? {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
         _ => None,
@@ -61,7 +61,7 @@ fn info_dictionary(document: &Document) -> Option<&torcular_syntax::Dictionary> 
 
 fn xmp_packet(document: &Document) -> Option<Vec<u8>> {
     let catalog = document.catalog().ok()?;
-    let object = match catalog.get(b"Metadata").ok()? {
+    let object = match catalog.get_opt(b"Metadata")? {
         Object::Reference(id) => document.get_object(*id).ok()?,
         object => object,
     };
