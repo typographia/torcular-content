@@ -2634,7 +2634,7 @@ impl Interpreter {
 
         let first_text = glyphs[span.start..first_end]
             .iter()
-            .map(|glyph| glyph.text.as_str())
+            .map(|glyph| glyph.text.as_ref())
             .collect::<String>();
         // pdfium also treats the run as RTL when the preceding text object was
         // RTL and the replacement itself resolves RTL (cpdf_textpage.cpp:1192).
@@ -2648,7 +2648,7 @@ impl Interpreter {
                 .map_or(0, |index| index + 1);
             let previous_text = glyphs[previous_start..span.start]
                 .iter()
-                .map(|glyph| glyph.text.as_str())
+                .map(|glyph| glyph.text.as_ref())
                 .collect::<String>();
             base_direction(&previous_text) == torcular_layout::TextDirection::Rtl
         };
@@ -2700,7 +2700,7 @@ impl Interpreter {
                 *ch
             };
             let mut glyph = first.clone();
-            glyph.text = text.to_string();
+            glyph.text = text.to_string().into();
             glyph.gid = 0;
             glyph.origin = origin;
             glyph.flags.actual_text = true;
@@ -7611,7 +7611,7 @@ end
         let text = page
             .glyphs
             .iter()
-            .map(|glyph| glyph.text.as_str())
+            .map(|glyph| glyph.text.as_ref())
             .collect::<String>();
         assert_eq!(text, "Regenerated");
     }
@@ -7685,7 +7685,7 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| glyph.text.as_str())
+            .map(|glyph| glyph.text.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(texts.concat(), "On", "got {texts:?}");
     }
@@ -7699,7 +7699,7 @@ end
 
         assert_eq!(page.glyphs.len(), 1);
         let glyph = &page.glyphs[0];
-        assert_eq!(glyph.text, "A");
+        assert_eq!(glyph.text.as_ref(), "A");
         assert_eq!(glyph.origin.x, 100_000_000);
         assert_eq!(glyph.origin.y, 200_000_000);
         assert_eq!(glyph.advance.x, 7_200_000);
@@ -7889,7 +7889,7 @@ end
         assert_eq!(
             replaced
                 .iter()
-                .map(|glyph| glyph.text.as_str())
+                .map(|glyph| glyph.text.as_ref())
                 .collect::<Vec<_>>(),
             ["ם", "]", "("]
         );
@@ -7927,7 +7927,7 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| glyph.text.as_str())
+            .map(|glyph| glyph.text.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(texts, ["x", "y", "z"]);
         assert_eq!(page.glyphs[0].origin, Point::new(20_000_000, 200_000_000));
@@ -7955,7 +7955,7 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| glyph.text.as_str())
+            .map(|glyph| glyph.text.as_ref())
             .collect::<Vec<_>>();
         // U+0001 (non-printable ASCII) becomes a space, U+03A9 survives,
         // U+FFFD is dropped and the trailing B is kept.
@@ -8063,7 +8063,7 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| glyph.text.as_str())
+            .map(|glyph| glyph.text.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(texts, ["a", "b", "c"]);
         // Two 6-point glyphs give a 12-point rect, 20..32.  An RTL source
@@ -8243,7 +8243,7 @@ end
 
         assert_eq!(page.glyphs.len(), 1);
         let glyph = &page.glyphs[0];
-        assert_eq!(glyph.text, "中");
+        assert_eq!(glyph.text.as_ref(), "中");
         assert_eq!(glyph.gid, 1);
         assert_eq!(glyph.advance.x, 6_000_000);
     }
@@ -9749,7 +9749,7 @@ end
         assert_eq!(style.join, StrokeJoin::Round);
         assert_eq!(style.miter_limit, 3.0);
         assert_eq!(style.dash, vec![2.0, 1.0]);
-        assert_eq!(layout.glyphs[0].font, "Courier");
+        assert_eq!(layout.glyphs[0].font.as_ref(), "Courier");
         assert_eq!(layout.glyphs[0].font_size, 20_000_000);
     }
 
@@ -9943,7 +9943,7 @@ end
         use torcular_layout::{Glyph, GlyphFlags, Point, Rect, TextDirection};
         let font_size: i64 = 1_000_000;
         let mk_glyph = |x: i64, text: &str| Glyph {
-            text: text.to_string(),
+            text: text.into(),
             gid: 0,
             text_object: 0,
             mcid: None,
@@ -10029,7 +10029,7 @@ end
         let diagnostics = interpreter.diagnostics().to_vec();
         let page = interpreter.finish();
         assert_eq!(page.glyphs.len(), 1);
-        assert_eq!(page.glyphs[0].text, "A");
+        assert_eq!(page.glyphs[0].text.as_ref(), "A");
         assert!(diagnostics.iter().any(|line| line.contains("Missing")));
     }
 

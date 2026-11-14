@@ -4,6 +4,10 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
 pub mod annotations;
 pub mod attachments;
 pub mod cmap;
@@ -226,7 +230,7 @@ pub struct GlyphInput {
     pub gid: u32,
     /// Marked-content id of the enclosing marked-content span.
     pub mcid: Option<u32>,
-    pub font: String,
+    pub font: std::sync::Arc<str>,
     pub w_glyph: f64,
     pub font_matrix_a: f64,
     pub tj: f64,
@@ -256,6 +260,9 @@ pub struct ContentInterpreter {
     pub ctm: Matrix,
     pub text_object: u32,
     pub page: LayoutPage,
+    /// Shared one-character strings; a page often repeats the same glyph
+    /// text thousands of times.
+    glyph_text: FxHashMap<char, Arc<str>>,
 }
 
 impl ContentInterpreter {
@@ -266,7 +273,17 @@ impl ContentInterpreter {
             ctm: Matrix::IDENTITY,
             text_object: 0,
             page,
+            glyph_text: FxHashMap::default(),
         }
+    }
+
+    fn intern_glyph_text(&mut self, ch: char) -> Arc<str> {
+        if let Some(text) = self.glyph_text.get(&ch) {
+            return Arc::clone(text);
+        }
+        let text: Arc<str> = ch.to_string().into();
+        self.glyph_text.insert(ch, Arc::clone(&text));
+        text
     }
 
     /// Records a glyph whose width has already been resolved from the font
@@ -343,7 +360,6 @@ impl ContentInterpreter {
             // emits one text-page character per code point at the same origin;
             // keep the whole advance on the last one so the text matrix still
             // moves by the ligature width.
-            let mut characters = input.text.chars().peekable();
             // Move the font name into a single-character glyph instead of
             // cloning it for every character; ligatures still need a clone
             // for all but their final character.
@@ -356,43 +372,50 @@ impl ContentInterpreter {
             let font_size_micro = (effective_size * 1_000_000.0).round() as i64;
             let tfs_micro = (self.text_state.font_size * 1_000_000.0).round() as i64;
             let trm_micro = trm.to_micro();
+            macro_rules! push_glyph {
+                ($ch:expr, $text:expr, $last:expr) => {
+                    self.page.glyphs.push(Glyph {
+                        text: $text,
+                        gid: input.gid,
+                        text_object: self.text_object,
+                        rise: rise_device,
+                        mcid: input.mcid,
+                        font: if $last {
+                            font_name.take().unwrap_or_default()
+                        } else {
+                            font_name.as_ref().cloned().unwrap_or_default()
+                        },
+                        // The effective size after the text matrix and CTM.
+                        // Text outside a scaled page (for example annotation
+                        // appearances) otherwise looks one-point high to run
+                        // and line grouping.
+                        font_size: font_size_micro,
+                        // pdf.js's textState.fontSize: the raw Tfs, whose
+                        // change flushes the text chunk even when the device
+                        // size is identical (unit-scaled vs direct fonts).
+                        tfs: tfs_micro,
+                        origin,
+                        advance: if $last { advance } else { Point::new(0, 0) },
+                        pen: if $last { pen } else { Point::new(0, 0) },
+                        trm: trm_micro,
+                        bbox_tight: input.bbox_tight,
+                        bbox_loose: input.bbox_loose,
+                        render_mode: self.text_state.render_mode,
+                        dir: if is_rtl_char($ch) {
+                            TextDirection::Rtl
+                        } else {
+                            TextDirection::Ltr
+                        },
+                        vertical: input.vertical,
+                        flags: torcular_layout::GlyphFlags::default(),
+                    });
+                };
+            }
+            let mut characters = input.text.chars().peekable();
             while let Some(ch) = characters.next() {
                 let last = characters.peek().is_none();
-                self.page.glyphs.push(Glyph {
-                    text: ch.to_string(),
-                    gid: input.gid,
-                    text_object: self.text_object,
-                    rise: rise_device,
-                    mcid: input.mcid,
-                    font: if last {
-                        font_name.take().unwrap_or_default()
-                    } else {
-                        font_name.as_ref().cloned().unwrap_or_default()
-                    },
-                    // The effective size after the text matrix and CTM.  Text
-                    // outside a scaled page (for example annotation
-                    // appearances) otherwise looks one-point high to run and
-                    // line grouping.
-                    font_size: font_size_micro,
-                    // pdf.js's textState.fontSize: the raw Tfs, whose
-                    // change flushes the text chunk even when the device
-                    // size is identical (unit-scaled vs direct fonts).
-                    tfs: tfs_micro,
-                    origin,
-                    advance: if last { advance } else { Point::new(0, 0) },
-                    pen: if last { pen } else { Point::new(0, 0) },
-                    trm: trm_micro,
-                    bbox_tight: input.bbox_tight,
-                    bbox_loose: input.bbox_loose,
-                    render_mode: self.text_state.render_mode,
-                    dir: if is_rtl_char(ch) {
-                        TextDirection::Rtl
-                    } else {
-                        TextDirection::Ltr
-                    },
-                    vertical: input.vertical,
-                    flags: torcular_layout::GlyphFlags::default(),
-                });
+                let text = self.intern_glyph_text(ch);
+                push_glyph!(ch, text, last);
             }
         }
         self.text_matrix = Matrix::translate(dx, dy).then(self.text_matrix);

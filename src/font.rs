@@ -56,7 +56,7 @@ fn hinting_enabled() -> bool {
 
 #[derive(Clone)]
 pub struct Font {
-    pub base_name: String,
+    pub base_name: std::sync::Arc<str>,
     pub first_char: u16,
     pub widths: Vec<f64>,
     /// `/Widths` was present, even if it was empty.  A missing `/Widths`
@@ -177,7 +177,7 @@ impl std::fmt::Debug for Font {
 impl Default for Font {
     fn default() -> Self {
         Self {
-            base_name: String::new(),
+            base_name: std::sync::Arc::from(""),
             first_char: 0,
             widths: Vec::new(),
             has_widths: false,
@@ -515,7 +515,7 @@ impl Font {
     /// or null font resource.
     pub fn helvetica() -> Self {
         Self {
-            base_name: "Helvetica".to_string(),
+            base_name: std::sync::Arc::from("Helvetica"),
             ..Self::default()
         }
     }
@@ -533,7 +533,7 @@ impl Font {
         let mut base_bytes: &[u8] = b"";
         if let Ok(name) = dict.get_deref(b"BaseFont", doc).and_then(Object::as_name) {
             base_bytes = name;
-            font.base_name = String::from_utf8_lossy(name).into_owned();
+            font.base_name = String::from_utf8_lossy(name).into_owned().into();
         }
 
         if let Ok(subtype) = dict.get_deref(b"Subtype", doc).and_then(Object::as_name) {
@@ -552,7 +552,7 @@ impl Font {
                         font.gbk = true;
                         font.cid_from_code = cmap::predefined(b"GBK-EUC-H");
                         font.cid_unicode = cmap::adobe_gb1_ucs2();
-                        font.base_name = name.to_string();
+                        font.base_name = name.to_string().into();
                     }
                 }
             }
@@ -3416,7 +3416,7 @@ mod tests {
         let font = Font::from_dict(&doc, &dict);
         assert!(font.composite);
         assert!(font.gb2312);
-        assert_eq!(font.base_name, "SimSun");
+        assert_eq!(font.base_name.as_ref(), "SimSun");
         assert_eq!(font.width(0x20), 500.0);
         assert_eq!(font.width(0x41), 500.0);
         assert_eq!(font.width(0x1f), 0.0);
