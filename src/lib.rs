@@ -82,17 +82,16 @@ fn is_ignorable_text(text: &str) -> bool {
 /// standard implementation.
 #[inline]
 pub(crate) fn round_to_i64(value: f64) -> i64 {
-    // 2^63: beyond this the cast saturates, and the fraction adjustment
-    // could overflow.
-    if !value.is_finite() || value.abs() >= 9_223_372_036_854_775_808.0 {
-        return value.round() as i64;
-    }
+    // The hardware conversion saturates at i64::MAX/MIN for non-finite or
+    // out-of-range values, which is also what `f64::round() as i64` does.
+    // The saturating adjustment keeps NaN (fraction comparisons false) and
+    // infinities (cast already at an extreme) on the same path.
     let truncated = value as i64;
     let fraction = value - truncated as f64;
     if fraction >= 0.5 {
-        truncated + 1
+        truncated.saturating_add(1)
     } else if fraction <= -0.5 {
-        truncated - 1
+        truncated.saturating_sub(1)
     } else {
         truncated
     }
