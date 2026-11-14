@@ -29,7 +29,7 @@ pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::Font;
 pub use forms::{build_submit_request, document_form_fields, FieldActions, FieldType, FormField, SubmitRequest};
-pub use interp::{page_fonts, page_fonts_with_search, InterpretError, Interpreter};
+pub use interp::{page_fonts, page_fonts_with_search, FontCache, InterpretError, Interpreter};
 pub use labels::{document_page_labels, PageLabel};
 pub use links::{document_links, Link, LinkTarget};
 pub use metadata::{document_metadata, DocumentMetadata};
@@ -222,11 +222,74 @@ impl TextState {
     }
 }
 
+/// Decoded text for one character code without forcing every code through an
+/// allocation.  Most codes map to one `char`; ligatures and multi-codepoint
+/// ToUnicode entries keep an owned string; simple-font tables share theirs.
+#[derive(Clone, Debug)]
+pub enum DecodedText {
+    Char(char),
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl DecodedText {
+    /// True when the text carries no visible character: empty, or only
+    /// zero-width format marks.
+    pub fn is_ignorable(&self) -> bool {
+        fn ignorable(ch: char) -> bool {
+            matches!(
+                ch,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
+        }
+        match self {
+            Self::Char(ch) => ignorable(*ch),
+            Self::Shared(text) => text.is_empty() || text.chars().all(ignorable),
+            Self::Owned(text) => text.is_empty() || text.chars().all(ignorable),
+        }
+    }
+
+    /// Decode ToUnicode units, keeping the common single-BMP-unit case as a
+    /// `char`.
+    pub fn from_utf16(units: &[u16]) -> Self {
+        if let [unit] = units {
+            if let Some(ch) = char::from_u32(u32::from(*unit)) {
+                return Self::Char(ch);
+            }
+        }
+        Self::Owned(String::from_utf16_lossy(units))
+    }
+}
+
+impl From<char> for DecodedText {
+    fn from(ch: char) -> Self {
+        Self::Char(ch)
+    }
+}
+
+impl From<&str> for DecodedText {
+    fn from(text: &str) -> Self {
+        Self::Owned(text.to_string())
+    }
+}
+
+impl From<String> for DecodedText {
+    fn from(text: String) -> Self {
+        Self::Owned(text)
+    }
+}
+
+impl From<Arc<str>> for DecodedText {
+    fn from(text: Arc<str>) -> Self {
+        Self::Shared(text)
+    }
+}
+
 /// The resolved inputs for one glyph.  Grouped so the interpreter API does not
 /// grow an argument list per PDF text parameter.
 #[derive(Clone, Debug)]
 pub struct GlyphInput {
-    pub text: String,
+    pub text: DecodedText,
     pub gid: u32,
     /// Marked-content id of the enclosing marked-content span.
     pub mcid: Option<u32>,
@@ -345,7 +408,7 @@ impl ContentInterpreter {
         // characters.  The advance still has to be applied so the following
         // visible glyphs stay in place.
         let effective_size = trm.a.hypot(trm.b).min(trm.c.hypot(trm.d));
-        let visible = effective_size >= MIN_TEXT_SIZE && !is_ignorable_text(&input.text);
+        let visible = effective_size >= MIN_TEXT_SIZE && !input.text.is_ignorable();
         if visible {
             let advance = Point::new(
                 ((next_x - base_x) * 1_000_000.0).round() as i64,
@@ -411,11 +474,32 @@ impl ContentInterpreter {
                     });
                 };
             }
-            let mut characters = input.text.chars().peekable();
-            while let Some(ch) = characters.next() {
-                let last = characters.peek().is_none();
-                let text = self.intern_glyph_text(ch);
-                push_glyph!(ch, text, last);
+            match input.text {
+                DecodedText::Char(ch) => {
+                    let text = self.intern_glyph_text(ch);
+                    push_glyph!(ch, text, true);
+                }
+                DecodedText::Shared(text) => {
+                    let single = text.chars().take(2).count() == 1;
+                    let mut characters = text.chars().peekable();
+                    while let Some(ch) = characters.next() {
+                        let last = characters.peek().is_none();
+                        let glyph_text = if last && single {
+                            Arc::clone(&text)
+                        } else {
+                            self.intern_glyph_text(ch)
+                        };
+                        push_glyph!(ch, glyph_text, last);
+                    }
+                }
+                DecodedText::Owned(text) => {
+                    let mut characters = text.chars().peekable();
+                    while let Some(ch) = characters.next() {
+                        let last = characters.peek().is_none();
+                        let glyph_text = self.intern_glyph_text(ch);
+                        push_glyph!(ch, glyph_text, last);
+                    }
+                }
             }
         }
         self.text_matrix = Matrix::translate(dx, dy).then(self.text_matrix);

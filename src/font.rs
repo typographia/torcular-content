@@ -35,7 +35,7 @@ use crate::cmap::EmbeddedCmap;
 use crate::standard_font_cid::{is_arial_black, unicode_for_cid, is_calibri};
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
-use crate::{cmap, Matrix};
+use crate::{cmap, DecodedText, Matrix};
 
 /// TrueType hinting opt-in.  Off by default: skrifa's embedded TT
 /// interpreter diverges from pdfium's FreeType build (see
@@ -125,7 +125,7 @@ pub struct Font {
     /// present, pdfium extracts the CID value itself as a UTF-16 code unit.
     pub identity_encoding: bool,
     /// A simple-font code → text map built from its encoding.
-    pub simple_text: HashMap<u8, String>,
+    pub simple_text: HashMap<u8, Arc<str>>,
     /// A simple-font code → glyph-name map from `/Encoding /Differences`.
     /// The PDF encoding is authoritative over the font program's built-in
     /// encoding, and outline lookups need the names, not just the text.
@@ -1053,7 +1053,7 @@ impl Font {
                         .glyph_id(&font, code, code_len)
                         .map(|gid| u32::from(gid)),
                     Err(_) => substitute
-                        .cff_gid(self.decode(code, code_len).chars().next(), code)
+                        .cff_gid(self.decode_char(code, code_len), code)
                         .map(|gid| u32::from(gid)),
                 };
                 if let Some(gid) = gid {
@@ -1119,7 +1119,7 @@ impl Font {
                 }
             }
             if let Some(font) = substitute.cff_font() {
-                let ch = self.decode(code, code_len).chars().next();
+                let ch = self.decode_char(code, code_len);
                 if let Some(gid) = substitute.cff_gid(ch, code) {
                     let font_width = substitute.cff_gid_width(gid);
                     if let Some((dx, scale_x)) = self.spacing_adjust(code, font_width, size) {
@@ -1469,7 +1469,7 @@ impl Font {
             if self.cid_from_code.is_some()
                 && font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf)
             {
-                if let Some(ch) = self.decode(code, code_len).chars().next() {
+                if let Some(ch) = self.decode_char(code, code_len) {
                     if let Some(gid) = font.charmap().map(ch) {
                         return Some(gid.to_u32());
                     }
@@ -1535,9 +1535,29 @@ impl Font {
     }
 
     pub fn decode(&self, code: u32, code_len: u8) -> String {
+        match self.decode_text(code, code_len) {
+            DecodedText::Char(ch) => ch.to_string(),
+            DecodedText::Shared(text) => text.to_string(),
+            DecodedText::Owned(text) => text,
+        }
+    }
+
+    /// The first character of the decoded text, without building a `String`
+    /// for the common single-character case.
+    pub fn decode_char(&self, code: u32, code_len: u8) -> Option<char> {
+        match self.decode_text(code, code_len) {
+            DecodedText::Char(ch) => Some(ch),
+            DecodedText::Shared(text) => text.chars().next(),
+            DecodedText::Owned(text) => text.chars().next(),
+        }
+    }
+
+    /// Decode one character code, keeping single-character mappings as a
+    /// `char` and simple-font table entries shared.
+    pub fn decode_text(&self, code: u32, code_len: u8) -> DecodedText {
         if let Some(map) = &self.to_unicode {
             if let Some(units) = map.get(code, code_len) {
-                return String::from_utf16_lossy(&units);
+                return DecodedText::from_utf16(&units);
             }
         }
         if !self.unicode_utf16 {
@@ -1548,7 +1568,7 @@ impl Font {
                 // surrogate pairs — pdf.js issue16176.pdf).
                 if let Some(unicode) = map.get(&self.cid(code)) {
                     if let Some(ch) = char::from_u32(*unicode) {
-                        return ch.to_string();
+                        return DecodedText::Char(ch);
                     }
                 }
             }
@@ -1556,7 +1576,7 @@ impl Font {
         if (self.shift_jis || self.gbk) && code_len > 0 {
             let bytes = code.to_be_bytes();
             let start = 4usize.saturating_sub(usize::from(code_len));
-            return self.decode_legacy(&bytes[start..]);
+            return DecodedText::Owned(self.decode_legacy(&bytes[start..]));
         }
         if self.standard_font_cid {
             // Arial Black descendants diverge from the Helvetica glyph
@@ -1567,14 +1587,11 @@ impl Font {
                 is_arial_black(&self.base_name),
                 is_calibri(&self.base_name),
             ) {
-                return ch.to_string();
+                return DecodedText::Char(ch);
             }
         }
         if (self.unicode_utf16 || self.identity_encoding) && code <= u32::from(u16::MAX) {
-            return char::decode_utf16([code as u16])
-                .next()
-                .map(|value| value.unwrap_or('\u{FFFD}').to_string())
-                .unwrap_or_else(|| "\u{FFFD}".to_string());
+            return DecodedText::Char(char::from_u32(code).unwrap_or('\u{FFFD}'));
         }
         if !self.composite {
             // /Differences explicitly names this code /.notdef: the font has
@@ -1587,18 +1604,18 @@ impl Font {
                 .get(code as usize)
                 .is_some_and(|name| name == ".notdef")
             {
-                return " ".to_string();
+                return DecodedText::Char(' ');
             }
             if let Some(text) = self.simple_text.get(&(code as u8)) {
-                return text.clone();
+                return DecodedText::Shared(Arc::clone(text));
             }
         }
         if self.composite {
-            "\u{FFFD}".to_string()
+            DecodedText::Char('\u{FFFD}')
         } else {
             match code as u8 {
-                0 => "\u{FFFD}".to_string(),
-                byte => char::from(byte).to_string(),
+                0 => DecodedText::Char('\u{FFFD}'),
+                byte => DecodedText::Char(char::from(byte)),
             }
         }
     }
@@ -1651,7 +1668,10 @@ impl Font {
                     if self
                         .simple_text
                         .get(&code)
-                        .is_some_and(|mapped| mapped == &ch.to_string())
+                        .is_some_and(|mapped| {
+                            let mut buf = [0u8; 4];
+                            mapped.as_ref() == ch.encode_utf8(&mut buf)
+                        })
                     {
                         encoded = Some(code);
                         break;
@@ -1717,7 +1737,7 @@ impl Font {
                 else {
                     continue;
                 };
-                self.simple_text.insert(code as u8, ch.to_string());
+                self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
             }
             return;
         }
@@ -1741,7 +1761,7 @@ impl Font {
                 else {
                     continue;
                 };
-                self.simple_text.insert(code as u8, ch.to_string());
+                self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
             }
         }
     }
@@ -1758,7 +1778,7 @@ impl Font {
                     continue;
                 }
                 if let Some(DifferencesText::Unicode(text)) = differences_name_text(name, false) {
-                    self.simple_text.insert(code as u8, text);
+                    self.simple_text.insert(code as u8, Arc::from(text));
                 }
             }
             return;
@@ -1778,7 +1798,7 @@ impl Font {
                     continue;
                 };
                 if let Some(DifferencesText::Unicode(text)) = differences_name_text(name, false) {
-                    self.simple_text.insert(code as u8, text);
+                    self.simple_text.insert(code as u8, Arc::from(text));
                 }
             }
         }
@@ -1995,7 +2015,7 @@ impl Font {
                     if let Some(ch) =
                         char::from_u32(u32::from(glyph.utf16_code_unit()))
                     {
-                        self.simple_text.insert(code as u8, ch.to_string());
+                        self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
                     }
                 }
             }
@@ -2105,7 +2125,7 @@ impl Font {
                             });
                         if let Some(text) = text {
                             if !text.is_empty() {
-                                self.simple_text.insert(code, text);
+                                self.simple_text.insert(code, Arc::from(text));
                             }
                         }
                     }
@@ -2170,7 +2190,7 @@ impl Font {
             for (code, unicode) in table.iter().enumerate() {
                 if *unicode != 0 {
                     if let Some(ch) = char::from_u32(u32::from(*unicode)) {
-                        self.simple_text.insert(code as u8, ch.to_string());
+                        self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
                     }
                 }
             }
@@ -2219,7 +2239,7 @@ impl Font {
                         if let Some(text) = differences_name_text(&name, force_hex) {
                             match text {
                                 DifferencesText::Unicode(text) => {
-                                    self.simple_text.insert(code as u8, text);
+                                    self.simple_text.insert(code as u8, Arc::from(text));
                                 }
                                 DifferencesText::CharCode(fallback) => {
                                     // pdf.js evaluator.js:3943-3954: when
@@ -2253,18 +2273,18 @@ impl Font {
                                         .flatten();
                                     match base_rescue {
                                         Some(text) => {
-                                            self.simple_text.insert(code as u8, text);
+                                            self.simple_text.insert(code as u8, Arc::from(text));
                                         }
                                         None => {
                                             if let Some(ch) = char::from_u32(fallback) {
                                                 self.simple_text
-                                                    .insert(code as u8, ch.to_string());
+                                                    .insert(code as u8, Arc::from(ch.to_string()));
                                             }
                                         }
                                     }
                                 }
                                 DifferencesText::Ligature(text) => {
-                                    self.simple_text.insert(code as u8, text.to_string());
+                                    self.simple_text.insert(code as u8, Arc::from(text));
                                 }
                             }
                         }
@@ -2297,7 +2317,7 @@ impl Font {
                     _ => None,
                 };
                 if let Some(character) = character {
-                    self.simple_text.insert(code, character.to_string());
+                    self.simple_text.insert(code, Arc::from(character.to_string()));
                 }
                 code = code.wrapping_add(1);
             }

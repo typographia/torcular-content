@@ -1350,7 +1350,7 @@ mod tests {
         println!("resolved family: {:?}", substitute.family);
         let font = crate::Font {
             base_name: "Calibri,Italic".into(),
-            simple_text: HashMap::from([(b'f', "f".to_string()), (b'i', "i".to_string())]),
+            simple_text: HashMap::from([(b'f', "f".into()), (b'i', "i".into())]),
             substitute: Some(substitute),
             ..crate::Font::default()
         };

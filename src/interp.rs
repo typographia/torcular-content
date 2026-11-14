@@ -167,6 +167,37 @@ enum FormKey {
     Content(usize),
 }
 
+/// Cross-page cache of parsed font dictionaries.
+///
+/// A page's `/Font` resources are rebuilt for every page, and an embedded
+/// font program or `/ToUnicode` CMap can be large.  Keying by the font
+/// dictionary's object id keeps one parsed `Font` per document instead of
+/// re-reading, re-decompressing and re-parsing it on every page.  The cache
+/// is bounded; after the limit, fonts are still parsed correctly but not
+/// retained.
+#[derive(Default)]
+pub struct FontCache {
+    fonts: FxHashMap<ObjectId, Arc<Font>>,
+}
+
+const FONT_CACHE_LIMIT: usize = 256;
+
+impl FontCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, id: ObjectId) -> Option<Arc<Font>> {
+        self.fonts.get(&id).cloned()
+    }
+
+    fn insert(&mut self, id: ObjectId, font: &Arc<Font>) {
+        if self.fonts.len() < FONT_CACHE_LIMIT {
+            self.fonts.insert(id, Arc::clone(font));
+        }
+    }
+}
+
 pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
@@ -255,7 +286,27 @@ impl Interpreter {
         page_box: PageBox,
         search: &crate::substitute::FontSearch,
     ) -> Self {
-        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, false)
+        Self::for_page_with_search_and_fonts(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            search,
+            &mut FontCache::new(),
+        )
+    }
+
+    /// [`Interpreter::for_page_with_search`] with a cache shared across
+    /// pages of one document.
+    pub fn for_page_with_search_and_fonts(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+        fonts: &mut FontCache,
+    ) -> Self {
+        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, false, fonts)
     }
 
     /// Builds a layout-only interpreter for text extraction.
@@ -288,7 +339,27 @@ impl Interpreter {
         page_box: PageBox,
         search: &crate::substitute::FontSearch,
     ) -> Self {
-        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, true)
+        Self::for_text_with_search_and_fonts(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            search,
+            &mut FontCache::new(),
+        )
+    }
+
+    /// [`Interpreter::for_text_with_search`] with a cache shared across
+    /// pages of one document.
+    pub fn for_text_with_search_and_fonts(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+        fonts: &mut FontCache,
+    ) -> Self {
+        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, true, fonts)
     }
 
     fn for_page_in_mode(
@@ -298,8 +369,9 @@ impl Interpreter {
         page_box: PageBox,
         search: &crate::substitute::FontSearch,
         text_only: bool,
+        font_cache: &mut FontCache,
     ) -> Self {
-        let fonts = page_fonts_arc_with_search(doc, page_id, search);
+        let fonts = page_fonts_arc_with_search(doc, page_id, search, font_cache);
         let properties = collect_properties(doc, page_id);
         let color_spaces = if text_only {
             BTreeMap::new()
@@ -2807,7 +2879,7 @@ impl Interpreter {
             // extraction must not pay for Type2/CFF charstring interpretation.
             let has_outline = !self.text_only
                 && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
-            let glyph_text = font.decode(code, actual_len);
+            let glyph_text = font.decode_text(code, actual_len);
             self.core.record_glyph(GlyphInput {
                 text: glyph_text,
                 gid: code,
@@ -3194,10 +3266,11 @@ fn page_fonts_arc_with_search(
     doc: &Document,
     page_id: ObjectId,
     search: &crate::substitute::FontSearch,
+    cache: &mut FontCache,
 ) -> BTreeMap<Vec<u8>, Arc<Font>> {
     let mut fonts = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_fonts_arc(doc, resource, search, &mut fonts);
+        extend_fonts_arc(doc, resource, search, &mut fonts, cache);
     }
     fonts
 }
@@ -3231,6 +3304,7 @@ fn extend_fonts_arc(
     resource: &torcular_syntax::Dictionary,
     search: &crate::substitute::FontSearch,
     fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
+    cache: &mut FontCache,
 ) {
     let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
         return;
@@ -3239,17 +3313,25 @@ fn extend_fonts_arc(
         if fonts.contains_key(name) {
             continue;
         }
-        let dict = match value {
-            Object::Reference(id) => doc.get_dictionary(*id).ok(),
-            Object::Dictionary(dict) => Some(dict),
-            _ => None,
+        let (dict, cached_id) = match value {
+            Object::Reference(id) => (doc.get_dictionary(*id).ok(), Some(*id)),
+            Object::Dictionary(dict) => (Some(dict), None),
+            _ => (None, None),
         };
-        if let Some(dict) = dict {
-            fonts.insert(
-                name.clone(),
-                Arc::new(Font::from_dict_with_search(doc, dict, search)),
-            );
-        }
+        let Some(dict) = dict else {
+            continue;
+        };
+        let font = match cached_id.and_then(|id| cache.get(id)) {
+            Some(font) => font,
+            None => {
+                let font = Arc::new(Font::from_dict_with_search(doc, dict, search));
+                if let Some(id) = cached_id {
+                    cache.insert(id, &font);
+                }
+                font
+            }
+        };
+        fonts.insert(name.clone(), font);
     }
 }
 
@@ -3771,7 +3853,8 @@ fn build_resource_maps(
     cache: &mut ResourceCache,
 ) -> ResourceMaps {
     let mut maps = ResourceMaps::default();
-    extend_fonts_arc(doc, resource, search, &mut maps.fonts);
+    let mut font_cache = FontCache::default();
+    extend_fonts_arc(doc, resource, search, &mut maps.fonts, &mut font_cache);
     if !text_only {
         extend_images(doc, resource, &mut maps.images);
         extend_shadings(doc, resource, &mut maps.shadings);
