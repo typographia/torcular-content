@@ -29,8 +29,13 @@ pub struct TextSpans {
     pub stray_show_ops: Vec<std::ops::Range<usize>>,
     /// Text objects that directly contain an inline image.  Removing the
     /// whole object would lose the image, so the surgery reports them and
-    /// keeps the object unless the caller decides otherwise.
+    /// keeps the object; the text-show operators *inside* such an object
+    /// are listed separately in [`Self::inline_object_show_ops`] so the
+    /// surgery can strip the text while keeping the image.
     pub objects_with_inline: Vec<std::ops::Range<usize>>,
+    /// Show-operator ranges inside objects that carry an inline image.
+    /// Disjoint from [`Self::objects`] (those objects stay whole).
+    pub inline_object_show_ops: Vec<std::ops::Range<usize>>,
     /// Inline images whose `EI` terminator could not be located; their data
     /// runs to the end of the stream.
     pub ambiguous_images: usize,
@@ -39,7 +44,9 @@ pub struct TextSpans {
 impl TextSpans {
     /// True when the stream has no text to remove.
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.stray_show_ops.is_empty()
+        self.objects.is_empty()
+            && self.stray_show_ops.is_empty()
+            && self.inline_object_show_ops.is_empty()
     }
 
     /// The removed bytes if all text objects were spliced out (before any
@@ -158,6 +165,10 @@ pub fn scan_text_spans(data: &[u8]) -> TextSpans {
                     b"Tj" | b"TJ" | b"'" | b"\"" => {
                         if text_start.is_none() {
                             spans.stray_show_ops.push(word_start..at);
+                        } else if text_inline {
+                            // Inside an object that also carries an inline
+                            // image: the object stays, its text goes.
+                            spans.inline_object_show_ops.push(word_start..at);
                         }
                     }
                     _ => {}
@@ -393,6 +404,19 @@ mod tests {
         assert_eq!(spans.ambiguous_images, 1);
         assert_eq!(spans.inline_images.len(), 1);
         assert!(spans.objects.is_empty());
+    }
+
+    #[test]
+    fn inline_object_show_ops_are_recorded_separately() {
+        let data = b"BT q BI /W 1 /H 1 ID \x00 EI Q (x) Tj ET";
+        let spans = scan_text_spans(data);
+        assert!(spans.objects.is_empty());
+        assert_eq!(spans.objects_with_inline.len(), 1);
+        assert_eq!(spans.inline_object_show_ops.len(), 1);
+        let show = &spans.inline_object_show_ops[0];
+        assert_eq!(&data[show.clone()], b"Tj");
+        // The image span is untouched by the show-op range.
+        assert!(spans.inline_images[0].end <= show.start);
     }
 
     #[test]
