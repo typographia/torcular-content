@@ -345,6 +345,10 @@ impl ContentInterpreter {
             // moves by the ligature width.
             let characters = input.text.chars().collect::<Vec<_>>();
             let last = characters.len().saturating_sub(1);
+            // Move the font name into a single-character glyph instead of
+            // cloning it for every character; ligatures still need a clone
+            // for all but their final character.
+            let mut font_name = Some(input.font);
             // Device rise: the y displacement the rise contributes through
             // the text-to-user matrix (the pen adds it to the glyph y).
             let rise_device =
@@ -356,7 +360,11 @@ impl ContentInterpreter {
                     text_object: self.text_object,
                     rise: rise_device,
                     mcid: input.mcid,
-                    font: input.font.clone(),
+                    font: if index == last {
+                        font_name.take().unwrap_or_default()
+                    } else {
+                        font_name.as_ref().cloned().unwrap_or_default()
+                    },
                     // The effective size after the text matrix and CTM.  Text
                     // outside a scaled page (for example annotation
                     // appearances) otherwise looks one-point high to run and

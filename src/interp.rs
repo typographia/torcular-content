@@ -2805,7 +2805,7 @@ impl Interpreter {
                 && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
             let glyph_text = font.decode(code, actual_len);
             self.core.record_glyph(GlyphInput {
-                text: glyph_text.clone(),
+                text: glyph_text,
                 gid: code,
                 rise: self.core.text_state.rise,
                 mcid: self.mcid_stack.last().copied().flatten(),
