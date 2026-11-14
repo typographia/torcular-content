@@ -189,6 +189,9 @@ pub struct Interpreter {
     diagnostics: Vec<String>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: Arc<ExtGStateMap>,
+    /// Active form ExtGState overrides, innermost last.  Lookups scan this
+    /// before the page map, so entering a form does not merge/clone its map.
+    extgstate_scopes: Vec<Arc<ExtGStateMap>>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
     ocg_states: BTreeMap<ObjectId, bool>,
@@ -343,6 +346,7 @@ impl Interpreter {
             diagnostics: Vec::new(),
             images,
             extgstates: Arc::new(extgstates),
+            extgstate_scopes: Vec::new(),
             shadings,
             forms,
             ocg_states,
@@ -636,9 +640,9 @@ impl Interpreter {
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
         let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
-        let merged_extgstates =
-            merge_extgstates(&self.extgstates, &form.resources.extgstates);
-        let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
+        let saved_extgstate_scopes = self.extgstate_scopes.len();
+        self.extgstate_scopes
+            .push(Arc::clone(&form.resources.extgstates));
         let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
         let merged_patterns = merge_resources(&self.patterns, &form.resources.patterns);
@@ -659,7 +663,7 @@ impl Interpreter {
 
         self.fonts = saved_fonts;
         self.images = saved_images;
-        self.extgstates = saved_extgstates;
+        self.extgstate_scopes.truncate(saved_extgstate_scopes);
         self.shadings = saved_shadings;
         self.patterns = saved_patterns;
         self.shading_patterns = saved_shading_patterns;
@@ -748,9 +752,9 @@ impl Interpreter {
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
         let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
-        let merged_extgstates =
-            merge_extgstates(&self.extgstates, &form.resources.extgstates);
-        let saved_extgstates = std::mem::replace(&mut self.extgstates, merged_extgstates);
+        let saved_extgstate_scopes = self.extgstate_scopes.len();
+        self.extgstate_scopes
+            .push(Arc::clone(&form.resources.extgstates));
         let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
         let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
         let merged_patterns = merge_resources(&self.patterns, &form.resources.patterns);
@@ -849,7 +853,7 @@ impl Interpreter {
 
         self.fonts = saved_fonts;
         self.images = saved_images;
-        self.extgstates = saved_extgstates;
+        self.extgstate_scopes.truncate(saved_extgstate_scopes);
         self.shadings = saved_shadings;
         self.patterns = saved_patterns;
         self.shading_patterns = saved_shading_patterns;
@@ -1252,7 +1256,7 @@ impl Interpreter {
             }
             "gs" => {
                 if let Some(Object::Name(name)) = operation.operands.first() {
-                    if let Some(state) = self.extgstates.get(name).cloned() {
+                    if let Some(state) = self.extgstate_lookup(name) {
                         self.fill_alpha = state.fill_alpha.clamp(0.0, 1.0);
                         self.stroke_alpha = state.stroke_alpha.clamp(0.0, 1.0);
                         // A later `gs` replaces the current soft mask rather
@@ -4312,21 +4316,14 @@ fn merge_resources<K: Ord + Clone, V: Clone>(
     merged
 }
 
-/// The ExtGState map can be huge (PGF repeats 2,296 entries on every glyph
-/// form).  When the parent map is empty, share the child's map instead of
-/// cloning thousands of entries on every form entry.
-fn merge_extgstates(
-    parent: &ExtGStateMap,
-    child: &Arc<ExtGStateMap>,
-) -> Arc<ExtGStateMap> {
-    if parent.is_empty() {
-        return Arc::clone(child);
+impl Interpreter {
+    fn extgstate_lookup(&self, name: &[u8]) -> Option<ExtGState> {
+        self.extgstate_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+            .or_else(|| self.extgstates.get(name).cloned())
     }
-    let mut merged = parent.clone();
-    for (name, value) in child.iter() {
-        merged.insert(name.clone(), value.clone());
-    }
-    Arc::new(merged)
 }
 
 fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
