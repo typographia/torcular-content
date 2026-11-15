@@ -3015,6 +3015,7 @@ impl Interpreter {
             tfs: clamp_i32(tfs_micro),
             rise: clamp_i32(rise_device),
             vertical: font.vertical,
+            metric_bits: GlyphStyle::compute_metrics(trm_abcd, font.vertical),
         });
         // Fixed-width simple fonts are the common case: iterate the byte
         // slices directly instead of collecting them into a Vec first.
