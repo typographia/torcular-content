@@ -1198,7 +1198,7 @@ fn font_entry(
 /// returning a self-contained font blob per face.  `None` means the layout is
 /// unusable and the caller should read the whole file.
 fn read_font_metadata(path: &Path, limit: usize) -> Option<Vec<(u32, Vec<u8>)>> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::io::Read as _;
 
     let mut file = std::fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len() as usize;

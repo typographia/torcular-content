@@ -736,6 +736,15 @@ impl Interpreter {
         (self.core.page, display_list)
     }
 
+    /// Finishes the page without building runs, lines or blocks.
+    ///
+    /// Text-page consumers order glyphs themselves; skipping the layout
+    /// grouping keeps their cost proportional to the glyph count and avoids
+    /// constructing a paragraph model they never read.
+    pub fn finish_ungrouped(self) -> LayoutPage {
+        self.core.page
+    }
+
     fn take_display_list(&mut self) -> DisplayList {
         while self.frames.len() > 1 {
             let frame = self.frames.pop().expect("checked above");
@@ -2116,22 +2125,26 @@ impl Interpreter {
             }
             "T*" => self.next_line(),
             "Tj" => {
+                self.core.show_object = self.core.show_object.wrapping_add(1);
                 if let Some(Object::String(bytes, _)) = operands.first() {
                     self.show_string(bytes);
                 }
             }
             "TJ" => {
+                self.core.show_object = self.core.show_object.wrapping_add(1);
                 if let Some(Object::Array(items)) = operands.first() {
                     self.show_array(items);
                 }
             }
             "'" => {
+                self.core.show_object = self.core.show_object.wrapping_add(1);
                 self.next_line();
                 if let Some(Object::String(bytes, _)) = operands.first() {
                     self.show_string(bytes);
                 }
             }
             "\"" => {
+                self.core.show_object = self.core.show_object.wrapping_add(1);
                 if let Some(value) = number(&operands, 0) {
                     self.core.text_state.word_spacing = value;
                 }
@@ -3010,6 +3023,7 @@ impl Interpreter {
             font_size: font_size_micro,
             font: font_id,
             text_object: self.core.text_object,
+            show_object: self.core.show_object,
             mcid,
             tfs: clamp_i32(tfs_micro),
             rise: clamp_i32(rise_device),

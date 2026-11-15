@@ -22,6 +22,7 @@ pub mod outline;
 pub mod page;
 pub mod standard_font_cid;
 pub mod structure;
+pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
 
@@ -383,6 +384,7 @@ pub struct ContentInterpreter {
     pub text_matrix: Matrix,
     pub ctm: Matrix,
     pub text_object: u32,
+    pub show_object: u32,
     pub page: LayoutPage,
     /// Store loose boxes/render modes in the parallel paint vector.
     pub paint_glyphs: bool,
@@ -398,6 +400,7 @@ impl ContentInterpreter {
             text_matrix: Matrix::IDENTITY,
             ctm: Matrix::IDENTITY,
             text_object: 0,
+            show_object: 0,
             page,
             paint_glyphs: true,
             font_ids: FxHashMap::default(),
@@ -591,6 +594,7 @@ impl ContentInterpreter {
                     font_size: font_size_micro,
                     font: font_id,
                     text_object: self.text_object,
+                    show_object: self.show_object,
                     mcid,
                     tfs: clamp_i32(tfs_micro),
                     rise: clamp_i32(rise_device),

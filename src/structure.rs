@@ -78,18 +78,7 @@ pub enum StructureRef {
 pub fn document_structure(document: &Document) -> Option<StructureTree> {
     let root = structure_root(document)?;
     let mut tree = StructureTree::default();
-    if let Ok(map) = root.get_deref(b"RoleMap", document) {
-        if let Ok(dict) = map.as_dict() {
-            for (name, value) in dict.iter() {
-                if let Ok(standard) = value.as_name() {
-                    tree.role_map.insert(
-                        String::from_utf8_lossy(name).into_owned(),
-                        String::from_utf8_lossy(standard).into_owned(),
-                    );
-                }
-            }
-        }
-    }
+    tree.role_map = parse_role_map(document, root);
     if root.get(b"ParentTree").is_ok() {
         tree.parent_tree_present = true;
         if let Ok(parent_tree) = root.get_deref(b"ParentTree", document) {
@@ -237,6 +226,26 @@ fn collect_marked_content(
     }
 }
 
+fn parse_role_map(
+    document: &Document,
+    root: &Dictionary,
+) -> BTreeMap<String, String> {
+    let mut map_out = BTreeMap::new();
+    if let Ok(map) = root.get_deref(b"RoleMap", document) {
+        if let Ok(dict) = map.as_dict() {
+            for (name, value) in dict.iter() {
+                if let Ok(standard) = value.as_name() {
+                    map_out.insert(
+                        String::from_utf8_lossy(name).into_owned(),
+                        String::from_utf8_lossy(standard).into_owned(),
+                    );
+                }
+            }
+        }
+    }
+    map_out
+}
+
 fn structure_root(document: &Document) -> Option<&Dictionary> {
     let catalog = document.catalog().ok()?;
     match catalog.get_opt(b"StructTreeRoot")? {
@@ -353,6 +362,20 @@ fn parse_element(
     role_map: &BTreeMap<String, String>,
     depth: usize,
 ) -> Option<StructureElement> {
+    let mut element = parse_element_fields(document, dict, parent_page, role_map)?;
+    element.kids = dict
+        .get(b"K")
+        .map(|kids| parse_kids(document, kids, element.page, role_map, depth))
+        .unwrap_or_default();
+    Some(element)
+}
+
+fn parse_element_fields(
+    document: &Document,
+    dict: &Dictionary,
+    parent_page: Option<ObjectId>,
+    role_map: &BTreeMap<String, String>,
+) -> Option<StructureElement> {
     // A structure element; `/S` is required for a well-formed one.
     let raw_type = dict
         .get(b"S")
@@ -405,10 +428,7 @@ fn parse_element(
             .ok()
             .and_then(|value| value.as_i64().ok())
             .map(|value| value.max(0) as u32),
-        kids: dict
-            .get(b"K")
-            .map(|kids| parse_kids(document, kids, page, role_map, depth))
-            .unwrap_or_default(),
+        kids: Vec::new(),
     })
 }
 
@@ -920,5 +940,265 @@ mod tests {
         });
         doc.trailer.set("Root", catalog_id);
         assert!(document_structure(&doc).is_none());
+    }
+
+    #[test]
+    fn page_structure_reads_only_the_requested_page() {
+        let (doc, page_id, _p_elem_id) = tagged_document();
+        let nodes = page_structure(&doc, page_id).expect("tagged document");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].structure_type, "Section");
+        let paragraph = nodes[0]
+            .kids
+            .first()
+            .expect("paragraph below the mapped Section");
+        assert_eq!(paragraph.structure_type, "P");
+        assert_eq!(paragraph.mcids, vec![0]);
+        assert!(page_structure(&doc, (999, 0)).unwrap().is_empty());
+    }
+}
+
+
+/// A page-local slice of the structure tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageStructureNode {
+    pub structure_type: String,
+    pub actual_text: Option<String>,
+    pub alt_text: Option<String>,
+    pub page: Option<ObjectId>,
+    /// MCIDs directly attached to this element.
+    pub mcids: Vec<u32>,
+    pub kids: Vec<PageStructureNode>,
+}
+
+/// Parse only the structure elements that name content on `page_id`.
+///
+/// [`document_structure`] materialises the whole tree, which is expensive for
+/// a 127k-object tagged document when the caller asks for one page.  This
+/// walker reads `/K` one node at a time and prunes subtrees whose `/Pg` names
+/// another page.
+pub fn page_structure(document: &Document, page_id: ObjectId) -> Option<Vec<PageStructureNode>> {
+    let root = structure_root(document)?;
+    let role_map = parse_role_map(document, root);
+    let membership = page_parent_mcids(document, page_id);
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut direct = Vec::new();
+    if let Ok(kids) = root.get(b"K") {
+        parse_page_kids(
+            document,
+            kids,
+            None,
+            page_id,
+            &membership,
+            &role_map,
+            &mut visited,
+            0,
+            &mut direct,
+            &mut out,
+        );
+    }
+    if !direct.is_empty() {
+        out.push(PageStructureNode {
+            structure_type: "NonStruct".to_string(),
+            page: Some(page_id),
+            mcids: direct,
+            ..PageStructureNode::default()
+        });
+    }
+    Some(out)
+}
+
+fn page_parent_mcids(document: &Document, page_id: ObjectId) -> BTreeSet<u32> {
+    let Some(key) = struct_parents(document, page_id) else {
+        return BTreeSet::new();
+    };
+    let Some(root) = structure_root(document) else {
+        return BTreeSet::new();
+    };
+    let Some(parent_tree) = root
+        .get_deref(b"ParentTree", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+    else {
+        return BTreeSet::new();
+    };
+    let Some(entries) = parent_tree_array(document, parent_tree, key, 0) else {
+        return BTreeSet::new();
+    };
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            entry
+                .as_ref()
+                .and_then(|_| u32::try_from(index).ok())
+        })
+        .collect()
+}
+
+fn parent_tree_array(
+    document: &Document,
+    node: &Dictionary,
+    key: u32,
+    depth: usize,
+) -> Option<Vec<Option<StructureRef>>> {
+    if depth > 32 {
+        return None;
+    }
+    if let Ok(nums) = node.get_deref(b"Nums", document).and_then(Object::as_array) {
+        let mut iter = nums.iter();
+        while let (Some(key_obj), Some(value)) = (iter.next(), iter.next()) {
+            if key_obj.as_i64().ok() == Some(i64::from(key)) {
+                return Some(parent_tree_refs(document, value));
+            }
+        }
+    }
+    if let Ok(kids) = node.get_deref(b"Kids", document).and_then(Object::as_array) {
+        for kid in kids {
+            let dict = match kid {
+                Object::Reference(id) => document.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            if let Some(dict) = dict {
+                if let Some(found) = parent_tree_array(document, dict, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_page_kids(
+    document: &Document,
+    kids: &Object,
+    inherited_page: Option<ObjectId>,
+    page_id: ObjectId,
+    membership: &BTreeSet<u32>,
+    role_map: &BTreeMap<String, String>,
+    visited: &mut BTreeSet<ObjectId>,
+    depth: usize,
+    direct: &mut Vec<u32>,
+    out: &mut Vec<PageStructureNode>,
+) {
+    if depth > 64 {
+        return;
+    }
+    let items: Vec<Object> = match kids {
+        Object::Array(array) => array.to_vec(),
+        single => vec![single.clone()],
+    };
+    for item in &items {
+        match item {
+            Object::Integer(mcid) if *mcid >= 0 => {
+                let mcid = *mcid as u32;
+                if membership.contains(&mcid) || inherited_page == Some(page_id) {
+                    direct.push(mcid);
+                }
+            }
+            Object::Reference(id) => {
+                if !visited.insert(*id) {
+                    continue;
+                }
+                if let Ok(dict) = document.get_dictionary(*id) {
+                    parse_page_node(
+                        document,
+                        dict,
+                        inherited_page,
+                        page_id,
+                        membership,
+                        role_map,
+                        visited,
+                        depth + 1,
+                        direct,
+                        out,
+                    );
+                }
+            }
+            Object::Dictionary(dict) => parse_page_node(
+                document,
+                dict,
+                inherited_page,
+                page_id,
+                membership,
+                role_map,
+                visited,
+                depth + 1,
+                direct,
+                out,
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_page_node(
+    document: &Document,
+    dict: &Dictionary,
+    inherited_page: Option<ObjectId>,
+    page_id: ObjectId,
+    membership: &BTreeSet<u32>,
+    role_map: &BTreeMap<String, String>,
+    visited: &mut BTreeSet<ObjectId>,
+    depth: usize,
+    direct: &mut Vec<u32>,
+    out: &mut Vec<PageStructureNode>,
+) {
+    let node_type = dict
+        .get(b"Type")
+        .ok()
+        .and_then(|value| value.as_name().ok());
+    match node_type {
+        Some(b"MCR") => {
+            let page = dict
+                .get(b"Pg")
+                .ok()
+                .and_then(|value| value.as_reference().ok())
+                .or(inherited_page);
+            let mcid = marked_content_id(dict);
+            if page == Some(page_id) || (page.is_none() && membership.contains(&mcid)) {
+                direct.push(mcid);
+            }
+        }
+        Some(b"OBJR") => {}
+        _ => {
+            let Some(fields) = parse_element_fields(document, dict, inherited_page, role_map)
+            else {
+                return;
+            };
+            let page = fields.page.or(inherited_page);
+            if page.is_some_and(|page| page != page_id) {
+                return;
+            }
+            let mut node = PageStructureNode {
+                structure_type: fields.structure_type,
+                actual_text: fields.actual_text,
+                alt_text: fields.alt_text,
+                page: page.or(Some(page_id)),
+                mcids: fields.mcid.into_iter().collect(),
+                kids: Vec::new(),
+            };
+            if let Ok(kids) = dict.get(b"K") {
+                parse_page_kids(
+                    document,
+                    kids,
+                    page,
+                    page_id,
+                    membership,
+                    role_map,
+                    visited,
+                    depth + 1,
+                    &mut node.mcids,
+                    &mut node.kids,
+                );
+            }
+            if !node.mcids.is_empty() || !node.kids.is_empty() {
+                out.push(node);
+            }
+        }
     }
 }
