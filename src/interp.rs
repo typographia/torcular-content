@@ -522,6 +522,12 @@ impl Interpreter {
         self.build_line_text = enabled;
     }
 
+    /// Skip the loose glyph box and render-mode side table when the caller
+    /// does not serialize or translate per-glyph paint data.
+    pub fn set_paint_glyphs(&mut self, enabled: bool) {
+        self.core.set_paint_glyphs(enabled);
+    }
+
     pub fn run(&mut self, content: &[u8]) -> Result<(), InterpretError> {
         let content = Content::decode(content).map_err(|err| InterpretError {
             message: format!("content stream decode failed: {err}"),
@@ -2748,6 +2754,7 @@ impl Interpreter {
         let page = &mut self.core.page;
         let texts = &page.texts;
         let glyphs = &mut page.glyphs;
+        let paint_enabled = page.paint.len() == glyphs.len();
         let end = glyphs.len();
         if span.start >= end {
             return;
@@ -2759,16 +2766,25 @@ impl Interpreter {
             .map_or(end, |offset| span.start + offset);
         let first = glyphs[span.start].clone();
         let mut first_tight = first.bbox_tight;
-        let mut first_loose = first.bbox_loose;
-        for glyph in &glyphs[span.start + 1..first_end] {
-            first_tight = first_tight.union(glyph.bbox_tight);
-            first_loose = first_loose.union(glyph.bbox_loose);
+        let mut first_loose = if paint_enabled {
+            page.paint[span.start].bbox_loose
+        } else {
+            first.bbox_tight
+        };
+        for index in span.start + 1..first_end {
+            first_tight = first_tight.union(glyphs[index].bbox_tight);
+            if paint_enabled {
+                first_loose = first_loose.union(page.paint[index].bbox_loose);
+            }
         }
         // An ActualText consisting only of non-printable ASCII, U+FFFD or
         // above replaces the span with nothing at all (pdfium
         // cpdf_textpage.cpp:1161-1171).
         if !span.actual.chars().any(is_printable_actual_text) {
             glyphs.drain(span.start..end);
+            if paint_enabled {
+                page.paint.drain(span.start..end);
+            }
             return;
         }
         let chars: Vec<char> = span
@@ -2854,6 +2870,7 @@ impl Interpreter {
         let mut direction = base;
 
         let mut synthetic = Vec::with_capacity(chars.len());
+        let mut synthetic_paint = Vec::with_capacity(chars.len());
         for (index, ch) in chars.iter().enumerate() {
             let index = index as i64;
             if is_rtl_char(*ch) {
@@ -2889,15 +2906,23 @@ impl Interpreter {
                 left.max(right),
                 first_tight.top,
             );
-            glyph.bbox_loose = Rect::new(
-                left.min(right),
-                first_loose.bottom,
-                left.max(right),
-                first_loose.top,
-            );
             synthetic.push(glyph);
+            if paint_enabled {
+                synthetic_paint.push(torcular_layout::GlyphPaint {
+                    bbox_loose: Rect::new(
+                        left.min(right),
+                        first_loose.bottom,
+                        left.max(right),
+                        first_loose.top,
+                    ),
+                    render_mode: page.paint[span.start].render_mode,
+                });
+            }
         }
         glyphs.splice(span.start..end, synthetic);
+        if paint_enabled {
+            page.paint.splice(span.start..end, synthetic_paint);
+        }
     }
 
     fn show_array(&mut self, items: &[Object]) {
@@ -2989,7 +3014,11 @@ impl Interpreter {
         let w_glyph = font.width(code);
         let w_text = w_glyph * font.font_matrix_a;
         let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
-        let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
+        let bbox_loose = if self.core.paint_glyphs {
+            transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3])
+        } else {
+            torcular_layout::Rect::ZERO
+        };
 
         let origin_offset = if font.vertical {
             let (v1x, v1y) = font.vertical_origin(code);
@@ -10076,7 +10105,7 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
-        assert_eq!(page.glyphs[0].render_mode, 3);
+        assert_eq!(page.paint[0].render_mode, 3);
     }
 
     /// Evaluates a stitching function with 199 sub-functions (like
@@ -10188,8 +10217,6 @@ end
             pen: Point::new(0, 0),
             trm: [1_000_000, 0, 0, 1_000_000, 0, 0],
             bbox_tight: Rect::new(x, 0, x + 600_000, font_size),
-            bbox_loose: Rect::new(x, 0, x + 600_000, font_size),
-            render_mode: 0,
             dir: TextDirection::Ltr,
             vertical: false,
             flags: GlyphFlags::default(),

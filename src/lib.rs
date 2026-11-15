@@ -37,7 +37,7 @@ pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
-use torcular_layout::{FontId, Glyph, GlyphText, LayoutPage, Point, Rect, TextDirection};
+use torcular_layout::{FontId, Glyph, GlyphPaint, GlyphText, LayoutPage, Point, Rect, TextDirection};
 
 /// Text rendered below this effective size (after the text matrix and CTM)
 /// is invisible in practice and is not part of pdfium's text page.
@@ -375,6 +375,8 @@ pub struct ContentInterpreter {
     pub ctm: Matrix,
     pub text_object: u32,
     pub page: LayoutPage,
+    /// Store loose boxes/render modes in the parallel paint vector.
+    pub paint_glyphs: bool,
     /// Interned font names for this page.
     font_ids: FxHashMap<Arc<str>, FontId>,
     font_ptr_ids: FxHashMap<usize, FontId>,
@@ -388,9 +390,14 @@ impl ContentInterpreter {
             ctm: Matrix::IDENTITY,
             text_object: 0,
             page,
+            paint_glyphs: true,
             font_ids: FxHashMap::default(),
             font_ptr_ids: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn set_paint_glyphs(&mut self, enabled: bool) {
+        self.paint_glyphs = enabled;
     }
 
     pub(crate) fn font_id_for(&mut self, font: &Arc<str>) -> FontId {
@@ -568,8 +575,6 @@ impl ContentInterpreter {
                         pen: if $last { pen } else { Point::new(0, 0) },
                         trm: trm_micro,
                         bbox_tight: input.bbox_tight,
-                        bbox_loose: input.bbox_loose,
-                        render_mode: self.text_state.render_mode,
                         dir: if is_rtl_char($ch) {
                             TextDirection::Rtl
                         } else {
@@ -578,6 +583,12 @@ impl ContentInterpreter {
                         vertical: input.vertical,
                         flags: torcular_layout::GlyphFlags::default(),
                     });
+                    if self.paint_glyphs {
+                        self.page.paint.push(GlyphPaint {
+                            bbox_loose: input.bbox_loose,
+                            render_mode: self.text_state.render_mode,
+                        });
+                    }
                 };
             }
             match input.text {
