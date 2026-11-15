@@ -2781,6 +2781,7 @@ impl Interpreter {
         }
         if !span.actual.chars().any(is_printable_actual_text) {
             page.glyphs.drain(span.start..end);
+            page.bboxes.drain(span.start..end);
             if paint_enabled {
                 page.paint.drain(span.start..end);
             }
@@ -2801,6 +2802,7 @@ impl Interpreter {
             .collect();
         if chars.is_empty() {
             page.glyphs.drain(span.start..end);
+            page.bboxes.drain(span.start..end);
             if paint_enabled {
                 page.paint.drain(span.start..end);
             }
@@ -2861,6 +2863,7 @@ impl Interpreter {
         let paint = paint_enabled.then(|| page.paint[span.start]);
 
         let mut synthetic = Vec::with_capacity(chars.len());
+        let mut synthetic_bboxes = Vec::with_capacity(chars.len());
         let mut synthetic_paint = Vec::with_capacity(chars.len());
         for (index, ch) in chars.iter().enumerate() {
             let index = index as i64;
@@ -2899,13 +2902,8 @@ impl Interpreter {
                 left.max(right),
                 first_tight.top,
             );
-            glyph.bbox_delta = [
-                bbox.left.wrapping_sub(origin.x),
-                bbox.bottom.wrapping_sub(origin.y),
-                bbox.right.wrapping_sub(origin.x),
-                bbox.top.wrapping_sub(origin.y),
-            ];
             synthetic.push(glyph);
+            synthetic_bboxes.push(bbox);
             if let Some(paint) = paint {
                 synthetic_paint.push(torcular_layout::GlyphPaint {
                     bbox_loose: Rect::new(
@@ -2922,6 +2920,7 @@ impl Interpreter {
             }
         }
         page.glyphs.splice(span.start..end, synthetic);
+        page.bboxes.splice(span.start..end, synthetic_bboxes);
         if paint_enabled {
             page.paint.splice(span.start..end, synthetic_paint);
         }

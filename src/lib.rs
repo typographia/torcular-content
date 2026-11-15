@@ -598,12 +598,6 @@ impl ContentInterpreter {
                 })
             };
             let origin_compact = self.page.compact_origin(origin);
-            let bbox_delta = [
-                input.bbox_tight.left.wrapping_sub(origin.x),
-                input.bbox_tight.bottom.wrapping_sub(origin.y),
-                input.bbox_tight.right.wrapping_sub(origin.x),
-                input.bbox_tight.top.wrapping_sub(origin.y),
-            ];
             macro_rules! push_glyph {
                 ($ch:expr, $text:expr, $last:expr) => {
                     let advance = if $last { advance } else { Point::ZERO };
@@ -616,7 +610,6 @@ impl ContentInterpreter {
                         origin: origin_compact,
                         advance: advance_id,
                         pen_delta,
-                        bbox_delta,
                         style: style_id,
                         dir: if is_rtl_char($ch) {
                             TextDirection::Rtl
@@ -626,6 +619,7 @@ impl ContentInterpreter {
                         flags: torcular_layout::GlyphFlags::default(),
                         text_flags,
                     });
+                    self.page.bboxes.push(input.bbox_tight);
                     if self.paint_glyphs {
                         self.page.paint.push(GlyphPaint {
                             bbox_loose: input.bbox_loose,
