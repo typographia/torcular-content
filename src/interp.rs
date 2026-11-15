@@ -6958,6 +6958,7 @@ fn matrix_from_operands(operands: &[Object]) -> Option<Matrix> {
     ))
 }
 
+#[inline]
 fn transform_bbox(matrix: Matrix, left: f64, bottom: f64, right: f64, top: f64) -> Rect {
     // Axis-aligned transforms are the common case for text and page boxes.
     // The general path below applies the matrix to four corners; with b and c
