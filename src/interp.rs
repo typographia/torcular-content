@@ -210,6 +210,9 @@ pub struct Interpreter {
     /// Run the paint-duplicate pass in `finish_page`; only layout glyph
     /// geometry consumers (layout-diff) read the flag.
     flag_duplicates: bool,
+    /// Build the joined, bidi-reordered `Line::text`.  Plain line-text
+    /// consumers read runs directly and can skip it.
+    build_line_text: bool,
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
@@ -368,11 +371,42 @@ impl Interpreter {
         Self::for_page_in_mode(doc, page_id, page_index, page_box, search, true, fonts)
     }
 
+    /// [`Interpreter::for_text_with_search_and_fonts`] that reuses a
+    /// previously finished page's buffers.  The page must be reset by the
+    /// caller for the new page index and box.
+    pub fn for_text_with_search_and_fonts_on_page(
+        doc: &Document,
+        page_id: ObjectId,
+        page: LayoutPage,
+        search: &crate::substitute::FontSearch,
+        fonts: &mut FontCache,
+    ) -> Self {
+        Self::for_page_in_mode_with_page(doc, page_id, page, search, true, fonts)
+    }
+
     fn for_page_in_mode(
         doc: &Document,
         page_id: ObjectId,
         page_index: u32,
         page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+        text_only: bool,
+        font_cache: &mut FontCache,
+    ) -> Self {
+        Self::for_page_in_mode_with_page(
+            doc,
+            page_id,
+            LayoutPage::new(page_index, page_box),
+            search,
+            text_only,
+            font_cache,
+        )
+    }
+
+    fn for_page_in_mode_with_page(
+        doc: &Document,
+        page_id: ObjectId,
+        page: LayoutPage,
         search: &crate::substitute::FontSearch,
         text_only: bool,
         font_cache: &mut FontCache,
@@ -405,10 +439,11 @@ impl Interpreter {
         let (ocg_states, hidden_ocg_names) = ocg_visibility(doc);
 
         Self {
-            core: ContentInterpreter::new(LayoutPage::new(page_index, page_box)),
+            core: ContentInterpreter::new(page),
             line_matrix: Matrix::IDENTITY,
             text_only,
             flag_duplicates: true,
+            build_line_text: true,
             fonts,
             properties,
             color_spaces,
@@ -479,6 +514,11 @@ impl Interpreter {
     /// `paint_duplicate` (plain text, search and translate).
     pub fn set_duplicate_flags(&mut self, enabled: bool) {
         self.flag_duplicates = enabled;
+    }
+
+    /// Skip the joined `Line::text` when callers read runs directly.
+    pub fn set_line_text(&mut self, enabled: bool) {
+        self.build_line_text = enabled;
     }
 
     pub fn run(&mut self, content: &[u8]) -> Result<(), InterpretError> {
@@ -675,10 +715,14 @@ impl Interpreter {
     }
 
     pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
-        if self.flag_duplicates {
-            self.core.page.group();
+        if self.build_line_text {
+            if self.flag_duplicates {
+                self.core.page.group();
+            } else {
+                self.core.page.group_without_duplicate_flags();
+            }
         } else {
-            self.core.page.group_without_duplicate_flags();
+            self.core.page.group_for_text();
         }
         let display_list = self.take_display_list();
         (self.core.page, display_list)
