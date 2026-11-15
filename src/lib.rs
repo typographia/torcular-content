@@ -37,7 +37,7 @@ pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
-use torcular_layout::{Glyph, LayoutPage, Point, Rect, TextDirection};
+use torcular_layout::{FontId, Glyph, GlyphText, LayoutPage, Point, Rect, TextDirection};
 
 /// Text rendered below this effective size (after the text matrix and CTM)
 /// is invisible in practice and is not part of pdfium's text page.
@@ -332,7 +332,9 @@ pub struct GlyphInput {
     pub gid: u32,
     /// Marked-content id of the enclosing marked-content span.
     pub mcid: Option<u32>,
-    pub font: std::sync::Arc<str>,
+    pub font: Option<std::sync::Arc<str>>,
+    /// Pre-interned font id; `u32::MAX` asks `record_glyph` to intern.
+    pub font_id: FontId,
     pub w_glyph: f64,
     pub font_matrix_a: f64,
     pub tj: f64,
@@ -373,9 +375,9 @@ pub struct ContentInterpreter {
     pub ctm: Matrix,
     pub text_object: u32,
     pub page: LayoutPage,
-    /// Shared one-character strings; a page often repeats the same glyph
-    /// text thousands of times.
-    glyph_text: FxHashMap<char, Arc<str>>,
+    /// Interned font names for this page.
+    font_ids: FxHashMap<Arc<str>, FontId>,
+    font_ptr_ids: FxHashMap<usize, FontId>,
 }
 
 impl ContentInterpreter {
@@ -386,17 +388,29 @@ impl ContentInterpreter {
             ctm: Matrix::IDENTITY,
             text_object: 0,
             page,
-            glyph_text: FxHashMap::default(),
+            font_ids: FxHashMap::default(),
+            font_ptr_ids: FxHashMap::default(),
         }
     }
 
-    fn intern_glyph_text(&mut self, ch: char) -> Arc<str> {
-        if let Some(text) = self.glyph_text.get(&ch) {
-            return Arc::clone(text);
+    pub(crate) fn font_id_for(&mut self, font: &Arc<str>) -> FontId {
+        let pointer = Arc::as_ptr(font) as *const u8 as usize;
+        if let Some(&id) = self.font_ptr_ids.get(&pointer) {
+            return id;
         }
-        let text: Arc<str> = ch.to_string().into();
-        self.glyph_text.insert(ch, Arc::clone(&text));
-        text
+        let id = self.intern_font_for_glyphs(font);
+        self.font_ptr_ids.insert(pointer, id);
+        id
+    }
+
+    pub(crate) fn intern_font_for_glyphs(&mut self, font: &Arc<str>) -> FontId {
+        if let Some(&id) = self.font_ids.get(font) {
+            return id;
+        }
+        let id = self.page.fonts.len() as FontId;
+        self.page.fonts.push(Arc::clone(font));
+        self.font_ids.insert(Arc::clone(font), id);
+        id
     }
 
     /// Records a glyph whose width has already been resolved from the font
@@ -502,10 +516,12 @@ impl ContentInterpreter {
             // emits one text-page character per code point at the same origin;
             // keep the whole advance on the last one so the text matrix still
             // moves by the ligature width.
-            // Move the font name into a single-character glyph instead of
-            // cloning it for every character; ligatures still need a clone
-            // for all but their final character.
-            let mut font_name = Some(input.font);
+            let font_id = if input.font_id == u32::MAX {
+                let empty = Arc::<str>::from("");
+                self.intern_font_for_glyphs(input.font.as_ref().unwrap_or(&empty))
+            } else {
+                input.font_id
+            };
             // Device rise: the y displacement the rise contributes through
             // the text-to-user matrix (the pen adds it to the glyph y).
             let rise_device = to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y);
@@ -537,11 +553,7 @@ impl ContentInterpreter {
                         text_object: self.text_object,
                         rise: rise_device,
                         mcid: input.mcid,
-                        font: if $last {
-                            font_name.take().unwrap_or_default()
-                        } else {
-                            font_name.as_ref().cloned().unwrap_or_default()
-                        },
+                        font: font_id,
                         // The effective size after the text matrix and CTM.
                         // Text outside a scaled page (for example annotation
                         // appearances) otherwise looks one-point high to run
@@ -570,28 +582,20 @@ impl ContentInterpreter {
             }
             match input.text {
                 DecodedText::Char(ch) => {
-                    let text = self.intern_glyph_text(ch);
-                    push_glyph!(ch, text, true);
+                    push_glyph!(ch, GlyphText::Char(ch), true);
                 }
                 DecodedText::Shared(text) => {
-                    let single = text.chars().take(2).count() == 1;
                     let mut characters = text.chars().peekable();
                     while let Some(ch) = characters.next() {
                         let last = characters.peek().is_none();
-                        let glyph_text = if last && single {
-                            Arc::clone(&text)
-                        } else {
-                            self.intern_glyph_text(ch)
-                        };
-                        push_glyph!(ch, glyph_text, last);
+                        push_glyph!(ch, GlyphText::Char(ch), last);
                     }
                 }
                 DecodedText::Owned(text) => {
                     let mut characters = text.chars().peekable();
                     while let Some(ch) = characters.next() {
                         let last = characters.peek().is_none();
-                        let glyph_text = self.intern_glyph_text(ch);
-                        push_glyph!(ch, glyph_text, last);
+                        push_glyph!(ch, GlyphText::Char(ch), last);
                     }
                 }
             }
@@ -665,7 +669,8 @@ mod tests {
         interp.record_glyph(GlyphInput {
             text: "A".into(),
             gid: 36,
-            font: "F1".into(),
+            font: Some("F1".into()),
+            font_id: u32::MAX,
             w_glyph: 600.0,
             font_matrix_a: 0.001,
             tj: 0.0,
@@ -688,7 +693,8 @@ mod tests {
         interp.record_glyph(GlyphInput {
             text: "A".into(),
             gid: 36,
-            font: "F1".into(),
+            font: Some("F1".into()),
+            font_id: u32::MAX,
             w_glyph: 600.0,
             font_matrix_a: 0.001,
             tj: 0.0,
