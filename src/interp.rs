@@ -3101,7 +3101,7 @@ impl Interpreter {
                 gid: code,
                 rise: self.core.text_state.rise,
                 style_id,
-                mcid: self.mcid_stack.last().copied().flatten(),
+                mcid: None,
                 font: None,
                 font_id,
                 w_glyph,
@@ -3112,7 +3112,11 @@ impl Interpreter {
                 origin_offset,
                 word_space: !font.composite && code == 32,
                 vertical: font.vertical,
-                w_vertical: font.vertical_width(code),
+                w_vertical: if font.vertical {
+                    font.vertical_width(code)
+                } else {
+                    0.0
+                },
             },
             trm,
             text_to_user,
