@@ -409,7 +409,7 @@ impl ContentInterpreter {
         // applied to the already-scaled advance.
         let text_to_user = self.text_matrix.then(self.ctm);
         let metrics = self.prepare_glyph_metrics(trm);
-        self.record_glyph_prepared(input, trm, text_to_user, metrics);
+        let _ = self.record_glyph_prepared(input, trm, text_to_user, metrics);
     }
 
     /// Values shared by every glyph of one show operation.  `None` for a
@@ -442,7 +442,7 @@ impl ContentInterpreter {
         trm: Matrix,
         text_to_user: Matrix,
         metrics: Option<GlyphMetrics>,
-    ) {
+    ) -> (f64, f64) {
         let (dx, dy) = if input.vertical {
             (
                 0.0,
@@ -597,6 +597,7 @@ impl ContentInterpreter {
             }
         }
         self.text_matrix = Matrix::translate(dx, dy).then(self.text_matrix);
+        (dx, dy)
     }
 }
 

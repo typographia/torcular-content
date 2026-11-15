@@ -2927,37 +2927,52 @@ impl Interpreter {
         // The rendering matrix's linear part only changes if the text matrix
         // rotates/scales, and Tj advances by translation; compute the shared
         // font-size/matrix micro values once per show operation.
-        let first_trm = self
+        let mut trm = self
             .core
             .text_state
             .rendering_matrix(self.core.text_matrix, self.core.ctm);
-        let metrics = self.core.prepare_glyph_metrics(first_trm);
+        let mut text_to_user = self.core.text_matrix.then(self.core.ctm);
+        let metrics = self.core.prepare_glyph_metrics(trm);
         // Fixed-width simple fonts are the common case: iterate the byte
         // slices directly instead of collecting them into a Vec first.
         if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
             let code_len = usize::from(font.code_len.max(1));
             for chunk in bytes.chunks(code_len) {
-                self.show_code(&font, chunk, metrics);
+                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user);
+                let de = dx * text_to_user.a + dy * text_to_user.c;
+                let df = dx * text_to_user.b + dy * text_to_user.d;
+                text_to_user.e += de;
+                text_to_user.f += df;
+                trm.e += de;
+                trm.f += df;
             }
         } else {
             for chunk in font.code_chunks(bytes) {
-                self.show_code(&font, chunk, metrics);
+                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user);
+                let de = dx * text_to_user.a + dy * text_to_user.c;
+                let df = dx * text_to_user.b + dy * text_to_user.d;
+                text_to_user.e += de;
+                text_to_user.f += df;
+                trm.e += de;
+                trm.f += df;
             }
         }
     }
 
-    fn show_code(&mut self, font: &Font, chunk: &[u8], metrics: Option<GlyphMetrics>) {
+    fn show_code(
+        &mut self,
+        font: &Font,
+        chunk: &[u8],
+        metrics: Option<GlyphMetrics>,
+        trm: Matrix,
+        text_to_user: Matrix,
+    ) -> (f64, f64) {
         let code = chunk
             .iter()
             .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
         let actual_len = chunk.len() as u8;
         let w_glyph = font.width(code);
         let w_text = w_glyph * font.font_matrix_a;
-        let trm = self
-            .core
-            .text_state
-            .rendering_matrix(self.core.text_matrix, self.core.ctm);
-
         let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
         let bbox_loose = transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3]);
 
@@ -2991,7 +3006,7 @@ impl Interpreter {
         let has_outline = !self.text_only
             && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
         let glyph_text = font.decode_text(code, actual_len);
-        self.core.record_glyph_prepared(
+        let (dx, dy) = self.core.record_glyph_prepared(
             GlyphInput {
                 text: glyph_text,
                 gid: code,
@@ -3103,7 +3118,8 @@ impl Interpreter {
                 }
             }
         }
-    }
+            (dx, dy)
+}
 }
 
 /// pdfium's fallback for a missing or null font resource.
