@@ -487,27 +487,45 @@ impl ContentInterpreter {
                 0.0,
             )
         };
-        let (origin_x, origin_y) = trm.apply_xy(input.origin_offset.0, input.origin_offset.1);
-        let (base_x, base_y) = text_to_user.apply_xy(0.0, 0.0);
-        let (next_x, next_y) = text_to_user.apply_xy(dx, dy);
+        let (origin_x, origin_y) = if input.origin_offset == (0.0, 0.0) {
+            (trm.e, trm.f)
+        } else {
+            trm.apply_xy(input.origin_offset.0, input.origin_offset.1)
+        };
+        let base_x = text_to_user.e;
+        let base_y = text_to_user.f;
+        let (next_x, next_y) = if input.vertical {
+            (
+                text_to_user.c * dy + text_to_user.e,
+                text_to_user.d * dy + text_to_user.f,
+            )
+        } else {
+            (
+                text_to_user.a * dx + text_to_user.e,
+                text_to_user.b * dx + text_to_user.f,
+            )
+        };
         // pdf.js's comparison anchor (prevTransform) is the pen after the
         // glyph-width translate but BEFORE the charSpacing / wordSpacing /
         // TJ application (evaluator.js:3098-3111) — the pure width.  The
         // line walk must compare against this pen, not the full advance,
         // or run gaps miss the space-in-flow window by the trailing Tc.
-        let (pen_x, pen_y) = text_to_user.apply_xy(
-            if input.vertical {
-                0.0
-            } else {
-                input.w_glyph * input.font_matrix_a * self.text_state.font_size
-                    * self.text_state.h_scale
-            },
-            if input.vertical {
-                input.w_vertical * input.font_matrix_a * self.text_state.font_size
-            } else {
-                0.0
-            },
-        );
+        let (pen_x, pen_y) = if input.vertical {
+            let py = input.w_vertical * input.font_matrix_a * self.text_state.font_size;
+            (
+                text_to_user.c * py + text_to_user.e,
+                text_to_user.d * py + text_to_user.f,
+            )
+        } else {
+            let px = input.w_glyph
+                * input.font_matrix_a
+                * self.text_state.font_size
+                * self.text_state.h_scale;
+            (
+                text_to_user.a * px + text_to_user.e,
+                text_to_user.b * px + text_to_user.f,
+            )
+        };
         let pen = Point::new(to_micro(pen_x - base_x), to_micro(pen_y - base_y));
         // pdfium's text page omits sub-visible text and zero-width format
         // characters.  The advance still has to be applied so the following
@@ -533,7 +551,11 @@ impl ContentInterpreter {
             };
             // Device rise: the y displacement the rise contributes through
             // the text-to-user matrix (the pen adds it to the glyph y).
-            let rise_device = to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y);
+            let rise_device = if input.rise == 0.0 {
+                0
+            } else {
+                to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y)
+            };
             // These are invariant across the characters of a ligature.
             let font_size_micro = metrics.map_or_else(
                 || to_micro(effective_size),
