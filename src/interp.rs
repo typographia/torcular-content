@@ -3042,6 +3042,7 @@ impl Interpreter {
         }
     }
 
+    #[inline]
     fn show_code(
         &mut self,
         font: &Font,

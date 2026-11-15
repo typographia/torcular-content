@@ -466,6 +466,7 @@ impl ContentInterpreter {
 
     /// [`ContentInterpreter::record_glyph`] with the rendering and
     /// text-to-user matrices already computed by the caller.
+    #[inline]
     pub(crate) fn record_glyph_prepared(
         &mut self,
         input: GlyphInput,
