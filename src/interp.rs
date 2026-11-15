@@ -24,9 +24,10 @@ use torcular_syntax::{Dictionary, Document, Object, ObjectId, PdfName};
 use crate::font::Font;
 use crate::to_micro;
 use crate::{
-    is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput, GlyphMetrics, Matrix, TextState,
+    clamp_i32, column_length, is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput,
+    GlyphMetrics, Matrix, TextState,
 };
-use torcular_layout::{FontId, GlyphText};
+use torcular_layout::{FontId, GlyphStyle, NO_MCID};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterpretError {
@@ -2752,36 +2753,34 @@ impl Interpreter {
     /// layout run without inventing a gap.
     fn apply_actual_text(&mut self, span: MarkedSpan) {
         let page = &mut self.core.page;
-        let texts = &page.texts;
-        let glyphs = &mut page.glyphs;
-        let paint_enabled = page.paint.len() == glyphs.len();
-        let end = glyphs.len();
+        let end = page.glyphs.len();
         if span.start >= end {
             return;
         }
-        let first_object = glyphs[span.start].text_object;
-        let first_end = glyphs[span.start..end]
-            .iter()
-            .position(|glyph| glyph.text_object != first_object)
+        let paint_enabled = page.paint.len() == page.glyphs.len();
+        let first_object = page.styles[page.glyphs[span.start].style as usize].text_object;
+        let first_end = (span.start..end)
+            .position(|index| {
+                page.styles[page.glyphs[index].style as usize].text_object != first_object
+            })
             .map_or(end, |offset| span.start + offset);
-        let first = glyphs[span.start].clone();
-        let mut first_tight = first.bbox_tight;
+        let first = page.glyphs[span.start];
+        let first_origin = page.glyph_origin(span.start);
+        let first_pen = page.glyph_pen(span.start);
+        let mut first_tight = page.glyph_bbox(span.start);
         let mut first_loose = if paint_enabled {
             page.paint[span.start].bbox_loose
         } else {
-            first.bbox_tight
+            first_tight
         };
         for index in span.start + 1..first_end {
-            first_tight = first_tight.union(glyphs[index].bbox_tight);
+            first_tight = first_tight.union(page.glyph_bbox(index));
             if paint_enabled {
                 first_loose = first_loose.union(page.paint[index].bbox_loose);
             }
         }
-        // An ActualText consisting only of non-printable ASCII, U+FFFD or
-        // above replaces the span with nothing at all (pdfium
-        // cpdf_textpage.cpp:1161-1171).
         if !span.actual.chars().any(is_printable_actual_text) {
-            glyphs.drain(span.start..end);
+            page.glyphs.drain(span.start..end);
             if paint_enabled {
                 page.paint.drain(span.start..end);
             }
@@ -2801,40 +2800,31 @@ impl Interpreter {
             })
             .collect();
         if chars.is_empty() {
-            glyphs.drain(span.start..end);
+            page.glyphs.drain(span.start..end);
             if paint_enabled {
                 page.paint.drain(span.start..end);
             }
             return;
         }
 
-        let first_text = glyphs[span.start..first_end]
+        let first_text = page.glyphs[span.start..first_end]
             .iter()
-            .map(|glyph| match glyph.text {
-                GlyphText::Char(ch) => ch.to_string(),
-                GlyphText::Id(id) => texts
-                    .get(id as usize)
-                    .map_or(String::new(), |text| text.to_string()),
-            })
+            .map(|glyph| page.text(glyph.text))
             .collect::<String>();
-        // pdfium also treats the run as RTL when the preceding text object was
-        // RTL and the replacement itself resolves RTL (cpdf_textpage.cpp:1192).
         let previous_rtl = if span.start == 0 {
             false
         } else {
-            let previous_object = glyphs[span.start - 1].text_object;
-            let previous_start = glyphs[..span.start]
+            let previous_object =
+                page.styles[page.glyphs[span.start - 1].style as usize].text_object;
+            let previous_start = page.glyphs[..span.start]
                 .iter()
-                .rposition(|glyph| glyph.text_object != previous_object)
-                .map_or(0, |index| index + 1);
-            let previous_text = glyphs[previous_start..span.start]
-                .iter()
-                .map(|glyph| match glyph.text {
-                    GlyphText::Char(ch) => ch.to_string(),
-                    GlyphText::Id(id) => texts
-                        .get(id as usize)
-                        .map_or(String::new(), |text| text.to_string()),
+                .rposition(|glyph| {
+                    page.styles[glyph.style as usize].text_object != previous_object
                 })
+                .map_or(0, |index| index + 1);
+            let previous_text = page.glyphs[previous_start..span.start]
+                .iter()
+                .map(|glyph| page.text(glyph.text))
                 .collect::<String>();
             base_direction(&previous_text) == torcular_layout::TextDirection::Rtl
         };
@@ -2842,20 +2832,16 @@ impl Interpreter {
             || (previous_rtl
                 && base_direction(&span.actual) == torcular_layout::TextDirection::Rtl);
 
-        let origin = span.origin.unwrap_or(first.origin);
-        let total_dx: i64 = glyphs[span.start..end]
-            .iter()
-            .map(|glyph| glyph.advance.x)
+        let origin = span.origin.unwrap_or(first_origin);
+        let total_dx: i64 = (span.start..end)
+            .map(|index| page.glyph_advance(index).x)
             .sum();
-        let total_dy: i64 = glyphs[span.start..end]
-            .iter()
-            .map(|glyph| glyph.advance.y)
+        let total_dy: i64 = (span.start..end)
+            .map(|index| page.glyph_advance(index).y)
             .sum();
         let count = chars.len() as i64;
         let width = first_tight.width() as f64;
         let step = width / count as f64;
-        // pdfium shrinks the rect to one character at the paragraph's start
-        // edge and translates that cell by `step` per character.
         let (cell_left, cell_right, placement_step) = if rtl {
             (
                 first_tight.right as f64 - step,
@@ -2871,6 +2857,8 @@ impl Interpreter {
         };
         let base = base_direction(&span.actual);
         let mut direction = base;
+        let compact_origin = page.compact_origin(origin);
+        let paint = paint_enabled.then(|| page.paint[span.start]);
 
         let mut synthetic = Vec::with_capacity(chars.len());
         let mut synthetic_paint = Vec::with_capacity(chars.len());
@@ -2886,30 +2874,39 @@ impl Interpreter {
             } else {
                 *ch
             };
-            let mut glyph = first.clone();
-            glyph.text = torcular_layout::GlyphText::Char(text);
-            glyph.origin = origin;
-            glyph.flags.actual_text = true;
-            glyph.dir = direction;
-            glyph.advance = if index + 1 == count {
+            let advance = if index + 1 == count {
                 Point::new(total_dx, total_dy)
             } else {
                 Point::new(0, 0)
             };
+            let advance_id = page.compact_advance(advance);
+            let pen_delta = page.compact_pen(first_pen, advance);
+            let mut glyph = first;
+            glyph.text = torcular_layout::GlyphText::char(text);
+            glyph.text_flags = torcular_layout::text_flags_for_char(text);
+            glyph.origin = compact_origin;
+            glyph.flags.set_actual_text(true);
+            glyph.dir = direction;
+            glyph.advance = advance_id;
+            glyph.pen_delta = pen_delta;
 
-            // pdfium slices the first object's rect left-to-right, or from
-            // the right edge with a negative step for RTL.
             let offset = placement_step * index as f64;
             let left = round_to_i64(cell_left + offset);
             let right = round_to_i64(cell_right + offset);
-            glyph.bbox_tight = Rect::new(
+            let bbox = Rect::new(
                 left.min(right),
                 first_tight.bottom,
                 left.max(right),
                 first_tight.top,
             );
+            glyph.bbox_delta = [
+                bbox.left.wrapping_sub(origin.x),
+                bbox.bottom.wrapping_sub(origin.y),
+                bbox.right.wrapping_sub(origin.x),
+                bbox.top.wrapping_sub(origin.y),
+            ];
             synthetic.push(glyph);
-            if paint_enabled {
+            if let Some(paint) = paint {
                 synthetic_paint.push(torcular_layout::GlyphPaint {
                     bbox_loose: Rect::new(
                         left.min(right),
@@ -2917,14 +2914,14 @@ impl Interpreter {
                         left.max(right),
                         first_loose.top,
                     ),
-                    render_mode: page.paint[span.start].render_mode,
+                    render_mode: paint.render_mode,
                     gid: 0,
-                    trm_e: page.paint[span.start].trm_e,
-                    trm_f: page.paint[span.start].trm_f,
+                    trm_e: paint.trm_e,
+                    trm_f: paint.trm_f,
                 });
             }
         }
-        glyphs.splice(span.start..end, synthetic);
+        page.glyphs.splice(span.start..end, synthetic);
         if paint_enabled {
             page.paint.splice(span.start..end, synthetic_paint);
         }
@@ -2977,12 +2974,54 @@ impl Interpreter {
         let mut text_to_user = self.core.text_matrix.then(self.core.ctm);
         let metrics = self.core.prepare_glyph_metrics(trm);
         let font_id = self.core.font_id_for(&font.base_name);
+        let effective_size = metrics.map_or_else(
+            || column_length(trm.a, trm.b).min(column_length(trm.c, trm.d)),
+            |metrics| metrics.effective_size,
+        );
+        let font_size_micro = metrics.map_or_else(
+            || to_micro(effective_size),
+            |metrics| metrics.font_size_micro,
+        );
+        let tfs_micro = metrics.map_or_else(
+            || to_micro(self.core.text_state.font_size),
+            |metrics| metrics.tfs_micro,
+        );
+        let trm_abcd = metrics.map_or_else(
+            || {
+                let micro = trm.to_micro();
+                [micro[0], micro[1], micro[2], micro[3]]
+            },
+            |metrics| metrics.trm_abcd_micro,
+        );
+        let rise_device = if self.core.text_state.rise == 0.0 {
+            0
+        } else {
+            to_micro(
+                text_to_user.apply_xy(0.0, self.core.text_state.rise).1 - text_to_user.f,
+            )
+        };
+        let mcid = self
+            .mcid_stack
+            .last()
+            .copied()
+            .flatten()
+            .map_or(NO_MCID, |id| id.saturating_add(1));
+        let style_id = self.core.page.intern_style(GlyphStyle {
+            trm: trm_abcd,
+            font_size: font_size_micro,
+            font: font_id,
+            text_object: self.core.text_object,
+            mcid,
+            tfs: clamp_i32(tfs_micro),
+            rise: clamp_i32(rise_device),
+            vertical: font.vertical,
+        });
         // Fixed-width simple fonts are the common case: iterate the byte
         // slices directly instead of collecting them into a Vec first.
         if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
             let code_len = usize::from(font.code_len.max(1));
             for chunk in bytes.chunks(code_len) {
-                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user, font_id);
+                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
                 let de = dx * text_to_user.a + dy * text_to_user.c;
                 let df = dx * text_to_user.b + dy * text_to_user.d;
                 text_to_user.e += de;
@@ -2992,7 +3031,7 @@ impl Interpreter {
             }
         } else {
             for chunk in font.code_chunks(bytes) {
-                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user, font_id);
+                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
                 let de = dx * text_to_user.a + dy * text_to_user.c;
                 let df = dx * text_to_user.b + dy * text_to_user.d;
                 text_to_user.e += de;
@@ -3011,6 +3050,7 @@ impl Interpreter {
         trm: Matrix,
         text_to_user: Matrix,
         font_id: FontId,
+        style_id: u32,
     ) -> (f64, f64) {
         let code = chunk
             .iter()
@@ -3059,6 +3099,7 @@ impl Interpreter {
                 text: glyph_text,
                 gid: code,
                 rise: self.core.text_state.rise,
+                style_id,
                 mcid: self.mcid_stack.last().copied().flatten(),
                 font: None,
                 font_id,
@@ -3080,7 +3121,12 @@ impl Interpreter {
         // span.  Capture that origin before the text matrix advances.
         if let Some(Some(span)) = self.marked_stack.last_mut() {
             if span.origin.is_none() {
-                span.origin = self.core.page.glyphs.last().map(|glyph| glyph.origin);
+                span.origin = self
+                    .core
+                    .page
+                    .glyphs
+                    .last()
+                    .map(|_| self.core.page.glyph_origin(self.core.page.glyphs.len() - 1));
             }
         }
 
@@ -3106,11 +3152,13 @@ impl Interpreter {
             // Type3/pattern text take the outline path, which keeps
             // the exact position.
             let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
+                let index = self.core.page.glyphs.len() - 1;
                 (mode == 0 && !font.type3).then_some(GlyphSnap {
-                    origin: glyph.origin,
-                    advance: glyph.advance,
+                    origin: self.core.page.glyph_origin(index),
+                    advance: self.core.page.glyph_advance(index),
                     run: self.core.text_object,
-                    size: glyph.font_size as f32 / 1_000_000.0,
+                    size: self.core.page.styles[glyph.style as usize].font_size as f32
+                        / 1_000_000.0,
                 })
             });
             if matches!(mode, 0 | 2 | 4 | 6) {
@@ -7893,7 +7941,7 @@ end
         let text = page
             .glyphs
             .iter()
-            .map(|glyph| page.text(glyph))
+            .map(|glyph| page.text(glyph.text))
             .collect::<String>();
         assert_eq!(text, "Regenerated");
     }
@@ -7967,7 +8015,7 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| page.text(glyph))
+            .map(|glyph| page.text(glyph.text))
             .collect::<Vec<_>>();
         assert_eq!(texts.concat(), "On", "got {texts:?}");
     }
@@ -7980,8 +8028,8 @@ end
         let page = interpreter.finish();
 
         assert_eq!(page.glyphs.len(), 1);
-        let glyph = &page.glyphs[0];
-        assert_eq!(page.text(glyph), "A");
+        let glyph = page.glyph(0).unwrap();
+        assert_eq!(page.text(glyph.glyph.text), "A");
         assert_eq!(glyph.origin.x, 100_000_000);
         assert_eq!(glyph.origin.y, 200_000_000);
         assert_eq!(glyph.advance.x, 7_200_000);
@@ -8171,25 +8219,25 @@ end
         assert_eq!(
             replaced
                 .iter()
-                .map(|glyph| page.text(glyph))
+                .map(|glyph| page.text(glyph.text))
                 .collect::<Vec<_>>(),
             ["ם", "]", "("]
         );
-        for glyph in replaced {
-            assert_eq!(glyph.origin.x, 40_000_000);
-            assert_eq!(glyph.origin.y, 200_000_000);
+        for (offset, glyph) in replaced.iter().enumerate() {
+            assert_eq!(page.glyph_origin(offset + 1).x, 40_000_000);
+            assert_eq!(page.glyph_origin(offset + 1).y, 200_000_000);
             assert_eq!(glyph.dir, torcular_layout::TextDirection::Rtl);
         }
         // The replacement consumes the original four-glyph advance.
-        let total: i64 = replaced.iter().map(|glyph| glyph.advance.x).sum();
+        let total: i64 = (1..page.glyphs.len()).map(|index| page.glyph_advance(index).x).sum();
         assert_eq!(total, 28_800_000);
         // The source text object is LTR, so the replacement characters run
         // left-to-right across its rect even though their own direction is
         // RTL (pdfium keys the placement direction off the text object).
-        assert_eq!(replaced[0].bbox_tight.left, 40_000_000);
-        assert_eq!(replaced[0].bbox_tight.right, 49_600_000);
-        assert_eq!(replaced[2].bbox_tight.left, 59_200_000);
-        assert_eq!(replaced[2].bbox_tight.right, 68_800_000);
+        assert_eq!(page.glyph_bbox(1).left, 40_000_000);
+        assert_eq!(page.glyph_bbox(1).right, 49_600_000);
+        assert_eq!(page.glyph_bbox(3).left, 59_200_000);
+        assert_eq!(page.glyph_bbox(3).right, 68_800_000);
     }
 
     #[test]
@@ -8209,19 +8257,16 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| page.text(glyph))
+            .map(|glyph| page.text(glyph.text))
             .collect::<Vec<_>>();
         assert_eq!(texts, ["x", "y", "z"]);
-        assert_eq!(page.glyphs[0].origin, Point::new(20_000_000, 200_000_000));
-        assert_eq!(page.glyphs[0].bbox_tight.left, 20_000_000);
-        assert_eq!(page.glyphs[0].bbox_tight.right, 24_800_000);
-        assert_eq!(page.glyphs[2].bbox_tight.left, 29_600_000);
-        assert_eq!(page.glyphs[2].bbox_tight.right, 34_400_000);
+        assert_eq!(page.glyph_origin(0), Point::new(20_000_000, 200_000_000));
+        assert_eq!(page.glyph_bbox(0).left, 20_000_000);
+        assert_eq!(page.glyph_bbox(0).right, 24_800_000);
+        assert_eq!(page.glyph_bbox(2).left, 29_600_000);
+        assert_eq!(page.glyph_bbox(2).right, 34_400_000);
         // The second text object (at y=180) contributes no characters.
-        assert!(page
-            .glyphs
-            .iter()
-            .all(|glyph| glyph.origin.y == 200_000_000));
+        assert!((0..page.glyphs.len()).all(|index| page.glyph_origin(index).y == 200_000_000));
     }
 
     #[test]
@@ -8237,7 +8282,7 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| page.text(glyph))
+            .map(|glyph| page.text(glyph.text))
             .collect::<Vec<_>>();
         // U+0001 (non-printable ASCII) becomes a space, U+03A9 survives,
         // U+FFFD is dropped and the trailing B is kept.
@@ -8345,16 +8390,16 @@ end
         let texts = page
             .glyphs
             .iter()
-            .map(|glyph| page.text(glyph))
+            .map(|glyph| page.text(glyph.text))
             .collect::<Vec<_>>();
         assert_eq!(texts, ["a", "b", "c"]);
         // Two 6-point glyphs give a 12-point rect, 20..32.  An RTL source
         // object slices it from the right edge, even for LTR replacement
         // characters (pdfium cpdf_textpage.cpp:1201-1207).
-        assert_eq!(page.glyphs[0].bbox_tight.left, 28_000_000);
-        assert_eq!(page.glyphs[0].bbox_tight.right, 32_000_000);
-        assert_eq!(page.glyphs[2].bbox_tight.left, 20_000_000);
-        assert_eq!(page.glyphs[2].bbox_tight.right, 24_000_000);
+        assert_eq!(page.glyph_bbox(0).left, 28_000_000);
+        assert_eq!(page.glyph_bbox(0).right, 32_000_000);
+        assert_eq!(page.glyph_bbox(2).left, 20_000_000);
+        assert_eq!(page.glyph_bbox(2).right, 24_000_000);
     }
 
     #[test]
@@ -8500,9 +8545,9 @@ end
         let page = interpreter.finish();
 
         assert_eq!(page.glyphs.len(), 2);
-        assert_eq!(page.glyphs[0].origin.x, 100_000_000);
+        assert_eq!(page.glyph_origin(0).x, 100_000_000);
         // 7.2 pt advance, then 1000/1000 em = 12 pt to the left: 95.2.
-        assert_eq!(page.glyphs[1].origin.x, 95_200_000);
+        assert_eq!(page.glyph_origin(1).x, 95_200_000);
     }
 
     #[test]
@@ -8513,7 +8558,7 @@ end
         let page = interpreter.finish();
 
         assert_eq!(page.glyphs.len(), 2);
-        assert_eq!(page.glyphs[1].origin.y, 186_000_000);
+        assert_eq!(page.glyph_origin(1).y, 186_000_000);
     }
 
     #[test]
@@ -8524,8 +8569,8 @@ end
         let page = interpreter.finish();
 
         assert_eq!(page.glyphs.len(), 1);
-        let glyph = &page.glyphs[0];
-        assert_eq!(page.text(glyph), "中");
+        let glyph = page.glyph(0).unwrap();
+        assert_eq!(page.text(glyph.glyph.text), "中");
         assert_eq!(page.paint[0].gid, 1);
         assert_eq!(glyph.advance.x, 6_000_000);
     }
@@ -8903,7 +8948,7 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
-        assert_eq!(page.glyphs[0].advance.x, 3_600_000);
+        assert_eq!(page.glyph_advance(0).x, 3_600_000);
     }
 
     #[test]
@@ -9497,11 +9542,11 @@ end
         assert!(
             page.glyphs
                 .iter()
-                .all(|glyph| glyph.font_size == 298_000_000),
+                .all(|glyph| page.styles[glyph.style as usize].font_size == 298_000_000),
             "{:?}",
             page.glyphs
                 .iter()
-                .map(|glyph| glyph.font_size)
+                .map(|glyph| page.styles[glyph.style as usize].font_size)
                 .collect::<Vec<_>>()
         );
         assert!(
@@ -10031,8 +10076,8 @@ end
         assert_eq!(style.join, StrokeJoin::Round);
         assert_eq!(style.miter_limit, 3.0);
         assert_eq!(style.dash, vec![2.0, 1.0]);
-        assert_eq!(layout.font(&layout.glyphs[0]), "Courier");
-        assert_eq!(layout.glyphs[0].font_size, 20_000_000);
+        assert_eq!(layout.font(layout.glyph(0).unwrap().style), "Courier");
+        assert_eq!(layout.glyph(0).unwrap().style.font_size, 20_000_000);
     }
 
     #[test]
@@ -10222,10 +10267,10 @@ end
         };
         // The exact interpretation depends on the font metrics; instead
         // directly test the threshold logic on LayoutGlyph entries.
-        use torcular_layout::{Glyph, GlyphFlags, Point, Rect, TextDirection, NO_MCID};
+        use torcular_layout::{Glyph, GlyphFlags, GlyphText, Point, Rect, TextDirection, NO_MCID};
         let font_size: i64 = 1_000_000;
         let mk_glyph = |x: i64, text: &str| Glyph {
-            text: GlyphText::Char(text.chars().next().unwrap_or(' ')),
+            text: GlyphText::char(text.chars().next().unwrap_or(' ')),
             text_object: 0,
             mcid: NO_MCID,
             font: 0,
@@ -10273,8 +10318,8 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
-        assert_eq!(page.glyphs[0].origin.x, 100_000_000);
-        assert_eq!(page.glyphs[0].origin.y, 200_000_000);
+        assert_eq!(page.glyph_origin(0).x, 100_000_000);
+        assert_eq!(page.glyph_origin(0).y, 200_000_000);
     }
 
     #[test]
@@ -10283,7 +10328,7 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
-        let glyph = &page.glyphs[0];
+        let glyph = page.glyph(0).unwrap();
         assert_eq!(glyph.origin.x, 100_000_000);
         assert_eq!(glyph.origin.y, 200_000_000);
         assert_eq!(glyph.advance.x, 0);
@@ -10296,8 +10341,8 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let page = interpreter.finish();
-        assert_eq!(page.glyphs[0].origin.y, 203_000_000);
-        assert_eq!(page.glyphs[0].advance.y, 0);
+        assert_eq!(page.glyph_origin(0).y, 203_000_000);
+        assert_eq!(page.glyph_advance(0).y, 0);
     }
 
     #[test]
@@ -10308,7 +10353,7 @@ end
         let diagnostics = interpreter.diagnostics().to_vec();
         let page = interpreter.finish();
         assert_eq!(page.glyphs.len(), 1);
-        assert_eq!(page.text(&page.glyphs[0]), "A");
+        assert_eq!(page.text(page.glyphs[0].text), "A");
         assert!(diagnostics.iter().any(|line| line.contains("Missing")));
     }
 

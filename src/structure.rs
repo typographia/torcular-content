@@ -700,12 +700,12 @@ mod tests {
         // Every glyph of the marked run carries the enclosing MCID.
         assert!(!layout.glyphs.is_empty());
         assert!(
-            layout.glyphs.iter().all(|glyph| glyph.mcid() == Some(0)),
+            layout.glyphs.iter().all(|glyph| layout.styles[glyph.style as usize].mcid() == Some(0)),
             "glyphs lost the marked-content id: {:?}",
             layout
                 .glyphs
                 .iter()
-                .map(|glyph| glyph.mcid())
+                .map(|glyph| layout.styles[glyph.style as usize].mcid())
                 .collect::<Vec<_>>()
         );
 

@@ -38,7 +38,8 @@ pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
 use torcular_layout::{
-    FontId, Glyph, GlyphPaint, GlyphText, LayoutPage, Point, Rect, TextDirection, NO_MCID,
+    FontId, GlyphCompact, GlyphPaint, GlyphStyle, GlyphText, LayoutPage, Point, Rect,
+    TextDirection, NO_MCID,
 };
 
 /// Text rendered below this effective size (after the text matrix and CTM)
@@ -195,6 +196,10 @@ impl Matrix {
             q(self.f),
         ]
     }
+}
+
+pub(crate) fn clamp_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// The text state parameters of ISO 32000-1 §9.3.
@@ -355,6 +360,8 @@ pub struct GlyphInput {
     /// Text rise (Ts) in unscaled text space, threaded for the pdf.js
     /// textRise-corrected line-jump delta (evaluator.js:2927-2934).
     pub rise: f64,
+    /// Pre-interned style id; `u32::MAX` asks the recorder to build one.
+    pub style_id: u32,
 }
 
 /// Per-show-string values that do not change while a text matrix advances by
@@ -543,102 +550,108 @@ impl ContentInterpreter {
             // emits one text-page character per code point at the same origin;
             // keep the whole advance on the last one so the text matrix still
             // moves by the ligature width.
-            let font_id = if input.font_id == u32::MAX {
-                let empty = Arc::<str>::from("");
-                self.intern_font_for_glyphs(input.font.as_ref().unwrap_or(&empty))
+            let (trm_e, trm_f) = if self.paint_glyphs {
+                (to_micro(trm.e), to_micro(trm.f))
             } else {
-                input.font_id
+                (0, 0)
             };
-            // Device rise: the y displacement the rise contributes through
-            // the text-to-user matrix (the pen adds it to the glyph y).
-            let rise_device = if input.rise == 0.0 {
-                0
+            let style_id = if input.style_id != u32::MAX {
+                input.style_id
             } else {
-                to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y)
+                let font_id = if input.font_id == u32::MAX {
+                    let empty = Arc::<str>::from("");
+                    self.intern_font_for_glyphs(input.font.as_ref().unwrap_or(&empty))
+                } else {
+                    input.font_id
+                };
+                let rise_device = if input.rise == 0.0 {
+                    0
+                } else {
+                    to_micro(text_to_user.apply_xy(0.0, input.rise).1 - base_y)
+                };
+                let font_size_micro = metrics.map_or_else(
+                    || to_micro(effective_size),
+                    |metrics| metrics.font_size_micro,
+                );
+                let tfs_micro = metrics.map_or_else(
+                    || to_micro(self.text_state.font_size),
+                    |metrics| metrics.tfs_micro,
+                );
+                let trm_abcd = metrics.map_or_else(
+                    || {
+                        let micro = trm.to_micro();
+                        [micro[0], micro[1], micro[2], micro[3]]
+                    },
+                    |metrics| metrics.trm_abcd_micro,
+                );
+                let mcid = input.mcid.map_or(NO_MCID, |id| id.saturating_add(1));
+                self.page.intern_style(GlyphStyle {
+                    trm: trm_abcd,
+                    font_size: font_size_micro,
+                    font: font_id,
+                    text_object: self.text_object,
+                    mcid,
+                    tfs: clamp_i32(tfs_micro),
+                    rise: clamp_i32(rise_device),
+                    vertical: input.vertical,
+                })
             };
-            // These are invariant across the characters of a ligature.
-            let font_size_micro = metrics.map_or_else(
-                || to_micro(effective_size),
-                |metrics| metrics.font_size_micro,
-            );
-            let tfs_micro = metrics
-                .map_or_else(|| to_micro(self.text_state.font_size), |metrics| metrics.tfs_micro);
-            let trm_micro = metrics.map_or_else(
-                || trm.to_micro(),
-                |metrics| {
-                    [
-                        metrics.trm_abcd_micro[0],
-                        metrics.trm_abcd_micro[1],
-                        metrics.trm_abcd_micro[2],
-                        metrics.trm_abcd_micro[3],
-                        to_micro(trm.e),
-                        to_micro(trm.f),
-                    ]
-                },
-            );
-            let mcid = input.mcid.map_or(NO_MCID, |id| id.saturating_add(1));
+            let origin_compact = self.page.compact_origin(origin);
+            let bbox_delta = [
+                input.bbox_tight.left.wrapping_sub(origin.x),
+                input.bbox_tight.bottom.wrapping_sub(origin.y),
+                input.bbox_tight.right.wrapping_sub(origin.x),
+                input.bbox_tight.top.wrapping_sub(origin.y),
+            ];
             macro_rules! push_glyph {
                 ($ch:expr, $text:expr, $last:expr) => {
-                    self.page.glyphs.push(Glyph {
+                    let advance = if $last { advance } else { Point::ZERO };
+                    let pen_value = if $last { pen } else { Point::ZERO };
+                    let advance_id = self.page.compact_advance(advance);
+                    let pen_delta = self.page.compact_pen(pen_value, advance);
+                    let text_flags = torcular_layout::text_flags_for_char($ch);
+                    self.page.glyphs.push(GlyphCompact {
                         text: $text,
-                        text_object: self.text_object,
-                        rise: rise_device,
-                        mcid,
-                        font: font_id,
-                        // The effective size after the text matrix and CTM.
-                        // Text outside a scaled page (for example annotation
-                        // appearances) otherwise looks one-point high to run
-                        // and line grouping.
-                        font_size: font_size_micro,
-                        // pdf.js's textState.fontSize: the raw Tfs, whose
-                        // change flushes the text chunk even when the device
-                        // size is identical (unit-scaled vs direct fonts).
-                        tfs: tfs_micro,
-                        origin,
-                        advance: if $last { advance } else { Point::new(0, 0) },
-                        pen: if $last { pen } else { Point::new(0, 0) },
-                        trm: [
-                            trm_micro[0],
-                            trm_micro[1],
-                            trm_micro[2],
-                            trm_micro[3],
-                        ],
-                        bbox_tight: input.bbox_tight,
+                        origin: origin_compact,
+                        advance: advance_id,
+                        pen_delta,
+                        bbox_delta,
+                        style: style_id,
                         dir: if is_rtl_char($ch) {
                             TextDirection::Rtl
                         } else {
                             TextDirection::Ltr
                         },
-                        vertical: input.vertical,
                         flags: torcular_layout::GlyphFlags::default(),
+                        text_flags,
                     });
                     if self.paint_glyphs {
                         self.page.paint.push(GlyphPaint {
                             bbox_loose: input.bbox_loose,
                             render_mode: self.text_state.render_mode,
                             gid: input.gid,
-                            trm_e: trm_micro[4],
-                            trm_f: trm_micro[5],
+                            trm_e,
+                            trm_f,
                         });
                     }
                 };
             }
             match input.text {
                 DecodedText::Char(ch) => {
-                    push_glyph!(ch, GlyphText::Char(ch), true);
+                    push_glyph!(ch, GlyphText::char(ch), true);
                 }
                 DecodedText::Shared(text) => {
                     let mut characters = text.chars().peekable();
                     while let Some(ch) = characters.next() {
                         let last = characters.peek().is_none();
-                        push_glyph!(ch, GlyphText::Char(ch), last);
+                        push_glyph!(ch, GlyphText::char(ch), last);
                     }
                 }
                 DecodedText::Owned(text) => {
                     let mut characters = text.chars().peekable();
                     while let Some(ch) = characters.next() {
                         let last = characters.peek().is_none();
-                        push_glyph!(ch, GlyphText::Char(ch), last);
+                        push_glyph!(ch, GlyphText::char(ch), last);
                     }
                 }
             }
@@ -725,8 +738,12 @@ mod tests {
             vertical: false,
             w_vertical: 0.0,
             rise: 0.0,
+            style_id: u32::MAX,
         });
-        assert_eq!(interp.page.glyphs[0].font_size, 12_000_000);
+        assert_eq!(
+            interp.page.styles[interp.page.glyphs[0].style as usize].font_size,
+            12_000_000
+        );
     }
 
     #[test]
@@ -749,6 +766,7 @@ mod tests {
             vertical: false,
             w_vertical: 0.0,
             rise: 0.0,
+            style_id: u32::MAX,
         });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
