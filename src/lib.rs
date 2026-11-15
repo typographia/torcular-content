@@ -37,7 +37,9 @@ pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
-use torcular_layout::{FontId, Glyph, GlyphPaint, GlyphText, LayoutPage, Point, Rect, TextDirection};
+use torcular_layout::{
+    FontId, Glyph, GlyphPaint, GlyphText, LayoutPage, Point, Rect, TextDirection, NO_MCID,
+};
 
 /// Text rendered below this effective size (after the text matrix and CTM)
 /// is invisible in practice and is not part of pdfium's text page.
@@ -552,14 +554,14 @@ impl ContentInterpreter {
                     ]
                 },
             );
+            let mcid = input.mcid.map_or(NO_MCID, |id| id.saturating_add(1));
             macro_rules! push_glyph {
                 ($ch:expr, $text:expr, $last:expr) => {
                     self.page.glyphs.push(Glyph {
                         text: $text,
-                        gid: input.gid,
                         text_object: self.text_object,
                         rise: rise_device,
-                        mcid: input.mcid,
+                        mcid,
                         font: font_id,
                         // The effective size after the text matrix and CTM.
                         // Text outside a scaled page (for example annotation
@@ -573,7 +575,12 @@ impl ContentInterpreter {
                         origin,
                         advance: if $last { advance } else { Point::new(0, 0) },
                         pen: if $last { pen } else { Point::new(0, 0) },
-                        trm: trm_micro,
+                        trm: [
+                            trm_micro[0],
+                            trm_micro[1],
+                            trm_micro[2],
+                            trm_micro[3],
+                        ],
                         bbox_tight: input.bbox_tight,
                         dir: if is_rtl_char($ch) {
                             TextDirection::Rtl
@@ -587,6 +594,9 @@ impl ContentInterpreter {
                         self.page.paint.push(GlyphPaint {
                             bbox_loose: input.bbox_loose,
                             render_mode: self.text_state.render_mode,
+                            gid: input.gid,
+                            trm_e: trm_micro[4],
+                            trm_f: trm_micro[5],
                         });
                     }
                 };

@@ -2802,6 +2802,9 @@ impl Interpreter {
             .collect();
         if chars.is_empty() {
             glyphs.drain(span.start..end);
+            if paint_enabled {
+                page.paint.drain(span.start..end);
+            }
             return;
         }
 
@@ -2885,7 +2888,6 @@ impl Interpreter {
             };
             let mut glyph = first.clone();
             glyph.text = torcular_layout::GlyphText::Char(text);
-            glyph.gid = 0;
             glyph.origin = origin;
             glyph.flags.actual_text = true;
             glyph.dir = direction;
@@ -2916,6 +2918,9 @@ impl Interpreter {
                         first_loose.top,
                     ),
                     render_mode: page.paint[span.start].render_mode,
+                    gid: 0,
+                    trm_e: page.paint[span.start].trm_e,
+                    trm_f: page.paint[span.start].trm_f,
                 });
             }
         }
@@ -8506,7 +8511,7 @@ end
         assert_eq!(page.glyphs.len(), 1);
         let glyph = &page.glyphs[0];
         assert_eq!(page.text(glyph), "中");
-        assert_eq!(glyph.gid, 1);
+        assert_eq!(page.paint[0].gid, 1);
         assert_eq!(glyph.advance.x, 6_000_000);
     }
 
@@ -10202,20 +10207,19 @@ end
         };
         // The exact interpretation depends on the font metrics; instead
         // directly test the threshold logic on LayoutGlyph entries.
-        use torcular_layout::{Glyph, GlyphFlags, Point, Rect, TextDirection};
+        use torcular_layout::{Glyph, GlyphFlags, Point, Rect, TextDirection, NO_MCID};
         let font_size: i64 = 1_000_000;
         let mk_glyph = |x: i64, text: &str| Glyph {
             text: GlyphText::Char(text.chars().next().unwrap_or(' ')),
-            gid: 0,
             text_object: 0,
-            mcid: None,
+            mcid: NO_MCID,
             font: 0,
             font_size,
             tfs: font_size,
             origin: Point::new(x, 0),
             advance: Point::new(0, 0),
             pen: Point::new(0, 0),
-            trm: [1_000_000, 0, 0, 1_000_000, 0, 0],
+            trm: [1_000_000, 0, 0, 1_000_000],
             bbox_tight: Rect::new(x, 0, x + 600_000, font_size),
             dir: TextDirection::Ltr,
             vertical: false,
