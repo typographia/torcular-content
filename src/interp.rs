@@ -6910,6 +6910,21 @@ fn matrix_from_operands(operands: &[Object]) -> Option<Matrix> {
 }
 
 fn transform_bbox(matrix: Matrix, left: f64, bottom: f64, right: f64, top: f64) -> Rect {
+    // Axis-aligned transforms are the common case for text and page boxes.
+    // The general path below applies the matrix to four corners; with b and c
+    // zero the x/y ranges are independent and only two corners matter.
+    if matrix.b == 0.0 && matrix.c == 0.0 {
+        let x0 = matrix.a * left + matrix.e;
+        let x1 = matrix.a * right + matrix.e;
+        let y0 = matrix.d * bottom + matrix.f;
+        let y1 = matrix.d * top + matrix.f;
+        return Rect::new(
+            to_micro(x0.min(x1)),
+            to_micro(y0.min(y1)),
+            to_micro(x0.max(x1)),
+            to_micro(y0.max(y1)),
+        );
+    }
     let corners = [(left, bottom), (right, bottom), (left, top), (right, top)];
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
