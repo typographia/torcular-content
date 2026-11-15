@@ -1079,83 +1079,254 @@ fn read_font_entries(path: &Path, configured: bool, entries: &mut Vec<FontEntry>
     if metadata.len() > 64 * 1024 * 1024 {
         return;
     }
-    let Ok(data) = std::fs::read(path) else {
-        return;
-    };
     let collection = path
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("ttc"));
     let limit = if collection { 64 } else { 1 };
-    for index in 0..limit {
-        let Ok(font) = FontRef::from_index(&data, index) else {
-            break;
-        };
-        let mut families = Vec::new();
-        for id in [
-            StringId::FAMILY_NAME,
-            StringId::TYPOGRAPHIC_FAMILY_NAME,
-            StringId::WWS_FAMILY_NAME,
-        ] {
-            for name in font.localized_strings(id) {
-                let name = name.to_string();
-                if !name.trim().is_empty() {
-                    families.push(name);
+
+    // Discovery needs only the sfnt directory and the name/OS/2/head tables.
+    // Reading whole files pulled ~160 MB of outlines through the allocator on
+    // a typical system, so build a minimal sfnt per face from those tables.
+    if let Some(faces) = read_font_metadata(path, limit) {
+        let mut parsed = Vec::new();
+        let mut complete = true;
+        for (entry_index, blob) in faces {
+            match font_entry(&blob, 0, entry_index, path, configured) {
+                Ok(Some(entry)) => parsed.push(entry),
+                Ok(None) => {}
+                Err(()) => {
+                    complete = false;
+                    break;
                 }
             }
         }
-        let Some(family) = families.first().cloned() else {
-            continue;
-        };
-        let attributes = font.attributes();
-        let subfamily = font
-            .localized_strings(StringId::SUBFAMILY_NAME)
-            .next()
-            .map(|name| name.to_string().to_ascii_lowercase())
-            .unwrap_or_default();
-        let bold = attributes.weight.value() >= 600.0 || subfamily.contains("bold");
-        let italic = !matches!(attributes.style, Style::Normal)
-            || subfamily.contains("italic")
-            || subfamily.contains("oblique");
-        let normalized_family = normalize_name(&family);
-        let (serif, monospace) = if normalized_family.contains("mono")
-            || normalized_family.contains("courier")
-            || normalized_family.contains("consol")
-            || normalized_family.contains("menlo")
-            || normalized_family.contains("monaco")
-        {
-            (false, true)
-        } else if normalized_family.contains("serif")
-            || normalized_family.contains("times")
-            || normalized_family.contains("roman")
-            || normalized_family.contains("georgia")
-            || normalized_family.contains("cambria")
-            || normalized_family.contains("garamond")
-            || normalized_family.contains("palatino")
-            || normalized_family.contains("bookman")
-        {
-            (true, false)
-        } else {
-            (false, false)
-        };
-        let source = if configured {
-            SubstituteSource::ConfigDirectory(path.to_path_buf())
-        } else {
-            SubstituteSource::System(path.to_path_buf())
-        };
-        let normalized = normalize_name(&family);
-        entries.push(FontEntry {
-            data: EntryData::File(path.to_path_buf()),
-            index,
-            family,
-            normalized,
-            bold,
-            italic,
-            serif,
-            monospace,
-            source,
-        });
+        if complete {
+            entries.extend(parsed);
+            return;
+        }
     }
+
+    // Unexpected layout: fall back to the whole file.
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+    for index in 0..limit {
+        match font_entry(&data, index, index as u32, path, configured) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => {}
+            Err(()) => break,
+        }
+    }
+}
+
+fn font_entry(
+    data: &[u8],
+    font_index: usize,
+    entry_index: u32,
+    path: &Path,
+    configured: bool,
+) -> Result<Option<FontEntry>, ()> {
+    let font = FontRef::from_index(data, font_index as u32).map_err(|_| ())?;
+    let mut families = Vec::new();
+    for id in [
+        StringId::FAMILY_NAME,
+        StringId::TYPOGRAPHIC_FAMILY_NAME,
+        StringId::WWS_FAMILY_NAME,
+    ] {
+        for name in font.localized_strings(id) {
+            let name = name.to_string();
+            if !name.trim().is_empty() {
+                families.push(name);
+            }
+        }
+    }
+    let Some(family) = families.first().cloned() else {
+        return Ok(None);
+    };
+    let attributes = font.attributes();
+    let subfamily = font
+        .localized_strings(StringId::SUBFAMILY_NAME)
+        .next()
+        .map(|name| name.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    let bold = attributes.weight.value() >= 600.0 || subfamily.contains("bold");
+    let italic = !matches!(attributes.style, Style::Normal)
+        || subfamily.contains("italic")
+        || subfamily.contains("oblique");
+    let normalized_family = normalize_name(&family);
+    let (serif, monospace) = if normalized_family.contains("mono")
+        || normalized_family.contains("courier")
+        || normalized_family.contains("consol")
+        || normalized_family.contains("menlo")
+        || normalized_family.contains("monaco")
+    {
+        (false, true)
+    } else if normalized_family.contains("serif")
+        || normalized_family.contains("times")
+        || normalized_family.contains("roman")
+        || normalized_family.contains("georgia")
+        || normalized_family.contains("cambria")
+        || normalized_family.contains("garamond")
+        || normalized_family.contains("palatino")
+        || normalized_family.contains("bookman")
+    {
+        (true, false)
+    } else {
+        (false, false)
+    };
+    let source = if configured {
+        SubstituteSource::ConfigDirectory(path.to_path_buf())
+    } else {
+        SubstituteSource::System(path.to_path_buf())
+    };
+    let normalized = normalize_name(&family);
+    Ok(Some(FontEntry {
+        data: EntryData::File(path.to_path_buf()),
+        index: entry_index,
+        family,
+        normalized,
+        bold,
+        italic,
+        serif,
+        monospace,
+        source,
+    }))
+}
+
+/// Read the sfnt directory and the metadata tables of every face in `path`,
+/// returning a self-contained font blob per face.  `None` means the layout is
+/// unusable and the caller should read the whole file.
+fn read_font_metadata(path: &Path, limit: usize) -> Option<Vec<(u32, Vec<u8>)>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len() as usize;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+
+    let mut offsets = Vec::new();
+    if &header[..4] == b"ttcf" {
+        let count = (be_u32(&header[8..12])? as usize).min(limit);
+        let mut raw = vec![0u8; count.checked_mul(4)?];
+        file.read_exact(&mut raw).ok()?;
+        for chunk in raw.chunks_exact(4) {
+            offsets.push(be_u32(chunk)? as usize);
+        }
+    } else {
+        offsets.push(0);
+    }
+
+    let mut faces = Vec::with_capacity(offsets.len());
+    for (index, base) in offsets.into_iter().enumerate() {
+        faces.push((
+            index as u32,
+            read_face_blob(&mut file, base, file_len)?,
+        ));
+    }
+    Some(faces)
+}
+
+/// Build a tiny sfnt containing only `name`, `OS/2` and `head`.
+fn read_face_blob(
+    file: &mut std::fs::File,
+    base: usize,
+    file_len: usize,
+) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(base as u64)).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    let tables = usize::from(be_u16(&header[4..6])?);
+    if tables == 0 || tables > 4096 {
+        return None;
+    }
+    let mut directory = vec![0u8; tables.checked_mul(16)?];
+    file.read_exact(&mut directory).ok()?;
+
+    let mut selected: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for record in directory.chunks_exact(16) {
+        let tag: [u8; 4] = record[..4].try_into().ok()?;
+        if !matches!(&tag, b"name" | b"OS/2" | b"head") {
+            continue;
+        }
+        let offset = be_u32(&record[8..12])? as usize;
+        let length = be_u32(&record[12..16])? as usize;
+        // Name tables are small; a larger length means a damaged directory.
+        if length > 16 * 1024 * 1024 || offset.checked_add(length)? > file_len {
+            return None;
+        }
+        let mut data = vec![0u8; length];
+        file.seek(SeekFrom::Start(offset as u64)).ok()?;
+        file.read_exact(&mut data).ok()?;
+        selected.push((tag, data));
+    }
+    selected.sort_by_key(|(tag, _)| *tag);
+    Some(build_sfnt(&header[..4], &selected))
+}
+
+fn build_sfnt(scalar_type: &[u8], tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let count = tables.len();
+    let mut max_power = 1usize;
+    let mut entry_selector = 0u32;
+    while max_power * 2 <= count {
+        max_power *= 2;
+        entry_selector += 1;
+    }
+    let search_range = max_power * 16;
+    let range_shift = (count * 16).saturating_sub(search_range);
+
+    let data_start = 12 + count * 16;
+    let mut out = Vec::with_capacity(
+        data_start + tables.iter().map(|(_, data)| (data.len() + 3) & !3).sum::<usize>(),
+    );
+    out.extend_from_slice(scalar_type);
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    out.extend_from_slice(&(search_range as u16).to_be_bytes());
+    out.extend_from_slice(&(entry_selector as u16).to_be_bytes());
+    out.extend_from_slice(&(range_shift as u16).to_be_bytes());
+
+    let mut records_at = out.len();
+    out.resize(data_start, 0);
+    let mut offset = data_start;
+    for (tag, data) in tables {
+        let padded = (data.len() + 3) & !3;
+        out[records_at..records_at + 4].copy_from_slice(tag);
+        out[records_at + 4..records_at + 8].copy_from_slice(&checksum(data).to_be_bytes());
+        out[records_at + 8..records_at + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+        out[records_at + 12..records_at + 16]
+            .copy_from_slice(&(data.len() as u32).to_be_bytes());
+        records_at += 16;
+
+        out.extend_from_slice(data);
+        out.resize(out.len() + (padded - data.len()), 0);
+        offset += padded;
+    }
+    out
+}
+
+fn checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        let mut tail = [0u8; 4];
+        tail[..rest.len()].copy_from_slice(rest);
+        sum = sum.wrapping_add(u32::from_be_bytes(tail));
+    }
+    sum
+}
+
+fn be_u16(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?))
+}
+
+fn be_u32(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
 }
 
 /// CJK families commonly requested by CJK PDFs, with the glyph style to
