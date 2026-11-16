@@ -157,6 +157,8 @@ pub struct Font {
     /// `/Resources /XObject` boxes used by Type3 CharProcs.  Images use the
     /// unit square; forms use their `/BBox`.  Used for the text band only.
     pub type3_xobject_boxes: BTreeMap<String, [f64; 4]>,
+    /// `/Resources /Font` used by text operators inside Type3 CharProcs.
+    pub type3_text_fonts: BTreeMap<String, Arc<Font>>,
     /// A non-embedded font resolved to an installed or bundled program.
     pub substitute: Option<Arc<SubstituteFont>>,
     /// Cached outline bbox for codes without a font-program metric.
@@ -236,6 +238,7 @@ impl Default for Font {
             type3_charprocs: BTreeMap::new(),
             type3_char_widths: BTreeMap::new(),
             type3_xobject_boxes: BTreeMap::new(),
+            type3_text_fonts: BTreeMap::new(),
             substitute: None,
             outline_bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
             band_cache: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1452,8 +1455,10 @@ impl Font {
         let name = self.type3_encoding.get(code as usize)?;
         let data = self.type3_charprocs.get(name)?;
         let content = Content::decode(data).ok()?;
-        let mut interpreter =
-            Type3Path::new(self.font_matrix, size).with_xobjects(&self.type3_xobject_boxes);
+        let mut interpreter = Type3Path::new(self.font_matrix, size).with_resources(
+            &self.type3_xobject_boxes,
+            &self.type3_text_fonts,
+        );
         for operation in &content.operations {
             interpreter.operation(operation);
         }
@@ -1526,6 +1531,31 @@ impl Font {
             }
         }
         if let Ok(resources) = dict.get_deref(b"Resources", doc).and_then(Object::as_dict) {
+            if let Ok(fonts) = resources
+                .get_deref(b"Font", doc)
+                .and_then(Object::as_dict)
+            {
+                for (name, value) in fonts.iter() {
+                    let object = match value {
+                        Object::Reference(id) => doc.get_object(*id).ok(),
+                        other => Some(other),
+                    };
+                    let Some(dict) = object.and_then(|object| object.as_dict().ok()) else {
+                        continue;
+                    };
+                    if dict
+                        .get(b"Subtype")
+                        .and_then(Object::as_name)
+                        .is_ok_and(|subtype| subtype == b"Type3")
+                    {
+                        continue;
+                    }
+                    self.type3_text_fonts.insert(
+                        String::from_utf8_lossy(name).into_owned(),
+                        Arc::new(Font::from_dict(doc, dict)),
+                    );
+                }
+            }
             if let Ok(xobjects) = resources
                 .get_deref(b"XObject", doc)
                 .and_then(Object::as_dict)
@@ -2768,7 +2798,17 @@ struct Type3Path<'a> {
     subpath: Option<(f64, f64)>,
     segments: Vec<Type3Segment>,
     xobjects: Option<&'a BTreeMap<String, [f64; 4]>>,
+    text_fonts: Option<&'a BTreeMap<String, Arc<Font>>>,
     extra_bounds: Vec<(f64, f64)>,
+    text_matrix: Matrix,
+    line_matrix: Matrix,
+    text_font: Option<&'a Arc<Font>>,
+    text_size: f64,
+    char_space: f64,
+    word_space: f64,
+    h_scale: f64,
+    leading: f64,
+    rise: f64,
 }
 
 impl<'a> Type3Path<'a> {
@@ -2782,13 +2822,58 @@ impl<'a> Type3Path<'a> {
             subpath: None,
             segments: Vec::new(),
             xobjects: None,
+            text_fonts: None,
             extra_bounds: Vec::new(),
+            text_matrix: Matrix::IDENTITY,
+            line_matrix: Matrix::IDENTITY,
+            text_font: None,
+            text_size: 0.0,
+            char_space: 0.0,
+            word_space: 0.0,
+            h_scale: 1.0,
+            leading: 0.0,
+            rise: 0.0,
         }
     }
 
-    fn with_xobjects(mut self, xobjects: &'a BTreeMap<String, [f64; 4]>) -> Self {
+    fn with_resources(
+        mut self,
+        xobjects: &'a BTreeMap<String, [f64; 4]>,
+        text_fonts: &'a BTreeMap<String, Arc<Font>>,
+    ) -> Self {
         self.xobjects = Some(xobjects);
+        self.text_fonts = Some(text_fonts);
         self
+    }
+
+    fn next_type3_line(&mut self) {
+        self.line_matrix = Matrix::translate(0.0, -self.leading).then(self.line_matrix);
+        self.text_matrix = self.line_matrix;
+    }
+
+    fn show_type3_string(&mut self, bytes: &[u8]) {
+        let Some(font) = self.text_font else {
+            return;
+        };
+        let font = font.clone();
+        for chunk in font.code_chunks(bytes) {
+            let code = chunk
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+            let width = font.width(code) * font.font_matrix_a * self.text_size * self.h_scale;
+            let bottom = self.rise + font.descent * self.text_size;
+            let top = self.rise + font.ascent * self.text_size;
+            let total = self.text_matrix.then(self.ctm);
+            for (x, y) in [(0.0, bottom), (width, bottom), (0.0, top), (width, top)] {
+                let (x, y) = total.apply_xy(x, y);
+                let (x, y) = self.point(x, y);
+                self.extra_bounds.push((f64::from(x), f64::from(y)));
+            }
+            let advance = width
+                + self.char_space
+                + if code == 32 { self.word_space } else { 0.0 };
+            self.text_matrix = Matrix::translate(advance, 0.0).then(self.text_matrix);
+        }
     }
 
     fn operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
@@ -2804,6 +2889,112 @@ impl<'a> Type3Path<'a> {
         // matrix, unlike pdfium's form interpreter.
         let map = |ctm: Matrix, x: f64, y: f64| ctm.apply_xy(x, y);
         match operation.operator.as_ref() {
+            "BT" => {
+                self.text_matrix = Matrix::IDENTITY;
+                self.line_matrix = Matrix::IDENTITY;
+            }
+            "ET" => {}
+            "Tf" => {
+                if let Some(name) = operation
+                    .operands
+                    .first()
+                    .and_then(|object| object.as_name().ok())
+                {
+                    let name = String::from_utf8_lossy(name).into_owned();
+                    self.text_font = self
+                        .text_fonts
+                        .and_then(|fonts| fonts.get(&name));
+                    if let Some(size) = n(1) {
+                        self.text_size = size;
+                    }
+                }
+            }
+            "Tm" => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) =
+                    (n(0), n(1), n(2), n(3), n(4), n(5))
+                {
+                    let matrix = Matrix::new(a, b, c, d, e, f);
+                    self.text_matrix = matrix;
+                    self.line_matrix = matrix;
+                }
+            }
+            "Td" | "TD" => {
+                if let (Some(tx), Some(ty)) = (n(0), n(1)) {
+                    if operation.operator.as_ref() == "TD" {
+                        self.leading = -ty;
+                    }
+                    self.line_matrix = Matrix::translate(tx, ty).then(self.line_matrix);
+                    self.text_matrix = self.line_matrix;
+                }
+            }
+            "T*" => self.next_type3_line(),
+            "TL" => {
+                if let Some(value) = n(0) {
+                    self.leading = value;
+                }
+            }
+            "Tc" => {
+                if let Some(value) = n(0) {
+                    self.char_space = value;
+                }
+            }
+            "Tw" => {
+                if let Some(value) = n(0) {
+                    self.word_space = value;
+                }
+            }
+            "Tz" => {
+                if let Some(value) = n(0) {
+                    self.h_scale = value / 100.0;
+                }
+            }
+            "Ts" => {
+                if let Some(value) = n(0) {
+                    self.rise = value;
+                }
+            }
+            "Tj" => {
+                if let Some(Object::String(bytes, _)) = operation.operands.first() {
+                    self.show_type3_string(bytes);
+                }
+            }
+            "TJ" => {
+                if let Some(Object::Array(items)) = operation.operands.first() {
+                    for item in items {
+                        match item {
+                            Object::String(bytes, _) => self.show_type3_string(bytes),
+                            Object::Integer(_) | Object::Real(_) => {
+                                if let Ok(value) = item.as_float() {
+                                    let dx = -f64::from(value) / 1000.0
+                                        * self.text_size
+                                        * self.h_scale;
+                                    self.text_matrix =
+                                        Matrix::translate(dx, 0.0).then(self.text_matrix);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "'" => {
+                self.next_type3_line();
+                if let Some(Object::String(bytes, _)) = operation.operands.first() {
+                    self.show_type3_string(bytes);
+                }
+            }
+            "\"" => {
+                if let Some(value) = n(0) {
+                    self.word_space = value;
+                }
+                if let Some(value) = n(1) {
+                    self.char_space = value;
+                }
+                self.next_type3_line();
+                if let Some(Object::String(bytes, _)) = operation.operands.get(2) {
+                    self.show_type3_string(bytes);
+                }
+            }
             "q" => self.stack.push(self.ctm),
             "Q" => {
                 if let Some(matrix) = self.stack.pop() {
@@ -4198,6 +4389,49 @@ end"
         let (top, bottom) = font.show_band(&[65]);
         assert!((top - 0.12).abs() < 1e-6, "top={top}");
         assert!((bottom - 0.02).abs() < 1e-6, "bottom={bottom}");
+    }
+
+    #[test]
+    fn type3_band_includes_nested_text() {
+        // A CharProc that only sets text: no path, no d1.  The band must come
+        // from the nested Helvetica glyph, not the 1-em /FontBBox.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 BT /F1 100 Tf 0 0 Td (A) Tj ET".to_vec(),
+        ));
+        let nested = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => nested },
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let (top, bottom) = font.show_band(&[65]);
+        assert!(top > 0.0 && top < 0.2, "top={top}");
+        assert!(bottom < 0.0 && bottom > -0.1, "bottom={bottom}");
     }
 
     #[test]
