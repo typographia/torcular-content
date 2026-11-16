@@ -503,6 +503,15 @@ impl ContentInterpreter {
         } else {
             trm.apply_xy(input.origin_offset.0, input.origin_offset.1)
         };
+        // The vertical-metrics shift moves the glyph origin away from the
+        // text-object position.  Keep it per glyph (pdfium's `Item::origin_`
+        // carries the same offset) so text-page word gaps can compare object
+        // positions rather than glyph positions.
+        let shift = if input.origin_offset == (0.0, 0.0) {
+            Point::ZERO
+        } else {
+            Point::new(to_micro(origin_x - trm.e), to_micro(origin_y - trm.f))
+        };
         let base_x = text_to_user.e;
         let base_y = text_to_user.f;
         let (next_x, next_y) = if input.vertical {
@@ -617,6 +626,7 @@ impl ContentInterpreter {
                         origin: origin_compact,
                         advance: advance_id,
                         pen_delta,
+                        shift: [shift.x, shift.y],
                         style: style_id,
                         dir: if is_rtl_char($ch) {
                             TextDirection::Rtl

@@ -10424,6 +10424,7 @@ end
             origin: Point::new(x, 0),
             advance: Point::new(0, 0),
             pen: Point::new(0, 0),
+            shift: Point::ZERO,
             trm: [1_000_000, 0, 0, 1_000_000],
             bbox_tight: Rect::new(x, 0, x + 600_000, font_size),
             dir: TextDirection::Ltr,
