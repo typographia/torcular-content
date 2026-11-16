@@ -3251,6 +3251,7 @@ impl Interpreter {
         let has_outline = !self.text_only
             && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
         let glyph_text = font.decode_text(code, actual_len);
+        let glyphs_before = self.core.page.glyphs.len();
         let (dx, dy) = self.core.record_glyph_prepared(
             GlyphInput {
                 text: glyph_text,
@@ -3278,6 +3279,11 @@ impl Interpreter {
             text_to_user,
             metrics,
         );
+        // Zero-size text and invisible glyphs are still valid PDF, but the
+        // layout records no glyph for them (`MIN_TEXT_SIZE`), so the
+        // painting path must not address a phantom entry.
+        let glyph_index = (self.core.page.glyphs.len() > glyphs_before)
+            .then(|| self.core.page.glyphs.len() - 1);
         // `ActualText` is positioned at the first glyph of the marked
         // span.  Capture that origin before the text matrix advances.
         if let Some(Some(span)) = self.marked_stack.last_mut() {
@@ -3312,8 +3318,8 @@ impl Interpreter {
             // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
             // Type3/pattern text take the outline path, which keeps
             // the exact position.
-            let glyph_snap = self.core.page.glyphs.last().and_then(|glyph| {
-                let index = self.core.page.glyphs.len() - 1;
+            let glyph_snap = glyph_index.and_then(|index| {
+                let glyph = self.core.page.glyphs.get(index)?;
                 (mode == 0 && !font.type3).then_some(GlyphSnap {
                     origin: self.core.page.glyph_origin(index),
                     advance: self.core.page.glyph_advance(index),
@@ -3330,14 +3336,12 @@ impl Interpreter {
                 && self.ft_text
                 && self.hidden_depth == 0
                 && !font.vertical
-                && trm.b.abs() < 1e-6
-                && trm.c.abs() < 1e-6
-                && self.core.text_state.rise == 0.0
                 && self.fill_pattern.is_none()
                 && self.fill_shading_pattern.is_none()
             {
-                if let Some((face, face_index, gid, hinted)) = font.render_face(code, actual_len) {
-                    let index = self.core.page.glyphs.len() - 1;
+                if let (Some(index), Some((face, face_index, gid, hinted))) =
+                    (glyph_index, font.render_face(code, actual_len))
+                {
                     let origin = self.core.page.glyph_origin(index);
                     self.push_op(DrawOp::Glyph {
                         face,
