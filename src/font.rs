@@ -1482,7 +1482,11 @@ impl Font {
     /// Face bytes, glyph id and hinting flag for the FreeType bitmap
     /// rasteriser.  Substitutes return their bundled/system face; embedded
     /// CFF faces without an sfnt wrapper return None.
-    pub fn render_face(&self, code: u32, code_len: u8) -> Option<(Arc<Vec<u8>>, u32, bool)> {
+    pub fn render_face(
+        &self,
+        code: u32,
+        code_len: u8,
+    ) -> Option<(Arc<Vec<u8>>, u32, u32, bool)> {
         if self.type3 {
             return None;
         }
@@ -1490,12 +1494,10 @@ impl Font {
             let font = FontRef::new(data).ok()?;
             let gid = self.glyph_id(&font, code, code_len)?;
             let hinted = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf);
-            return Some((Arc::clone(data), gid, hinted));
+            return Some((Arc::clone(data), 0, gid, hinted));
         }
         let substitute = self.substitute.as_ref()?;
-        if substitute.face_index() != 0 {
-            return None;
-        }
+        let index = substitute.face_index();
         if let Some(font) = substitute.font_ref() {
             let ch = self.decode_char(code, code_len)?;
             let gid = font.charmap().map(ch)?;
@@ -1504,11 +1506,11 @@ impl Font {
                 return None;
             }
             let hinted = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf);
-            Some((substitute.face_data(), gid, hinted))
+            Some((substitute.face_data(), index, gid, hinted))
         } else {
             let ch = self.decode_char(code, code_len);
             let gid = substitute.cff_gid(ch, code)?;
-            Some((substitute.face_data(), u32::from(gid), false))
+            Some((substitute.face_data(), index, u32::from(gid), false))
         }
     }
     /// Draws one glyph outline into `pen`, scaled to `size` points, with the

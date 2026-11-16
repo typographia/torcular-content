@@ -3333,11 +3333,12 @@ impl Interpreter {
                 && self.fill_pattern.is_none()
                 && self.fill_shading_pattern.is_none()
             {
-                if let Some((face, gid, hinted)) = font.render_face(code, actual_len) {
+                if let Some((face, face_index, gid, hinted)) = font.render_face(code, actual_len) {
                     let index = self.core.page.glyphs.len() - 1;
                     let origin = self.core.page.glyph_origin(index);
                     self.push_op(DrawOp::Glyph {
                         face,
+                        face_index,
                         gid,
                         hinted,
                         linear: [trm.a as f32, trm.b as f32, trm.c as f32, trm.d as f32],
