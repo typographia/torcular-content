@@ -1095,7 +1095,9 @@ fn parse_page_kids(
         match item {
             Object::Integer(mcid) if *mcid >= 0 => {
                 let mcid = *mcid as u32;
-                if membership.contains(&mcid) || inherited_page == Some(page_id) {
+                if inherited_page == Some(page_id)
+                    || (inherited_page.is_none() && membership.contains(&mcid))
+                {
                     direct.push(mcid);
                 }
             }
@@ -1171,31 +1173,50 @@ fn parse_page_node(
                 return;
             };
             let page = fields.page.or(inherited_page);
-            if page.is_some_and(|page| page != page_id) {
+            let Some(kids) = dict.get(b"K").ok() else {
+                // A leaf on another page has nothing for this page.
+                if page.is_some_and(|page| page != page_id) {
+                    return;
+                }
+                if fields.mcid.is_some() || page == Some(page_id) {
+                    out.push(PageStructureNode {
+                        structure_type: fields.structure_type,
+                        actual_text: fields.actual_text,
+                        alt_text: fields.alt_text,
+                        page: page.or(Some(page_id)),
+                        mcids: fields.mcid.into_iter().collect(),
+                        kids: Vec::new(),
+                    });
+                }
                 return;
-            }
+            };
+            // A Part/Sect can carry the first page's /Pg while its children
+            // live on later pages; keep descending and let each child filter
+            // itself.  Only the element's own MCIDs are page-local.
             let mut node = PageStructureNode {
                 structure_type: fields.structure_type,
                 actual_text: fields.actual_text,
                 alt_text: fields.alt_text,
                 page: page.or(Some(page_id)),
-                mcids: fields.mcid.into_iter().collect(),
+                mcids: if page == Some(page_id) {
+                    fields.mcid.into_iter().collect()
+                } else {
+                    Vec::new()
+                },
                 kids: Vec::new(),
             };
-            if let Ok(kids) = dict.get(b"K") {
-                parse_page_kids(
-                    document,
-                    kids,
-                    page,
-                    page_id,
-                    membership,
-                    role_map,
-                    visited,
-                    depth + 1,
-                    &mut node.mcids,
-                    &mut node.kids,
-                );
-            }
+            parse_page_kids(
+                document,
+                kids,
+                page,
+                page_id,
+                membership,
+                role_map,
+                visited,
+                depth + 1,
+                &mut node.mcids,
+                &mut node.kids,
+            );
             if !node.mcids.is_empty() || !node.kids.is_empty() {
                 out.push(node);
             }

@@ -70,6 +70,29 @@ pub fn structure_text_page(
                     mcid: None,
                 });
             }
+            ReadingItem::AltText { text, mcids } => {
+                let selected: Vec<_> = runs
+                    .iter()
+                    .filter(|run| run.mcid.is_some_and(|mcid| mcids.contains(&mcid)))
+                    .cloned()
+                    .collect();
+                let element_lines = layout.text_lines_for_runs(&selected);
+                if element_lines
+                    .lines
+                    .iter()
+                    .any(|line| !line.text.trim().is_empty())
+                {
+                    lines.extend(element_lines.lines);
+                } else {
+                    lines.push(TextLine {
+                        text,
+                        bbox: Rect::ZERO,
+                        baseline: 0,
+                        orientation: 0,
+                        mcid: None,
+                    });
+                }
+            }
         }
     }
     if lines.is_empty() {
@@ -84,6 +107,8 @@ enum ReadingItem {
     Block(Vec<u32>),
     /// `/ActualText` replaces the element's content with one string.
     ActualText { text: String, mcids: Vec<u32> },
+    /// Figure `/Alt`, used only when the figure has no visible text.
+    AltText { text: String, mcids: Vec<u32> },
 }
 
 /// Inline structure types contribute their MCIDs to the enclosing block
@@ -127,6 +152,16 @@ fn collect_nodes(nodes: &[PageStructureNode], out: &mut Vec<ReadingItem>) {
                 flush_block(&mut pending, out);
                 out.push(ReadingItem::ActualText {
                     text: text.clone(),
+                    mcids: all_mcids,
+                });
+                continue;
+            }
+        }
+        if node.structure_type == "Figure" && node.kids.is_empty() {
+            if let Some(alt) = &node.alt_text {
+                flush_block(&mut pending, out);
+                out.push(ReadingItem::AltText {
+                    text: alt.clone(),
                     mcids: all_mcids,
                 });
                 continue;
@@ -179,7 +214,9 @@ fn dedupe_mcids(items: &mut Vec<ReadingItem>) {
                     result.push(ReadingItem::Block(mcids));
                 }
             }
-            item @ ReadingItem::ActualText { .. } => result.push(item),
+            item @ ReadingItem::ActualText { .. } | item @ ReadingItem::AltText { .. } => {
+                result.push(item)
+            }
         }
     }
     *items = result;
@@ -204,7 +241,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 ReadingItem::Block(mcids) => Some(mcids.clone()),
-                ReadingItem::ActualText { .. } => None,
+                ReadingItem::ActualText { .. } | ReadingItem::AltText { .. } => None,
             })
             .collect()
     }
