@@ -3018,6 +3018,16 @@ impl Interpreter {
             .copied()
             .flatten()
             .map_or(NO_MCID, |id| id.saturating_add(1));
+        let (band_top, band_bottom) = if self.core.paint_glyphs {
+            (0, 0)
+        } else {
+            let (top_em, bottom_em) = font.show_band(bytes);
+            let scale = column_length(trm.c, trm.d);
+            (
+                (top_em * scale * 1_000_000.0) as i64,
+                (bottom_em * scale * 1_000_000.0) as i64,
+            )
+        };
         let style_id = self.core.page.intern_style(GlyphStyle {
             trm: trm_abcd,
             font_size: font_size_micro,
@@ -3028,6 +3038,8 @@ impl Interpreter {
             tfs: clamp_i32(tfs_micro),
             rise: clamp_i32(rise_device),
             vertical: font.vertical,
+            band_top,
+            band_bottom,
             metric_bits: GlyphStyle::compute_metrics(trm_abcd, font.vertical),
         });
         // Fixed-width simple fonts are the common case: iterate the byte

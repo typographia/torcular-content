@@ -18,7 +18,7 @@ use skrifa::outline::{
 };
 use skrifa::raw::tables::cmap::PlatformId;
 use skrifa::raw::TableProvider;
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use stet_fonts::cff_parser::CffFont;
 use stet_fonts::charstring::execute_charstring_ex;
 use stet_fonts::encoding::STANDARD_ENCODING as TYPE1_STANDARD_ENCODING;
@@ -938,6 +938,60 @@ impl Font {
             return mapping.get(&code).copied().map(u32::from).unwrap_or(0);
         }
         code
+    }
+
+    /// Vertical font band for a shown string, in em units.
+    ///
+    /// This follows `CPDF_TextObject::CalcPositionDataInternal`: take the
+    /// union of the per-character `GetCharBBox` values for the codes in
+    /// `bytes`.  `/FontBBox` is only the fallback when no program is
+    /// available.
+    pub fn show_band(&self, bytes: &[u8]) -> (f64, f64) {
+        let mut top: Option<f64> = None;
+        let mut bottom: Option<f64> = None;
+        let font = if let Some(data) = &self.font_data {
+            FontRef::new(data).ok()
+        } else {
+            self.substitute.as_ref().and_then(|sub| sub.font_ref())
+        };
+        let Some(font) = font else {
+            return (self.bbox[3], self.bbox[1]);
+        };
+        let upem = f64::from(
+            font.metrics(Size::unscaled(), LocationRef::default())
+                .units_per_em
+                .max(1),
+        );
+        let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let mut take = |code: u32, code_len: u8| {
+            let Some(gid) = self.glyph_id(&font, code, code_len) else {
+                return;
+            };
+            let Some(bbox) = metrics.bounds(GlyphId::new(gid)) else {
+                return;
+            };
+            let y_max = f64::from(bbox.y_max) / upem;
+            let y_min = f64::from(bbox.y_min) / upem;
+            top = Some(top.map_or(y_max, |top| top.max(y_max)));
+            bottom = Some(bottom.map_or(y_min, |bottom| bottom.min(y_min)));
+        };
+        if self.embedded_cmap.is_none() && !self.shift_jis && !self.gbk {
+            let code_len = usize::from(self.code_len.max(1));
+            for chunk in bytes.chunks(code_len) {
+                let code = chunk
+                    .iter()
+                    .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                take(code, code_len as u8);
+            }
+        } else {
+            for chunk in self.code_chunks(bytes) {
+                let code = chunk
+                    .iter()
+                    .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                take(code, chunk.len() as u8);
+            }
+        }
+        (top.unwrap_or(self.bbox[3]), bottom.unwrap_or(self.bbox[1]))
     }
 
     /// Draws one glyph outline into `pen`, scaled to `size` points, with the

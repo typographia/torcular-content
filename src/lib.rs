@@ -599,6 +599,8 @@ impl ContentInterpreter {
                     tfs: clamp_i32(tfs_micro),
                     rise: clamp_i32(rise_device),
                     vertical: input.vertical,
+                    band_top: 0,
+                    band_bottom: 0,
                     metric_bits: GlyphStyle::compute_metrics(trm_abcd, input.vertical),
                 })
             };
