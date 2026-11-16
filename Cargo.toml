@@ -11,6 +11,9 @@ rust-version.workspace = true
 # class, ~47MB of OFL-licensed CFF) into the binary.  Native builds only:
 # the wasm target stays lean and relies on host fonts.
 cjk-bundled-fonts = []
+# Emit fill-only text as FreeType bitmap ops (paired with
+# torcular-render/freetype-text).
+freetype-text = []
 # Hint TrueType outlines through a linked FreeType (pdfium's own glyph
 # pipeline: 64px face, transform-matrix scaling, TT bytecode hinting).
 # Native builds only; the wasm target stays pure Rust.

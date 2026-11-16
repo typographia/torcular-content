@@ -464,7 +464,10 @@ impl Interpreter {
             text_only,
             flag_duplicates: true,
             build_line_text: true,
-            ft_text: std::env::var_os("TORCULAR_FT_TEXT").is_some(),
+            ft_text: cfg!(feature = "freetype-text")
+                && std::env::var("TORCULAR_FT_TEXT")
+                    .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true),
             fonts,
             properties,
             color_spaces,
@@ -8239,6 +8242,9 @@ end
     fn fill_only_text_carries_glyph_snapping_data() {
         let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td (AW) Tj ET");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        // This exercises the outline path, which carries pdfium's snapped
+        // glyph origin/advance into the rasteriser.
+        interpreter.ft_text = false;
         interpreter.run_page(&doc, page_id).unwrap();
         let (_page, display_list) = interpreter.finish_page();
         let glyphs = display_list
