@@ -954,24 +954,34 @@ impl Font {
         } else {
             self.substitute.as_ref().and_then(|sub| sub.font_ref())
         };
-        let Some(font) = font else {
-            return (self.bbox[3], self.bbox[1]);
-        };
-        let upem = f64::from(
-            font.metrics(Size::unscaled(), LocationRef::default())
-                .units_per_em
-                .max(1),
-        );
-        let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let upem = font.as_ref().map_or(1.0, |font| {
+            f64::from(
+                font.metrics(Size::unscaled(), LocationRef::default())
+                    .units_per_em
+                    .max(1),
+            )
+        });
+        let metrics = font
+            .as_ref()
+            .map(|font| font.glyph_metrics(Size::unscaled(), LocationRef::default()));
         let mut take = |code: u32, code_len: u8| {
-            let Some(gid) = self.glyph_id(&font, code, code_len) else {
+            let bbox = if let (Some(font), Some(metrics)) = (font.as_ref(), metrics.as_ref()) {
+                let Some(gid) = self.glyph_id(font, code, code_len) else {
+                    return;
+                };
+                metrics
+                    .bounds(GlyphId::new(gid))
+                    .map(|bbox| [f64::from(bbox.y_min) / upem, f64::from(bbox.y_max) / upem])
+            } else {
+                self.substitute.as_ref().and_then(|sub| {
+                    let text = self.decode(code, code_len);
+                    let ch = text.chars().next()?;
+                    sub.glyph_bbox(ch).map(|bbox| [bbox[1], bbox[3]])
+                })
+            };
+            let Some([y_min, y_max]) = bbox else {
                 return;
             };
-            let Some(bbox) = metrics.bounds(GlyphId::new(gid)) else {
-                return;
-            };
-            let y_max = f64::from(bbox.y_max) / upem;
-            let y_min = f64::from(bbox.y_min) / upem;
             top = Some(top.map_or(y_max, |top| top.max(y_max)));
             bottom = Some(bottom.map_or(y_min, |bottom| bottom.min(y_min)));
         };

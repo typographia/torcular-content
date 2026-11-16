@@ -30,6 +30,7 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 use stet_fonts::cff_parser::{self, CffFont};
 use stet_fonts::type2_charstring::execute_type2_charstring;
+use stet_fonts::PathSegment;
 use torcular_syntax::lopdf::encodings::Glyph;
 
 /// A substitute program stored as bare CFF (the Foxit standard-14 fonts that
@@ -41,6 +42,9 @@ pub struct CffFace {
     chars: FxHashMap<char, u16>,
     widths: FxHashMap<char, f64>,
     gid_widths: Vec<f64>,
+    /// Per-character bbox cache; charstring bounds are expensive to execute
+    /// and a page repeats the same glyphs many times.
+    bbox_cache: Arc<Mutex<FxHashMap<char, Option<[f64; 4]>>>>,
 }
 
 impl std::fmt::Debug for CffFace {
@@ -93,6 +97,7 @@ impl CffFace {
             }
         }
         Some(Self {
+            bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
             font,
             chars,
             widths,
@@ -135,7 +140,78 @@ struct FaceSpec {
     italic: bool,
 }
 
+impl CffFace {
+    /// Bounding box of one encoded character in em units, from the Type 2
+    /// charstring path.  Used by the text-page line band when the substitute
+    /// program is bare CFF (no sfnt table directory for `FontRef`).
+    pub(crate) fn glyph_bbox(&self, ch: char) -> Option<[f64; 4]> {
+        if let Ok(cache) = self.bbox_cache.lock() {
+            if let Some(cached) = cache.get(&ch) {
+                return *cached;
+            }
+        }
+        let result = self.glyph_bbox_uncached(ch);
+        if let Ok(mut cache) = self.bbox_cache.lock() {
+            cache.insert(ch, result);
+        }
+        result
+    }
+
+    fn glyph_bbox_uncached(&self, ch: char) -> Option<[f64; 4]> {
+        let gid = *self.chars.get(&ch)? as usize;
+        let charstring = self.font.char_strings.get(gid)?;
+        let result = execute_type2_charstring(
+            charstring,
+            &self.font.local_subrs,
+            &self.font.global_subrs,
+            self.font.default_width_x,
+            self.font.nominal_width_x,
+            false,
+        )
+        .ok()?;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut take = |x: f64, y: f64| {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        };
+        for segment in &result.path.segments {
+            match *segment {
+                PathSegment::MoveTo(x, y) | PathSegment::LineTo(x, y) => take(x, y),
+                PathSegment::CurveTo {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    x3,
+                    y3,
+                } => {
+                    take(x1, y1);
+                    take(x2, y2);
+                    take(x3, y3);
+                }
+                PathSegment::ClosePath => {}
+            }
+        }
+        if !min_x.is_finite() || !min_y.is_finite() {
+            return None;
+        }
+        let sx = self.font.font_matrix[0];
+        let sy = self.font.font_matrix[3];
+        Some([min_x * sx, min_y * sy, max_x * sx, max_y * sy])
+    }
+}
+
 impl SubstituteFont {
+    /// Bounding box for a character when the substitute is bare CFF.
+    pub(crate) fn glyph_bbox(&self, ch: char) -> Option<[f64; 4]> {
+        self.cff.as_ref()?.glyph_bbox(ch)
+    }
+
     fn read(spec: FaceSpec, request_bold: bool, request_italic: bool) -> Option<Self> {
         let sfnt = FontRef::from_index(&spec.data, spec.index)
             .ok()
