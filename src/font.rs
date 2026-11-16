@@ -160,6 +160,10 @@ pub struct Font {
     pub(crate) outline_bbox_cache: Arc<Mutex<FxHashMap<u32, Option<[f64; 4]>>>>,
     /// Whole-show band cache; repeated strings are common in page text.
     pub(crate) band_cache: Arc<Mutex<FxHashMap<Vec<u8>, (f64, f64)>>>,
+    /// Per-code vertical band in em units.  The same code recurs across show
+    /// strings, and the font-program lookup is much more expensive than the
+    /// hash hit.
+    pub(crate) glyph_band_cache: Arc<Mutex<FxHashMap<(u32, u8), Option<[f64; 2]>>>>,
     /// An Identity-H standard-font Type0 font without a font program or
     /// `/ToUnicode`; CIDs are standard-font glyph indices.
     pub standard_font_cid: bool,
@@ -231,6 +235,7 @@ impl Default for Font {
             substitute: None,
             outline_bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
             band_cache: Arc::new(Mutex::new(FxHashMap::default())),
+            glyph_band_cache: Arc::new(Mutex::new(FxHashMap::default())),
             standard_font_cid: false,
             has_descriptor: false,
             flags: 0,
@@ -1053,6 +1058,56 @@ impl Font {
         bbox
     }
 
+    /// Vertical band for one code, in em units, cached per code.  This is
+    /// pdfium's `GetCharBBox` value for the code: the font program's glyph
+    /// bounds, a bare-CFF substitute's charstring bounds, or the outline
+    /// fallback when the face has no direct metric.
+    fn glyph_band(&self, code: u32, code_len: u8) -> Option<[f64; 2]> {
+        let key = (code, code_len);
+        if let Ok(cache) = self.glyph_band_cache.lock() {
+            if let Some(cached) = cache.get(&key) {
+                return *cached;
+            }
+        }
+        let bbox = self.glyph_band_uncached(code, code_len);
+        if let Ok(mut cache) = self.glyph_band_cache.lock() {
+            cache.insert(key, bbox);
+        }
+        bbox
+    }
+
+    fn glyph_band_uncached(&self, code: u32, code_len: u8) -> Option<[f64; 2]> {
+        let font = if let Some(data) = &self.font_data {
+            FontRef::new(data).ok()
+        } else {
+            self.substitute.as_ref().and_then(|sub| sub.font_ref())
+        };
+        let bbox = if let Some(font) = font.as_ref() {
+            let Some(gid) = self.glyph_id(font, code, code_len) else {
+                return None;
+            };
+            let upem = f64::from(
+                font.metrics(Size::unscaled(), LocationRef::default())
+                    .units_per_em
+                    .max(1),
+            );
+            font.glyph_metrics(Size::unscaled(), LocationRef::default())
+                .bounds(GlyphId::new(gid))
+                .map(|bbox| [f64::from(bbox.y_min) / upem, f64::from(bbox.y_max) / upem])
+        } else {
+            self.substitute.as_ref().and_then(|sub| {
+                let text = self.decode(code, code_len);
+                let ch = text.chars().next()?;
+                sub.glyph_bbox(ch).map(|bbox| [bbox[1], bbox[3]])
+            })
+        };
+        bbox.or_else(|| {
+            self.outline_bbox(code, code_len)
+                .or_else(|| self.outline_bbox(0, code_len))
+                .map(|bbox| [bbox[1], bbox[3]])
+        })
+    }
+
     /// Vertical font band for a shown string, in em units.
     ///
     /// This follows `CPDF_TextObject::CalcPositionDataInternal`: take the
@@ -1067,42 +1122,8 @@ impl Font {
         }
         let mut top: Option<f64> = None;
         let mut bottom: Option<f64> = None;
-        let font = if let Some(data) = &self.font_data {
-            FontRef::new(data).ok()
-        } else {
-            self.substitute.as_ref().and_then(|sub| sub.font_ref())
-        };
-        let upem = font.as_ref().map_or(1.0, |font| {
-            f64::from(
-                font.metrics(Size::unscaled(), LocationRef::default())
-                    .units_per_em
-                    .max(1),
-            )
-        });
-        let metrics = font
-            .as_ref()
-            .map(|font| font.glyph_metrics(Size::unscaled(), LocationRef::default()));
         let mut take = |code: u32, code_len: u8| {
-            let bbox = if let (Some(font), Some(metrics)) = (font.as_ref(), metrics.as_ref()) {
-                let Some(gid) = self.glyph_id(font, code, code_len) else {
-                    return;
-                };
-                metrics
-                    .bounds(GlyphId::new(gid))
-                    .map(|bbox| [f64::from(bbox.y_min) / upem, f64::from(bbox.y_max) / upem])
-            } else {
-                self.substitute.as_ref().and_then(|sub| {
-                    let text = self.decode(code, code_len);
-                    let ch = text.chars().next()?;
-                    sub.glyph_bbox(ch).map(|bbox| [bbox[1], bbox[3]])
-                })
-            };
-            let bbox = bbox.or_else(|| {
-                self.outline_bbox(code, code_len)
-                    .or_else(|| self.outline_bbox(0, code_len))
-                    .map(|bbox| [bbox[1], bbox[3]])
-            });
-            let Some([y_min, y_max]) = bbox else {
+            let Some([y_min, y_max]) = self.glyph_band(code, code_len) else {
                 return;
             };
             top = Some(top.map_or(y_max, |top| top.max(y_max)));
