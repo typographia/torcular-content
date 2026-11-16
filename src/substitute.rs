@@ -313,6 +313,11 @@ impl SubstituteFont {
     }
 
     /// A fresh `FontRef` over the substitute program.  Used for outlines.
+
+    /// Raw face bytes for the FreeType bitmap rasteriser.
+    pub fn face_data(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.data)
+    }
     pub fn font_ref(&self) -> Option<FontRef<'_>> {
         FontRef::from_index(&self.data, self.face_index).ok()
     }

@@ -228,6 +228,8 @@ pub struct Interpreter {
     /// Build the joined, bidi-reordered `Line::text`.  Plain line-text
     /// consumers read runs directly and can skip it.
     build_line_text: bool,
+    /// Emit fill-only glyphs as FreeType bitmap ops (TORCULAR_FT_TEXT).
+    ft_text: bool,
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
@@ -462,6 +464,7 @@ impl Interpreter {
             text_only,
             flag_duplicates: true,
             build_line_text: true,
+            ft_text: std::env::var_os("TORCULAR_FT_TEXT").is_some(),
             fonts,
             properties,
             color_spaces,
@@ -3316,7 +3319,37 @@ impl Interpreter {
                         / 1_000_000.0,
                 })
             });
-            if matches!(mode, 0 | 2 | 4 | 6) {
+            // Fill-only text can hand the glyph to FreeType's rasteriser:
+            // the op carries the face bytes and gid, and the renderer blits
+            // the LCD/grayscale bitmap with pdfium's gamma table.
+            let mut glyph_op_drawn = false;
+            if mode == 0
+                && self.ft_text
+                && self.hidden_depth == 0
+                && !font.vertical
+                && trm.b.abs() < 1e-6
+                && trm.c.abs() < 1e-6
+                && self.core.text_state.rise == 0.0
+                && self.fill_pattern.is_none()
+                && self.fill_shading_pattern.is_none()
+            {
+                if let Some((face, gid, hinted)) = font.render_face(code, actual_len) {
+                    let index = self.core.page.glyphs.len() - 1;
+                    let origin = self.core.page.glyph_origin(index);
+                    self.push_op(DrawOp::Glyph {
+                        face,
+                        gid,
+                        hinted,
+                        linear: [trm.a as f32, trm.b as f32, trm.c as f32, trm.d as f32],
+                        origin,
+                        fill: with_alpha(self.fill, self.fill_alpha),
+                        bbox,
+                        blend: self.blend,
+                    });
+                    glyph_op_drawn = true;
+                }
+            }
+            if matches!(mode, 0 | 2 | 4 | 6) && !glyph_op_drawn {
                 let shading_pattern = self.fill_shading_pattern.clone();
                 let pattern = self.fill_pattern.clone();
                 let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
