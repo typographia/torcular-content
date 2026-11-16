@@ -4961,6 +4961,21 @@ enum PdfColorSpace {
 }
 
 impl PdfColorSpace {
+    /// Default /Decode range for one component of this space (ISO 32000-1
+    /// Table 89).  Everything is 0..1 except Lab.
+    fn decode_range(&self, index: usize) -> (f32, f32) {
+        match self {
+            Self::Lab => {
+                if index == 0 {
+                    (0.0, 100.0)
+                } else {
+                    (-128.0, 127.0)
+                }
+            }
+            _ => (0.0, 1.0),
+        }
+    }
+
     fn components(&self) -> usize {
         match self {
             Self::Gray => 1,
@@ -5119,7 +5134,16 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                         palette.push(
                             lookup[index * components..(index + 1) * components]
                                 .iter()
-                                .map(|value| f32::from(*value) / 255.0)
+                                .enumerate()
+                                .map(|(component, value)| {
+                                    // Palette bytes are sample values in the
+                                    // base space: 0..1 for every space except
+                                    // Lab, whose default ranges are L 0..100
+                                    // and a*/b* -128..127 (ISO 32000-1 Table
+                                    // 89).
+                                    let (low, high) = base.decode_range(component);
+                                    low + (high - low) * (f32::from(*value) / 255.0)
+                                })
                                 .collect(),
                         );
                     }
@@ -5170,11 +5194,14 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                     let gamma = param(b"Gamma").filter(|values| values.len() >= 3);
                     let matrix = param(b"Matrix").filter(|values| values.len() == 9);
                     let gamma = gamma.unwrap_or_else(|| vec![1.0, 1.0, 1.0]);
+                    // /Matrix is three primary triples (X,Y,Z per
+                    // component), i.e. column-major: pdfium's GetRGB reads
+                    // X = m0*R + m3*G + m6*B (cpdf_colorspace.cpp:796-800).
                     let matrix = matrix.map(|values| {
                         [
-                            [values[0], values[1], values[2]],
-                            [values[3], values[4], values[5]],
-                            [values[6], values[7], values[8]],
+                            [values[0], values[3], values[6]],
+                            [values[1], values[4], values[7]],
+                            [values[2], values[5], values[8]],
                         ]
                     });
                     let transform = torcular_render::icc::ParametricRgb::cal_rgb(
@@ -6612,21 +6639,31 @@ fn image_data_depth(
         });
         if let Some(lookup) = lookup.as_deref() {
             let entries = (high + 1).min(lookup.len() / base_components);
+            let base_space = array.get(1).and_then(|object| parse_color_space(doc, object));
             let mut colors = Vec::with_capacity(entries);
             for index in 0..entries {
                 let offset = index * base_components;
-                let color = match base_components {
-                    1 => {
-                        let gray = lookup[offset];
-                        [gray, gray, gray]
+                // Palette bytes are sample values in the base space, so a
+                // Lab palette needs its L/a/b ranges (ISO 32000-1 Table 89)
+                // and a CalRGB palette its parametric transform.  Raw bytes
+                // are correct only for DeviceRGB.
+                let color = match &base_space {
+                    Some(base) => {
+                        let components = (0..base_components)
+                            .map(|component| {
+                                let (low, high) = base.decode_range(component);
+                                low + (high - low)
+                                    * (f32::from(lookup[offset + component]) / 255.0)
+                            })
+                            .collect::<Vec<_>>();
+                        let rgba = base.to_rgba(&components);
+                        [
+                            (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                            (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                            (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                        ]
                     }
-                    4 => torcular_render::cmyk::to_rgb(
-                        lookup[offset],
-                        lookup[offset + 1],
-                        lookup[offset + 2],
-                        lookup[offset + 3],
-                    ),
-                    _ => [lookup[offset], lookup[offset + 1], lookup[offset + 2]],
+                    None => [lookup[offset], lookup[offset + 1], lookup[offset + 2]],
                 };
                 colors.push(color);
             }
