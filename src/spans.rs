@@ -72,6 +72,18 @@ fn is_white(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0C)
 }
 
+/// True when the byte at `index` is preceded by an odd number of
+/// backslashes (an escape sequence reaches it).
+fn is_escaped(data: &[u8], index: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = index;
+    while i > 0 && data[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
 /// From the start of an operator keyword, walks back over its operands:
 /// literal/hex strings, `[ … ]` arrays, names and numbers.  The removal
 /// spans must carry the operands — removing a bare keyword leaves operand
@@ -93,26 +105,21 @@ fn operand_start(data: &[u8], keyword_at: usize, count: usize) -> usize {
         match data[at - 1] {
             b')' => {
                 // Literal string: back to the matching `(` (§7.3.4.2).
+                // Parens inside the string — escaped or balanced — are
+                // content; only unescaped depth-0 openers terminate.
                 let mut depth = 1usize;
                 let mut i = at - 1;
                 while i > 0 {
                     i -= 1;
-                    match data[i] {
-                        b')' => depth += 1,
-                        b'(' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                at = i;
-                                break;
-                            }
+                    let c = data[i];
+                    if c == b')' && !is_escaped(data, i) {
+                        depth += 1;
+                    } else if c == b'(' && !is_escaped(data, i) {
+                        depth -= 1;
+                        if depth == 0 {
+                            at = i;
+                            break;
                         }
-                        b'\\' => {
-                            // An escaped byte cannot itself be a delimiter.
-                            if i > 0 {
-                                i -= 1;
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -128,21 +135,35 @@ fn operand_start(data: &[u8], keyword_at: usize, count: usize) -> usize {
                 }
             }
             b']' => {
-                // Array: back to the matching `[`.
+                // Array: back to the matching `[`, skipping string
+                // literals.  TJ arrays are full of citation strings like
+                // `([1][2])` whose brackets are content, not structure —
+                // counting them corrupts the removal span and leaves a
+                // dangling `(` that swallows the rest of the stream in
+                // the interpreter (a whole clone page went glyph-less
+                // this way on an Elsevier cover).
                 let mut depth = 1usize;
+                let mut in_string = false;
                 let mut i = at - 1;
                 while i > 0 {
                     i -= 1;
-                    match data[i] {
-                        b']' => depth += 1,
-                        b'[' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                at = i;
-                                break;
-                            }
+                    let c = data[i];
+                    if in_string {
+                        if c == b'(' && !is_escaped(data, i) {
+                            // String opener (backwards): string ends.
+                            in_string = false;
                         }
-                        _ => {}
+                    } else if c == b')' && !is_escaped(data, i) {
+                        // String closer (backwards): entering a string.
+                        in_string = true;
+                    } else if c == b']' {
+                        depth += 1;
+                    } else if c == b'[' {
+                        depth -= 1;
+                        if depth == 0 {
+                            at = i;
+                            break;
+                        }
                     }
                 }
             }
@@ -670,6 +691,29 @@ mod tests {
             .map(|range| std::str::from_utf8(&data[range.clone()]).unwrap())
             .collect();
         assert_eq!(ops, vec!["1 0 0 1 10 20 Tm", "(x) Tj"]);
+    }
+
+    #[test]
+    fn tj_array_with_citation_brackets_and_escapes_matches_whole() {
+        // The Elsevier cover corruption: `[`/`]` inside the TJ array's
+        // strings are content.  The backward array walk must skip string
+        // literals (with escapes) or the removal span splits mid-string
+        // and a dangling `(` swallows the rest of the stream.
+        let data = b"BT [(A [1] B) -6.5 (C \\() <x>] TJ ET q 0 0 8 9 re f Q";
+        let spans = scan_text_spans(data);
+        let removed: Vec<&str> = spans
+            .op_spans
+            .iter()
+            .map(|range| std::str::from_utf8(&data[range.clone()]).unwrap())
+            .collect();
+        assert_eq!(removed, vec!["[(A [1] B) -6.5 (C \\() <x>] TJ"]);
+        let kept: String = (0..data.len())
+            .filter(|index| !spans.op_spans.iter().any(|range| range.contains(index)))
+            .map(|index| data[index] as char)
+            .collect();
+        // The path fill after the text object survives untouched.
+        assert!(kept.contains("q 0 0 8 9 re f Q"));
+        assert!(kept.contains("BT") && kept.contains("ET"));
     }
 
     #[test]
