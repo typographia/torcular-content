@@ -6405,7 +6405,9 @@ fn parse_sampled_function(
         return None;
     }
     let count = size[0];
-    if !(1.0..=32.0).contains(&count) {
+    // pdfium only requires a positive integer /Size (cpdf_sampledfunc.cpp);
+    // the decoded sample bytes must fit the stream, which bounds the lattice.
+    if count < 1.0 || count.fract() != 0.0 || !count.is_finite() {
         return None;
     }
     let count = count as usize;
