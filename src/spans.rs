@@ -20,7 +20,19 @@
 pub struct TextSpans {
     /// Byte ranges of whole `BT … ET` text objects, in stream order.
     /// Ranges start at the `BT` keyword and end after the `ET` keyword.
+    /// Report-only since the op-level surgery: the splice removes the
+    /// operator spans inside (real generators set fill colours, draw rule
+    /// rectangles and open/save graphics state *inside* text objects —
+    /// pdfium executes those, so removing the whole object deletes live
+    /// graphics; a LaTeX table header sets the next row-band gray just
+    /// before `ET`).
     pub objects: Vec<std::ops::Range<usize>>,
+    /// Byte ranges of the text operators inside `BT … ET` objects
+    /// (`Tf Td TD Tm T* TL Tc Tw Tz Ts Tr Tj TJ ' "`), in stream order.
+    /// This is what the surgery removes: the text goes, every non-text
+    /// operator in the object (colour, path, `q/Q`, `cm`, inline images
+    /// aside) stays exactly where the producer put it.
+    pub op_spans: Vec<std::ops::Range<usize>>,
     /// Byte ranges of inline-image data (from `ID` to `EI`), in stream order.
     pub inline_images: Vec<std::ops::Range<usize>>,
     /// Text-showing operators found outside any text object (`Tj`, `TJ`,
@@ -44,20 +56,128 @@ pub struct TextSpans {
 impl TextSpans {
     /// True when the stream has no text to remove.
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.op_spans.is_empty()
             && self.stray_show_ops.is_empty()
             && self.inline_object_show_ops.is_empty()
     }
 
-    /// The removed bytes if all text objects were spliced out (before any
-    /// replacement text is appended).
+    /// The removed bytes under the op-level surgery: the text-operator
+    /// spans inside text objects (before any replacement text is appended).
     pub fn removed_bytes(&self) -> usize {
-        self.objects.iter().map(|range| range.len()).sum()
+        self.op_spans.iter().map(|range| range.len()).sum()
     }
 }
 
 fn is_white(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0C)
+}
+
+/// From the start of an operator keyword, walks back over its operands:
+/// literal/hex strings, `[ … ]` arrays, names and numbers.  The removal
+/// spans must carry the operands — removing a bare keyword leaves operand
+/// dust that every interpreter then re-associates with the NEXT operator
+/// (a CLCE table band's `0.925 g` survived the splice but the leftover
+/// `Tf`/`Td` operands before it made pdfium and muPDF disagree on what the
+/// following `re f` should fill).  A bare-letter token (a keyword like
+/// `BT`) is not an operand: the walk stops there.
+fn operand_start(data: &[u8], keyword_at: usize, count: usize) -> usize {
+    let mut at = keyword_at;
+    for _ in 0..count {
+        let consumed = at;
+        while at > 0 && is_white(data[at - 1]) {
+            at -= 1;
+        }
+        if at == 0 {
+            return keyword_at;
+        }
+        match data[at - 1] {
+            b')' => {
+                // Literal string: back to the matching `(` (§7.3.4.2).
+                let mut depth = 1usize;
+                let mut i = at - 1;
+                while i > 0 {
+                    i -= 1;
+                    match data[i] {
+                        b')' => depth += 1,
+                        b'(' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                at = i;
+                                break;
+                            }
+                        }
+                        b'\\' => {
+                            // An escaped byte cannot itself be a delimiter.
+                            if i > 0 {
+                                i -= 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b'>' => {
+                // Hex string: back to the matching `<`.
+                let mut i = at - 1;
+                while i > 0 {
+                    i -= 1;
+                    if data[i] == b'<' {
+                        at = i;
+                        break;
+                    }
+                }
+            }
+            b']' => {
+                // Array: back to the matching `[`.
+                let mut depth = 1usize;
+                let mut i = at - 1;
+                while i > 0 {
+                    i -= 1;
+                    match data[i] {
+                        b']' => depth += 1,
+                        b'[' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                at = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            c if !is_delimiter(c) => {
+                // One token of non-delimiter bytes: a number or a name.
+                // Walk back to the token start, extend over a leading `/`,
+                // then classify — bare letters would be a keyword, which is
+                // not an operand.
+                let mut i = at - 1;
+                while i > 0 && !is_delimiter(data[i - 1]) {
+                    i -= 1;
+                }
+                let mut start = i;
+                if start > 0 && data[start - 1] == b'/' {
+                    start -= 1;
+                }
+                let is_number = data[start..at].iter().all(|byte| {
+                    byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.')
+                });
+                let is_name = data[start] == b'/';
+                if !is_number && !is_name {
+                    // A bare-letter token is a keyword, not an operand:
+                    // keep the operands already consumed.
+                    at = consumed;
+                    break;
+                }
+                at = start;
+            }
+            _ => {
+                at = consumed;
+                break;
+            }
+        }
+    }
+    at
 }
 
 fn is_delimiter(b: u8) -> bool {
@@ -163,12 +283,59 @@ pub fn scan_text_spans(data: &[u8]) -> TextSpans {
                         // Bare `ID`/`EI` outside a `BI`: malformed; ignore.
                     }
                     b"Tj" | b"TJ" | b"'" | b"\"" => {
+                        // Show operators take their string/array operand
+                        // with them: the "no source text bytes on the
+                        // clone" invariant is checked at the byte level,
+                        // and a leftover operand would defeat it.
+                        let span = operand_start(data, word_start, 1)..at;
                         if text_start.is_none() {
-                            spans.stray_show_ops.push(word_start..at);
+                            spans.stray_show_ops.push(span);
                         } else if text_inline {
                             // Inside an object that also carries an inline
                             // image: the object stays, its text goes.
-                            spans.inline_object_show_ops.push(word_start..at);
+                            spans.inline_object_show_ops.push(span);
+                        } else {
+                            spans.op_spans.push(span);
+                        }
+                    }
+                    b"\"" => {
+                        // `"` takes a string plus two numeric operands.
+                        let span = operand_start(data, word_start, 3)..at;
+                        if text_start.is_none() {
+                            spans.stray_show_ops.push(span);
+                        } else if text_inline {
+                            spans.inline_object_show_ops.push(span);
+                        } else {
+                            spans.op_spans.push(span);
+                        }
+                    }
+                    // Text-state and text-positioning operators inside a
+                    // text object go with the text, operands included —
+                    // keyword-only removal leaves operand dust that the
+                    // interpreter re-associates with the next operator.
+                    // Colour, path and graphics-state operators
+                    // (`g rg sc scn q Q cm re …`) are deliberately NOT
+                    // listed: real producers set the next table row-band's
+                    // fill colour right before `ET`, and pdfium honours it
+                    // — removing those deletes live graphics from the clone.
+                    b"Tf" => {
+                        if text_start.is_some() {
+                            spans.op_spans.push(operand_start(data, word_start, 2)..at);
+                        }
+                    }
+                    b"Td" | b"TD" | b"T*" => {
+                        if text_start.is_some() {
+                            spans.op_spans.push(operand_start(data, word_start, 2)..at);
+                        }
+                    }
+                    b"Tm" => {
+                        if text_start.is_some() {
+                            spans.op_spans.push(operand_start(data, word_start, 6)..at);
+                        }
+                    }
+                    b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts" | b"Tr" => {
+                        if text_start.is_some() {
+                            spans.op_spans.push(operand_start(data, word_start, 1)..at);
                         }
                     }
                     _ => {}
@@ -414,7 +581,7 @@ mod tests {
         assert_eq!(spans.objects_with_inline.len(), 1);
         assert_eq!(spans.inline_object_show_ops.len(), 1);
         let show = &spans.inline_object_show_ops[0];
-        assert_eq!(&data[show.clone()], b"Tj");
+        assert_eq!(&data[show.clone()], b"(x) Tj");
         // The image span is untouched by the show-op range.
         assert!(spans.inline_images[0].end <= show.start);
     }
@@ -451,11 +618,76 @@ mod tests {
     }
 
     #[test]
-    fn removed_bytes_counts_only_object_ranges() {
+    fn removed_bytes_counts_operator_spans_with_operands() {
         let data = b"BT (a) Tj ET BT (bb) Tj ET";
         let spans = scan_text_spans(data);
-        // The separating whitespace belongs to neither object.
-        assert_eq!(spans.removed_bytes(), data.len() - 1);
+        // "(a) Tj" + "(bb) Tj"; the objects and BT/ET stay.
+        assert_eq!(spans.removed_bytes(), 13);
+    }
+
+    #[test]
+    fn non_text_operators_inside_a_text_object_are_not_removed() {
+        // The real-world shape that motivated op-level surgery: a producer
+        // sets the next table row-band's fill colour just before `ET` and
+        // fills the band rect after it.  Removing the whole object deleted
+        // that colour and the band painted black on the clone.  Removed
+        // state operators take their operands so no operand dust is left
+        // for the interpreter to re-associate.
+        let data = b"BT /F1 11 Tf 1 2 Td (x) Tj 0.925 g ET q cm 0 0 8 9 re f Q";
+        let spans = scan_text_spans(data);
+        assert_eq!(spans.objects.len(), 1);
+        let removed: String = spans
+            .op_spans
+            .iter()
+            .map(|range| String::from_utf8_lossy(&data[range.clone()]).to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert_eq!(removed, "/F1 11 Tf | 1 2 Td | (x) Tj", "colour op must NOT be in the removal set");
+        assert_eq!(spans.stray_show_ops.len(), 0);
+        assert_eq!(spans.inline_object_show_ops.len(), 0);
+    }
+
+    #[test]
+    fn text_state_ops_take_their_operands_but_show_outside_is_stray() {
+        let data = b"BT 12 Tf 3 4 Td (a) Tj ET (orphan) Tj";
+        let spans = scan_text_spans(data);
+        let ops: Vec<&str> = spans
+            .op_spans
+            .iter()
+            .map(|range| std::str::from_utf8(&data[range.clone()]).unwrap())
+            .collect();
+        assert_eq!(ops, vec!["12 Tf", "3 4 Td", "(a) Tj"]);
+        assert_eq!(spans.stray_show_ops.len(), 1);
+    }
+
+    #[test]
+    fn tm_takes_six_operands() {
+        let data = b"BT 1 0 0 1 10 20 Tm (x) Tj ET";
+        let spans = scan_text_spans(data);
+        let ops: Vec<&str> = spans
+            .op_spans
+            .iter()
+            .map(|range| std::str::from_utf8(&data[range.clone()]).unwrap())
+            .collect();
+        assert_eq!(ops, vec!["1 0 0 1 10 20 Tm", "(x) Tj"]);
+    }
+
+    #[test]
+    fn show_operand_variants_are_taken_with_the_operator() {
+        // Array operand, hex operand, numeric-quote operands of `"`.
+        let data = b"BT [(F) -62 (P)] TJ <4142> Tj ET";
+        let spans = scan_text_spans(data);
+        let ops: Vec<&str> = spans
+            .op_spans
+            .iter()
+            .map(|range| std::str::from_utf8(&data[range.clone()]).unwrap())
+            .collect();
+        assert_eq!(ops, vec!["[(F) -62 (P)] TJ", "<4142> Tj"]);
+        let kept: String = (0..data.len())
+            .filter(|index| !spans.op_spans.iter().any(|range| range.contains(index)))
+            .map(|index| data[index] as char)
+            .collect();
+        assert!(!kept.contains("(F)") && !kept.contains("4142"));
     }
 }
 
