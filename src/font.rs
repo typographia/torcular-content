@@ -34,7 +34,7 @@ use torcular_syntax::lopdf::{Encoding, ToUnicodeCMap};
 use torcular_syntax::{Dictionary, Document, Object};
 
 use crate::cmap::EmbeddedCmap;
-use crate::standard_font_cid::{is_arial_black, unicode_for_cid, is_calibri};
+use crate::standard_font_cid::{is_arial_black, is_calibri, unicode_for_cid};
 use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, DecodedText, Matrix};
@@ -590,6 +590,11 @@ impl OutlinePen for BoundsPen {
     fn close(&mut self) {}
 }
 
+thread_local! {
+    static TYPE3_PARSE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+const MAX_TYPE3_PARSE_DEPTH: usize = 4;
+
 /// Last-resort glyph box from an installed/bundled face when the selected
 /// substitute lacks the character.  The search uses the same family aliases
 /// as substitution, so a CJK punctuation mark lands on SimSun / Noto CJK and
@@ -1103,12 +1108,7 @@ impl Font {
         let data = self.type3_charprocs.get(name)?;
         let [left, bottom, right, top] = type3_charproc_bbox(data)?;
         let fm = self.font_matrix;
-        let corners = [
-            (left, bottom),
-            (right, bottom),
-            (left, top),
-            (right, top),
-        ];
+        let corners = [(left, bottom), (right, bottom), (left, top), (right, top)];
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         for (x, y) in corners {
@@ -1243,7 +1243,6 @@ impl Font {
         if let Some(data) = &self.font_data {
             if let Ok(font) = FontRef::new(data) {
                 if let Some(gid) = self.glyph_id(&font, code, code_len) {
-
                     // pdfium parity (`cfx_face.cpp`): TrueType faces load
                     // hinted through FreeType's interpreter, CFF/Type1 faces
                     // load with FT_LOAD_NO_HINTING.  skrifa's embedded
@@ -1260,12 +1259,7 @@ impl Font {
                         if std::env::var_os("TORCULAR_FT_DEBUG").is_some() {
                             std::eprintln!("ft: gid={gid} size={size} len={}", data.len());
                         }
-                        let events = torcular_freetype::glyph_outline_events(
-                            data,
-                            gid,
-                            size,
-                            true,
-                        );
+                        let events = torcular_freetype::glyph_outline_events(data, gid, size, true);
                         if let Some(events) = events {
                             for event in events {
                                 match event {
@@ -1285,24 +1279,17 @@ impl Font {
                                         c2y,
                                         x,
                                         y,
-                                    ) => {
-                                        pen.curve_to(
-                                            c1x as f32,
-                                            c1y as f32,
-                                            c2x as f32,
-                                            c2y as f32,
-                                            x as f32,
-                                            y as f32,
-                                        )
-                                    }
+                                    ) => pen.curve_to(
+                                        c1x as f32, c1y as f32, c2x as f32, c2y as f32, x as f32,
+                                        y as f32,
+                                    ),
                                 }
                             }
                             pen.close();
                             return true;
                         }
                     }
-                    if is_tt && hinting_enabled()
-                    {
+                    if is_tt && hinting_enabled() {
                         if let Ok(instance) = HintingInstance::new(
                             &font.outline_glyphs(),
                             Size::new(size as f32),
@@ -1368,17 +1355,16 @@ impl Font {
                                     pen.quad_to(cx as f32, cy as f32, x as f32, y as f32)
                                 }
                                 torcular_freetype::OutlineEvent::CubicTo(
-                                    c1x, c1y, c2x, c2y, x, y,
-                                ) => {
-                                    pen.curve_to(
-                                        c1x as f32,
-                                        c1y as f32,
-                                        c2x as f32,
-                                        c2y as f32,
-                                        x as f32,
-                                        y as f32,
-                                    )
-                                }
+                                    c1x,
+                                    c1y,
+                                    c2x,
+                                    c2y,
+                                    x,
+                                    y,
+                                ) => pen.curve_to(
+                                    c1x as f32, c1y as f32, c2x as f32, c2y as f32, x as f32,
+                                    y as f32,
+                                ),
                             }
                         }
                         pen.close();
@@ -1491,10 +1477,8 @@ impl Font {
         let name = self.type3_encoding.get(code as usize)?;
         let data = self.type3_charprocs.get(name)?;
         let content = Content::decode(data).ok()?;
-        let mut interpreter = Type3Path::new(self.font_matrix, size).with_resources(
-            &self.type3_xobject_boxes,
-            &self.type3_text_fonts,
-        );
+        let mut interpreter = Type3Path::new(self.font_matrix, size)
+            .with_resources(&self.type3_xobject_boxes, &self.type3_text_fonts);
         for operation in &content.operations {
             interpreter.operation(operation);
         }
@@ -1567,10 +1551,7 @@ impl Font {
             }
         }
         if let Ok(resources) = dict.get_deref(b"Resources", doc).and_then(Object::as_dict) {
-            if let Ok(fonts) = resources
-                .get_deref(b"Font", doc)
-                .and_then(Object::as_dict)
-            {
+            if let Ok(fonts) = resources.get_deref(b"Font", doc).and_then(Object::as_dict) {
                 for (name, value) in fonts.iter() {
                     let object = match value {
                         Object::Reference(id) => doc.get_object(*id).ok(),
@@ -1579,17 +1560,24 @@ impl Font {
                     let Some(dict) = object.and_then(|object| object.as_dict().ok()) else {
                         continue;
                     };
-                    if dict
+                    let nested_type3 = dict
                         .get(b"Subtype")
                         .and_then(Object::as_name)
-                        .is_ok_and(|subtype| subtype == b"Type3")
+                        .is_ok_and(|subtype| subtype == b"Type3");
+                    if nested_type3
+                        && TYPE3_PARSE_DEPTH.with(|depth| depth.get()) >= MAX_TYPE3_PARSE_DEPTH
                     {
                         continue;
                     }
-                    self.type3_text_fonts.insert(
-                        String::from_utf8_lossy(name).into_owned(),
-                        Arc::new(Font::from_dict(doc, dict)),
-                    );
+                    if nested_type3 {
+                        TYPE3_PARSE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+                    }
+                    let font = Font::from_dict(doc, dict);
+                    if nested_type3 {
+                        TYPE3_PARSE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+                    }
+                    self.type3_text_fonts
+                        .insert(String::from_utf8_lossy(name).into_owned(), Arc::new(font));
                 }
             }
             if let Ok(xobjects) = resources
@@ -1624,10 +1612,8 @@ impl Font {
                             bbox = values;
                         }
                     }
-                    self.type3_xobject_boxes.insert(
-                        String::from_utf8_lossy(name).into_owned(),
-                        bbox,
-                    );
+                    self.type3_xobject_boxes
+                        .insert(String::from_utf8_lossy(name).into_owned(), bbox);
                 }
             }
         }
@@ -2042,14 +2028,10 @@ impl Font {
             for ch in text.chars() {
                 let mut encoded = None;
                 for code in 0u8..=255 {
-                    if self
-                        .simple_text
-                        .get(&code)
-                        .is_some_and(|mapped| {
-                            let mut buf = [0u8; 4];
-                            mapped.as_ref() == ch.encode_utf8(&mut buf)
-                        })
-                    {
+                    if self.simple_text.get(&code).is_some_and(|mapped| {
+                        let mut buf = [0u8; 4];
+                        mapped.as_ref() == ch.encode_utf8(&mut buf)
+                    }) {
                         encoded = Some(code);
                         break;
                     }
@@ -2114,7 +2096,8 @@ impl Font {
                 else {
                     continue;
                 };
-                self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
+                self.simple_text
+                    .insert(code as u8, Arc::from(ch.to_string()));
             }
             return;
         }
@@ -2138,7 +2121,8 @@ impl Font {
                 else {
                     continue;
                 };
-                self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
+                self.simple_text
+                    .insert(code as u8, Arc::from(ch.to_string()));
             }
         }
     }
@@ -2316,10 +2300,7 @@ impl Font {
         // ToUnicode extracted raw Latin-1 code points (0xA5 '¥', 0xD5 'Õ')
         // where pdf.js and pdfium resolve the codes through the symbolic
         // default (MacRoman: 0xA5 -> U+2022 bullet, 0xD5 -> U+2019).
-        let to_unicode_maps = self
-            .to_unicode
-            .as_ref()
-            .is_some_and(|map| !map.is_empty());
+        let to_unicode_maps = self.to_unicode.as_ref().is_some_and(|map| !map.is_empty());
         // pdf.js's baseEncodingName (evaluator.js:3693-3737): a bare
         // /Encoding name or a dict /BaseEncoding name counts only when it
         // names a predefined encoding (table-114 whitelist); anything else
@@ -2327,25 +2308,23 @@ impl Font {
         // normalizes to null and the flags ladder decides.  The base table
         // REPLACES the ladder as the default encoding, and the base-rescue
         // in the /Differences overlay consults it per code.
-        let base_table: Option<
-            &'static torcular_syntax::lopdf::encodings::CodedCharacterSet,
-        > = dict
-            .get_deref(b"Encoding", doc)
-            .ok()
-            .and_then(|object| match &object {
-                Object::Name(name) => Some(name.as_slice()),
-                Object::Dictionary(encoding_dict) => encoding_dict
-                    .get(b"BaseEncoding")
-                    .ok()
-                    .and_then(|base| Object::as_name(&base).ok()),
-                _ => None,
-            })
-            .and_then(|name| match name {
-                b"MacRomanEncoding" => Some(&MAC_ROMAN_ENCODING),
-                b"WinAnsiEncoding" => Some(&WIN_ANSI_ENCODING),
-                b"StandardEncoding" => Some(&STANDARD_ENCODING),
-                _ => None,
-            });
+        let base_table: Option<&'static torcular_syntax::lopdf::encodings::CodedCharacterSet> =
+            dict.get_deref(b"Encoding", doc)
+                .ok()
+                .and_then(|object| match &object {
+                    Object::Name(name) => Some(name.as_slice()),
+                    Object::Dictionary(encoding_dict) => encoding_dict
+                        .get(b"BaseEncoding")
+                        .ok()
+                        .and_then(|base| Object::as_name(&base).ok()),
+                    _ => None,
+                })
+                .and_then(|name| match name {
+                    b"MacRomanEncoding" => Some(&MAC_ROMAN_ENCODING),
+                    b"WinAnsiEncoding" => Some(&WIN_ANSI_ENCODING),
+                    b"StandardEncoding" => Some(&STANDARD_ENCODING),
+                    _ => None,
+                });
 
         self.base_encoding_table = base_table;
         let mut applied_default_encoding = false;
@@ -2372,8 +2351,7 @@ impl Font {
                     || self.base_name.to_ascii_lowercase().contains("dingbats")
                     || self.base_name.to_ascii_lowercase().contains("wingdings"));
             let default_table: &torcular_syntax::lopdf::encodings::CodedCharacterSet =
-                if !self.is_embedded()
-                    && self.base_name.to_ascii_lowercase().contains("wingdings")
+                if !self.is_embedded() && self.base_name.to_ascii_lowercase().contains("wingdings")
                 {
                     // pdf.js's /Wingdings/i override (evaluator.js:3834-3836):
                     // a non-embedded Wingdings-named font codes WinAnsi text
@@ -2392,10 +2370,9 @@ impl Font {
                 };
             for (code, glyph) in default_table.iter().enumerate() {
                 if let Some(glyph) = glyph {
-                    if let Some(ch) =
-                        char::from_u32(u32::from(glyph.utf16_code_unit()))
-                    {
-                        self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
+                    if let Some(ch) = char::from_u32(u32::from(glyph.utf16_code_unit())) {
+                        self.simple_text
+                            .insert(code as u8, Arc::from(ch.to_string()));
                     }
                 }
             }
@@ -2570,7 +2547,8 @@ impl Font {
             for (code, unicode) in table.iter().enumerate() {
                 if *unicode != 0 {
                     if let Some(ch) = char::from_u32(u32::from(*unicode)) {
-                        self.simple_text.insert(code as u8, Arc::from(ch.to_string()));
+                        self.simple_text
+                            .insert(code as u8, Arc::from(ch.to_string()));
                     }
                 }
             }
@@ -2609,7 +2587,10 @@ impl Font {
                     }
                 }
                 let force_hex = differences_names_need_hex(
-                    &named.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(),
+                    &named
+                        .iter()
+                        .map(|(_, name)| name.clone())
+                        .collect::<Vec<_>>(),
                 );
                 for (code, name) in named {
                     self.simple_glyph_names[code] = name.clone();
@@ -2637,7 +2618,11 @@ impl Font {
                                     // (Glyph = UTF-16 code unit).
                                     let base_rescue = (fallback == code as u32)
                                         .then(|| {
-                                            if self.base_name.to_ascii_lowercase().contains("wingdings") {
+                                            if self
+                                                .base_name
+                                                .to_ascii_lowercase()
+                                                .contains("wingdings")
+                                            {
                                                 return None;
                                             }
                                             self.base_encoding_table
@@ -2697,7 +2682,8 @@ impl Font {
                     _ => None,
                 };
                 if let Some(character) = character {
-                    self.simple_text.insert(code, Arc::from(character.to_string()));
+                    self.simple_text
+                        .insert(code, Arc::from(character.to_string()));
                 }
                 code = code.wrapping_add(1);
             }
@@ -2905,9 +2891,7 @@ impl<'a> Type3Path<'a> {
                 let (x, y) = self.point(x, y);
                 self.extra_bounds.push((f64::from(x), f64::from(y)));
             }
-            let advance = width
-                + self.char_space
-                + if code == 32 { self.word_space } else { 0.0 };
+            let advance = width + self.char_space + if code == 32 { self.word_space } else { 0.0 };
             self.text_matrix = Matrix::translate(advance, 0.0).then(self.text_matrix);
         }
     }
@@ -2937,9 +2921,7 @@ impl<'a> Type3Path<'a> {
                     .and_then(|object| object.as_name().ok())
                 {
                     let name = String::from_utf8_lossy(name).into_owned();
-                    self.text_font = self
-                        .text_fonts
-                        .and_then(|fonts| fonts.get(&name));
+                    self.text_font = self.text_fonts.and_then(|fonts| fonts.get(&name));
                     if let Some(size) = n(1) {
                         self.text_size = size;
                     }
@@ -3001,9 +2983,8 @@ impl<'a> Type3Path<'a> {
                             Object::String(bytes, _) => self.show_type3_string(bytes),
                             Object::Integer(_) | Object::Real(_) => {
                                 if let Ok(value) = item.as_float() {
-                                    let dx = -f64::from(value) / 1000.0
-                                        * self.text_size
-                                        * self.h_scale;
+                                    let dx =
+                                        -f64::from(value) / 1000.0 * self.text_size * self.h_scale;
                                     self.text_matrix =
                                         Matrix::translate(dx, 0.0).then(self.text_matrix);
                                 }
@@ -3091,9 +3072,7 @@ impl<'a> Type3Path<'a> {
             }
             "h" => self.close(),
             "re" => {
-                if let (Some(rx), Some(ry), Some(w), Some(h)) =
-                    (n(0), n(1), n(2), n(3))
-                {
+                if let (Some(rx), Some(ry), Some(w), Some(h)) = (n(0), n(1), n(2), n(3)) {
                     let (x, y) = map(self.ctm, rx, ry);
                     let (x1, y1) = map(self.ctm, rx + w, ry);
                     let (x2, y2) = map(self.ctm, rx + w, ry + h);
@@ -3108,16 +3087,13 @@ impl<'a> Type3Path<'a> {
                 }
             }
             "Do" => {
-                if let Some(bbox) = self
-                    .xobjects
-                    .and_then(|xobjects| {
-                        operation
-                            .operands
-                            .first()
-                            .and_then(|object| object.as_name().ok())
-                            .and_then(|name| xobjects.get(&String::from_utf8_lossy(name).into_owned()))
-                    })
-                {
+                if let Some(bbox) = self.xobjects.and_then(|xobjects| {
+                    operation
+                        .operands
+                        .first()
+                        .and_then(|object| object.as_name().ok())
+                        .and_then(|name| xobjects.get(&String::from_utf8_lossy(name).into_owned()))
+                }) {
                     let corners = [
                         (bbox[0], bbox[1]),
                         (bbox[2], bbox[1]),
@@ -4433,6 +4409,61 @@ end"
     }
 
     #[test]
+    fn type3_band_includes_nested_type3_text() {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let inner_glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 0 0 1000 1000 re f".to_vec(),
+        ));
+        let inner = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => inner_glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let outer_glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 BT /Inner 100 Tf 0 0 Td (A) Tj ET".to_vec(),
+        ));
+        let outer = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => outer_glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "Inner" => inner },
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let dict = doc
+            .get_object(outer)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let (top, bottom) = font.show_band(&[65]);
+        assert!(top > 0.0 && top < 0.5, "top={top}");
+        assert!(bottom < 0.0 && bottom > -0.5, "bottom={bottom}");
+    }
+
+    #[test]
     fn type3_band_includes_nested_text() {
         // A CharProc that only sets text: no path, no d1.  The band must come
         // from the nested Helvetica glyph, not the 1-em /FontBBox.
@@ -5071,14 +5102,8 @@ mod type3_differences_tests {
     #[test]
     fn type3_unknown_differences_names_keep_char_code_text() {
         let mut doc = torcular_syntax::lopdf::Document::new();
-        let rect_id = doc.add_object(Stream::new(
-            dictionary! {},
-            b"1000 0 d0".to_vec(),
-        ));
-        let triangle_id = doc.add_object(Stream::new(
-            dictionary! {},
-            b"1000 0 d0".to_vec(),
-        ));
+        let rect_id = doc.add_object(Stream::new(dictionary! {}, b"1000 0 d0".to_vec()));
+        let triangle_id = doc.add_object(Stream::new(dictionary! {}, b"1000 0 d0".to_vec()));
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
             "Subtype" => "Type3",
@@ -5139,7 +5164,7 @@ mod differences_base_suppression_tests {
         assert_eq!(font.decode(98, 1), "b");
         // 166 stays at its base StandardEncoding text.
         assert_eq!(font.decode(166, 1), "\u{192}"); // florin, not named
-        // An AGL name in Differences still maps through the AGL.
+                                                    // An AGL name in Differences still maps through the AGL.
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
             "Subtype" => "Type1",
@@ -5223,7 +5248,7 @@ endcmap
 CMapName currentdict /CMap defineresource pop
 end
 end"
-                .to_vec(),
+            .to_vec(),
         ));
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
@@ -5248,8 +5273,8 @@ end"
         let font = Font::from_dict(&doc, &dict);
         assert_eq!(font.decode(0xA5, 1), "\u{2022}"); // bullet, not '¥'
         assert_eq!(font.decode(0xD5, 1), "\u{2019}"); // quoteright, not 'Õ'
-        // A ToUnicode that maps something still suppresses the ladder
-        // (issue6721: codes it omits stay at the raw char).
+                                                      // A ToUnicode that maps something still suppresses the ladder
+                                                      // (issue6721: codes it omits stay at the raw char).
         let to_unicode_id = doc.add_object(Stream::new(
             Dictionary::default(),
             b"/CIDInit /ProcSet findresource begin
@@ -5268,7 +5293,7 @@ endcmap
 CMapName currentdict /CMap defineresource pop
 end
 end"
-                .to_vec(),
+            .to_vec(),
         ));
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
@@ -5353,10 +5378,10 @@ cleartomark
         let font = Font::from_dict(&doc, &dict);
         // Differences name still wins on its own codes.
         assert_eq!(font.decode(13, 1), "\u{fb02}"); // fl via the Differences AGL name
-        // 0x0E comes from the font program's built-in encoding, not
-        // StandardEncoding (empty) or the raw char.
+                                                    // 0x0E comes from the font program's built-in encoding, not
+                                                    // StandardEncoding (empty) or the raw char.
         assert_eq!(font.decode(0x0E, 1), "\u{fb03}"); // ffi
-        // Codes the built-in encoding leaves at .notdef keep the base text.
+                                                      // Codes the built-in encoding leaves at .notdef keep the base text.
         assert_eq!(font.decode(0x41, 1), "A"); // base StandardEncoding
     }
 
@@ -5458,8 +5483,8 @@ cleartomark
             .clone();
         let font = Font::from_dict(&doc, &dict);
         assert_eq!(font.decode(243, 1), "\u{f3}"); // ó via the Differences name
-        // Width follows the glyph (oacute 500), not the StandardEncoding
-        // slot (osuperior 250).
+                                                   // Width follows the glyph (oacute 500), not the StandardEncoding
+                                                   // slot (osuperior 250).
         assert_eq!(font.width(243), 500.0);
         // aacute rides the same name-driven path (Times a = 444).
         assert_eq!(font.width(225), 444.0);
