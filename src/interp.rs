@@ -3120,6 +3120,37 @@ impl Interpreter {
                 (bottom_em * scale * 1_000_000.0) as i64,
             )
         };
+        let ink = if self.core.paint_glyphs {
+            [0; 4]
+        } else {
+            match font.show_ink_box(bytes) {
+                Some([x_min, y_min, x_max, y_max]) => {
+                    let mut left = f64::INFINITY;
+                    let mut bottom = f64::INFINITY;
+                    let mut right = f64::NEG_INFINITY;
+                    let mut top = f64::NEG_INFINITY;
+                    for (x, y) in [
+                        (x_min, y_min),
+                        (x_max, y_min),
+                        (x_max, y_max),
+                        (x_min, y_max),
+                    ] {
+                        let (px, py) = trm.apply_xy(x, y);
+                        left = left.min(px - trm.e);
+                        right = right.max(px - trm.e);
+                        bottom = bottom.min(py - trm.f);
+                        top = top.max(py - trm.f);
+                    }
+                    [
+                        to_micro(left),
+                        to_micro(bottom),
+                        to_micro(right),
+                        to_micro(top),
+                    ]
+                }
+                None => [0; 4],
+            }
+        };
         let style_id = self.core.page.intern_style(GlyphStyle {
             trm: trm_abcd,
             font_size: font_size_micro,
@@ -3132,6 +3163,7 @@ impl Interpreter {
             vertical: font.vertical,
             band_top,
             band_bottom,
+            ink,
             metric_bits: GlyphStyle::compute_metrics(trm_abcd, font.vertical),
         });
         // Fixed-width simple fonts are the common case: iterate the byte

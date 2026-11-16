@@ -610,6 +610,7 @@ impl ContentInterpreter {
                     vertical: input.vertical,
                     band_top: 0,
                     band_bottom: 0,
+                    ink: [0; 4],
                     metric_bits: GlyphStyle::compute_metrics(trm_abcd, input.vertical),
                 })
             };
