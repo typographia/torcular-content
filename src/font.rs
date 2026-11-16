@@ -1058,6 +1058,31 @@ impl Font {
         bbox
     }
 
+    /// pdfium's Type3 `GetCharBBox`: a valid `d1` bbox wins over the painted
+    /// path and is transformed by the font matrix (`CPDF_Type3Char::Transform`).
+    fn type3_band(&self, code: u32) -> Option<[f64; 2]> {
+        let name = self.type3_encoding.get(code as usize)?;
+        let data = self.type3_charprocs.get(name)?;
+        let [left, bottom, right, top] = type3_charproc_bbox(data)?;
+        let fm = self.font_matrix;
+        let corners = [
+            (left, bottom),
+            (right, bottom),
+            (left, top),
+            (right, top),
+        ];
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            // pdfium scales the bbox to glyph units (x1000) before applying
+            // the font matrix, so the translation is in glyph units too.
+            let ty = fm[1] * (x * 1000.0) + fm[3] * (y * 1000.0) + fm[5];
+            min_y = min_y.min(ty / 1000.0);
+            max_y = max_y.max(ty / 1000.0);
+        }
+        Some([min_y, max_y])
+    }
+
     /// Vertical band for one code, in em units, cached per code.  This is
     /// pdfium's `GetCharBBox` value for the code: the font program's glyph
     /// bounds, a bare-CFF substitute's charstring bounds, or the outline
@@ -1077,6 +1102,11 @@ impl Font {
     }
 
     fn glyph_band_uncached(&self, code: u32, code_len: u8) -> Option<[f64; 2]> {
+        if self.type3 {
+            if let Some(band) = self.type3_band(code) {
+                return Some(band);
+            }
+        }
         let font = if let Some(data) = &self.font_data {
             FontRef::new(data).ok()
         } else {
@@ -2634,6 +2664,28 @@ fn type3_charproc_width(data: &[u8]) -> Option<f64> {
     None
 }
 
+/// The bbox operands of a Type3 CharProc's first `d1` operator, in glyph
+/// space.  pdfium treats a missing or inverted bbox as absent and falls back
+/// to the form's painted bounds (cpdf_type3char.cpp:54-82).
+fn type3_charproc_bbox(data: &[u8]) -> Option<[f64; 4]> {
+    let content = Content::decode(data).ok()?;
+    for operation in &content.operations {
+        if operation.operator.as_ref() != "d1" || operation.operands.len() < 6 {
+            continue;
+        }
+        let mut values = [0.0f64; 4];
+        for (slot, operand) in values.iter_mut().zip(&operation.operands[2..6]) {
+            *slot = operand.as_float().ok().map(f64::from)?;
+        }
+        let [left, bottom, right, top] = values;
+        if right <= left || top <= bottom {
+            return None;
+        }
+        return Some(values);
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Type3Segment {
     Move(f64, f64),
@@ -2673,6 +2725,10 @@ impl Type3Path {
                 .and_then(|object| object.as_float().ok())
                 .map(f64::from)
         };
+        // Apply the CTM when the path point is recorded.  A `q ... Q` around
+        // a CharProc would otherwise stamp every earlier point with the final
+        // matrix, unlike pdfium's form interpreter.
+        let map = |ctm: Matrix, x: f64, y: f64| ctm.apply_xy(x, y);
         match operation.operator.as_ref() {
             "q" => self.stack.push(self.ctm),
             "Q" => {
@@ -2689,6 +2745,7 @@ impl Type3Path {
             }
             "m" => {
                 if let (Some(x), Some(y)) = (n(0), n(1)) {
+                    let (x, y) = map(self.ctm, x, y);
                     self.segments.push(Type3Segment::Move(x, y));
                     self.current = Some((x, y));
                     self.subpath = Some((x, y));
@@ -2696,6 +2753,7 @@ impl Type3Path {
             }
             "l" => {
                 if let (Some(x), Some(y)) = (n(0), n(1)) {
+                    let (x, y) = map(self.ctm, x, y);
                     self.segments.push(Type3Segment::Line(x, y));
                     self.current = Some((x, y));
                 }
@@ -2704,6 +2762,9 @@ impl Type3Path {
                 if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) =
                     (n(0), n(1), n(2), n(3), n(4), n(5))
                 {
+                    let (a, b) = map(self.ctm, a, b);
+                    let (c, d) = map(self.ctm, c, d);
+                    let (e, f) = map(self.ctm, e, f);
                     self.segments.push(Type3Segment::Curve(a, b, c, d, e, f));
                     self.current = Some((e, f));
                 }
@@ -2712,6 +2773,8 @@ impl Type3Path {
                 if let (Some(p), Some(c), Some(d), Some(e), Some(f)) =
                     (self.current, n(0), n(1), n(2), n(3))
                 {
+                    let (c, d) = map(self.ctm, c, d);
+                    let (e, f) = map(self.ctm, e, f);
                     self.segments
                         .push(Type3Segment::Curve(p.0, p.1, c, d, e, f));
                     self.current = Some((e, f));
@@ -2719,17 +2782,25 @@ impl Type3Path {
             }
             "y" => {
                 if let (Some(a), Some(b), Some(e), Some(f)) = (n(0), n(1), n(2), n(3)) {
+                    let (a, b) = map(self.ctm, a, b);
+                    let (e, f) = map(self.ctm, e, f);
                     self.segments.push(Type3Segment::Curve(a, b, e, f, e, f));
                     self.current = Some((e, f));
                 }
             }
             "h" => self.close(),
             "re" => {
-                if let (Some(x), Some(y), Some(w), Some(h)) = (n(0), n(1), n(2), n(3)) {
+                if let (Some(rx), Some(ry), Some(w), Some(h)) =
+                    (n(0), n(1), n(2), n(3))
+                {
+                    let (x, y) = map(self.ctm, rx, ry);
+                    let (x1, y1) = map(self.ctm, rx + w, ry);
+                    let (x2, y2) = map(self.ctm, rx + w, ry + h);
+                    let (x3, y3) = map(self.ctm, rx, ry + h);
                     self.segments.push(Type3Segment::Move(x, y));
-                    self.segments.push(Type3Segment::Line(x + w, y));
-                    self.segments.push(Type3Segment::Line(x + w, y + h));
-                    self.segments.push(Type3Segment::Line(x, y + h));
+                    self.segments.push(Type3Segment::Line(x1, y1));
+                    self.segments.push(Type3Segment::Line(x2, y2));
+                    self.segments.push(Type3Segment::Line(x3, y3));
                     self.segments.push(Type3Segment::Close);
                     self.current = Some((x, y));
                     self.subpath = Some((x, y));
@@ -2752,10 +2823,9 @@ impl Type3Path {
     }
 
     fn point(&self, x: f64, y: f64) -> (f32, f32) {
-        let (x, y) = self.ctm.apply_xy(x, y);
         let fm = self.font_matrix;
-        let gx = fm[0] * x + fm[2] * y + fm[4];
-        let gy = fm[1] * x + fm[3] * y + fm[5];
+        let gx = fm[0] * x + fm[2] * y + fm[4] / 1000.0;
+        let gy = fm[1] * x + fm[3] * y + fm[5] / 1000.0;
         ((gx * self.size) as f32, (gy * self.size) as f32)
     }
 
@@ -3929,6 +3999,113 @@ end"
         assert!((font.bbox[1] - 0.0).abs() < 1e-6);
         assert!((font.bbox[2] - 1.0).abs() < 1e-6);
         assert!((font.bbox[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn type3_band_uses_the_charproc_outline() {
+        // pdfium CPDF_Type3Font::GetCharBBox returns the CharProc's bbox, not
+        // the font dictionary /FontBBox.  A 100x40 rectangle under a 0.001
+        // FontMatrix is 0.1 x 0.04 em.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 0 0 100 40 re f".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let (top, bottom) = font.show_band(&[65]);
+        assert!((top - 0.04).abs() < 1e-6, "top={top}");
+        assert!(bottom.abs() < 1e-6, "bottom={bottom}");
+    }
+
+    #[test]
+    fn type3_band_prefers_a_valid_d1_bbox() {
+        // pdfium's CPDF_Type3Char keeps the d1 bbox and transforms it by the
+        // font matrix; the painted rectangle is deliberately smaller.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 10 20 200 120 d1 0 0 100 40 re f".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let (top, bottom) = font.show_band(&[65]);
+        assert!((top - 0.12).abs() < 1e-6, "top={top}");
+        assert!((bottom - 0.02).abs() < 1e-6, "bottom={bottom}");
+    }
+
+    #[test]
+    fn type3_outline_applies_each_ctm_when_the_path_is_recorded() {
+        // A balanced q/Q restores the identity CTM by the end of the
+        // CharProc; the rectangle must keep the 10x scale it was drawn under.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 q 10 0 0 10 0 0 cm 0 0 10 10 re f Q".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let mut pen = RecordingPen::default();
+        assert!(font.outline_to(65, 1, 1000.0, &mut pen));
+        let max_x = pen.points.iter().map(|(x, _)| *x).fold(0.0, f32::max);
+        assert!((max_x - 100.0).abs() < 1e-3, "max_x={max_x}");
     }
 
     #[test]
