@@ -86,6 +86,9 @@ pub struct Font {
     /// Source code → CID mapping for a predefined CMap (`UniGB-UTF16-H/V`,
     /// `90ms-RKSJ-H`).
     pub cid_from_code: Option<Arc<BTreeMap<u32, u32>>>,
+    /// `/CIDSystemInfo /Ordering` (GB1, Japan1, CNS1, Korea1), used to pick a
+    /// CJK substitute face when the font is not embedded.
+    pub cid_ordering: Option<Arc<str>>,
     /// CID → Unicode mapping for an Adobe character collection.  Used when a
     /// composite font has no `/ToUnicode` map.
     pub cid_unicode: Option<Arc<BTreeMap<u32, u32>>>,
@@ -198,6 +201,7 @@ impl Default for Font {
             code_len: 1,
             cid_widths: BTreeMap::new(),
             cid_from_code: None,
+            cid_ordering: None,
             cid_unicode: None,
             shift_jis: false,
             gbk: false,
@@ -743,8 +747,37 @@ impl Font {
         if self.type3 || self.is_embedded() {
             return;
         }
-        let request = self.font_request();
-        let Some(substitute) = search.resolve(&request) else {
+        let mut request = self.font_request();
+        // pdfium chooses a CJK face from the CIDSystemInfo ordering; the
+        // document's base name is often a subset tag or a vendor name that no
+        // Latin substitution face covers.
+        let cjk = if self.gb2312 || self.gbk {
+            Some("SimSun")
+        } else if self.shift_jis {
+            Some("MS Mincho")
+        } else {
+            self.cid_ordering
+                .as_deref()
+                .and_then(|ordering| match ordering {
+                    "GB1" => Some("SimSun"),
+                    "Japan1" => Some("MS Mincho"),
+                    "CNS1" => Some("MingLiU"),
+                    "Korea1" => Some("Batang"),
+                    _ => None,
+                })
+        };
+        if let Some(family) = cjk {
+            request.family = family.to_string();
+        }
+        // pdfium keeps the built-in Foxit standard-14 faces for these names
+        // even when the host has metric-compatible system fonts; use the same
+        // faces so the per-character bboxes and rasterisation match.
+        let substitute = if is_standard_base_name(&self.base_name) {
+            FontSearch::bundled().resolve(&request)
+        } else {
+            search.resolve(&request)
+        };
+        let Some(substitute) = substitute else {
             return;
         };
         if !self.has_descriptor {
@@ -1998,6 +2031,9 @@ impl Font {
                 .ok()
                 .and_then(|object| object.as_name().or_else(|_| object.as_str()).ok())
                 .unwrap_or_default();
+            if !ordering.is_empty() {
+                self.cid_ordering = Some(String::from_utf8_lossy(ordering).into_owned().into());
+            }
             if registry == b"Adobe" || registry.is_empty() {
                 self.cid_unicode = match ordering {
                     b"Japan1" => cmap::adobe_japan1_ucs2(),
