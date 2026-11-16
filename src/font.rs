@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
@@ -153,6 +153,8 @@ pub struct Font {
     pub type3_char_widths: BTreeMap<String, f64>,
     /// A non-embedded font resolved to an installed or bundled program.
     pub substitute: Option<Arc<SubstituteFont>>,
+    /// Cached outline bbox for codes without a font-program metric.
+    pub(crate) outline_bbox_cache: Arc<Mutex<FxHashMap<u32, Option<[f64; 4]>>>>,
     /// An Identity-H standard-font Type0 font without a font program or
     /// `/ToUnicode`; CIDs are standard-font glyph indices.
     pub standard_font_cid: bool,
@@ -221,6 +223,7 @@ impl Default for Font {
             type3_charprocs: BTreeMap::new(),
             type3_char_widths: BTreeMap::new(),
             substitute: None,
+            outline_bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
             standard_font_cid: false,
             has_descriptor: false,
             flags: 0,
@@ -510,6 +513,62 @@ fn charset_pos_by_unicode(charset: &[String], scalar: u32) -> Option<u16> {
         .iter()
         .position(|name| glyph_name_unicode(name) == Some(character))
         .map(|pos| pos as u16)
+}
+
+/// Records the control-point bounds of a glyph outline at 1 em.  Used as the
+/// last-resort metric for fonts whose program has no direct table bbox.
+#[derive(Default)]
+struct BoundsPen {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    seen: bool,
+}
+
+impl BoundsPen {
+    fn take(&mut self, x: f32, y: f32) {
+        if !self.seen {
+            self.min_x = x;
+            self.max_x = x;
+            self.min_y = y;
+            self.max_y = y;
+            self.seen = true;
+        } else {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        }
+    }
+
+    fn bbox(&self) -> Option<[f64; 4]> {
+        self.seen.then_some([
+            f64::from(self.min_x),
+            f64::from(self.min_y),
+            f64::from(self.max_x),
+            f64::from(self.max_y),
+        ])
+    }
+}
+
+impl OutlinePen for BoundsPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.take(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.take(x, y);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.take(cx, cy);
+        self.take(x, y);
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.take(cx0, cy0);
+        self.take(cx1, cy1);
+        self.take(x, y);
+    }
+    fn close(&mut self) {}
 }
 
 impl Font {
@@ -940,6 +999,24 @@ impl Font {
         code
     }
 
+    /// Outline-derived bbox at 1 em, cached per code.  This is the fallback
+    /// when a font program has no direct glyph metric (Type1, Type3, or a
+    /// substitute face that lacks the character).
+    fn outline_bbox(&self, code: u32, code_len: u8) -> Option<[f64; 4]> {
+        if let Ok(cache) = self.outline_bbox_cache.lock() {
+            if let Some(cached) = cache.get(&code) {
+                return *cached;
+            }
+        }
+        let mut pen = BoundsPen::default();
+        let result = self.outline_to(code, code_len, 1.0, &mut pen);
+        let bbox = result.then(|| pen.bbox()).flatten();
+        if let Ok(mut cache) = self.outline_bbox_cache.lock() {
+            cache.insert(code, bbox);
+        }
+        bbox
+    }
+
     /// Vertical font band for a shown string, in em units.
     ///
     /// This follows `CPDF_TextObject::CalcPositionDataInternal`: take the
@@ -979,6 +1056,10 @@ impl Font {
                     sub.glyph_bbox(ch).map(|bbox| [bbox[1], bbox[3]])
                 })
             };
+            let bbox = bbox.or_else(|| {
+                self.outline_bbox(code, code_len)
+                    .map(|bbox| [bbox[1], bbox[3]])
+            });
             let Some([y_min, y_max]) = bbox else {
                 return;
             };
