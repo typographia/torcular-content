@@ -5057,46 +5057,12 @@ impl PdfColorSpace {
 }
 
 fn lab_to_rgba(values: &[f32]) -> [f32; 4] {
-    // pdfium's CPDF_LabCS::GetRGB (cpdf_colorspace.cpp): the CIE L* cube
-    // with the hardcoded 0.957/1.0889 D65 axis factors — the space's
-    // WhitePoint never enters — then the plain D65 sRGB matrix and the
-    // sRGB encode (pdfium quantises through a 1023-entry table; the
-    // piecewise formula lands within one level).
-    let lightness = values.first().copied().unwrap_or(0.0);
-    let astar = values.get(1).copied().unwrap_or(0.0);
-    let bstar = values.get(2).copied().unwrap_or(0.0);
-    let m = (lightness + 16.0) / 116.0;
-    let l = m + astar / 500.0;
-    let n = m - bstar / 200.0;
-    let x = if l < 0.2069 {
-        0.957 * 0.12842 * (l - 0.1379)
-    } else {
-        0.957 * l * l * l
-    };
-    let y = if m < 0.2069 {
-        0.12842 * (m - 0.1379)
-    } else {
-        m * m * m
-    };
-    let z = if n < 0.2069 {
-        1.0889 * 0.12842 * (n - 0.1379)
-    } else {
-        1.0889 * n * n * n
-    };
-    let linear = [
-        3.2410 * x - 1.5374 * y - 0.4986 * z,
-        -0.9692 * x + 1.8760 * y + 0.0416 * z,
-        0.0556 * x - 0.2040 * y + 1.0570 * z,
-    ];
-    let encode = |value: f32| {
-        let value = value.clamp(0.0, 1.0);
-        if value <= 0.003_130_8 {
-            12.92 * value
-        } else {
-            1.055 * value.powf(1.0 / 2.4) - 0.055
-        }
-    };
-    [encode(linear[0]), encode(linear[1]), encode(linear[2]), 1.0]
+    let rgb = torcular_render::icc::lab_to_srgb(
+        values.first().copied().unwrap_or(0.0),
+        values.get(1).copied().unwrap_or(0.0),
+        values.get(2).copied().unwrap_or(0.0),
+    );
+    [rgb[0], rgb[1], rgb[2], 1.0]
 }
 
 fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
@@ -6604,6 +6570,10 @@ fn image_data_depth(
             .map(PdfName::from),
         _ => None,
     });
+    // Raw Lab samples are not RGB: the display list carries the flag so the
+    // renderer converts after the codec (Indexed Lab palettes are already
+    // converted below and stay RGB).
+    let is_lab = color_name.as_deref() == Some(b"Lab");
     let mut palette = None;
     let color_space = if image_mask {
         ImageColorSpace::Gray
@@ -6774,7 +6744,7 @@ fn image_data_depth(
         })
         .filter(|values: &Arc<Vec<f32>>| !values.is_empty());
 
-    Some(ImageData {
+    Some(ImageData { lab: is_lab,
         width: width as u32,
         height: height as u32,
         bits_per_component,
