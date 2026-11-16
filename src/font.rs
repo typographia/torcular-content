@@ -154,6 +154,9 @@ pub struct Font {
     /// Widths from each Type3 CharProc's `d0`/`d1` operator, keyed by the
     /// CharProc name.  Used when `/Widths` is absent, zero or out of range.
     pub type3_char_widths: BTreeMap<String, f64>,
+    /// `/Resources /XObject` boxes used by Type3 CharProcs.  Images use the
+    /// unit square; forms use their `/BBox`.  Used for the text band only.
+    pub type3_xobject_boxes: BTreeMap<String, [f64; 4]>,
     /// A non-embedded font resolved to an installed or bundled program.
     pub substitute: Option<Arc<SubstituteFont>>,
     /// Cached outline bbox for codes without a font-program metric.
@@ -232,6 +235,7 @@ impl Default for Font {
             type3_encoding: Vec::new(),
             type3_charprocs: BTreeMap::new(),
             type3_char_widths: BTreeMap::new(),
+            type3_xobject_boxes: BTreeMap::new(),
             substitute: None,
             outline_bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
             band_cache: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1106,6 +1110,9 @@ impl Font {
             if let Some(band) = self.type3_band(code) {
                 return Some(band);
             }
+            if let Some(bbox) = self.type3_bbox(code, 1.0) {
+                return Some([bbox[1], bbox[3]]);
+            }
         }
         let font = if let Some(data) = &self.font_data {
             FontRef::new(data).ok()
@@ -1435,6 +1442,24 @@ impl Font {
         true
     }
 
+    /// Type3 band including `/Do` image/form boxes.  The renderer still
+    /// emits only path segments; this is the pdfium form-bounds equivalent
+    /// for `GetCharBBox`.
+    fn type3_bbox(&self, code: u32, size: f64) -> Option<[f64; 4]> {
+        if !self.type3 {
+            return None;
+        }
+        let name = self.type3_encoding.get(code as usize)?;
+        let data = self.type3_charprocs.get(name)?;
+        let content = Content::decode(data).ok()?;
+        let mut interpreter =
+            Type3Path::new(self.font_matrix, size).with_xobjects(&self.type3_xobject_boxes);
+        for operation in &content.operations {
+            interpreter.operation(operation);
+        }
+        interpreter.bounds()
+    }
+
     fn read_type3(&mut self, doc: &Document, dict: &Dictionary) {
         self.type3_encoding = vec![String::new(); 256];
         if let Ok(encoding) = dict.get_deref(b"Encoding", doc).and_then(Object::as_dict) {
@@ -1498,6 +1523,46 @@ impl Font {
             };
             if let Some(name) = names_by_unicode.get(&ch) {
                 self.type3_encoding[code as usize] = name.clone();
+            }
+        }
+        if let Ok(resources) = dict.get_deref(b"Resources", doc).and_then(Object::as_dict) {
+            if let Ok(xobjects) = resources
+                .get_deref(b"XObject", doc)
+                .and_then(Object::as_dict)
+            {
+                for (name, value) in xobjects.iter() {
+                    let object = match value {
+                        Object::Reference(id) => doc.get_object(*id).ok(),
+                        other => Some(other),
+                    };
+                    let Some(stream) = object.and_then(|object| object.as_stream().ok()) else {
+                        continue;
+                    };
+                    let mut bbox = [0.0, 0.0, 1.0, 1.0];
+                    if let Ok(array) = stream
+                        .dict
+                        .get_deref(b"BBox", doc)
+                        .and_then(Object::as_array)
+                    {
+                        let mut values = [0.0f64; 4];
+                        let mut found = 0;
+                        for (slot, object) in values.iter_mut().zip(array.iter()) {
+                            if let Ok((_, object)) = doc.dereference(object) {
+                                if let Ok(value) = object.as_float() {
+                                    *slot = f64::from(value);
+                                    found += 1;
+                                }
+                            }
+                        }
+                        if found == 4 {
+                            bbox = values;
+                        }
+                    }
+                    self.type3_xobject_boxes.insert(
+                        String::from_utf8_lossy(name).into_owned(),
+                        bbox,
+                    );
+                }
             }
         }
         // Type3 glyph space is FontMatrix-scaled; its ink box follows the
@@ -2694,7 +2759,7 @@ enum Type3Segment {
     Close,
 }
 
-struct Type3Path {
+struct Type3Path<'a> {
     ctm: Matrix,
     stack: Vec<Matrix>,
     font_matrix: [f64; 6],
@@ -2702,9 +2767,11 @@ struct Type3Path {
     current: Option<(f64, f64)>,
     subpath: Option<(f64, f64)>,
     segments: Vec<Type3Segment>,
+    xobjects: Option<&'a BTreeMap<String, [f64; 4]>>,
+    extra_bounds: Vec<(f64, f64)>,
 }
 
-impl Type3Path {
+impl<'a> Type3Path<'a> {
     fn new(font_matrix: [f64; 6], size: f64) -> Self {
         Self {
             ctm: Matrix::IDENTITY,
@@ -2714,7 +2781,14 @@ impl Type3Path {
             current: None,
             subpath: None,
             segments: Vec::new(),
+            xobjects: None,
+            extra_bounds: Vec::new(),
         }
+    }
+
+    fn with_xobjects(mut self, xobjects: &'a BTreeMap<String, [f64; 4]>) -> Self {
+        self.xobjects = Some(xobjects);
+        self
     }
 
     fn operation(&mut self, operation: &torcular_syntax::lopdf::content::Operation) {
@@ -2806,6 +2880,30 @@ impl Type3Path {
                     self.subpath = Some((x, y));
                 }
             }
+            "Do" => {
+                if let Some(bbox) = self
+                    .xobjects
+                    .and_then(|xobjects| {
+                        operation
+                            .operands
+                            .first()
+                            .and_then(|object| object.as_name().ok())
+                            .and_then(|name| xobjects.get(&String::from_utf8_lossy(name).into_owned()))
+                    })
+                {
+                    let corners = [
+                        (bbox[0], bbox[1]),
+                        (bbox[2], bbox[1]),
+                        (bbox[0], bbox[3]),
+                        (bbox[2], bbox[3]),
+                    ];
+                    for (x, y) in corners {
+                        let (x, y) = self.ctm.apply_xy(x, y);
+                        let (x, y) = self.point(x, y);
+                        self.extra_bounds.push((f64::from(x), f64::from(y)));
+                    }
+                }
+            }
             "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
                 if matches!(operation.operator.as_ref(), "s" | "b" | "b*") {
                     self.close();
@@ -2827,6 +2925,36 @@ impl Type3Path {
         let gx = fm[0] * x + fm[2] * y + fm[4] / 1000.0;
         let gy = fm[1] * x + fm[3] * y + fm[5] / 1000.0;
         ((gx * self.size) as f32, (gy * self.size) as f32)
+    }
+
+    fn bounds(&self) -> Option<[f64; 4]> {
+        let mut points: Vec<(f64, f64)> = self.extra_bounds.clone();
+        for segment in &self.segments {
+            match *segment {
+                Type3Segment::Move(x, y) | Type3Segment::Line(x, y) => {
+                    let (x, y) = self.point(x, y);
+                    points.push((f64::from(x), f64::from(y)));
+                }
+                Type3Segment::Curve(a, b, c, d, e, f) => {
+                    for (x, y) in [(a, b), (c, d), (e, f)] {
+                        let (x, y) = self.point(x, y);
+                        points.push((f64::from(x), f64::from(y)));
+                    }
+                }
+                Type3Segment::Close => {}
+            }
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in points {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        (min_x.is_finite() && min_y.is_finite()).then_some([min_x, min_y, max_x, max_y])
     }
 
     fn emit(&self, pen: &mut impl OutlinePen) {
@@ -4070,6 +4198,53 @@ end"
         let (top, bottom) = font.show_band(&[65]);
         assert!((top - 0.12).abs() < 1e-6, "top={top}");
         assert!((bottom - 0.02).abs() < 1e-6, "bottom={bottom}");
+    }
+
+    #[test]
+    fn type3_band_includes_image_xobject_boxes() {
+        // No d1 bbox and no path: the glyph paints a unit-square image under a
+        // 100x CTM, which is 0.1 em with the 0.001 FontMatrix.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+            },
+            Vec::new(),
+        ));
+        let glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"500 0 d0 q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into(),
+            ],
+            "CharProcs" => dictionary! { "A" => glyph },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), "A".into()],
+            },
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im1" => image },
+            },
+            "FirstChar" => 65,
+            "Widths" => vec![500.into()],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        let (top, bottom) = font.show_band(&[65]);
+        assert!((top - 0.1).abs() < 1e-6, "top={top}");
+        assert!(bottom.abs() < 1e-6, "bottom={bottom}");
     }
 
     #[test]
