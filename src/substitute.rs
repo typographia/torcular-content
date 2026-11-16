@@ -65,17 +65,13 @@ impl CffFace {
         let mut widths = FxHashMap::default();
         let mut gid_widths = Vec::with_capacity(font.char_strings.len());
         for (gid, name) in font.charset.iter().enumerate() {
-            let character = match name.as_str() {
-                "a109" => Some('\u{2660}'),
-                "a110" => Some('\u{2665}'),
-                "a111" => Some('\u{2666}'),
-                "a112" => Some('\u{2663}'),
-                _ => Glyph::from_name(name.as_bytes()).and_then(|glyph| {
+            let character = crate::font::dingbat_name_unicode(name.as_bytes()).or_else(|| {
+                Glyph::from_name(name.as_bytes()).and_then(|glyph| {
                     char::decode_utf16([glyph.utf16_code_unit()])
                         .next()
                         .and_then(Result::ok)
-                }),
-            };
+                })
+            });
             let Some(charstring) = font.char_strings.get(gid) else {
                 gid_widths.push(0.0);
                 continue;
