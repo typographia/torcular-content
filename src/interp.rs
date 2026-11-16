@@ -203,6 +203,19 @@ impl FontCache {
     }
 }
 
+/// pdfium's `CalculateSpaceThreshold` width normalization.
+fn normalize_width_threshold(width: f64) -> f64 {
+    if width < 300.0 {
+        width / 2.0
+    } else if width < 500.0 {
+        width / 4.0
+    } else if width < 700.0 {
+        width / 5.0
+    } else {
+        width / 6.0
+    }
+}
+
 pub struct Interpreter {
     core: ContentInterpreter,
     line_matrix: Matrix,
@@ -259,6 +272,9 @@ pub struct Interpreter {
     /// `CPDF_StreamContentParser::SetCTMAtBeginningOfContent` and
     /// `CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix`).
     pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
+    /// TJ adjustment accumulated since the last string item.  pdfium turns a
+    /// sufficiently large positive gap into a generated space.
+    pending_tj: Option<f64>,
     text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
     current_point: Option<Point>,
@@ -491,6 +507,7 @@ impl Interpreter {
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
             pending_clip: None,
+            pending_tj: None,
             text_clip: Vec::new(),
             path: Vec::new(),
             current_point: None,
@@ -2942,17 +2959,31 @@ impl Interpreter {
     fn show_array(&mut self, items: &[Object]) {
         for item in items {
             match item {
-                Object::String(bytes, _) => self.show_string(bytes),
+                Object::String(bytes, _) => {
+                    let space = self
+                        .pending_tj
+                        .take()
+                        .is_some_and(|tj| self.tj_wants_space(tj, bytes));
+                    let start = self.core.page.glyphs.len();
+                    self.show_string(bytes);
+                    if space {
+                        if let Some(glyph) = self.core.page.glyphs.get_mut(start) {
+                            glyph.flags.set_synthetic_space_before(true);
+                        }
+                    }
+                }
                 Object::Integer(_) | Object::Real(_) => {
                     if let Ok(value) = item.as_float() {
+                        let value = f64::from(value);
+                        self.pending_tj = Some(self.pending_tj.unwrap_or(0.0) + value);
                         if self.current_font.as_ref().is_some_and(|font| font.vertical) {
                             // In vertical writing a TJ number moves the
                             // text matrix down, not left.
-                            let dy = -f64::from(value) / 1000.0 * self.core.text_state.font_size;
+                            let dy = -value / 1000.0 * self.core.text_state.font_size;
                             self.core.text_matrix =
                                 Matrix::translate(0.0, dy).then(self.core.text_matrix);
                         } else {
-                            let dx = -f64::from(value) / 1000.0
+                            let dx = -value / 1000.0
                                 * self.core.text_state.font_size
                                 * self.core.text_state.h_scale;
                             self.core.text_matrix =
@@ -2963,6 +2994,67 @@ impl Interpreter {
                 _ => {}
             }
         }
+        self.pending_tj = None;
+    }
+
+    /// pdfium's within-text-object space (`ProcessTextObjectItems`): a TJ
+    /// adjustment wider than `CalculateSpaceThreshold` becomes a generated
+    /// space before the next string's first code.
+    fn tj_wants_space(&self, tj: f64, bytes: &[u8]) -> bool {
+        if tj >= 0.0 {
+            return false;
+        }
+        let Some(font) = self.current_font.as_ref() else {
+            return false;
+        };
+        let code_len = usize::from(font.code_len.max(1));
+        let chunk = if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
+            bytes.get(..code_len)
+        } else {
+            font.code_chunks(bytes).into_iter().next()
+        };
+        let Some(chunk) = chunk else {
+            return false;
+        };
+        let code = chunk
+            .iter()
+            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+        let trm = self
+            .core
+            .text_state
+            .rendering_matrix(self.core.text_matrix, self.core.ctm);
+        let font_size_h = column_length(trm.a, trm.b);
+        if font_size_h <= 0.0 {
+            return false;
+        }
+        let mut spacing = -font_size_h * tj / 1000.0;
+        // `CalculateBaseSpace` removes the character-spacing baseline.
+        let font_size = self.core.text_state.font_size.abs();
+        if font_size > 0.0 {
+            spacing -= self.core.text_state.char_spacing * (font_size_h / font_size);
+        }
+        if spacing <= 0.0 {
+            return false;
+        }
+        let space_width = self
+            .space_code(font)
+            .map(|space| font.width(space))
+            .filter(|width| *width > 0.0);
+        let mut threshold = space_width.map_or(0.0, |width| font_size_h * width / 1000.0);
+        if threshold > font_size_h / 3.0 {
+            threshold = 0.0;
+        } else {
+            threshold /= 2.0;
+        }
+        if threshold == 0.0 {
+            threshold = normalize_width_threshold(font.width(code)) * font_size_h / 1000.0;
+        }
+        threshold > 0.0 && spacing >= threshold
+    }
+
+    fn space_code(&self, font: &Font) -> Option<u32> {
+        let code_len = font.code_len.max(1) as u8;
+        (font.decode(32, code_len) == " ").then_some(32)
     }
 
     fn show_string(&mut self, bytes: &[u8]) {
@@ -8567,6 +8659,27 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         // Termination is the assertion: this used to overflow the stack.
         interpreter.run_page(&doc, page_id).unwrap();
+    }
+
+    #[test]
+    fn a_negative_tj_marks_a_generated_space() {
+        let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td [(A) -200 (A)] TJ ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs.len(), 2);
+        assert!(!page.glyphs[0].flags.synthetic_space_before());
+        assert!(page.glyphs[1].flags.synthetic_space_before());
+    }
+
+    #[test]
+    fn a_positive_tj_does_not_mark_a_generated_space() {
+        let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td [(A) 200 (A)] TJ ET");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs.len(), 2);
+        assert!(!page.glyphs[1].flags.synthetic_space_before());
     }
 
     #[test]
