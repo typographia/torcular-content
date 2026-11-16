@@ -290,6 +290,22 @@ mod tests {
     }
 
     #[test]
+    fn a_textless_figure_uses_its_alt_text() {
+        let mut figure = node("Figure", vec![4], Vec::new());
+        figure.alt_text = Some("Black Image".to_string());
+        let doc = node("Document", Vec::new(), vec![figure]);
+        let mut items = Vec::new();
+        collect_nodes(&[doc], &mut items);
+        assert_eq!(
+            items,
+            vec![ReadingItem::AltText {
+                text: "Black Image".to_string(),
+                mcids: vec![4],
+            }]
+        );
+    }
+
+    #[test]
     fn block_actual_text_replaces_its_children() {
         let mut figure = node("Figure", vec![4], Vec::new());
         figure.actual_text = Some("Actual Text".to_string());
