@@ -155,6 +155,8 @@ pub struct Font {
     pub substitute: Option<Arc<SubstituteFont>>,
     /// Cached outline bbox for codes without a font-program metric.
     pub(crate) outline_bbox_cache: Arc<Mutex<FxHashMap<u32, Option<[f64; 4]>>>>,
+    /// Whole-show band cache; repeated strings are common in page text.
+    pub(crate) band_cache: Arc<Mutex<FxHashMap<Vec<u8>, (f64, f64)>>>,
     /// An Identity-H standard-font Type0 font without a font program or
     /// `/ToUnicode`; CIDs are standard-font glyph indices.
     pub standard_font_cid: bool,
@@ -224,6 +226,7 @@ impl Default for Font {
             type3_char_widths: BTreeMap::new(),
             substitute: None,
             outline_bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
+            band_cache: Arc::new(Mutex::new(FxHashMap::default())),
             standard_font_cid: false,
             has_descriptor: false,
             flags: 0,
@@ -1024,6 +1027,11 @@ impl Font {
     /// `bytes`.  `/FontBBox` is only the fallback when no program is
     /// available.
     pub fn show_band(&self, bytes: &[u8]) -> (f64, f64) {
+        if let Ok(cache) = self.band_cache.lock() {
+            if let Some(band) = cache.get(bytes) {
+                return *band;
+            }
+        }
         let mut top: Option<f64> = None;
         let mut bottom: Option<f64> = None;
         let font = if let Some(data) = &self.font_data {
@@ -1058,6 +1066,7 @@ impl Font {
             };
             let bbox = bbox.or_else(|| {
                 self.outline_bbox(code, code_len)
+                    .or_else(|| self.outline_bbox(0, code_len))
                     .map(|bbox| [bbox[1], bbox[3]])
             });
             let Some([y_min, y_max]) = bbox else {
@@ -1082,7 +1091,13 @@ impl Font {
                 take(code, chunk.len() as u8);
             }
         }
-        (top.unwrap_or(self.bbox[3]), bottom.unwrap_or(self.bbox[1]))
+        let band = (top.unwrap_or(self.bbox[3]), bottom.unwrap_or(self.bbox[1]));
+        if let Ok(mut cache) = self.band_cache.lock() {
+            if cache.len() < 4096 {
+                cache.insert(bytes.to_vec(), band);
+            }
+        }
+        band
     }
 
     /// Draws one glyph outline into `pen`, scaled to `size` points, with the
