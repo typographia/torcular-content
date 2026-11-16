@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
@@ -590,6 +590,37 @@ impl OutlinePen for BoundsPen {
     fn close(&mut self) {}
 }
 
+/// Last-resort glyph box from an installed/bundled face when the selected
+/// substitute lacks the character.  The search uses the same family aliases
+/// as substitution, so a CJK punctuation mark lands on SimSun / Noto CJK and
+/// a missing Latin glyph on Arial / Liberation.  Cached per character; the
+/// environment search is a process-wide `OnceLock`.
+fn fallback_glyph_bbox(ch: char) -> Option<[f64; 4]> {
+    static CACHE: OnceLock<Mutex<FxHashMap<char, Option<[f64; 4]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(cached) = cache.get(&ch) {
+            return *cached;
+        }
+    }
+    let family = match ch as u32 {
+        0xAC00..=0xD7AF => "Batang",
+        0x1100..=0x11FF
+        | 0x2E80..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFF00..=0xFFEF
+        | 0x20000..=0x3134F => "SimSun",
+        _ => "Arial",
+    };
+    let bbox = FontSearch::from_environment()
+        .resolve(&FontRequest::from_base_font(family))
+        .and_then(|face| face.glyph_bbox(ch));
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(ch, bbox);
+    }
+    bbox
+}
+
 impl Font {
     /// The standard Helvetica fallback used when a file references a missing
     /// or null font resource.
@@ -1142,6 +1173,11 @@ impl Font {
             })
         };
         bbox.or_else(|| {
+            let text = self.decode(code, code_len);
+            let ch = text.chars().next()?;
+            fallback_glyph_bbox(ch).map(|bbox| [bbox[1], bbox[3]])
+        })
+        .or_else(|| {
             self.outline_bbox(code, code_len)
                 .or_else(|| self.outline_bbox(0, code_len))
                 .map(|bbox| [bbox[1], bbox[3]])
@@ -4389,6 +4425,11 @@ end"
         let (top, bottom) = font.show_band(&[65]);
         assert!((top - 0.12).abs() < 1e-6, "top={top}");
         assert!((bottom - 0.02).abs() < 1e-6, "bottom={bottom}");
+    }
+
+    #[test]
+    fn fallback_face_has_a_latin_glyph() {
+        assert!(fallback_glyph_bbox('A').is_some());
     }
 
     #[test]

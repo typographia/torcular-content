@@ -209,7 +209,28 @@ impl CffFace {
 impl SubstituteFont {
     /// Bounding box for a character when the substitute is bare CFF.
     pub(crate) fn glyph_bbox(&self, ch: char) -> Option<[f64; 4]> {
-        self.cff.as_ref()?.glyph_bbox(ch)
+        if let Some(cff) = &self.cff {
+            return cff.glyph_bbox(ch);
+        }
+        let font = self.font_ref()?;
+        let gid = font.charmap().map(ch)?;
+        if gid.to_u32() == 0 {
+            return None;
+        }
+        let upem = f64::from(
+            font.metrics(Size::unscaled(), LocationRef::default())
+                .units_per_em
+                .max(1),
+        );
+        let bbox = font
+            .glyph_metrics(Size::unscaled(), LocationRef::default())
+            .bounds(gid)?;
+        Some([
+            f64::from(bbox.x_min) / upem,
+            f64::from(bbox.y_min) / upem,
+            f64::from(bbox.x_max) / upem,
+            f64::from(bbox.y_max) / upem,
+        ])
     }
 
     fn read(spec: FaceSpec, request_bold: bool, request_italic: bool) -> Option<Self> {
