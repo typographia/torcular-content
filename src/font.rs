@@ -595,11 +595,24 @@ thread_local! {
 }
 const MAX_TYPE3_PARSE_DEPTH: usize = 4;
 
+/// Families tried for a character the selected substitute lacks, in pdfium's
+/// substitution order.  Han and Hangul chains end on the bundled Noto Serif
+/// CJK face, so a host without Batang/SimSun still yields a real glyph box
+/// rather than `/FontBBox`; Latin lands on the bundled Liberation face behind
+/// the `Arial` alias.
+fn fallback_families(ch: char) -> &'static [&'static str] {
+    match ch as u32 {
+        0xAC00..=0xD7AF | 0x1100..=0x11FF => &["Batang", "Malgun Gothic", "Noto Serif CJK SC"],
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3134F => {
+            &["SimSun", "Noto Serif CJK SC"]
+        }
+        _ => &["Arial"],
+    }
+}
+
 /// Last-resort glyph box from an installed/bundled face when the selected
-/// substitute lacks the character.  The search uses the same family aliases
-/// as substitution, so a CJK punctuation mark lands on SimSun / Noto CJK and
-/// a missing Latin glyph on Arial / Liberation.  Cached per character; the
-/// environment search is a process-wide `OnceLock`.
+/// substitute lacks the character.  Cached per character; the environment
+/// search is a process-wide `OnceLock`.
 fn fallback_glyph_bbox(ch: char) -> Option<[f64; 4]> {
     static CACHE: OnceLock<Mutex<FxHashMap<char, Option<[f64; 4]>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
@@ -608,18 +621,12 @@ fn fallback_glyph_bbox(ch: char) -> Option<[f64; 4]> {
             return *cached;
         }
     }
-    let family = match ch as u32 {
-        0xAC00..=0xD7AF => "Batang",
-        0x1100..=0x11FF
-        | 0x2E80..=0x9FFF
-        | 0xF900..=0xFAFF
-        | 0xFF00..=0xFFEF
-        | 0x20000..=0x3134F => "SimSun",
-        _ => "Arial",
-    };
-    let bbox = FontSearch::from_environment()
-        .resolve(&FontRequest::from_base_font(family))
-        .and_then(|face| face.glyph_bbox(ch));
+    let search = FontSearch::from_environment();
+    let bbox = fallback_families(ch).iter().find_map(|family| {
+        search
+            .resolve(&FontRequest::from_base_font(family))
+            .and_then(|face| face.glyph_bbox(ch))
+    });
     if let Ok(mut cache) = cache.lock() {
         cache.insert(ch, bbox);
     }
@@ -4406,6 +4413,14 @@ end"
     #[test]
     fn fallback_face_has_a_latin_glyph() {
         assert!(fallback_glyph_bbox('A').is_some());
+    }
+
+    #[cfg(feature = "cjk-bundled-fonts")]
+    #[test]
+    fn bundled_fallback_face_covers_hangul() {
+        // Batang is a host face; the chain must still reach the bundled CJK
+        // font, so the band does not depend on a Korean system font.
+        assert!(fallback_glyph_bbox('한').is_some());
     }
 
     #[test]
