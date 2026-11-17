@@ -8413,49 +8413,274 @@ fn coons_point(
     ]
 }
 
-fn bezier_weights(t: f32) -> [f32; 4] {
-    let s = 1.0 - t;
-    [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t]
+/// A patch in device pixels: the 4x4 control net and its four corner colours
+/// in parameter order (bottom-left, bottom-right, top-right, top-left).
+#[derive(Clone, Copy)]
+struct DevicePatch {
+    grid: [[[f32; 2]; 4]; 4],
+    colors: [[f32; 4]; 4],
 }
 
-/// Coverage-by-pixel-centre fill for a tessellated Coons/tensor patch.  The
-/// reference draws those patches as paths, which antialias and overlap at the
-/// seams; a centre test is the closest cheap equivalent and, unlike the
-/// scanline rule, leaves no gap between neighbouring patch rows.
-fn fill_mesh_triangle(
+/// PatchDrawer (cpdf_rendershading.cpp:700-840).  A patch whose corner
+/// colours differ by less than four levels along every side is filled flat:
+/// its cubic outline becomes a path, and the fill covers a pixel when the
+/// pixel centre is inside, which is what a full-cover fill does.  Otherwise
+/// the patch is halved along the axis whose colour change is uniform, or both
+/// ways when neither is, and a patch smaller than two device units is always
+/// filled.  Filling the outline keeps a large patch's silhouette on its
+/// Bezier boundary instead of a sampling grid.
+fn draw_patch_mesh(
     pixels: &mut [u8],
     width: usize,
     height: usize,
-    tri: [(f32, f32); 3],
-    colors: [[f32; 4]; 3],
+    patch: &DevicePatch,
+    depth: u32,
 ) {
-    let [(ax, ay), (bx, by), (cx, cy)] = tri;
-    let denominator = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-    if denominator.abs() < 1e-9 {
+    const COLOUR_THRESHOLD: f32 = 4.0 / 255.0;
+    // The stream's four corner colours run bottom-left, top-left, top-right,
+    // bottom-right (the boundary walks the left edge first).
+    let [bl, tl, tr, br] = patch.colors;
+    let distance = |a: [f32; 4], b: [f32; 4]| -> f32 {
+        (0..3)
+            .map(|channel| (a[channel] - b[channel]).abs())
+            .fold(0.0, f32::max)
+    };
+    let d_bottom = distance(br, bl);
+    let d_left = distance(tl, bl);
+    let d_top = distance(tl, tr);
+    let d_right = distance(tr, br);
+    let mut low = [f32::INFINITY; 2];
+    let mut high = [f32::NEG_INFINITY; 2];
+    for row in &patch.grid {
+        for point in row {
+            low[0] = low[0].min(point[0]);
+            low[1] = low[1].min(point[1]);
+            high[0] = high[0].max(point[0]);
+            high[1] = high[1].max(point[1]);
+        }
+    }
+    let small = high[0] - low[0] < 2.0 && high[1] - low[1] < 2.0;
+    if small
+        || depth >= 12
+        || (d_bottom < COLOUR_THRESHOLD
+            && d_left < COLOUR_THRESHOLD
+            && d_top < COLOUR_THRESHOLD
+            && d_right < COLOUR_THRESHOLD)
+    {
+        fill_patch_outline(pixels, width, height, patch, bl);
         return;
     }
-    let min_x = ax.min(bx).min(cx).floor().max(0.0) as usize;
-    let max_x = ax.max(bx).max(cx).ceil().min(width as f32 - 1.0) as usize;
-    let min_y = ay.min(by).min(cy).floor().max(0.0) as usize;
-    let max_y = ay.max(by).max(cy).ceil().min(height as f32 - 1.0) as usize;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let wa = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denominator;
-            let wb = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denominator;
-            let wc = 1.0 - wa - wb;
-            if wa < -0.001 || wb < -0.001 || wc < -0.001 {
+    if d_bottom < COLOUR_THRESHOLD && d_top < COLOUR_THRESHOLD {
+        let (top, bottom) = split_patch_vertical(patch);
+        draw_patch_mesh(pixels, width, height, &top, depth + 1);
+        draw_patch_mesh(pixels, width, height, &bottom, depth + 1);
+    } else if d_left < COLOUR_THRESHOLD && d_right < COLOUR_THRESHOLD {
+        let (left, right) = split_patch_horizontal(patch);
+        draw_patch_mesh(pixels, width, height, &left, depth + 1);
+        draw_patch_mesh(pixels, width, height, &right, depth + 1);
+    } else {
+        let (top, bottom) = split_patch_vertical(patch);
+        let (top_left, top_right) = split_patch_horizontal(&top);
+        let (bottom_left, bottom_right) = split_patch_horizontal(&bottom);
+        for child in [top_left, top_right, bottom_left, bottom_right] {
+            draw_patch_mesh(pixels, width, height, &child, depth + 1);
+        }
+    }
+}
+
+fn midpoint(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]
+}
+
+fn midpoint_color(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        0.5 * (a[0] + b[0]),
+        0.5 * (a[1] + b[1]),
+        0.5 * (a[2] + b[2]),
+        0.5 * (a[3] + b[3]),
+    ]
+}
+
+/// CubicBezierPatch::SubdivideVertical: split along the v axis (the grid's
+/// rows), returning the upper and lower halves.
+fn split_patch_vertical(patch: &DevicePatch) -> (DevicePatch, DevicePatch) {
+    let mut top = *patch;
+    let mut bottom = *patch;
+    for column in 0..4 {
+        let [p0, p1, p2, p3] = [
+            patch.grid[0][column],
+            patch.grid[1][column],
+            patch.grid[2][column],
+            patch.grid[3][column],
+        ];
+        let a = midpoint(p0, p1);
+        let b = midpoint(p1, p2);
+        let c = midpoint(p2, p3);
+        let d = midpoint(a, b);
+        let e = midpoint(b, c);
+        let m = midpoint(d, e);
+        bottom.grid[0][column] = p0;
+        bottom.grid[1][column] = a;
+        bottom.grid[2][column] = d;
+        bottom.grid[3][column] = m;
+        top.grid[0][column] = m;
+        top.grid[1][column] = e;
+        top.grid[2][column] = c;
+        top.grid[3][column] = p3;
+    }
+    top.colors[0] = midpoint_color(patch.colors[0], patch.colors[1]);
+    top.colors[1] = patch.colors[1];
+    top.colors[2] = patch.colors[2];
+    top.colors[3] = midpoint_color(patch.colors[3], patch.colors[2]);
+    bottom.colors[0] = patch.colors[0];
+    bottom.colors[1] = midpoint_color(patch.colors[0], patch.colors[1]);
+    bottom.colors[2] = midpoint_color(patch.colors[3], patch.colors[2]);
+    bottom.colors[3] = patch.colors[3];
+    (top, bottom)
+}
+
+/// CubicBezierPatch::SubdivideHorizontal: split along the u axis (columns).
+fn split_patch_horizontal(patch: &DevicePatch) -> (DevicePatch, DevicePatch) {
+    let mut left = *patch;
+    let mut right = *patch;
+    for row in 0..4 {
+        let [p0, p1, p2, p3] = patch.grid[row];
+        let a = midpoint(p0, p1);
+        let b = midpoint(p1, p2);
+        let c = midpoint(p2, p3);
+        let d = midpoint(a, b);
+        let e = midpoint(b, c);
+        let m = midpoint(d, e);
+        left.grid[row] = [p0, a, d, m];
+        right.grid[row] = [m, e, c, p3];
+    }
+    left.colors[0] = patch.colors[0];
+    left.colors[1] = patch.colors[1];
+    left.colors[2] = midpoint_color(patch.colors[1], patch.colors[2]);
+    left.colors[3] = midpoint_color(patch.colors[0], patch.colors[3]);
+    right.colors[0] = midpoint_color(patch.colors[0], patch.colors[3]);
+    right.colors[1] = midpoint_color(patch.colors[1], patch.colors[2]);
+    right.colors[2] = patch.colors[2];
+    right.colors[3] = patch.colors[3];
+    (left, right)
+}
+
+/// Flatten a cubic Bezier, appending every point after the start.
+fn flatten_cubic(control: [[f32; 2]; 4], depth: u32, out: &mut Vec<[f32; 2]>) {
+    let chord = [
+        control[3][0] - control[0][0],
+        control[3][1] - control[0][1],
+    ];
+    let length = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt();
+    let deviation = |point: [f32; 2]| -> f32 {
+        if length < 1e-6 {
+            ((point[0] - control[0][0]).powi(2) + (point[1] - control[0][1]).powi(2)).sqrt()
+        } else {
+            let dx = point[0] - control[0][0];
+            let dy = point[1] - control[0][1];
+            (chord[0] * dy - chord[1] * dx).abs() / length
+        }
+    };
+    if depth >= 10 || deviation(control[1]).max(deviation(control[2])) <= 0.25 {
+        out.push(control[3]);
+        return;
+    }
+    let a = midpoint(control[0], control[1]);
+    let b = midpoint(control[1], control[2]);
+    let c = midpoint(control[2], control[3]);
+    let d = midpoint(a, b);
+    let e = midpoint(b, c);
+    let m = midpoint(d, e);
+    flatten_cubic([control[0], a, d, m], depth + 1, out);
+    flatten_cubic([m, e, c, control[3]], depth + 1, out);
+}
+
+/// Fill the patch's cubic boundary as one flat colour, a pixel at a time when
+/// its centre is inside (non-zero winding), like a full-cover path fill.
+fn fill_patch_outline(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    patch: &DevicePatch,
+    color: [f32; 4],
+) {
+    let grid = &patch.grid;
+    let control = [
+        grid[0][0], grid[0][1], grid[0][2], grid[0][3], grid[1][3], grid[2][3], grid[3][3],
+        grid[3][2], grid[3][1], grid[3][0], grid[2][0], grid[1][0],
+    ];
+    let mut polygon = Vec::with_capacity(64);
+    polygon.push(control[0]);
+    for segment in 0..4 {
+        let base = segment * 3;
+        let end = if segment == 3 {
+            control[0]
+        } else {
+            control[base + 3]
+        };
+        flatten_cubic(
+            [control[base], control[base + 1], control[base + 2], end],
+            0,
+            &mut polygon,
+        );
+    }
+    fill_patch_polygon(pixels, width, height, &polygon, color);
+}
+
+fn fill_patch_polygon(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    polygon: &[[f32; 2]],
+    color: [f32; 4],
+) {
+    if width == 0 || height == 0 || polygon.len() < 3 {
+        return;
+    }
+    let mut low_y = f32::INFINITY;
+    let mut high_y = f32::NEG_INFINITY;
+    for point in polygon {
+        low_y = low_y.min(point[1]);
+        high_y = high_y.max(point[1]);
+    }
+    let first = low_y.max(0.0).floor() as usize;
+    let last = high_y.min(height as f32 - 1.0).ceil().max(0.0) as usize;
+    let mut crossings: Vec<(f32, i32)> = Vec::new();
+    for y in first..=last {
+        let scan = y as f32 + 0.5;
+        crossings.clear();
+        for index in 0..polygon.len() {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % polygon.len()];
+            if (a[1] <= scan) == (b[1] <= scan) {
                 continue;
             }
-            let index = (y * width + x) * 4;
-            for channel in 0..3 {
-                let value = wa * colors[0][channel]
-                    + wb * colors[1][channel]
-                    + wc * colors[2][channel];
-                pixels[index + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let t = (scan - a[1]) / (b[1] - a[1]);
+            crossings.push((
+                a[0] + t * (b[0] - a[0]),
+                if b[1] > a[1] { 1 } else { -1 },
+            ));
+        }
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0;
+        for index in 0..crossings.len().saturating_sub(1) {
+            winding += crossings[index].1;
+            if winding == 0 {
+                continue;
             }
-            pixels[index + 3] = 255;
+            // A full-cover fill keeps the rasteriser's span, so a pixel the
+            // path merely touches is painted at full coverage, not only one
+            // whose centre is inside.
+            let start = crossings[index].0.floor().max(0.0) as usize;
+            let end = crossings[index + 1].0.ceil().max(0.0) as usize;
+            for x in start..end.min(width) {
+                let offset = (y * width + x) * 4;
+                for channel in 0..3 {
+                    pixels[offset + channel] =
+                        (color[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+                pixels[offset + 3] = 255;
+            }
         }
     }
 }
@@ -8821,7 +9046,7 @@ fn parse_mesh_shading(
             }
         }
     }
-    if vertices.is_empty() || (triangles.is_empty() && patches.is_empty()) {
+    if vertices.is_empty() && patches.is_empty() {
         return None;
     }
     let bbox = dict
@@ -8858,6 +9083,16 @@ fn parse_mesh_shading(
             high_x = high_x.max(vertex.x);
             high_y = high_y.max(vertex.y);
         }
+        for patch in &patches {
+            for row in &patch.grid {
+                for point in row {
+                    low_x = low_x.min(point[0]);
+                    low_y = low_y.min(point[1]);
+                    high_x = high_x.max(point[0]);
+                    high_y = high_y.max(point[1]);
+                }
+            }
+        }
         Rect::new(
             to_micro(f64::from(low_x)),
             to_micro(f64::from(low_y)),
@@ -8879,52 +9114,6 @@ fn parse_mesh_shading(
     let height = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize)
         .max(128)
         .clamp(1, 512);
-    if !patches.is_empty() {
-        let steps = (width.max(height) / 16).clamp(4, 24);
-        for patch in &patches {
-            if vertices.len() + (steps + 1) * (steps + 1) > 200_000 {
-                break;
-            }
-            let base = vertices.len();
-            for row in 0..=steps {
-                let v = row as f32 / steps as f32;
-                let bv = bezier_weights(v);
-                for column in 0..=steps {
-                    let u = column as f32 / steps as f32;
-                    let bu = bezier_weights(u);
-                    let mut x = 0.0f32;
-                    let mut y = 0.0f32;
-                    for (row_index, row_weight) in bv.iter().enumerate() {
-                        for (column_index, column_weight) in bu.iter().enumerate() {
-                            let weight = row_weight * column_weight;
-                            x += weight * patch.grid[row_index][column_index][0];
-                            y += weight * patch.grid[row_index][column_index][1];
-                        }
-                    }
-                    let mut color = [0.0f32; 4];
-                    for (channel, value) in color.iter_mut().enumerate() {
-                        let bottom =
-                            (1.0 - v) * patch.colors[0][channel] + v * patch.colors[1][channel];
-                        let top =
-                            (1.0 - v) * patch.colors[3][channel] + v * patch.colors[2][channel];
-                        *value = (1.0 - u) * bottom + u * top;
-                    }
-                    vertices.push(MeshVertex { x, y, color });
-                }
-            }
-            let per_row = steps + 1;
-            for row in 0..steps {
-                for column in 0..steps {
-                    let a = base + row * per_row + column;
-                    let b = a + 1;
-                    let c = a + per_row;
-                    let d = c + 1;
-                    triangles.push([a, b, c]);
-                    triangles.push([b, d, c]);
-                }
-            }
-        }
-    }
     let mut pixels = vec![0u8; width * height * 4];
     let background = dict
         .get(b"Background")
@@ -8950,32 +9139,42 @@ fn parse_mesh_shading(
             pixel[3] = 255;
         }
     }
-    let to_pixel = |vertex: &MeshVertex| -> (f32, f32) {
+    let to_pixel = |x: f32, y: f32| -> (f32, f32) {
         (
-            (vertex.x - bounds.left as f32 / 1_000_000.0) / (bounds.width() as f32 / 1_000_000.0)
+            (x - bounds.left as f32 / 1_000_000.0) / (bounds.width() as f32 / 1_000_000.0)
                 * width as f32,
-            (bounds.top as f32 / 1_000_000.0 - vertex.y) / (bounds.height() as f32 / 1_000_000.0)
+            (bounds.top as f32 / 1_000_000.0 - y) / (bounds.height() as f32 / 1_000_000.0)
                 * height as f32,
         )
     };
+    // Types 6 and 7 are drawn the way DrawCoonPatchMeshes does: one patch at a
+    // time in device space, subdivided by colour and filled through its cubic
+    // boundary, so the silhouette follows the curve instead of a sampling
+    // grid (PatchDrawer, cpdf_rendershading.cpp:700-840).
+    for patch in &patches {
+        let mut device = DevicePatch {
+            grid: [[[0.0; 2]; 4]; 4],
+            colors: patch.colors,
+        };
+        for row in 0..4 {
+            for column in 0..4 {
+                let (x, y) =
+                    to_pixel(patch.grid[row][column][0], patch.grid[row][column][1]);
+                device.grid[row][column] = [x, y];
+            }
+        }
+        draw_patch_mesh(&mut pixels, width, height, &device, 0);
+    }
     // Types 4 and 5 feed triangles straight from the stream, and pdfium
-    // rasterises them with DrawGouraud; types 6 and 7 draw each patch as a
-    // path on the bitmap device (DrawCoonPatchMeshes -> PatchDrawer), so their
-    // tessellation must not use the scanline rule: its floor/ceil spans leave
-    // a one-pixel seam between adjacent patch rows.
-    let scanline = patches.is_empty();
+    // rasterises them with DrawGouraud's scanline rule.
     for [a, b, c] in triangles {
         let tri = [
-            to_pixel(&vertices[a]),
-            to_pixel(&vertices[b]),
-            to_pixel(&vertices[c]),
+            to_pixel(vertices[a].x, vertices[a].y),
+            to_pixel(vertices[b].x, vertices[b].y),
+            to_pixel(vertices[c].x, vertices[c].y),
         ];
         let colors = [vertices[a].color, vertices[b].color, vertices[c].color];
-        if scanline {
-            draw_mesh_triangle(&mut pixels, width, height, tri, colors);
-        } else {
-            fill_mesh_triangle(&mut pixels, width, height, tri, colors);
-        }
+        draw_mesh_triangle(&mut pixels, width, height, tri, colors);
     }
     Some(ShadingData {
         matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
