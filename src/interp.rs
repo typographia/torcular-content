@@ -6200,6 +6200,12 @@ fn generated_annotation_appearance(
         .and_then(|dict| dict.get_deref(b"CA", doc).ok())
         .and_then(|object| object.as_str().ok())
         .map(crate::metadata::decode_pdf_string);
+    let max_len = annotation
+        .get(b"MaxLen")
+        .ok()
+        .and_then(|object| object.as_i64().ok())
+        .unwrap_or(0)
+        .max(0) as usize;
     let state = appearance_state(doc, annotation).unwrap_or_else(|| b"Off".to_vec());
     let on = state != b"Off";
 
@@ -6407,8 +6413,8 @@ fn generated_annotation_appearance(
         };
         let ascent = font.ascent * size;
         let descent = -font.descent * size;
-        // The row pitch pdfium's CPVT uses for a single line.
-        let line_height = ascent - descent + 0.2 * size;
+        // CPVT's line height for one row: the font's ascent plus descent.
+        let line_height = (ascent + descent).max(1.0);
         let mut baseline = body_top - ascent;
         for (index, option) in options.iter().enumerate().skip(top_index) {
             if baseline + descent < body_bottom {
@@ -6458,40 +6464,44 @@ ET
         } else {
             value.clone().unwrap_or_default()
         };
-        let text = collapse_free_text(&text);
+        // /Ff bit 12 is MultiLine, bit 13 Password and bit 24 Comb
+        // (GenerateTextFieldAP, forms.cpp:98-113).
+        let multiline = field_type == b"Tx" && (flags >> 12) & 1 == 1;
+        let password = field_type == b"Tx" && (flags >> 13) & 1 == 1;
+        let comb = if field_type == b"Tx" && (flags >> 24) & 1 == 1 {
+            max_len
+        } else {
+            0
+        };
+        let text = collapse_widget_whitespace(&text);
         if !text.is_empty() {
-            let text_width = free_text_line_width(&text, &font, size);
-            let body_width = (body_right - body_left).max(0.0);
-            let x = body_left
-                + if is_push {
-                    ((body_width - text_width) / 2.0).max(0.0)
-                } else {
-                    match align {
-                        1 => ((body_width - text_width) / 2.0).max(0.0),
-                        2 => (body_width - text_width).max(0.0),
-                        _ => 0.0,
-                    }
-                };
-            let ascent = font.ascent * size;
-            let descent = -font.descent * size;
-            let baseline = if is_push {
-                (body_bottom + body_top) / 2.0 - (ascent - descent) / 2.0
+            // A combo reserves 13 units for its button and pads the edit box
+            // by 4 (GenerateComboBoxAP, forms.cpp:137-150).
+            let plate = if is_combo {
+                let button_left = body_right - 13.0;
+                (
+                    body_left + 4.0,
+                    body_bottom,
+                    (button_left - 4.0).max(body_left),
+                    body_top,
+                )
             } else {
-                body_top - ascent
+                (body_left, body_bottom, body_right, body_top)
             };
-            content.push_str("BT\n/");
-            content.push_str(&String::from_utf8_lossy(&parsed.font));
-            content.push(' ');
-            content.push_str(&appearance_number(size));
-            content.push_str(" Tf\n");
-            content.push_str(&appearance_colour_string(&text_colour, true));
-            content.push_str("1 0 0 1 ");
-            write_point(&mut content, (x, baseline));
-            content.push_str(" Tm (");
-            let mut line = String::new();
-            escape_pdf_string(&text, &mut line);
-            content.push_str(&line);
-            content.push_str(") Tj\nET\n");
+            let align = if is_push { 1 } else { align };
+            emit_widget_text(
+                &mut content,
+                &font,
+                &parsed.font,
+                size,
+                &text_colour,
+                &text,
+                plate,
+                align,
+                multiline,
+                comb,
+                password,
+            );
         }
         if is_combo {
             // The dropdown button: a 6-unit triangle just inside the border
@@ -6567,6 +6577,155 @@ fn write_ellipse(content: &mut String, cx: f64, cy: f64, rx: f64, ry: f64) {
     content.push(' ');
     write_point(content, (cx, cy + ry));
     content.push_str(" c\nh\n");
+}
+
+/// Lays a field's text out in a plate the way CPVT_VariableText does for a
+/// widget (cpdf_appearancegenerator_forms.cpp:80-129):
+///
+/// * a single line is centred vertically in the plate;
+/// * a multi-line field starts at the top and advances by the line height;
+/// * a comb field splits the plate into MaxLen cells and centres one
+///   character in each;
+/// * a password field shows an asterisk per character;
+/// * /Q aligns every line inside the plate.
+#[allow(clippy::too_many_arguments)]
+fn emit_widget_text(
+    content: &mut String,
+    font: &Font,
+    font_name: &[u8],
+    size: f64,
+    colour: &[f64],
+    text: &str,
+    plate: (f64, f64, f64, f64),
+    align: i64,
+    multi_line: bool,
+    comb: usize,
+    password: bool,
+) {
+    let (left, bottom, right, top) = plate;
+    let width = (right - left).max(0.0);
+    let ascent = font.ascent * size;
+    let descent = -font.descent * size;
+    let line_height = (ascent + descent).max(1.0);
+    let measure = |text: &str| free_text_line_width(text, font, size);
+
+    let mut lines: Vec<(String, f64)> = Vec::new();
+    if comb > 0 {
+        // One character per cell, all on the field's single line
+        // (GenerateTextFieldAP's SetCharArray path).
+        let cell = width / comb as f64;
+        let baseline = top - ((top - bottom) - line_height).max(0.0) / 2.0 - ascent;
+        for (index, ch) in text.chars().take(comb).enumerate() {
+            let shown = if password { '*' } else { ch };
+            let text = shown.to_string();
+            let x = left + index as f64 * cell + ((cell - measure(&text)) / 2.0).max(0.0);
+            content.push_str("BT\n/");
+            content.push_str(&String::from_utf8_lossy(font_name));
+            content.push(' ');
+            content.push_str(&appearance_number(size));
+            content.push_str(" Tf\n");
+            content.push_str(&appearance_colour_string(colour, true));
+            content.push_str("1 0 0 1 ");
+            write_point(content, (x, baseline));
+            content.push_str(" Tm (");
+            content.push_str(&text);
+            content.push_str(") Tj\nET\n");
+        }
+        return;
+    } else {
+        let shown: String = if password {
+            text.chars().map(|_| '*').collect()
+        } else {
+            text.to_string()
+        };
+        let raw: Vec<&str> = if multi_line {
+            shown.split('\n').collect()
+        } else {
+            vec![shown.as_str()]
+        };
+        for paragraph in raw {
+            let mut current = String::new();
+            for word in paragraph.split(' ') {
+                let candidate = if current.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{current} {word}")
+                };
+                if !multi_line || measure(&candidate) <= width || current.is_empty() {
+                    current = candidate;
+                } else {
+                    let x = alignment_x(&current, font, size, width, align) + left;
+                    lines.push((std::mem::take(&mut current), x));
+                    current = word.to_string();
+                }
+            }
+            let x = alignment_x(&current, font, size, width, align) + left;
+            lines.push((current, x));
+        }
+    }
+
+    let block_height = lines.len() as f64 * line_height;
+    let top_offset = if multi_line || comb > 0 {
+        0.0
+    } else {
+        ((top - bottom) - block_height).max(0.0) / 2.0
+    };
+    for (index, (line, x)) in lines.iter().enumerate() {
+        let baseline = top - top_offset - ascent - index as f64 * line_height;
+        if baseline + descent < bottom - line_height {
+            break;
+        }
+        content.push_str("BT\n/");
+        content.push_str(&String::from_utf8_lossy(font_name));
+        content.push(' ');
+        content.push_str(&appearance_number(size));
+        content.push_str(" Tf\n");
+        content.push_str(&appearance_colour_string(colour, true));
+        content.push_str("1 0 0 1 ");
+        write_point(content, (*x, baseline));
+        content.push_str(" Tm (");
+        let mut escaped = String::new();
+        escape_pdf_string(line, &mut escaped);
+        content.push_str(&escaped);
+        content.push_str(") Tj\nET\n");
+    }
+}
+
+/// Collapses spaces and tabs but keeps the line breaks a multi-line field
+/// uses.
+fn collapse_widget_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        match ch {
+            '\r' | '\n' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+                pending_space = false;
+            }
+            ' ' | '\t' => pending_space = !out.is_empty() && !out.ends_with('\n'),
+            other => {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// The left edge of a line inside a plate for /Q alignment.
+fn alignment_x(line: &str, font: &Font, size: f64, width: f64, align: i64) -> f64 {
+    let slack = (width - free_text_line_width(line, font, size)).max(0.0);
+    match align {
+        1 => slack / 2.0,
+        2 => slack,
+        _ => 0.0,
+    }
 }
 
 /// The symbol of the given style centred in the body box (CheckSymbolRect and
