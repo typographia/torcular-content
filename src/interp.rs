@@ -707,6 +707,16 @@ impl Interpreter {
                     .then(Matrix::new(cos, sin, -sin, cos, 0.0, 0.0))
                     .then(Matrix::translate(rect_left, rect_top));
             }
+            // pdfium draws an annotation appearance from a fresh graphics
+            // state: DrawAppearance() plays the AP form with the page matrix
+            // and the stream's own /Matrix (cpdf_annot.cpp:1109-1160), and
+            // the form's parser starts at CPDF_AllStates' defaults.  Nothing
+            // the page content leaves behind belongs to the appearance — the
+            // CTM least of all, since a Word-style content stream that starts
+            // with `1 0 0 -1 0 792 cm` leaves a page-sized flip installed and
+            // every appearance then paints into the mirrored half of the page
+            // and is clipped away by its own /Rect.
+            self.reset_for_annotation_appearance();
             self.frames.push(Frame {
                 clip: Some(rect),
                 clip_segments: None,
@@ -726,6 +736,40 @@ impl Interpreter {
             self.push_frame_to_parent(frame);
         }
         Ok(())
+    }
+
+    /// Restores the default graphics state (ISO 32000-1 Table 52) that an
+    /// annotation appearance stream begins with; pdfium builds one per
+    /// annotation in `CPDF_Annot::DrawAppearance` rather than reusing the
+    /// page content's state.
+    fn reset_for_annotation_appearance(&mut self) {
+        self.core.ctm = Matrix::IDENTITY;
+        self.stack.clear();
+        self.core.text_state = TextState::default();
+        self.core.text_matrix = Matrix::IDENTITY;
+        self.line_matrix = Matrix::IDENTITY;
+        self.current_font = None;
+        self.fill = [0.0, 0.0, 0.0, 1.0];
+        self.stroke = [0.0, 0.0, 0.0, 1.0];
+        self.fill_alpha = 1.0;
+        self.stroke_alpha = 1.0;
+        self.line_width = 1.0;
+        self.line_cap = StrokeCap::Butt;
+        self.line_join = StrokeJoin::Miter;
+        self.miter_limit = 10.0;
+        self.dash.clear();
+        self.dash_offset = 0.0;
+        self.blend = BlendMode::Normal;
+        self.fill_space = PdfColorSpace::Gray;
+        self.stroke_space = PdfColorSpace::Gray;
+        self.fill_pattern = None;
+        self.stroke_pattern = None;
+        self.fill_shading_pattern = None;
+        self.stroke_shading_pattern = None;
+        self.path.clear();
+        self.pending_clip = None;
+        self.current_point = None;
+        self.subpath_start = None;
     }
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
@@ -4740,19 +4784,30 @@ fn annotation_dash_string(doc: &Document, annotation: &torcular_syntax::Dictiona
     String::new()
 }
 
-/// pdfium's generated appearance for a Square or Circle annotation without
-/// /AP (cpdf_appearancegenerator_shapes.cpp GenerateSquareAP and
-/// GenerateCircleAP): the /IC interior colour, the /C border colour (black by
-/// default), the /BS or /Border width and dash, and the /Rect (less /RD)
-/// deflated by half the border width.  The content is written in page
-/// coordinates, so the form's matrix is the identity and its bbox is /Rect.
+/// pdfium's generated appearance for an annotation that carries no /AP
+/// (cpdf_appearancegenerator_shapes.cpp GenerateSquareAP, GenerateCircleAP
+/// and GenerateInkAP).
 fn generated_shape_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
 ) -> Option<(FormData, Rect)> {
-    let subtype = annotation.get(b"Subtype").and_then(Object::as_name).ok()?;
-    let circle = match subtype {
+    match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
+        b"Ink" => generated_ink_appearance(doc, annotation),
+        _ => generated_box_appearance(doc, annotation, rect),
+    }
+}
+
+/// The box kinds: the /IC interior colour, the /C border colour (black by
+/// default), the /BS or /Border width and dash, and the /Rect (less /RD)
+/// deflated by half the border width.  The content is written in page
+/// coordinates, so the form's matrix is the identity and its bbox is /Rect.
+fn generated_box_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Option<(FormData, Rect)> {
+    let circle = match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
         b"Square" => false,
         b"Circle" => true,
         _ => return None,
@@ -4784,7 +4839,7 @@ fn generated_shape_appearance(
     let stroke = width > 0.0;
     let fill = annotation_colour(doc, annotation, b"IC");
     let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
-    let mut content = String::new();
+    let (mut content, resources) = generated_appearance_state(doc, annotation);
     if let Some(fill) = &fill {
         content.push_str(&appearance_colour_string(fill, true));
     }
@@ -4865,10 +4920,142 @@ fn generated_shape_appearance(
             matrix: Matrix::IDENTITY,
             bbox: Some(rect),
             group: None,
-            resources: Arc::new(ResourceMaps::default()),
+            resources,
         },
         rect,
     ))
+}
+
+/// GenerateInkAP: one stroked polyline per /InkList path, with round caps and
+/// joins, the /C colour, the /BS or /Border width and dash.  The frame is the
+/// stroke's own bounds — /Rect reaches half a border width past the points —
+/// so the form's /BBox is the point bounds grown by half the width (pdfium
+/// measures the painted box the same way, cpdf_appearancegenerator_common.cpp
+/// MeasurePaintedBox at :149-164).
+fn generated_ink_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<(FormData, Rect)> {
+    let ink_list = annotation.get_deref(b"InkList", doc).ok()?.as_array().ok()?;
+    let width = annotation_border_width(doc, annotation);
+    if !(width > 0.0) {
+        return None;
+    }
+    let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let (mut content, resources) = generated_appearance_state(doc, annotation);
+    content.push_str(&appearance_colour_string(&border, false));
+    content.push_str(&appearance_number(width));
+    // GenerateInkAP strokes with round caps and round joins.
+    content.push_str(" w 1 J 1 j ");
+    content.push_str(&annotation_dash_string(doc, annotation));
+    let mut left = f64::INFINITY;
+    let mut bottom = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut top = f64::NEG_INFINITY;
+    let mut stroked = false;
+    for path in ink_list {
+        let Ok(points) = path.as_array() else {
+            continue;
+        };
+        let values = points
+            .iter()
+            .filter_map(|value| {
+                doc.dereference(value)
+                    .ok()
+                    .and_then(|(_, value)| value.as_float().ok())
+            })
+            .map(f64::from)
+            .collect::<Vec<_>>();
+        let mut chunks = values.chunks_exact(2);
+        let Some(first) = chunks.next() else {
+            continue;
+        };
+        stroked = true;
+        content.push_str(&appearance_number(first[0]));
+        content.push(' ');
+        content.push_str(&appearance_number(first[1]));
+        content.push_str(" m ");
+        left = left.min(first[0]);
+        right = right.max(first[0]);
+        bottom = bottom.min(first[1]);
+        top = top.max(first[1]);
+        for point in chunks {
+            content.push_str(&appearance_number(point[0]));
+            content.push(' ');
+            content.push_str(&appearance_number(point[1]));
+            content.push_str(" l ");
+            left = left.min(point[0]);
+            right = right.max(point[0]);
+            bottom = bottom.min(point[1]);
+            top = top.max(point[1]);
+        }
+        content.push_str("S ");
+    }
+    if !stroked {
+        return None;
+    }
+    let half = width / 2.0;
+    let bbox = Rect::new(
+        to_micro(left - half),
+        to_micro(bottom - half),
+        to_micro(right + half),
+        to_micro(top + half),
+    );
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(bbox),
+            group: None,
+            resources,
+        },
+        bbox,
+    ))
+}
+
+/// The `/GS` ExtGState and operator prefix pdfium writes at the head of every
+/// generated appearance (cpdf_appearancegenerator_common.cpp:569-586): constant
+/// alpha /CA for both fill and stroke, and the annotation's /BM.
+fn generated_appearance_state(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> (String, Arc<ResourceMaps>) {
+    let opacity = annotation
+        .get(b"CA")
+        .and_then(Object::as_float)
+        .map(f64::from)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0) as f32;
+    let blend = annotation
+        .get(b"BM")
+        .and_then(Object::as_name)
+        .map(BlendMode::from_pdf_name)
+        .unwrap_or_default();
+    let mut extgstates = ExtGStateMap::default();
+    extgstates.insert(
+        b"GS".to_vec(),
+        ExtGState {
+            fill_alpha: opacity,
+            stroke_alpha: opacity,
+            blend,
+            soft_mask: None,
+            soft_mask_luminosity: true,
+            soft_mask_transfer: None,
+            soft_mask_backdrop: None,
+            line_width: None,
+            line_cap: None,
+            line_join: None,
+            miter_limit: None,
+            dash: None,
+            font: None,
+        },
+    );
+    let resources = ResourceMaps {
+        extgstates: Arc::new(extgstates),
+        ..ResourceMaps::default()
+    };
+    ("/GS gs ".to_string(), Arc::new(resources))
 }
 
 fn stored_annotation_appearance(
@@ -8778,6 +8965,107 @@ end
         assert_eq!(bbox.bottom, 101_000_000, "{bbox:?}");
         assert_eq!(bbox.right, 199_000_000, "{bbox:?}");
         assert_eq!(bbox.top, 149_000_000, "{bbox:?}");
+    }
+
+    #[test]
+    fn annotation_appearance_ignores_the_page_content_ctm() {
+        // A Word export's content stream opens with `1 0 0 -1 0 792 cm` and
+        // never restores it.  pdfium draws an annotation from a fresh
+        // graphics state (CPDF_Annot::DrawAppearance, cpdf_annot.cpp:1109),
+        // so the /Rect must still land where it says on the page instead of
+        // following the leftover matrix into the mirrored half.
+        let (mut doc, page_id) = page_with_text("1 0 0 -1 0 792 cm");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![100.into(), 400.into(), 200.into(), 500.into()],
+            "IC" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(0.0)],
+            "BS" => dictionary! { "W" => 0 },
+        });
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", vec![Object::Reference(annot_id)]);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let (_page, display_list) = interpreter.finish_page();
+        fn find_fill(ops: &[DrawOp]) -> Option<Rect> {
+            for op in ops {
+                match op {
+                    DrawOp::Path {
+                        fill: Some(_),
+                        segments,
+                        ..
+                    } => return Some(path_bbox(segments)),
+                    DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => {
+                        if let Some(found) = find_fill(ops) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let bbox = find_fill(&display_list.ops).expect("generated square");
+        assert_eq!(bbox.left, 100_000_000, "{bbox:?}");
+        assert_eq!(bbox.bottom, 400_000_000, "{bbox:?}");
+        assert_eq!(bbox.right, 200_000_000, "{bbox:?}");
+        assert_eq!(bbox.top, 500_000_000, "{bbox:?}");
+    }
+
+    #[test]
+    fn ink_annotation_without_ap_strokes_each_path() {
+        // GenerateInkAP (cpdf_appearancegenerator_shapes.cpp:748-793): the
+        // /C colour, the /Border width, round caps and joins, and one stroke
+        // per /InkList path; the frame is the points grown by half the width
+        // (MeasurePaintedBox, cpdf_appearancegenerator_common.cpp:149-164).
+        let doc = Document::new();
+        let annotation = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Ink",
+            "Rect" => vec![100.into(), 100.into(), 200.into(), 200.into()],
+            "C" => vec![Object::Real(0.0), Object::Real(0.0), Object::Real(1.0)],
+            "Border" => vec![0.into(), 0.into(), 4.into()],
+            "InkList" => vec![
+                Object::Array(vec![100.into(), 100.into(), 150.into(), 180.into()]),
+                Object::Array(vec![160.into(), 120.into(), 200.into(), 140.into()]),
+            ],
+        };
+        let (form, bbox) = generated_ink_appearance(&doc, &annotation).expect("generated ink");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.starts_with("/GS gs "), "{content}");
+        assert!(content.contains("0 0 1 RG"), "{content}");
+        assert!(content.contains("4 w 1 J 1 j"), "{content}");
+        assert_eq!(content.matches(" S").count(), 2, "{content}");
+        assert_eq!(bbox.left, 98_000_000, "{bbox:?}");
+        assert_eq!(bbox.bottom, 98_000_000, "{bbox:?}");
+        assert_eq!(bbox.right, 202_000_000, "{bbox:?}");
+        assert_eq!(bbox.top, 182_000_000, "{bbox:?}");
+    }
+
+    #[test]
+    fn generated_appearance_carries_the_annotation_opacity() {
+        // The `/GS` ExtGState pdfium writes at the head of a generated
+        // appearance sets /CA and /ca from the annotation's /CA
+        // (cpdf_appearancegenerator_common.cpp:569-586).
+        let doc = Document::new();
+        let annotation = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![100.into(), 100.into(), 200.into(), 150.into()],
+            "CA" => Object::Real(0.3),
+        };
+        let (prefix, resources) = generated_appearance_state(&doc, &annotation);
+        assert_eq!(prefix, "/GS gs ");
+        let state = resources
+            .extgstates
+            .get(b"GS".as_slice())
+            .expect("generated ExtGState");
+        assert!((state.fill_alpha - 0.3).abs() < 1e-6, "{state:?}");
+        assert!((state.stroke_alpha - 0.3).abs() < 1e-6, "{state:?}");
     }
 
     #[test]
