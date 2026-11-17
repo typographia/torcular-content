@@ -6295,6 +6295,39 @@ fn generated_annotation_appearance(
             }
         }
     }
+    // A comb field's cell separators are not part of the appearance stream:
+    // pdfium's form-filler overlay draws them on top, as vertical lines at
+    // the client rect's cell boundaries in the border colour and width,
+    // solid or 3-on/3-off (CPWL_Edit::DrawThisAppearance,
+    // fpdfsdk/pwl/cpwl_edit.cpp:149-197; the client rect is the widget rect
+    // deflated by the border width, cpwl_wnd.cpp:466-477).  Only the
+    // generated path has them, because a stored /AP is drawn as it stands.
+    if field_type == b"Tx" && (flags >> 24) & 1 == 1 && max_len > 1 {
+        if let Some(border) = &border_colour {
+            let dashed = style.style == FreeTextBorderStyle::Dash;
+            if dashed || style.style == FreeTextBorderStyle::Solid {
+                let client_width = (right - left) - 2.0 * width;
+                if client_width > 0.0 {
+                    let cell = client_width / max_len as f64;
+                    content.push_str("q\n");
+                    content.push_str(&appearance_colour_string(border, false));
+                    content.push_str(&appearance_number(width));
+                    content.push_str(" w\n");
+                    if dashed {
+                        content.push_str("[3 3] 0 d\n");
+                    }
+                    for index in 1..max_len {
+                        let x = left + width + cell * index as f64;
+                        write_point(&mut content, (x, bottom + width));
+                        content.push_str(" m\n");
+                        write_point(&mut content, (x, top - width));
+                        content.push_str(" l\n");
+                    }
+                    content.push_str("S\nQ\n");
+                }
+            }
+        }
+    }
 
     // The body: the box inside the border (GenerateTextFieldFormAP:286).
     let body_left = left + 2.0 * width;
@@ -6486,6 +6519,17 @@ ET
                     body_bottom,
                     (button_left - 4.0).max(body_left),
                     body_top,
+                )
+            } else if comb > 0 {
+                // A comb field is laid out by the form-filler's edit window,
+                // whose plate is the client rect: the widget rect deflated by
+                // the border width (CPWL_Wnd::GetClientRect,
+                // fpdfsdk/pwl/cpwl_wnd.cpp:466-477), not the appearance body.
+                (
+                    left + width,
+                    bottom + width,
+                    right - width,
+                    top - width,
                 )
             } else {
                 (body_left, body_bottom, body_right, body_top)
