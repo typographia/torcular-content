@@ -236,6 +236,10 @@ pub struct Interpreter {
     extgstate_scopes: Vec<Arc<ExtGStateMap>>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
+    /// Image NAMES visible at the current scope (page + enclosing forms),
+    /// merged like `forms`.  Text-only mode collects no image data, so
+    /// this is the only record that a name refers to an image.
+    image_names: std::collections::BTreeSet<Vec<u8>>,
     ocg_states: BTreeMap<ObjectId, bool>,
     hidden_ocg_names: BTreeSet<Vec<u8>>,
     property_ids: BTreeMap<Vec<u8>, ObjectId>,
@@ -433,6 +437,7 @@ impl Interpreter {
             collect_shadings(doc, page_id)
         };
         let forms = collect_forms(doc, page_id, search, text_only);
+        let image_names = collect_image_names(doc, page_id);
         let (patterns, shading_patterns) = if text_only {
             (BTreeMap::new(), BTreeMap::new())
         } else {
@@ -461,6 +466,7 @@ impl Interpreter {
             stack: Vec::new(),
             diagnostics: Vec::new(),
             images,
+            image_names,
             extgstates: Arc::new(extgstates),
             extgstate_scopes: Vec::new(),
             shadings,
@@ -814,6 +820,8 @@ impl Interpreter {
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
         let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
+        let merged_image_names = merge_image_names(&self.image_names, &form.resources.image_names);
+        let saved_image_names = std::mem::replace(&mut self.image_names, merged_image_names);
         let saved_extgstate_scopes = self.extgstate_scopes.len();
         self.extgstate_scopes
             .push(Arc::clone(&form.resources.extgstates));
@@ -831,12 +839,15 @@ impl Interpreter {
         let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
         let merged_forms = merge_resources(&self.forms, &form.resources.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
+        let merged_image_names = merge_image_names(&self.image_names, &form.resources.image_names);
+        let saved_image_names = std::mem::replace(&mut self.image_names, merged_image_names);
 
         self.run_form_with_ctm(form, ctm);
         let result = Some(self.take_display_list());
 
         self.fonts = saved_fonts;
         self.images = saved_images;
+        self.image_names = saved_image_names;
         self.extgstate_scopes.truncate(saved_extgstate_scopes);
         self.shadings = saved_shadings;
         self.patterns = saved_patterns;
@@ -926,6 +937,8 @@ impl Interpreter {
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
         let merged_images = merge_resources(&self.images, &form.resources.images);
         let saved_images = std::mem::replace(&mut self.images, merged_images);
+        let merged_image_names = merge_image_names(&self.image_names, &form.resources.image_names);
+        let saved_image_names = std::mem::replace(&mut self.image_names, merged_image_names);
         let saved_extgstate_scopes = self.extgstate_scopes.len();
         self.extgstate_scopes
             .push(Arc::clone(&form.resources.extgstates));
@@ -943,6 +956,8 @@ impl Interpreter {
         let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
         let merged_forms = merge_resources(&self.forms, &form.resources.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
+        let merged_image_names = merge_image_names(&self.image_names, &form.resources.image_names);
+        let saved_image_names = std::mem::replace(&mut self.image_names, merged_image_names);
 
         self.core.ctm = ctm;
         if let Some(bbox) = form.bbox {
@@ -1027,6 +1042,7 @@ impl Interpreter {
 
         self.fonts = saved_fonts;
         self.images = saved_images;
+        self.image_names = saved_image_names;
         self.extgstate_scopes.truncate(saved_extgstate_scopes);
         self.shadings = saved_shadings;
         self.patterns = saved_patterns;
@@ -1900,6 +1916,15 @@ impl Interpreter {
                                 blend: self.blend,
                             });
                         }
+                    } else if self.image_names.contains(name.as_slice()) {
+                        // The name refers to an IMAGE (collected by name
+                        // even in text-only mode, where image data is
+                        // skipped).  Never fall through to the forms map:
+                        // an outer-level form sharing the badge's name
+                        // would run nested inside the current form — a
+                        // Figure-2 page painted its companion figure's
+                        // text through the badge transform, thousands of
+                        // points off-page.
                     } else if let Some(form) = self.forms.get(name.as_slice()).cloned() {
                         let identity = form
                             .object_id
@@ -3590,6 +3615,47 @@ fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<Im
     images
 }
 
+/// Records the names of `/XObject` entries that are images — without
+/// touching the image data.  Text-only interpretation keeps this name set
+/// so an image reference can never fall through to the FORMS map.
+fn extend_image_names(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    names: &mut std::collections::BTreeSet<Vec<u8>>,
+) {
+    let Ok(xobjects) = resource.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
+        return;
+    };
+    for (name, value) in xobjects.iter() {
+        let is_image = match value {
+            Object::Reference(id) => doc
+                .get_object(*id)
+                .ok()
+                .and_then(|object| {
+                    object
+                        .as_stream()
+                        .ok()
+                        .and_then(|stream| {
+                            stream
+                                .dict
+                                .get(b"Subtype")
+                                .ok()
+                                .and_then(|value| value.as_name().ok())
+                        })
+                }),
+            Object::Stream(stream) => stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok()),
+            _ => None,
+        };
+        if is_image == Some(b"Image") {
+            names.insert(name.to_vec());
+        }
+    }
+}
+
 fn extend_images(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
@@ -4102,6 +4168,7 @@ fn build_resource_maps(
     let mut maps = ResourceMaps::default();
     let mut font_cache = FontCache::default();
     extend_fonts_arc(doc, resource, search, &mut maps.fonts, &mut font_cache);
+    extend_image_names(doc, resource, &mut maps.image_names);
     if !text_only {
         extend_images(doc, resource, &mut maps.images);
         extend_shadings(doc, resource, &mut maps.shadings);
@@ -4502,6 +4569,14 @@ struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
+    /// Names of every `/XObject` entry that IS an image, collected even in
+    /// text-only mode (where the image data itself is skipped).  Without
+    /// this, a form's badge `/ImN Do` whose image lives only in the form's
+    /// own resources falls through to the FORMS map and runs an unrelated
+    /// outer-level form nested inside the current one (a Figure-2 page
+    /// painted its companion figure's text through the badge transform,
+    /// thousands of points off-page).
+    image_names: std::collections::BTreeSet<Vec<u8>>,
     extgstates: Arc<ExtGStateMap>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
@@ -4637,6 +4712,26 @@ fn hash_object<H: std::hash::Hasher>(object: &Object, hasher: &mut H, depth: u8)
             generation.hash(hasher);
         }
     }
+}
+
+/// Page-level image-name collection for the interpreter's `image_names`
+/// scope: walks every resource dictionary of the page (the same walk the
+/// other collectors use).
+fn collect_image_names(doc: &Document, page_id: ObjectId) -> std::collections::BTreeSet<Vec<u8>> {
+    let mut names = std::collections::BTreeSet::new();
+    for resource in page_resource_dicts(doc, page_id) {
+        extend_image_names(doc, resource, &mut names);
+    }
+    names
+}
+
+fn merge_image_names(
+    parent: &std::collections::BTreeSet<Vec<u8>>,
+    child: &std::collections::BTreeSet<Vec<u8>>,
+) -> std::collections::BTreeSet<Vec<u8>> {
+    let mut merged = parent.clone();
+    merged.extend(child.iter().cloned());
+    merged
 }
 
 fn merge_resources<K: Ord + Clone, V: Clone>(
