@@ -3634,11 +3634,38 @@ impl Interpreter {
                     (glyph_index, font.render_face(code, actual_len))
                 {
                     let origin = self.core.page.glyph_origin(index);
+                    // A generic substitute face is a multiple master: pdfium
+                    // sets its weight axis from the requested weight and its
+                    // width axis so the glyph's advance matches the one the
+                    // font declares (cfx_face.cpp AdjustVariationParams).
+                    let mm_weight = match font.substitute.as_ref() {
+                        Some(substitute) if substitute.type1_program().is_some() => {
+                            // synthetic_bold carries the requested weight for a
+                            // face that is not itself bold.
+                            if substitute.synthetic_bold { 700 } else { 400 }
+                        }
+                        _ => 0,
+                    };
+                    let mm_width = if mm_weight > 0 {
+                        let advance = self.core.page.glyph_advance(index).x as f64 / 1_000_000.0;
+                        let size = self.core.page.styles[self.core.page.glyphs[index].style as usize]
+                            .font_size as f64
+                            / 1_000_000.0;
+                        if size > 0.0 {
+                            advance / size * 1000.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
                     self.push_op(DrawOp::Glyph {
                         face,
                         face_index,
                         gid,
                         hinted,
+                        mm_weight,
+                        mm_width,
                         linear: [trm.a as f32, trm.b as f32, trm.c as f32, trm.d as f32],
                         origin,
                         fill: with_alpha(self.fill, self.fill_alpha),

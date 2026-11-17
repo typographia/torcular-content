@@ -17,7 +17,7 @@ freetype-text = []
 # Hint TrueType outlines through a linked FreeType (pdfium's own glyph
 # pipeline: 64px face, transform-matrix scaling, TT bytecode hinting).
 # Native builds only; the wasm target stays pure Rust.
-freetype-hinting = ["dep:torcular-freetype"]
+freetype-hinting = []
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
@@ -30,7 +30,10 @@ encoding_rs = "0.8"
 indexmap = "2"
 rustc-hash = "2.1"
 skrifa = "0.45"
-torcular-freetype = { path = "../torcular-freetype", optional = true }
+# Always linked: a Type 1 substitute resolves its glyphs by name
+# through FT_Get_Name_Index, which needs the face even when
+# outline hinting is off.
+torcular-freetype = { path = "../torcular-freetype" }
 stet-fonts = "0.8"
 
 [lints]

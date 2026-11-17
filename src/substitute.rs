@@ -103,7 +103,7 @@ impl CffFace {
 }
 
 /// One face of a substitute font.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SubstituteFont {
     data: Arc<Vec<u8>>,
     face_index: u32,
@@ -125,6 +125,10 @@ pub struct SubstituteFont {
     widths: FxHashMap<char, f64>,
     /// Bare-CFF substitute program, when this face is not OpenType.
     cff: Option<Arc<CffFace>>,
+    /// Bare Type 1 substitute program (the generic Chrome Sans/Serif faces
+    /// pdfium ships are Type 1).  Glyph lookup is by name, and the glyph
+    /// bitmap route cannot open it, so text takes the outline path.
+    type1: Option<Arc<Type1Substitute>>,
 }
 
 struct FaceSpec {
@@ -278,6 +282,36 @@ impl SubstituteFont {
                 bbox,
                 widths,
                 cff: None,
+                type1: None,
+            });
+        }
+
+        if let Ok(type1) = stet_fonts::type1_parser::parse_type1(&spec.data) {
+            // A Type 1 substitute (the generic Chrome Sans/Serif faces): the
+            // glyphs are addressed by name, so there is no charmap to build a
+            // unicode width table from; the PDF /Widths stay authoritative.
+            let ascent =
+                (type1.font_bbox[3] * type1.font_matrix[3]).max(type1.font_bbox[1] * type1.font_matrix[3]);
+            let descent = type1.font_bbox[1] * type1.font_matrix[3];
+            let bbox = [
+                type1.font_bbox[0] * type1.font_matrix[0],
+                descent,
+                type1.font_bbox[2] * type1.font_matrix[0],
+                ascent,
+            ];
+            return Some(Self {
+                data: spec.data,
+                face_index: spec.index,
+                family: spec.family,
+                source: spec.source,
+                synthetic_bold: request_bold && !spec.bold,
+                synthetic_italic: request_italic && !spec.italic,
+                ascent,
+                descent,
+                bbox,
+                widths: FxHashMap::default(),
+                cff: None,
+                type1: Some(Arc::new(type1)),
             });
         }
 
@@ -303,6 +337,7 @@ impl SubstituteFont {
             bbox,
             widths,
             cff: Some(Arc::new(cff)),
+            type1: None,
         })
     }
 
@@ -331,6 +366,17 @@ impl SubstituteFont {
     /// The face index inside the raw program.
     pub fn face_index(&self) -> u32 {
         self.face_index
+    }
+
+    /// The parsed Type 1 program, when this is a Type 1 substitute.
+    pub fn type1_program(&self) -> Option<Arc<Type1Substitute>> {
+        self.type1.clone()
+    }
+
+    /// The glyph name the Type 1 program's own encoding gives this code.
+    pub fn type1_encoding_name(&self, code: u32) -> Option<String> {
+        let font = self.type1.as_ref()?;
+        font.encoding.get(code as usize).cloned()
     }
 
     /// The parsed bare-CFF program, when this is a Type 2 substitute.
@@ -427,28 +473,24 @@ impl FontRequest {
         // unembedded SimSun/STKaiti lands on the generic sans-serif.  Western
         // names keep the historical word list, which reaches the same face as
         // pdf.js's std/nonstd substitution map (Times -> Times-Roman -> serif).
-        let serif = if is_cjk_family(&normalize_name(&family)) {
-            flags.is_some_and(|flags| flags & 0x2 != 0)
-        } else {
-            flags.is_some_and(|flags| flags & 0x2 != 0 || pdfjs_serif_name(base_name))
-                || (!lower.contains("sans")
-                    && (lower.contains("serif")
-                        || lower.contains("times")
-                        || lower.contains("roman")
-                        || lower.contains("georgia")
-                        || lower.contains("cambria")
-                        || lower.contains("garamond")
-                        || lower.contains("palatino")
-                        || lower.contains("bookman")
-                        || lower.contains("schoolbook")))
+        // A standard-14 family takes its pitch from the base face
+        // (GetPitchFamilyFromBaseFont): Times is Roman, Courier is Fixed, the
+        // Helvetica faces are neither.  Every other name takes it from the
+        // descriptor's /Flags alone (GetPitchFamilyFromFlags) — the name is
+        // not consulted, so an "AGaramond" whose /Flags carry only FixedPitch
+        // and Nonsymbolic draws with the generic *sans* face, and a name with
+        // no descriptor at all is sans too.
+        let standard = canonical_standard_family(&normalize_name(&family));
+        let serif = match standard {
+            Some("Times") => true,
+            Some(_) => false,
+            None => flags.is_some_and(|flags| flags & 0x2 != 0),
         };
-        let monospace = flags.is_some_and(|flags| flags & 0x1 != 0)
-            || lower.contains("courier")
-            || lower.contains("mono")
-            || lower.contains("consol")
-            || lower.contains("menlo")
-            || lower.contains("monaco")
-            || lower.contains("code");
+        let monospace = match standard {
+            Some("Courier") => true,
+            Some(_) => false,
+            None => flags.is_some_and(|flags| flags & 0x1 != 0),
+        };
         Self {
             family: if family.is_empty() {
                 name.to_string()
@@ -542,7 +584,25 @@ impl FontRequest {
             "microsoftsansserif" => vec!["Microsoft Sans Serif", "Liberation Sans", "DejaVu Sans"],
             _ => Vec::new(),
         };
-        candidates.push(self.family.as_str());
+        // The order mirrors CFX_FontMapper::FindSubstFace: a standard-14 name
+        // (including the Arial/TimesNewRoman/CourierNew spellings) draws with
+        // its built-in face (cfx_standardfont.cpp:52-66,78-160); any other
+        // name first asks the installed faces for that exact family, and when
+        // none matches it takes pdfium's generic built-in face, chosen by the
+        // descriptor's pitch family (cfx_fontmapper.cpp:611-660,711-716) —
+        // Chrome Serif for a Roman family, Chrome Sans otherwise.
+        if let Some(canonical) = canonical_standard_family(&key) {
+            candidates.push(canonical);
+        } else if !is_cjk_family(&key) {
+            candidates.push(self.family.as_str());
+            candidates.push(if self.serif {
+                "Chrome Serif"
+            } else {
+                "Chrome Sans"
+            });
+        } else {
+            candidates.push(self.family.as_str());
+        }
         // pdfium's Linux CJK alias table (core/fxge/linux/fx_linux_impl.cpp:
         // 36-57,91-138): the Windows family name comes first, then the
         // packaged faces pdfium falls back to for that language, before any
@@ -607,6 +667,9 @@ impl FontRequest {
     }
 }
 
+/// A bare Type 1 substitute program.
+pub type Type1Substitute = stet_fonts::type1_parser::Type1Font;
+
 /// How a substitute font was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubstituteSource {
@@ -639,6 +702,26 @@ struct BundledFont {
 }
 
 const BUNDLED_FONTS: &[BundledFont] = &[
+    // pdfium's generic substitute faces: a non-standard name with an ANSI
+    // charset draws with Chrome Sans or Chrome Serif, chosen by the font
+    // descriptor's pitch family (cfx_fontmapper.cpp UseInternalSubst).  Both
+    // are Type 1 programs, so their glyphs are addressed by name.
+    BundledFont {
+        family: "Chrome Sans",
+        data: include_bytes!("../data/fonts/FoxitSansMM.t1"),
+        bold: false,
+        italic: false,
+        serif: false,
+        monospace: false,
+    },
+    BundledFont {
+        family: "Chrome Serif",
+        data: include_bytes!("../data/fonts/FoxitSerifMM.t1"),
+        bold: false,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
     // The same Foxit CFF fonts pdfium embeds for the standard-14 PDF fonts.
     // Using the identical outlines makes rasterised text and Dingbats match
     // the pdfium oracle.  See data/fonts/LICENSE_FOXIT.
@@ -1652,6 +1735,48 @@ fn pdfjs_serif_name(base_name: &str) -> bool {
     })
 }
 
+/// Whether a family name resolves to one of pdfium's built-in standard fonts
+/// (cfx_standardfont.cpp:78-160): the fourteen base faces plus the alternate
+/// spellings Arial*, CourierNew*, TimesNewRoman* and SymbolMT map onto them.
+fn is_standard_family(normalized_family: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "courier",
+        "couriernew",
+        "helvetica",
+        "times",
+        "timesnewroman",
+        "symbol",
+        "symbolmt",
+        "zapfdingbats",
+        "arial",
+    ];
+    STEMS
+        .iter()
+        .any(|stem| normalized_family.starts_with(stem))
+}
+
+/// The built-in family a standard-14 spelling maps onto
+/// (cfx_standardfont.cpp:73-160): Arial*, CourierNew* and TimesNewRoman* are
+/// the same faces as Helvetica, Courier and Times.
+fn canonical_standard_family(normalized_family: &str) -> Option<&'static str> {
+    if normalized_family.starts_with("courier") {
+        return Some("Courier");
+    }
+    if normalized_family.starts_with("helvetica") || normalized_family.starts_with("arial") {
+        return Some("Helvetica");
+    }
+    if normalized_family.starts_with("times") {
+        return Some("Times");
+    }
+    if normalized_family.starts_with("symbol") {
+        return Some("Symbol");
+    }
+    if normalized_family.starts_with("zapfdingbats") {
+        return Some("ZapfDingbats");
+    }
+    None
+}
+
 fn is_cjk_family(normalized_family: &str) -> bool {
     // Known CJK family names: Song/Kai/Fang are brush or song style,
     // Hei/YaHei/Gothic are sans, Mincho/Batang are the Japanese and Korean
@@ -1844,6 +1969,25 @@ fn system_font_directories() -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+mod mm_font_probe {
+    /// The generic substitute faces are Type 1 programs: the parser must reach
+    /// their charstrings, or every glyph of a non-standard ANSI name would
+    /// paint nothing (they are addressed by name, not by a charmap).
+    #[test]
+    fn generic_type1_faces_expose_their_glyphs() {
+        for data in [
+            &include_bytes!("../data/fonts/FoxitSansMM.t1")[..],
+            &include_bytes!("../data/fonts/FoxitSerifMM.t1")[..],
+        ] {
+            let font = stet_fonts::type1_parser::parse_type1(data).expect("Type 1 program");
+            assert!(font.charstrings.len() > 200, "{}", font.charstrings.len());
+            assert!(font.charstrings.contains_key("T"));
+            assert_eq!(font.encoding.get(84).map(String::as_str), Some("T"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1860,10 +2004,17 @@ mod tests {
         assert!(request.bold);
         assert!(request.serif);
 
+        // pdfium takes the monospace class from the descriptor's /Flags only;
+        // a name is not consulted (cfx_fontmapper.cpp GetPitchFamilyFromFlags).
         let request = FontRequest::from_base_font("LiberationMono-BoldItalic");
         assert!(request.bold);
         assert!(request.italic);
-        assert!(request.monospace);
+        assert!(!request.monospace);
+        assert!(
+            FontRequest::from_base_font_with_flags("LiberationMono", Some(1)).monospace,
+            "the FixedPitch bit"
+        );
+        assert!(FontRequest::from_base_font("CourierNew").monospace, "Courier is a base face");
     }
 
     #[test]
@@ -1885,7 +2036,9 @@ mod tests {
         // Western families keep the name path: pdf.js maps TimesNewRomanPS to
         // Times-Roman through getNonStdFontMap.
         assert!(FontRequest::from_base_font("TimesNewRomanPS-BoldMT").serif);
-        assert!(FontRequest::from_base_font_with_flags("Baskerville", Some(32)).serif);
+        // 32 is Nonsymbolic only; the Serif bit is what makes it Roman.
+        assert!(!FontRequest::from_base_font_with_flags("Baskerville", Some(32)).serif);
+        assert!(FontRequest::from_base_font_with_flags("Baskerville", Some(0x22)).serif);
     }
 
     #[test]
@@ -1923,7 +2076,7 @@ mod tests {
     #[test]
     fn bundled_sans_matches_arial_metrics() {
         let search = FontSearch::bundled();
-        let request = FontRequest::from_base_font("Calibri,Italic");
+        let request = FontRequest::from_base_font("LiberationSans");
         let font = search.resolve(&request).expect("bundled substitute");
         assert_eq!(font.family, "Liberation Sans");
         assert!(!font.synthetic_italic);
@@ -1938,11 +2091,11 @@ mod tests {
     fn substitute_supplies_advances_when_widths_are_absent() {
         let search = FontSearch::bundled();
         let substitute = search
-            .resolve(&FontRequest::from_base_font("Calibri,Italic"))
+            .resolve(&FontRequest::from_base_font("LiberationSans"))
             .expect("substitute");
         println!("resolved family: {:?}", substitute.family);
         let font = crate::Font {
-            base_name: "Calibri,Italic".into(),
+            base_name: "LiberationSans".into(),
             simple_text: [(b'f', "f".into()), (b'i', "i".into())]
                 .into_iter()
                 .collect(),

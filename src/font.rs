@@ -1050,6 +1050,13 @@ impl Font {
             self.descent = substitute.descent;
             self.bbox = substitute.bbox;
         }
+        // A Type 1 substitute (the generic Chrome Sans/Serif faces) has no
+        // sfnt program, so its glyphs come from the Type 1 charstring
+        // interpreter and are addressed by name, exactly like an embedded
+        // Type 1 font.
+        if let Some(type1) = substitute.type1_program() {
+            self.parsed_type1 = Some(type1);
+        }
         self.substitute = Some(substitute);
     }
 
@@ -1500,6 +1507,24 @@ impl Font {
         }
         let substitute = self.substitute.as_ref()?;
         let index = substitute.face_index();
+        if substitute.type1_program().is_some() {
+            // A Type 1 substitute (the generic Chrome Sans/Serif faces) has no
+            // charmap: pdfium addresses its glyphs by the name the font
+            // encoding produced (FT_Get_Name_Index), and the face is a Type 1
+            // program, so FreeType never hints it.
+            let name = self
+                .simple_glyph_names
+                .get(code as usize)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .or_else(|| substitute.type1_encoding_name(code))?;
+            let gid = torcular_freetype::glyph_index_by_name(
+                substitute.raw_data(),
+                index,
+                &name,
+            )?;
+            return Some((substitute.face_data(), index, gid, false));
+        }
         if let Some(font) = substitute.font_ref() {
             let ch = self.decode_char(code, code_len)?;
             let gid = font.charmap().map(ch)?;
