@@ -6411,10 +6411,12 @@ fn generated_annotation_appearance(
         } else {
             selected
         };
-        let ascent = font.ascent * size;
-        let descent = -font.descent * size;
-        // CPVT's line height for one row: the font's ascent plus descent.
-        let line_height = (ascent + descent).max(1.0);
+        // Every row is one CPVT line in the same font, so the rows advance by
+        // that line's ascent + leading - descent (cpvt_section.cpp:649-651).
+        let metrics = CpvtLineMetrics::for_font(&font, size);
+        let ascent = metrics.ascent;
+        let descent = metrics.descent;
+        let line_height = metrics.advance();
         let mut baseline = body_top - ascent;
         for (index, option) in options.iter().enumerate().skip(top_index) {
             if baseline + descent < body_bottom {
@@ -6579,6 +6581,43 @@ fn write_ellipse(content: &mut String, cx: f64, cy: f64, rx: f64, ry: f64) {
     content.push_str(" c\nh\n");
 }
 
+/// CPVT's line metrics for widget text (cpvt_section.cpp:560-660): a line's
+/// ascent and descent are the maximum and minimum over the words it holds,
+/// and the next line starts (ascent + leading - descent) below the previous
+/// baseline.  The leading is zero unless the caller sets one, which the
+/// appearance generators never do (CPVT_VariableText::GetLineLeading).
+#[derive(Clone, Copy)]
+struct CpvtLineMetrics {
+    ascent: f64,
+    /// Negative, as CPVT keeps it.
+    descent: f64,
+    leading: f64,
+}
+
+impl CpvtLineMetrics {
+    /// The metrics of one line set entirely in this font: a word's ascent and
+    /// descent are the font's, scaled by the size
+    /// (CPVT_VariableText::GetWordAscent, :672-688).
+    fn for_font(font: &Font, size: f64) -> Self {
+        Self {
+            ascent: font.ascent * size,
+            descent: font.descent * size,
+            leading: 0.0,
+        }
+    }
+
+    /// The distance from this line's baseline to the next one (:649-651).
+    fn advance(&self) -> f64 {
+        self.ascent + self.leading - self.descent
+    }
+
+    /// The height the block occupies, which is what a single line's vertical
+    /// centring compares against the plate (GenerateTextFieldAP:116-121).
+    fn block_height(&self, lines: usize) -> f64 {
+        self.advance() * lines.max(1) as f64
+    }
+}
+
 /// Lays a field's text out in a plate the way CPVT_VariableText does for a
 /// widget (cpdf_appearancegenerator_forms.cpp:80-129):
 ///
@@ -6604,9 +6643,10 @@ fn emit_widget_text(
 ) {
     let (left, bottom, right, top) = plate;
     let width = (right - left).max(0.0);
-    let ascent = font.ascent * size;
-    let descent = -font.descent * size;
-    let line_height = (ascent + descent).max(1.0);
+    let metrics = CpvtLineMetrics::for_font(font, size);
+    let ascent = metrics.ascent;
+    let descent = metrics.descent;
+    let line_height = metrics.advance();
     let measure = |text: &str| free_text_line_width(text, font, size);
 
     let mut lines: Vec<(String, f64)> = Vec::new();
@@ -6664,14 +6704,14 @@ fn emit_widget_text(
         }
     }
 
-    let block_height = lines.len() as f64 * line_height;
+    let block_height = metrics.block_height(lines.len());
     let top_offset = if multi_line || comb > 0 {
         0.0
     } else {
         ((top - bottom) - block_height).max(0.0) / 2.0
     };
     for (index, (line, x)) in lines.iter().enumerate() {
-        let baseline = top - top_offset - ascent - index as f64 * line_height;
+        let baseline = top - top_offset - ascent - index as f64 * metrics.advance();
         if baseline + descent < bottom - line_height {
             break;
         }
