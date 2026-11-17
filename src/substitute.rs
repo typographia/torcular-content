@@ -384,6 +384,11 @@ impl SubstituteFont {
         self.cff.as_ref().map(|face| face.font.as_ref())
     }
 
+    /// The bare-CFF program for the outline path, when this face has one.
+    pub fn cff_program(&self) -> Option<Arc<CffFont>> {
+        self.cff.as_ref().map(|face| Arc::clone(&face.font))
+    }
+
     /// Resolve a Unicode character (or the original code) to a CFF glyph id.
     pub fn cff_gid(&self, unicode: Option<char>, code: u32) -> Option<u16> {
         let face = self.cff.as_ref()?;
@@ -413,14 +418,35 @@ impl SubstituteFont {
     }
 }
 
+/// The CJK charset a font is encoded in, which decides pdfium's per-language
+/// fallback table (FX_Charset, cfx_fontmapper.cpp GetCharset).  A font whose
+/// encoding is not a CJK CMap is not CJK at all, whatever its family name is
+/// called: a simple TrueType font named "MicrosoftYaHeiUI" with
+/// /WinAnsiEncoding is ANSI and takes the western substitution path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CjkCharset {
+    #[default]
+    None,
+    /// GB2312/GBK (Simplified Chinese).
+    Gb,
+    /// Big5 (Traditional Chinese).
+    Big5,
+    /// Shift-JIS (Japanese).
+    Japan,
+    /// EUC-KR / UHC (Korean).
+    Hangul,
+}
+
 /// The family a document asked for, plus its style and broad classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
+
 pub struct FontRequest {
     pub family: String,
     pub bold: bool,
     pub italic: bool,
     pub serif: bool,
     pub monospace: bool,
+    pub cjk: CjkCharset,
 }
 
 impl FontRequest {
@@ -501,6 +527,7 @@ impl FontRequest {
             italic,
             serif,
             monospace,
+            cjk: CjkCharset::None,
         }
     }
 
@@ -591,23 +618,23 @@ impl FontRequest {
         // none matches it takes pdfium's generic built-in face, chosen by the
         // descriptor's pitch family (cfx_fontmapper.cpp:611-660,711-716) —
         // Chrome Serif for a Roman family, Chrome Sans otherwise.
-        if let Some(canonical) = canonical_standard_family(&key) {
+        if self.cjk != CjkCharset::None {
+            candidates.push(self.family.as_str());
+        } else if let Some(canonical) = canonical_standard_family(&key) {
             candidates.push(canonical);
-        } else if !is_cjk_family(&key) {
+        } else {
             candidates.push(self.family.as_str());
             candidates.push(if self.serif {
                 "Chrome Serif"
             } else {
                 "Chrome Sans"
             });
-        } else {
-            candidates.push(self.family.as_str());
         }
         // pdfium's Linux CJK alias table (core/fxge/linux/fx_linux_impl.cpp:
         // 36-57,91-138): the Windows family name comes first, then the
         // packaged faces pdfium falls back to for that language, before any
         // generic CJK face.
-        candidates.extend_from_slice(linux_cjk_aliases(&key));
+        candidates.extend_from_slice(linux_cjk_aliases(self.cjk, &key));
         // A CJK family takes the CJK faces first — the language decides the
         // order, so a Japan1 font reaches a Japanese face before the Chinese
         // ones — and keeps the western generic behind them as the last
@@ -630,7 +657,7 @@ impl FontRequest {
             "SimHei",
             "Microsoft YaHei",
         ];
-        if is_cjk_family(&key) {
+        if self.cjk != CjkCharset::None {
             let mut serif: Vec<&str> = Vec::new();
             let mut sans: Vec<&str> = Vec::new();
             if is_japanese_family(&key) {
@@ -938,6 +965,19 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     // path.  Bundled only behind `cjk-bundled-fonts` (native builds; the
     // wasm target stays lean and relies on host fonts) — Noto Serif CJK SC,
     // SIL OFL 1.1 (see data/fonts/LICENSE_NotoSerifCJKsc.txt).
+    // pdfium's Linux GB table (fx_linux_impl.cpp:36-40) is tried before any
+    // style scoring, so a GB2312 font draws with the first entry that is
+    // installed: AR PL UMing CN Light, then WenQuanYi Micro Hei.  Both are
+    // bundled (Arphic Public License / Apache-2.0, see data/fonts).
+    #[cfg(feature = "cjk-bundled-fonts")]
+    BundledFont {
+        family: "AR PL UMing CN Light",
+        data: include_bytes!("../data/fonts/ARPLUMingCN.ttf"),
+        bold: false,
+        italic: false,
+        serif: true,
+        monospace: false,
+    },
     #[cfg(feature = "cjk-bundled-fonts")]
     BundledFont {
         family: "Noto Serif CJK SC",
@@ -1854,7 +1894,7 @@ fn is_japanese_family(normalized_family: &str) -> bool {
 /// (core/fxge/linux/fx_linux_impl.cpp:36-57): the Japanese table is picked by
 /// the requested face (Mincho vs Gothic, proportional forms first), the
 /// Chinese and Korean lists are flat.
-fn linux_cjk_aliases(normalized_family: &str) -> &'static [&'static str] {
+fn linux_cjk_aliases(charset: CjkCharset, normalized_family: &str) -> &'static [&'static str] {
     const JP_PGOTHIC: &[&str] = &["TakaoPGothic", "VL PGothic", "IPAPGothic", "VL Gothic"];
     const JP_GOTHIC: &[&str] = &["TakaoGothic", "VL Gothic", "IPAGothic", "Kochi Gothic"];
     const JP_PMINCHO: &[&str] = &["TakaoPMincho", "IPAPMincho", "VL Gothic", "Kochi Mincho"];
@@ -1862,6 +1902,14 @@ fn linux_cjk_aliases(normalized_family: &str) -> &'static [&'static str] {
     const GB: &[&str] = &["AR PL UMing CN Light", "WenQuanYi Micro Hei", "AR PL UKai CN"];
     const B5: &[&str] = &["AR PL UMing TW Light", "WenQuanYi Micro Hei", "AR PL UKai TW"];
     const HG: &[&str] = &["UnDotum"];
+    // The table is chosen by the font's charset, not by its name
+    // (fx_linux_impl.cpp:92-143 switches on FX_Charset).
+    match charset {
+        CjkCharset::Gb => return GB,
+        CjkCharset::Big5 => return B5,
+        CjkCharset::Hangul => return HG,
+        CjkCharset::Japan | CjkCharset::None => {}
+    }
     if is_japanese_family(normalized_family) {
         if normalized_family.contains("pgothic") {
             return JP_PGOTHIC;
@@ -2162,19 +2210,24 @@ mod tests {
         // IPAMincho, ...; MS Gothic -> TakaoGothic, ...  A Japanese /BaseFont
         // (or a Japan1 CID font, which font.rs requests as `MS Mincho`) must
         // not fall through to a Latin face.
-        assert_eq!(linux_cjk_aliases("msmincho")[0], "TakaoMincho");
-        assert_eq!(linux_cjk_aliases("mspmincho")[0], "TakaoPMincho");
-        assert_eq!(linux_cjk_aliases("msgothic")[0], "TakaoGothic");
-        assert_eq!(linux_cjk_aliases("mspgothic")[0], "TakaoPGothic");
+        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "msmincho")[0], "TakaoMincho");
+        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "mspmincho")[0], "TakaoPMincho");
+        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "msgothic")[0], "TakaoGothic");
+        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "mspgothic")[0], "TakaoPGothic");
         assert!(is_cjk_family("msmincho"));
         assert!(is_cjk_family("msgothic"));
         assert!(is_cjk_family("yumincho"));
         // A western face whose name merely ends in "Gothic" keeps the
         // generic list: it must not borrow the Japanese alias table.
         assert!(!is_cjk_family("centurygothic"));
-        assert!(linux_cjk_aliases("centurygothic").is_empty());
+        assert!(linux_cjk_aliases(CjkCharset::None, "centurygothic").is_empty());
 
-        let candidates = FontRequest::from_base_font("MS Mincho").candidates();
+        // A CJK name only takes the CJK path when the font's encoding is a
+        // CJK CMap (Font::resolve_substitute sets this from /Encoding and the
+        // CID ordering); a bare name is ANSI.
+        let mut request = FontRequest::from_base_font("MS Mincho");
+        request.cjk = CjkCharset::Japan;
+        let candidates = request.candidates();
         let takao = candidates
             .iter()
             .position(|name| name == "TakaoMincho")
@@ -2194,7 +2247,12 @@ mod tests {
         for family in [
             "STKaiti", "SimSun", "KaiTi", "SimHei", "MS Mincho", "MS Gothic", "Yu Mincho",
         ] {
-            let request = FontRequest::from_base_font(family);
+            let mut request = FontRequest::from_base_font(family);
+            request.cjk = if family.contains("Mincho") || family.contains("Gothic") {
+                CjkCharset::Japan
+            } else {
+                CjkCharset::Gb
+            };
             let resolved = search.resolve(&request);
             let font = resolved.unwrap_or_else(|| panic!("{family} did not resolve"));
             let normalized = normalize_name(&font.family);

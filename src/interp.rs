@@ -3622,9 +3622,15 @@ impl Interpreter {
             // Fill-only text can hand the glyph to FreeType's rasteriser:
             // the op carries the face bytes and gid, and the renderer blits
             // the LCD/grayscale bitmap with pdfium's gamma table.
+            // pdfium draws text whose em is larger than 50 device units as
+            // outlines instead of glyph bitmaps (cfx_renderdevice.cpp:1184-1194:
+            // |char2device.a| + |char2device.b| over 50 falls back to
+            // DrawTextPath), which also skips hinting and the text gamma.
+            let device_em = trm.a.abs() + trm.b.abs();
             let mut glyph_op_drawn = false;
             if mode == 0
                 && self.ft_text
+                && device_em <= 50.0
                 && self.hidden_depth == 0
                 && !font.vertical
                 && self.fill_pattern.is_none()

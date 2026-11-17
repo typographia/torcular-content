@@ -35,7 +35,7 @@ use torcular_syntax::{Dictionary, Document, Object};
 
 use crate::cmap::EmbeddedCmap;
 use crate::standard_font_cid::{is_arial_black, is_calibri, unicode_for_cid};
-use crate::substitute::{FontRequest, FontSearch, SubstituteFont};
+use crate::substitute::{CjkCharset, FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, DecodedText, Matrix};
 
@@ -1031,6 +1031,22 @@ impl Font {
                     _ => None,
                 })
         };
+        // The charset follows the font's encoding / CID ordering, not its
+        // name (cfx_fontmapper.cpp GetCharset): a simple font with a Latin
+        // encoding is ANSI even when its family name is a CJK one.
+        request.cjk = if self.gb2312 || self.gbk {
+            CjkCharset::Gb
+        } else if self.shift_jis {
+            CjkCharset::Japan
+        } else {
+            match self.cid_ordering.as_deref() {
+                Some("GB1") => CjkCharset::Gb,
+                Some("Japan1") => CjkCharset::Japan,
+                Some("CNS1") => CjkCharset::Big5,
+                Some("Korea1") => CjkCharset::Hangul,
+                _ => CjkCharset::None,
+            }
+        };
         if let Some(family) = cjk {
             request.family = family.to_string();
         }
@@ -1056,6 +1072,15 @@ impl Font {
         // Type 1 font.
         if let Some(type1) = substitute.type1_program() {
             self.parsed_type1 = Some(type1);
+        }
+        // A substituted bare-CFF face (the bundled Foxit standard-14 and
+        // generic faces) also feeds the outline path: large text and text with
+        // a pattern colour draw outlines, and they must use the same face the
+        // bitmap path would.
+        if self.parsed_cff.is_none() {
+            if let Some(cff) = substitute.cff_program() {
+                self.parsed_cff = Some(cff);
+            }
         }
         self.substitute = Some(substitute);
     }
@@ -1680,6 +1705,59 @@ impl Font {
                         }
                         pen.close();
                         return true;
+                    }
+                }
+            }
+            // A Type 1 substitute (the generic Chrome Sans/Serif faces) has
+            // multiple-master charstrings our own interpreter cannot blend, so
+            // its outline comes from FreeType, addressed by glyph name.
+            #[cfg(not(target_arch = "wasm32"))]
+            if substitute.type1_program().is_some() {
+                let name = self
+                    .simple_glyph_names
+                    .get(code as usize)
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+                    .or_else(|| substitute.type1_encoding_name(code));
+                if let Some(name) = name {
+                    if let Some(gid) = torcular_freetype::glyph_index_by_name(
+                        substitute.raw_data(),
+                        substitute.face_index(),
+                        &name,
+                    ) {
+                        if let Some(events) = torcular_freetype::glyph_outline_events(
+                            substitute.raw_data(),
+                            gid,
+                            size,
+                            false,
+                        ) {
+                            for event in events {
+                                match event {
+                                    torcular_freetype::OutlineEvent::MoveTo(x, y) => {
+                                        pen.move_to(x as f32, y as f32)
+                                    }
+                                    torcular_freetype::OutlineEvent::LineTo(x, y) => {
+                                        pen.line_to(x as f32, y as f32)
+                                    }
+                                    torcular_freetype::OutlineEvent::QuadTo(cx, cy, x, y) => {
+                                        pen.quad_to(cx as f32, cy as f32, x as f32, y as f32)
+                                    }
+                                    torcular_freetype::OutlineEvent::CubicTo(
+                                        c1x,
+                                        c1y,
+                                        c2x,
+                                        c2y,
+                                        x,
+                                        y,
+                                    ) => pen.curve_to(
+                                        c1x as f32, c1y as f32, c2x as f32, c2y as f32, x as f32,
+                                        y as f32,
+                                    ),
+                                }
+                            }
+                            pen.close();
+                            return true;
+                        }
                     }
                 }
             }
