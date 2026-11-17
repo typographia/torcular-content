@@ -1231,12 +1231,15 @@ impl Interpreter {
                     // Screen form over white paints its own colour at
                     // group_alpha (group_xobject.pdf: 0.75 cyan over white
                     // gives 64,255,255, not white).
-                    blend: BlendMode::Normal,
+                    blend: if group.isolated { saved_blend } else { BlendMode::Normal },
                     isolated: group.isolated,
                     knockout: group.knockout,
                     ops: Vec::new(),
                 });
+                let inner_blend = if group.isolated { BlendMode::Normal } else { self.blend };
+                let saved_inner = std::mem::replace(&mut self.blend, inner_blend);
                 let _ = self.run(&form.content);
+                self.blend = saved_inner;
                 let frame = self.frames.pop().expect("pushed above");
                 self.push_frame_to_parent(frame);
             } else {
