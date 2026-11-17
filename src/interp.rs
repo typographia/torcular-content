@@ -6510,29 +6510,24 @@ ET
         };
         let text = collapse_widget_whitespace(&text);
         if !text.is_empty() {
-            // A combo reserves 13 units for its button and pads the edit box
-            // by 4 (GenerateComboBoxAP, forms.cpp:137-150).
+            // A combo's edit window is the client rect up to one unit left
+            // of the 13-unit button (CPWL_ComboBox::RepositionChildWnd,
+            // fpdfsdk/pwl/cpwl_combo_box.cpp:285-296).
             let plate = if is_combo {
-                let button_left = body_right - 13.0;
-                (
-                    body_left + 4.0,
-                    body_bottom,
-                    (button_left - 4.0).max(body_left),
-                    body_top,
-                )
-            } else if comb > 0 {
-                // A comb field is laid out by the form-filler's edit window,
-                // whose plate is the client rect: the widget rect deflated by
-                // the border width (CPWL_Wnd::GetClientRect,
-                // fpdfsdk/pwl/cpwl_wnd.cpp:466-477), not the appearance body.
+                let edit_right = (right - width - 14.0).max(left + width);
+                (left + width, bottom + width, edit_right, top - width)
+            } else {
+                // A text field without /AP is laid out by the form-filler's
+                // edit window, whose plate is the client rect: the widget
+                // rect deflated by the border width (CPWL_Wnd::GetClientRect,
+                // fpdfsdk/pwl/cpwl_wnd.cpp:466-477), not the appearance
+                // body, which is inset by twice the width.
                 (
                     left + width,
                     bottom + width,
                     right - width,
                     top - width,
                 )
-            } else {
-                (body_left, body_bottom, body_right, body_top)
             };
             let align = if is_push { 1 } else { align };
             emit_widget_text(
@@ -6550,13 +6545,49 @@ ET
             );
         }
         if is_combo {
-            // The dropdown button: a 6-unit triangle just inside the border
-            // (GenerateComboBoxAP, forms.cpp:150-170).
+            // CPWL_ComboBox gives its button the last 13 units of the client
+            // rect (fpdfsdk/pwl/cpwl_combo_box.cpp:185-204); CPWL_CBButton
+            // fills it with 220 grey inside a 2-unit beveled black border and
+            // centres a 6-unit triangle in it
+            // (fpdfsdk/pwl/cpwl_cbbutton.cpp:22-58).  The border is the
+            // DrawBorder bevel: an outer black ring, a white band along the
+            // left and top and a 50% grey band along the right and bottom
+            // (core/fxge/cfx_renderdevice.cpp:1493-1555).
             let button_right = right - width;
-            let centre_x = button_right - 8.0;
-            let centre_y = (bottom + top) / 2.0;
-            if button_right - left > 16.0 && top - bottom > 6.0 {
-                content.push_str("q\n0 g\n");
+            let button_left = button_right - 13.0;
+            let button_bottom = bottom + width;
+            let button_top = top - width;
+            if button_right - left > 16.0 && button_top - button_bottom > 3.0 {
+                let (l, b) = (button_left, button_bottom);
+                let (r, t) = (button_right, button_top);
+                let mut rect = |content: &mut String, l: f64, b: f64, r: f64, t: f64| {
+                    write_point(content, (l, b));
+                    content.push_str(&format!(
+                        " {} {} re\n",
+                        appearance_number(r - l),
+                        appearance_number(t - b)
+                    ));
+                };
+                content.push_str("q\n");
+                content.push_str("0.862745 g\n");
+                rect(&mut content, l + 2.0, b + 2.0, r - 2.0, t - 2.0);
+                content.push_str(" f\n");
+                content.push_str("1 g\n");
+                rect(&mut content, l + 1.0, b + 1.0, l + 2.0, t - 1.0);
+                content.push_str(" f\n");
+                rect(&mut content, l + 2.0, t - 2.0, r - 1.0, t - 1.0);
+                content.push_str(" f\n");
+                content.push_str("0.5 g\n");
+                rect(&mut content, r - 2.0, b + 1.0, r - 1.0, t - 1.0);
+                content.push_str(" f\n");
+                rect(&mut content, l + 1.0, b + 1.0, r - 2.0, b + 2.0);
+                content.push_str(" f\n");
+                content.push_str("0 g\n");
+                rect(&mut content, l, b, r, t);
+                rect(&mut content, l + 1.0, b + 1.0, r - 1.0, t - 1.0);
+                content.push_str(" f*\n");
+                let centre_x = (l + r) / 2.0;
+                let centre_y = (b + t) / 2.0;
                 write_point(&mut content, (centre_x - 3.0, centre_y + 1.5));
                 content.push_str(" m\n");
                 write_point(&mut content, (centre_x + 3.0, centre_y + 1.5));
