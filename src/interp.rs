@@ -42,6 +42,18 @@ impl std::fmt::Display for InterpretError {
 
 impl std::error::Error for InterpretError {}
 
+/// A soft mask in force.  It is a graphics-state parameter (ISO 32000-1
+/// 11.6.5.2) but applies to each painted object, not to a span of ops: pdfium
+/// buffers each page object, multiplies its alpha by the mask and composites
+/// it with that object's own blend mode (cpdf_renderstatus.cpp:773-804).
+#[derive(Clone)]
+struct ActiveSoftMask {
+    list: Arc<DisplayList>,
+    luminosity: bool,
+    transfer: Option<Arc<[u8; 256]>>,
+    backdrop: Option<[f32; 4]>,
+}
+
 struct GraphicsState {
     ctm: Matrix,
     text_state: TextState,
@@ -62,6 +74,7 @@ struct GraphicsState {
     dash_offset: f32,
     frame_depth: usize,
     blend: BlendMode,
+    soft_mask: Option<ActiveSoftMask>,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
     fill_pattern: Option<Arc<PatternData>>,
@@ -156,10 +169,6 @@ struct Frame {
     isolated: bool,
     /// `/Group /K` for a transparency group frame.
     knockout: bool,
-    soft_mask: Option<Arc<DisplayList>>,
-    soft_mask_luminosity: bool,
-    soft_mask_transfer: Option<Arc<[u8; 256]>>,
-    soft_mask_backdrop: Option<[f32; 4]>,
     ops: Vec<DrawOp>,
 }
 
@@ -280,6 +289,9 @@ pub struct Interpreter {
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
+    /// The soft mask of the current graphics state, wrapped around every op
+    /// pushed while it is in force.
+    soft_mask: Option<ActiveSoftMask>,
     /// The CTM at the beginning of the content stream being interpreted.
     /// A pattern's `/Matrix` maps pattern space to this coordinate system, not
     /// to the live CTM: `cm` operators after the stream began move the filled
@@ -516,16 +528,13 @@ impl Interpreter {
                 clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
+            soft_mask: None,
             pending_clip: None,
             pending_tj: None,
             text_clip: Vec::new(),
@@ -733,10 +742,6 @@ impl Interpreter {
                 clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -863,10 +868,6 @@ impl Interpreter {
                 clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -891,6 +892,7 @@ impl Interpreter {
         let saved_dash = self.dash.clone();
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
+        let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
         let saved_fill_pattern = self.fill_pattern.clone();
@@ -953,6 +955,7 @@ impl Interpreter {
         self.dash = saved_dash;
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
+        self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
         self.fill_pattern = saved_fill_pattern;
@@ -1028,6 +1031,7 @@ impl Interpreter {
         let saved_dash = self.dash.clone();
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
+        let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
         let saved_fill_pattern = self.fill_pattern.clone();
@@ -1082,6 +1086,7 @@ impl Interpreter {
         self.dash = saved_dash;
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
+        self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
         self.fill_pattern = saved_fill_pattern;
@@ -1122,6 +1127,7 @@ impl Interpreter {
         let saved_dash = self.dash.clone();
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
+        let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
         let saved_fill_pattern = self.fill_pattern.clone();
@@ -1154,6 +1160,26 @@ impl Interpreter {
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.core.ctm = ctm;
+        // A form XObject is one page object: pdfium buffers it, multiplies its
+        // alpha by the mask and composites it with the form object's blend
+        // (cpdf_renderstatus.cpp:773-804), and pdf.js wraps a form's whole
+        // operator list in beginGroup/endGroup (evaluator.js:567-582).
+        // Lift the mask for the content and attach it to the form's frame,
+        // so the marks inside are not masked one at a time.
+        let object_mask = self.soft_mask.take();
+        if object_mask.is_some() {
+            self.frames.push(Frame {
+                clip: None,
+                clip_segments: None,
+                clip_even_odd: false,
+                alpha: None,
+                blend: BlendMode::Normal,
+                ops: Vec::new(),
+                isolated: false,
+                knockout: false,
+            });
+        }
+        let content_depth = self.frames.len();
         if let Some(bbox) = form.bbox {
             let clip = transform_bbox(
                 self.core.ctm,
@@ -1168,16 +1194,16 @@ impl Interpreter {
                 clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
             });
         }
         if let Some(group) = form.group {
+            // A transparency group's content starts with alpha 1, blend
+            // Normal and no soft mask (cpdf_contentparser.cpp:128-133 clears
+            // them for a group), and the group as a whole is what the mask
+            // and the blend apply to.
             // The invocation alpha (the fill constant of the graphics state
             // at `Do`) belongs to the group as a whole; the group's contents
             // start at full alpha and the blend mode does not carry in
@@ -1208,10 +1234,6 @@ impl Interpreter {
                     blend: BlendMode::Normal,
                     isolated: group.isolated,
                     knockout: group.knockout,
-                    soft_mask: None,
-                    soft_mask_luminosity: false,
-                    soft_mask_transfer: None,
-                    soft_mask_backdrop: None,
                     ops: Vec::new(),
                 });
                 let _ = self.run(&form.content);
@@ -1225,9 +1247,22 @@ impl Interpreter {
             // (ISO 32000-1 11.6.6); nothing is buffered.
             let _ = self.run(&form.content);
         }
-        while self.frames.len() > saved_frame_depth {
+        while self.frames.len() > content_depth {
             let frame = self.frames.pop().expect("checked above");
             self.push_frame_to_parent(frame);
+        }
+        if let Some(mask) = object_mask {
+            let frame = self.frames.pop().expect("object frame");
+            // The form object's blend applies to the masked result: pdfium
+            // composites after MultiplyAlphaMask (cpdf_renderstatus.cpp:804).
+            self.push_op(DrawOp::SoftMask {
+                mask: Arc::clone(&mask.list),
+                luminance: mask.luminosity,
+                blend: saved_blend,
+                transfer: mask.transfer.clone(),
+                backdrop: mask.backdrop,
+                ops: frame.ops,
+            });
         }
 
         self.fonts = saved_fonts;
@@ -1261,6 +1296,7 @@ impl Interpreter {
         self.dash = saved_dash;
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
+        self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
         self.fill_pattern = saved_fill_pattern;
@@ -1394,10 +1430,35 @@ impl Interpreter {
     /// pages nest via Form XObjects).
     const MAX_DISPLAY_LIST_OPS: usize = 1_000_000;
 
+    /// Paint one *page object*: the unit pdfium's renderer walks and pdf.js
+    /// groups.  A path, a text run, an image, a shading and a tiling pattern
+    /// each are one object; a form is one object too, but its content is a
+    /// whole run of ops and `run_form` gives it a frame of its own.
+    ///
+    /// The graphics-state soft mask applies to that unit (ISO 32000-1
+    /// 11.6.5.2; pdfium buffers one object, multiplies its alpha by the mask
+    /// and composites it, cpdf_renderstatus.cpp:773-804; pdf.js wraps a
+    /// form's operator list in beginGroup/endGroup, evaluator.js:567-582),
+    /// so the wrapper goes here rather than around a span of the graphics
+    /// state.
     fn push_op(&mut self, op: DrawOp) {
         if self.hidden_depth > 0 || self.text_only {
             return;
         }
+        let op = match &self.soft_mask {
+            Some(mask) => DrawOp::SoftMask {
+                mask: Arc::clone(&mask.list),
+                luminance: mask.luminosity,
+                // A mark keeps its own blend inside the masked buffer and the
+                // buffer composites normally; only a form object carries the
+                // blend in force at `Do` onto the composite (see run_form).
+                blend: BlendMode::Normal,
+                transfer: mask.transfer.clone(),
+                backdrop: mask.backdrop,
+                ops: vec![op],
+            },
+            None => op,
+        };
         if let Some(frame) = self.frames.last_mut() {
             if frame.ops.len() >= Self::MAX_DISPLAY_LIST_OPS {
                 return;
@@ -1410,15 +1471,7 @@ impl Interpreter {
         if self.hidden_depth > 0 {
             return;
         }
-        let op = if let Some(mask) = frame.soft_mask {
-            DrawOp::SoftMask {
-                mask,
-                luminance: frame.soft_mask_luminosity,
-                transfer: frame.soft_mask_transfer,
-                backdrop: frame.soft_mask_backdrop,
-                ops: frame.ops,
-            }
-        } else if let Some(alpha) = frame.alpha {
+        let op = if let Some(alpha) = frame.alpha {
             DrawOp::Group {
                 alpha,
                 blend: frame.blend,
@@ -1440,9 +1493,7 @@ impl Interpreter {
             }
             return;
         };
-        if let Some(parent) = self.frames.last_mut() {
-            parent.ops.push(op);
-        }
+        self.push_op(op);
     }
 
     pub fn finish(self) -> LayoutPage {
@@ -1610,6 +1661,7 @@ impl Interpreter {
                 dash_offset: self.dash_offset,
                 frame_depth: self.frames.len(),
                 blend: self.blend,
+                soft_mask: self.soft_mask.clone(),
                 fill_space: self.fill_space.clone(),
                 stroke_space: self.stroke_space.clone(),
                 fill_pattern: self.fill_pattern.clone(),
@@ -1635,6 +1687,7 @@ impl Interpreter {
                     self.dash = state.dash;
                     self.dash_offset = state.dash_offset;
                     self.blend = state.blend;
+                    self.soft_mask = state.soft_mask;
                     self.fill_space = state.fill_space;
                     self.stroke_space = state.stroke_space;
                     self.fill_pattern = state.fill_pattern;
@@ -1728,12 +1781,10 @@ impl Interpreter {
                             self.stroke_alpha = alpha.clamp(0.0, 1.0);
                         }
                         // A `gs` that carries /SMask replaces the current
-                        // mask rather than nesting another frame; one that
-                        // does not carry it leaves the mask in place.
+                        // mask; one that does not carry it leaves the mask
+                        // in place (ISO 32000-1 Table 58).
                         if state.soft_mask_specified {
-                            if let Some(frame) = self.frames.pop_if(|frame| frame.soft_mask.is_some()) {
-                                self.push_frame_to_parent(frame);
-                            }
+                            self.soft_mask = None;
                         }
                         // Per ISO 32000 the blend mode is a graphics-state
                         // parameter: each following marking operation blends
@@ -1765,34 +1816,31 @@ impl Interpreter {
                                 self.core.text_state.font_size = f64::from(size);
                             }
                         }
-                        if let Some(mask) = state.soft_mask.filter(|_| state.soft_mask_specified) {
-                            if let Some(mask_list) = self.build_form_display_list(&mask) {
-                                let transfer = state.soft_mask_transfer.as_ref().map(|function| {
-                                    let mut table = [0u8; 256];
-                                    for (index, slot) in table.iter_mut().enumerate() {
-                                        let value = function.eval(index as f32 / 255.0);
-                                        *slot =
-                                            (value.first().copied().unwrap_or(0.0).clamp(0.0, 1.0)
+                        if state.soft_mask_specified {
+                            self.soft_mask = None;
+                            if let Some(mask) = state.soft_mask {
+                                if let Some(mask_list) = self.build_form_display_list(&mask) {
+                                    let transfer = state.soft_mask_transfer.as_ref().map(|function| {
+                                        let mut table = [0u8; 256];
+                                        for (index, slot) in table.iter_mut().enumerate() {
+                                            let value = function.eval(index as f32 / 255.0);
+                                            *slot = (value
+                                                .first()
+                                                .copied()
+                                                .unwrap_or(0.0)
+                                                .clamp(0.0, 1.0)
                                                 * 255.0)
-                                                .round()
-                                                as u8;
-                                    }
-                                    Arc::new(table)
-                                });
-                                self.frames.push(Frame {
-                                    clip: None,
-                                    clip_segments: None,
-                                    clip_even_odd: false,
-                                    alpha: None,
-                                    blend: BlendMode::Normal,
-                                    soft_mask: Some(Arc::new(mask_list)),
-                                    soft_mask_luminosity: state.soft_mask_luminosity,
-                                    soft_mask_transfer: transfer,
-                                    soft_mask_backdrop: state.soft_mask_backdrop,
-                                    ops: Vec::new(),
-                                    isolated: false,
-                                    knockout: false,
-                                });
+                                                .round() as u8;
+                                        }
+                                        Arc::new(table)
+                                    });
+                                    self.soft_mask = Some(ActiveSoftMask {
+                                        list: Arc::new(mask_list),
+                                        luminosity: state.soft_mask_luminosity,
+                                        transfer,
+                                        backdrop: state.soft_mask_backdrop,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2006,10 +2054,6 @@ impl Interpreter {
                         clip_even_odd: even_odd,
                         alpha: None,
                         blend: BlendMode::Normal,
-                        soft_mask: None,
-                        soft_mask_luminosity: false,
-                        soft_mask_transfer: None,
-                        soft_mask_backdrop: None,
                         ops: Vec::new(),
                         isolated: false,
                         knockout: false,
@@ -2124,10 +2168,6 @@ impl Interpreter {
                                 clip_even_odd: false,
                                 alpha: None,
                                 blend: BlendMode::Normal,
-                                soft_mask: None,
-                                soft_mask_luminosity: false,
-                                soft_mask_transfer: None,
-                                soft_mask_backdrop: None,
                                 ops: Vec::new(),
                                 isolated: false,
                                 knockout: false,
@@ -2143,10 +2183,6 @@ impl Interpreter {
                                     clip_even_odd: false,
                                     alpha: None,
                                     blend: BlendMode::Normal,
-                                    soft_mask: None,
-                                    soft_mask_luminosity: false,
-                                    soft_mask_transfer: None,
-                                    soft_mask_backdrop: None,
                                     ops: Vec::new(),
                                     isolated: false,
                                     knockout: false,
@@ -2318,10 +2354,6 @@ impl Interpreter {
                             clip_even_odd: false,
                             alpha: None,
                             blend: BlendMode::Normal,
-                            soft_mask: None,
-                            soft_mask_luminosity: false,
-                            soft_mask_transfer: None,
-                            soft_mask_backdrop: None,
                             ops: Vec::new(),
                             isolated: false,
                             knockout: false,
@@ -2618,10 +2650,6 @@ impl Interpreter {
                 clip_even_odd: even_odd,
                 alpha: None,
                 blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -2737,10 +2765,6 @@ impl Interpreter {
             clip_even_odd: false,
             alpha: None,
             blend: BlendMode::Normal,
-            soft_mask: None,
-            soft_mask_luminosity: false,
-            soft_mask_transfer: None,
-            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -2753,10 +2777,6 @@ impl Interpreter {
                 clip_even_odd: false,
                 alpha: None,
                 blend: BlendMode::Normal,
-                soft_mask: None,
-                soft_mask_luminosity: false,
-                soft_mask_transfer: None,
-                soft_mask_backdrop: None,
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
@@ -2780,10 +2800,6 @@ impl Interpreter {
                     clip_even_odd: false,
                     alpha: None,
                     blend: BlendMode::Normal,
-                    soft_mask: None,
-                    soft_mask_luminosity: false,
-                    soft_mask_transfer: None,
-                    soft_mask_backdrop: None,
                     ops: Vec::new(),
                     isolated: false,
                     knockout: false,
@@ -2841,10 +2857,6 @@ impl Interpreter {
             clip_even_odd: false,
             alpha: None,
             blend: BlendMode::Normal,
-            soft_mask: None,
-            soft_mask_luminosity: false,
-            soft_mask_transfer: None,
-            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -2971,10 +2983,6 @@ impl Interpreter {
             clip_even_odd: false,
             alpha: None,
             blend: BlendMode::Normal,
-            soft_mask: None,
-            soft_mask_luminosity: false,
-            soft_mask_transfer: None,
-            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
@@ -3018,10 +3026,6 @@ impl Interpreter {
             clip_even_odd: false,
             alpha: None,
             blend: BlendMode::Normal,
-            soft_mask: None,
-            soft_mask_luminosity: false,
-            soft_mask_transfer: None,
-            soft_mask_backdrop: None,
             ops: Vec::new(),
             isolated: false,
             knockout: false,
