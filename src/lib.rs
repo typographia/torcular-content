@@ -360,6 +360,11 @@ pub struct GlyphInput {
     /// absent the caller falls back to zero and the glyph does not advance.
     pub vertical: bool,
     pub w_vertical: f64,
+    /// The fill colour at the show operation, as sRGB bytes — captured for
+    /// the translation write path so re-emitted text keeps the source
+    /// colour.  Alpha is not carried (invisible text is gated by the
+    /// render mode elsewhere).
+    pub fill_rgb: [u8; 3],
     /// Text rise (Ts) in unscaled text space, threaded for the pdf.js
     /// textRise-corrected line-jump delta (evaluator.js:2927-2934).
     pub rise: f64,
@@ -601,6 +606,7 @@ impl ContentInterpreter {
                     tfs: clamp_i32(tfs_micro),
                     rise: clamp_i32(rise_device),
                     vertical: input.vertical,
+                    fill_rgb: input.fill_rgb,
                     metric_bits: GlyphStyle::compute_metrics(trm_abcd, input.vertical),
                 })
             };
@@ -737,6 +743,7 @@ mod tests {
             origin_offset: (0.0, 0.0),
             word_space: false,
             mcid: None,
+            fill_rgb: [0, 0, 0],
             vertical: false,
             w_vertical: 0.0,
             rise: 0.0,
@@ -765,6 +772,7 @@ mod tests {
             origin_offset: (0.0, 0.0),
             word_space: false,
             mcid: None,
+            fill_rgb: [0, 0, 0],
             vertical: false,
             w_vertical: 0.0,
             rise: 0.0,

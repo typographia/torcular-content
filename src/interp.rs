@@ -3043,6 +3043,15 @@ impl Interpreter {
             .copied()
             .flatten()
             .map_or(NO_MCID, |id| id.saturating_add(1));
+        // The colour pipeline works in LINEAR sRGB; the probe/write path
+        // re-emits `rg` in gamma-encoded sRGB, so encode here with the
+        // same piecewise transfer the blitter uses.
+        let encode = torcular_render::icc::encode_srgb_value;
+        let fill_rgb = [
+            (encode(self.fill[0]) * 255.0).round() as u8,
+            (encode(self.fill[1]) * 255.0).round() as u8,
+            (encode(self.fill[2]) * 255.0).round() as u8,
+        ];
         let style_id = self.core.page.intern_style(GlyphStyle {
             trm: trm_abcd,
             font_size: font_size_micro,
@@ -3053,6 +3062,7 @@ impl Interpreter {
             tfs: clamp_i32(tfs_micro),
             rise: clamp_i32(rise_device),
             vertical: font.vertical,
+            fill_rgb,
             metric_bits: GlyphStyle::compute_metrics(trm_abcd, font.vertical),
         });
         // Fixed-width simple fonts are the common case: iterate the byte
@@ -3134,6 +3144,12 @@ impl Interpreter {
         let has_outline = !self.text_only
             && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
         let glyph_text = font.decode_text(code, actual_len);
+        let encode = torcular_render::icc::encode_srgb_value;
+        let fill_rgb = [
+            (encode(self.fill[0]) * 255.0).round() as u8,
+            (encode(self.fill[1]) * 255.0).round() as u8,
+            (encode(self.fill[2]) * 255.0).round() as u8,
+        ];
         let (dx, dy) = self.core.record_glyph_prepared(
             GlyphInput {
                 text: glyph_text,
@@ -3142,6 +3158,7 @@ impl Interpreter {
                 style_id,
                 mcid: None,
                 font: None,
+                fill_rgb,
                 font_id,
                 w_glyph,
                 font_matrix_a: font.font_matrix_a,
@@ -10385,6 +10402,7 @@ end
         use torcular_layout::{Glyph, GlyphFlags, GlyphText, Point, Rect, TextDirection, NO_MCID};
         let font_size: i64 = 1_000_000;
         let mk_glyph = |x: i64, text: &str| Glyph {
+            fill_rgb: [0, 0, 0],
             text: GlyphText::char(text.chars().next().unwrap_or(' ')),
             text_object: 0,
             mcid: NO_MCID,
