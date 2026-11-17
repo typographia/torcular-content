@@ -1462,7 +1462,32 @@ impl Interpreter {
 
     /// The stroke width in page units (see [`Self::stroke_scale`]).
     fn stroke_width(&self) -> f32 {
-        (f64::from(self.line_width) * self.stroke_scale()) as f32
+        (f64::from(self.line_width) * self.stroke_width_scale()) as f32
+    }
+
+    /// The pen's mean device scale, (GetXUnit + GetYUnit) / 2
+    /// (cfx_agg_devicedriver.cpp:335-343, fx_coordinates.cpp).  pdfium strokes
+    /// in the isotropic matrix1 space and then distorts the pen with the
+    /// residual shape matrix, so the mean device width is line_width *
+    /// mean_unit; the renderer floors it at one device pixel.  A uniform
+    /// scale gives the same factor as stroke_scale().
+    fn stroke_width_scale(&self) -> f64 {
+        let ctm = self.core.ctm;
+        let x_unit = if ctm.b == 0.0 {
+            ctm.a.abs()
+        } else if ctm.a == 0.0 {
+            ctm.b.abs()
+        } else {
+            ctm.a.hypot(ctm.b)
+        };
+        let y_unit = if ctm.c == 0.0 {
+            ctm.d.abs()
+        } else if ctm.d == 0.0 {
+            ctm.c.abs()
+        } else {
+            ctm.c.hypot(ctm.d)
+        };
+        (x_unit + y_unit) / 2.0
     }
 
     fn stroke_style(&self) -> Option<Arc<StrokeStyle>> {
@@ -10552,9 +10577,9 @@ end
 
     #[test]
     fn stroke_width_and_dash_follow_the_ctm() {
-        // pdfium's AGG driver scales the line width by max(|a|, |b|) of the
-        // object -> device matrix (cfx_agg_devicedriver.cpp:335), and an odd
-        // dash array repeats once (ISO 32000-1 8.4.3.6).
+        // pdfium scales the dash array by max(|a|, |b|) of the object ->
+        // device matrix (cfx_agg_devicedriver.cpp:335-343,377-383), and an
+        // odd dash array repeats once (ISO 32000-1 8.4.3.6).
         let (doc, page_id) = page_with_text(
             "q 0.5 0 0 0.5 0 0 cm 4 w [2] 0 d 0 0 m 100 0 l S Q 1 w 0 0 m 100 0 l S",
         );
@@ -10581,6 +10606,35 @@ end
         assert!((style.dash[0] - 1.0).abs() < 1e-6, "{style:?}");
         assert!((style.dash[1] - 1.0).abs() < 1e-6, "{style:?}");
         assert!((stroked[1].0 - 1.0).abs() < 1e-6, "{stroked:?}");
+    }
+
+    #[test]
+    fn stroke_width_takes_the_mean_of_the_two_axis_scales() {
+        // cfx_agg_devicedriver.cpp:1656-1676 splits the matrix into an
+        // isotropic scale and a residual shape; the mean device width of the
+        // distorted pen is line_width * (GetXUnit + GetYUnit) / 2, while the
+        // dash array keeps the isotropic max(|a|, |b|) factor.
+        let (doc, page_id) =
+            page_with_text("q 4 0 0 1 0 0 cm 2 w [4 4] 0 d 0 0 m 100 0 l S Q");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let (width, style) = display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Path {
+                    stroke: Some(_),
+                    width,
+                    stroke_style,
+                    ..
+                } => Some((*width, stroke_style.clone())),
+                _ => None,
+            })
+            .expect("stroked path");
+        assert!((width - 5.0).abs() < 1e-6, "width {width}");
+        let style = style.expect("dash style");
+        assert!((style.dash[0] - 16.0).abs() < 1e-6, "{style:?}");
     }
 
     #[test]
