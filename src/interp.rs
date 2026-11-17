@@ -1462,7 +1462,33 @@ impl Interpreter {
 
     /// The stroke width in page units (see [`Self::stroke_scale`]).
     fn stroke_width(&self) -> f32 {
-        (f64::from(self.line_width) * self.stroke_width_scale()) as f32
+        (f64::from(self.line_width) * self.stroke_scale()) as f32
+    }
+
+    /// The residual shape matrix of the user -> page CTM: the CTM divided by
+    /// its isotropic scale S = max(|a|, |b|) (`cfx_agg_devicedriver.cpp:1656-1676`).
+    /// The renderer strokes in the isotropic space and puts the outline back
+    /// through this matrix, which is what gives a non-uniform CTM its
+    /// elliptical pen; a uniform scale has no residual to apply.
+    fn stroke_residual(&self) -> Option<[f32; 6]> {
+        let ctm = self.core.ctm;
+        let scale = self.stroke_scale();
+        if scale <= 0.0 {
+            return None;
+        }
+        let x_unit = if ctm.b == 0.0 { ctm.a.abs() } else { ctm.a.hypot(ctm.b) };
+        let y_unit = if ctm.c == 0.0 { ctm.d.abs() } else { ctm.c.hypot(ctm.d) };
+        if (x_unit - y_unit).abs() <= 1e-4 * scale.max(1.0) {
+            return None;
+        }
+        Some([
+            (ctm.a / scale) as f32,
+            (ctm.b / scale) as f32,
+            (ctm.c / scale) as f32,
+            (ctm.d / scale) as f32,
+            0.0,
+            0.0,
+        ])
     }
 
     /// The pen's mean device scale, (GetXUnit + GetYUnit) / 2
@@ -1501,6 +1527,7 @@ impl Interpreter {
             && self.line_join == StrokeJoin::Miter
             && (self.miter_limit - 10.0).abs() < f32::EPSILON
             && self.dash.is_empty()
+            && self.stroke_residual().is_none()
         {
             return None;
         }
@@ -1514,6 +1541,7 @@ impl Interpreter {
                 .map(|value| (f64::from(*value) * scale) as f32)
                 .collect(),
             dash_offset: (f64::from(self.dash_offset) * scale) as f32,
+            residual: self.stroke_residual(),
         }))
     }
 
@@ -10609,11 +10637,12 @@ end
     }
 
     #[test]
-    fn stroke_width_takes_the_mean_of_the_two_axis_scales() {
-        // cfx_agg_devicedriver.cpp:1656-1676 splits the matrix into an
-        // isotropic scale and a residual shape; the mean device width of the
-        // distorted pen is line_width * (GetXUnit + GetYUnit) / 2, while the
-        // dash array keeps the isotropic max(|a|, |b|) factor.
+    fn stroke_splits_the_ctm_into_a_scale_and_a_residual() {
+        // cfx_agg_devicedriver.cpp:1656-1676 splits object->device into an
+        // isotropic scale S = max(|a|, |b|) and a residual shape matrix: the
+        // path and the pen live in the isotropic space, and the outline is
+        // put back through the residual, which is what gives a non-uniform
+        // CTM its elliptical pen.  The dash array keeps S.
         let (doc, page_id) =
             page_with_text("q 4 0 0 1 0 0 cm 2 w [4 4] 0 d 0 0 m 100 0 l S Q");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
@@ -10632,9 +10661,29 @@ end
                 _ => None,
             })
             .expect("stroked path");
-        assert!((width - 5.0).abs() < 1e-6, "width {width}");
-        let style = style.expect("dash style");
+        assert!((width - 8.0).abs() < 1e-6, "width {width}");
+        let style = style.expect("stroke style");
         assert!((style.dash[0] - 16.0).abs() < 1e-6, "{style:?}");
+        let residual = style.residual.expect("residual shape");
+        assert!((residual[0] - 1.0).abs() < 1e-6, "{residual:?}");
+        assert!((residual[3] - 0.25).abs() < 1e-6, "{residual:?}");
+
+        // A uniform scale has no residual, and a plain stroke keeps an empty
+        // style so the display list stays small.
+        let (doc, page_id) = page_with_text("q 2 0 0 2 0 0 cm 1 w 0 0 m 10 10 l S Q");
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            display_list.ops.iter().all(|op| !matches!(
+                op,
+                DrawOp::Path {
+                    stroke_style: Some(_),
+                    ..
+                }
+            )),
+            "{display_list:?}"
+        );
     }
 
     #[test]
