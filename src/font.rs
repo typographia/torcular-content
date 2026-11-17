@@ -1772,26 +1772,49 @@ impl Font {
     /// with spaces has no code for them); any other missing character
     /// returns `None` and the caller falls back to a substitute font.
     pub fn encode_text_pieces(&self, text: &str) -> Option<Vec<TextPiece>> {
-        if let Some(bytes) = self.encode_text(text) {
-            return Some(vec![TextPiece::Codes(bytes)]);
+        // A pure non-whitespace string takes the whole-string fast path.
+        // Whitespace never does: TeX fonts map ' ' to the VISIBLESPACE glyph
+        // (U+2423), so encoding a space paints a box — whitespace must become
+        // an advance unless the font's own code decodes back to it.
+        if !text.chars().any(char::is_whitespace) {
+            if let Some(bytes) = self.encode_text(text) {
+                return Some(vec![TextPiece::Codes(bytes)]);
+            }
         }
         if !self.composite {
-            return None;
+            // Fall through to the per-character path below too: simple fonts
+            // cover the same ground through `reverse_code_for_char`.
         }
         let code_len = usize::from(self.code_len.max(1).min(4));
         let mut pieces = Vec::new();
         let mut codes: Vec<u8> = Vec::new();
         for ch in text.chars() {
-            if let Some(code) = self.reverse_code_for_char(ch) {
-                let be = code.to_be_bytes();
-                codes.extend_from_slice(&be[4 - code_len..]);
-            } else if ch.is_whitespace() {
-                if !codes.is_empty() {
-                    pieces.push(TextPiece::Codes(std::mem::take(&mut codes)));
+            let candidate = self.reverse_code_for_char(ch);
+            // A whitespace code is usable only when it decodes back to the
+            // SAME whitespace (a real space glyph, not TeX's visiblespace).
+            let code = candidate.filter(|code| {
+                !ch.is_whitespace()
+                    || matches!(
+                        self.decode_text(*code, self.code_len.max(1)),
+                        DecodedText::Char(decoded) if decoded == ch
+                    )
+            });
+            match code {
+                Some(code) => {
+                    let be = code.to_be_bytes();
+                    codes.extend_from_slice(&be[4 - code_len..]);
                 }
-                pieces.push(TextPiece::Gap(if ch == '\t' { 500.0 } else { 250.0 }));
-            } else {
-                return None;
+                None if ch.is_whitespace() => {
+                    if !codes.is_empty() {
+                        pieces.push(TextPiece::Codes(std::mem::take(&mut codes)));
+                    }
+                    let advance = candidate
+                        .map(|code| self.width(code))
+                        .filter(|width| *width > 0.0)
+                        .unwrap_or(if ch == '\t' { 500.0 } else { 250.0 });
+                    pieces.push(TextPiece::Gap(advance));
+                }
+                None => return None,
             }
         }
         if !codes.is_empty() {
@@ -1801,6 +1824,50 @@ impl Font {
             return None;
         }
         Some(pieces)
+    }
+
+    /// Whether re-encoding `text` through this font and decoding the codes
+    /// back yields the same non-whitespace characters.  Verbatim
+    /// re-emission uses this to decide between the ORIGINAL face and the
+    /// substitute output font: a font whose encode/decode ladder is lossy
+    /// (ligature tables, one-way Differences names) would change the
+    /// clone's readback text, so such runs stay in the output font —
+    /// typography (size, baseline) is carried separately either way.
+    pub fn encodes_text_faithfully(&self, text: &str) -> bool {
+        let Some(pieces) = self.encode_text_pieces(text) else {
+            return false;
+        };
+        let code_len = self.code_len.max(1);
+        let step = usize::from(code_len);
+        if step == 0 {
+            return false;
+        }
+        let mut decoded = String::new();
+        for piece in pieces {
+            match piece {
+                TextPiece::Gap(_) => decoded.push(' '),
+                TextPiece::Codes(bytes) => {
+                    for chunk in bytes.chunks(step) {
+                        if chunk.len() < step {
+                            return false;
+                        }
+                        let mut code = 0u32;
+                        for byte in chunk {
+                            code = (code << 8) | u32::from(*byte);
+                        }
+                        match self.decode_text(code, code_len) {
+                            DecodedText::Char(ch) => decoded.push(ch),
+                            DecodedText::Shared(text) => decoded.push_str(&text),
+                            DecodedText::Owned(text) => decoded.push_str(&text),
+                        }
+                    }
+                }
+            }
+        }
+        let normalize = |value: &str| -> String {
+            value.chars().filter(|ch| !ch.is_whitespace()).collect()
+        };
+        normalize(&decoded) == normalize(text)
     }
 
     /// The character code whose extraction text is `ch`: the reverse
@@ -1819,6 +1886,29 @@ impl Font {
                     if (1..=4).contains(&entry.code_len) {
                         return Some(entry.source_code);
                     }
+                }
+            }
+        }
+        if !self.composite {
+            // Reverse through the SIMPLE font's own decode ladder: the
+            // /Differences glyph-name table and built-in encodings reach
+            // characters the ToUnicode reverse map lacks (a ł that the
+            // producer only encoded through the glyph name).  The scan
+            // returns the code whose extraction text round-trips, i.e. the
+            // same code the source page painted.
+            let code_len = self.code_len.max(1);
+            let mut buffer = [0u8; 4];
+            let target = ch.encode_utf8(&mut buffer);
+            for code in 0u32..=255 {
+                let matches = match self.decode_text(code, code_len) {
+                    DecodedText::Char(candidate) => {
+                        candidate.encode_utf8(&mut [0u8; 4]) == target
+                    }
+                    DecodedText::Shared(text) => text.as_ref() == &*target,
+                    DecodedText::Owned(text) => text.as_str() == &*target,
+                };
+                if matches {
+                    return Some(code);
                 }
             }
         }
