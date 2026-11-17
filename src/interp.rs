@@ -6942,11 +6942,16 @@ struct CpvtLineMetrics {
 impl CpvtLineMetrics {
     /// The metrics of one line set entirely in this font: a word's ascent and
     /// descent are the font's, scaled by the size
-    /// (CPVT_VariableText::GetWordAscent, :672-688).
+    /// (CPVT_VariableText::GetWordAscent, :672-688).  An embedded program is
+    /// measured by its own face rather than by the descriptor, which is what
+    /// pdfium's ProgramMetrics does (cpdf_annotfontmap.cpp:228-242).
     fn for_font(font: &Font, size: f64) -> Self {
+        let (ascent, descent) = font
+            .program_metrics()
+            .unwrap_or((font.ascent, font.descent));
         Self {
-            ascent: font.ascent * size,
-            descent: font.descent * size,
+            ascent: ascent * size,
+            descent: descent * size,
             leading: 0.0,
         }
     }
@@ -6992,7 +6997,13 @@ fn emit_widget_text(
     let ascent = metrics.ascent;
     let descent = metrics.descent;
     let line_height = metrics.advance();
-    let measure = |text: &str| free_text_line_width(text, font, size);
+    // A field's value is Unicode; the font's reverse ToUnicode map turns it
+    // into the character codes the code space needs (CPDF_Font's
+    // UnicodeToCharCode).  A character the font cannot encode falls back to
+    // its scalar value, which is what a simple font's code already is.
+    let code_of = |ch: char| font.encode_char(ch).unwrap_or((ch as u32, 1));
+    let width_of = |ch: char| font.width(code_of(ch).0) * size / 1000.0;
+    let measure = |text: &str| text.chars().map(width_of).sum::<f64>();
 
     let mut lines: Vec<(String, f64)> = Vec::new();
     if comb > 0 {
@@ -7012,9 +7023,9 @@ fn emit_widget_text(
             content.push_str(&appearance_colour_string(colour, true));
             content.push_str("1 0 0 1 ");
             write_point(content, (x, baseline));
-            content.push_str(" Tm (");
-            content.push_str(&text);
-            content.push_str(") Tj\nET\n");
+            content.push_str(" Tm\n");
+            write_widget_text_show(content, font, &text);
+            content.push_str("ET\n");
         }
         return;
     } else {
@@ -7030,17 +7041,16 @@ fn emit_widget_text(
         };
         for paragraph in raw {
             if !multi_line {
-                let x = alignment_x(paragraph, font, size, width, align) + left;
+                let x = alignment_x(paragraph, width, align, width_of) + left;
                 lines.push((paragraph.to_string(), x));
                 continue;
             }
             // MultiLine sets AutoReturn, so CPVT wraps the paragraph at the
             // plate width by its division rules, not by spaces.
             let chars: Vec<char> = paragraph.chars().collect();
-            let advance = |ch: char| font.width(ch as u32) * size / 1000.0;
-            for range in cpvt_split_lines(&chars, width, advance) {
+            for range in cpvt_split_lines(&chars, width, width_of) {
                 let line: String = chars[range].iter().collect();
-                let x = alignment_x(&line, font, size, width, align) + left;
+                let x = alignment_x(&line, width, align, width_of) + left;
                 lines.push((line, x));
             }
         }
@@ -7065,11 +7075,29 @@ fn emit_widget_text(
         content.push_str(&appearance_colour_string(colour, true));
         content.push_str("1 0 0 1 ");
         write_point(content, (*x, baseline));
-        content.push_str(" Tm (");
+        content.push_str(" Tm\n");
+        write_widget_text_show(content, font, line);
+        content.push_str("ET\n");
+    }
+}
+
+/// Shows one line in the current text object: a literal string for a simple
+/// font, a hex string of the character codes for a composite one, whose codes
+/// are two bytes or more.
+fn write_widget_text_show(content: &mut String, font: &Font, line: &str) {
+    if font.composite {
+        let bytes = font.encode_text(line).unwrap_or_default();
+        content.push('<');
+        for byte in bytes {
+            content.push_str(&format!("{byte:02X}"));
+        }
+        content.push_str("> Tj\n");
+    } else {
+        content.push('(');
         let mut escaped = String::new();
         escape_pdf_string(line, &mut escaped);
         content.push_str(&escaped);
-        content.push_str(") Tj\nET\n");
+        content.push_str(") Tj\n");
     }
 }
 
@@ -7101,8 +7129,9 @@ fn collapse_widget_whitespace(text: &str) -> String {
 }
 
 /// The left edge of a line inside a plate for /Q alignment.
-fn alignment_x(line: &str, font: &Font, size: f64, width: f64, align: i64) -> f64 {
-    let slack = (width - free_text_line_width(line, font, size)).max(0.0);
+fn alignment_x(line: &str, width: f64, align: i64, width_of: impl Fn(char) -> f64) -> f64 {
+    let line_width: f64 = line.chars().map(width_of).sum();
+    let slack = (width - line_width).max(0.0);
     match align {
         1 => slack / 2.0,
         2 => slack,

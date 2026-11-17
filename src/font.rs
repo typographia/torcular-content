@@ -1098,6 +1098,20 @@ impl Font {
         request
     }
 
+    /// The face's own ascender and descender in em units.  pdfium's
+    /// ProgramMetrics takes these over the descriptor's /Ascent and /Descent
+    /// for an embedded program (cpdf_annotfontmap.cpp:228-242).
+    pub fn program_metrics(&self) -> Option<(f64, f64)> {
+        let data = self.font_data.as_ref()?;
+        let font = FontRef::new(data).ok()?;
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        let upem = f64::from(metrics.units_per_em.max(1));
+        Some((
+            f64::from(metrics.ascent) / upem,
+            f64::from(metrics.descent) / upem,
+        ))
+    }
+
     /// The glyph width in glyph space (1/1000 em for ordinary fonts).
     pub fn width(&self, code: u32) -> f64 {
         if self.type3 {
@@ -2378,6 +2392,22 @@ impl Font {
         }
     }
 
+    /// The font's code for one Unicode character and that code's byte length:
+    /// the reverse ToUnicode map, which is how a field's Unicode value reaches
+    /// a composite font (CPDF_Font::UnicodeToCharCode).
+    pub fn encode_char(&self, ch: char) -> Option<(u32, u8)> {
+        let map = self.to_unicode.as_ref()?;
+        let mut units = [0u16; 2];
+        let units = ch.encode_utf16(&mut units);
+        let entries = map.get_source_codes_for_unicode(units)?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.code_len == self.code_len.max(1))
+            .or_else(|| entries.first())?;
+        (entry.code_len != 0 && entry.code_len <= 4)
+            .then_some((entry.source_code, entry.code_len))
+    }
+
     /// Encodes `text` back into this font's character codes.  Simple fonts
     /// use their code-to-text map; composite fonts use the reverse ToUnicode
     /// map.  Returns `None` when any character is outside the font's existing
@@ -2387,35 +2417,14 @@ impl Font {
         // A ToUnicode map is the authoritative character mapping for text
         // extraction; prefer it so an in-place edit preserves the logical
         // text even when the font's base encoding disagrees.
-        if let Some(map) = &self.to_unicode {
+        if self.to_unicode.is_some() {
             let mut bytes = Vec::with_capacity(text.len() * usize::from(self.code_len.max(1)));
-            let mut complete = true;
             for ch in text.chars() {
-                let mut units = [0u16; 2];
-                let units = ch.encode_utf16(&mut units);
-                let Some(entries) = map.get_source_codes_for_unicode(units) else {
-                    complete = false;
-                    break;
-                };
-                let Some(entry) = entries
-                    .iter()
-                    .find(|entry| entry.code_len == self.code_len.max(1))
-                    .or_else(|| entries.first())
-                else {
-                    complete = false;
-                    break;
-                };
-                let len = usize::from(entry.code_len);
-                if len == 0 || len > 4 {
-                    complete = false;
-                    break;
-                }
-                let be = entry.source_code.to_be_bytes();
-                bytes.extend_from_slice(&be[4 - len..]);
+                let (code, len) = self.encode_char(ch)?;
+                let be = code.to_be_bytes();
+                bytes.extend_from_slice(&be[4 - usize::from(len)..]);
             }
-            if complete {
-                return Some(bytes);
-            }
+            return Some(bytes);
         }
 
         if !self.composite && !self.simple_text.is_empty() {
