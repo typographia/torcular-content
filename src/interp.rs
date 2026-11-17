@@ -5311,6 +5311,276 @@ fn free_text_line_width(text: &str, font: &Font, size: f64) -> f64 {
         .sum()
 }
 
+/// CPVT's character classes (cpvt_section.cpp:26-41): the low bits of its
+/// 128-entry table are Latin (0x01), digit (0x02), opening punctuation
+/// (0x04), punctuation (0x08) and connective (0x20).
+const CPVT_SPECIAL_CHARS: [u8; 128] = [
+    0x00, 0x0C, 0x08, 0x0C, 0x08, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, //
+    0x10, 0x00, 0x00, 0x28, 0x0C, 0x08, 0x00, 0x00, 0x28, 0x28, 0x28, 0x28, //
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x08, 0x08, //
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, //
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, //
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x0C, 0x00, 0x08, 0x00, 0x00, //
+    0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, //
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, //
+    0x01, 0x01, 0x01, 0x0C, 0x00, 0x08, 0x00, 0x00, //
+];
+
+fn cpvt_is_latin(ch: char) -> bool {
+    let word = ch as u32;
+    if word <= 0x7F {
+        return CPVT_SPECIAL_CHARS[word as usize] & 0x01 != 0;
+    }
+    matches!(
+        word,
+        0x00C0..=0x00FF
+            | 0x0100..=0x024F
+            | 0x1E00..=0x1EFF
+            | 0x2C60..=0x2C7F
+            | 0xA720..=0xA7FF
+            | 0xFF21..=0xFF3A
+            | 0xFF41..=0xFF5A
+    )
+}
+
+fn cpvt_is_digit(ch: char) -> bool {
+    ch.is_ascii_digit()
+}
+
+fn cpvt_is_space(ch: char) -> bool {
+    ch == '\u{20}' || ch == '\u{3000}'
+}
+
+fn cpvt_is_connective(ch: char) -> bool {
+    let word = ch as u32;
+    word <= 0x7F && CPVT_SPECIAL_CHARS[word as usize] & 0x20 != 0
+}
+
+fn cpvt_is_open_style_punctuation(ch: char) -> bool {
+    let word = ch as u32;
+    if word <= 0x7F {
+        return CPVT_SPECIAL_CHARS[word as usize] & 0x04 != 0;
+    }
+    matches!(
+        word,
+        0x300A
+            | 0x300C
+            | 0x300E
+            | 0x3010
+            | 0x3014
+            | 0x3016
+            | 0x3018
+            | 0x301A
+            | 0xFF08
+            | 0xFF3B
+            | 0xFF5B
+            | 0xFF62
+    )
+}
+
+fn cpvt_is_punctuation(ch: char) -> bool {
+    let word = ch as u32;
+    if word <= 0x7F {
+        return CPVT_SPECIAL_CHARS[word as usize] & 0x08 != 0;
+    }
+    if (0x0080..=0x00FF).contains(&word) {
+        return matches!(
+            word,
+            0x0082 | 0x0084 | 0x0085 | 0x0091 | 0x0092 | 0x0093 | 0x0094 | 0x0096
+                | 0x00B4 | 0x00B8
+        );
+    }
+    if (0x2000..=0x206F).contains(&word) {
+        return matches!(
+            word,
+            0x2010..=0x2013
+                | 0x2018..=0x201F
+                | 0x2032..=0x2037
+                | 0x203C..=0x203E
+                | 0x2044
+        );
+    }
+    if (0x3000..=0x303F).contains(&word) {
+        return matches!(
+            word,
+            0x3001 | 0x3002 | 0x3003 | 0x3005 | 0x3009..=0x3011 | 0x3014..=0x301F
+        );
+    }
+    if (0xFE50..=0xFE6F).contains(&word) {
+        return (0xFE50..=0xFE5E).contains(&word) || word == 0xFE63;
+    }
+    if (0xFF00..=0xFFEF).contains(&word) {
+        return matches!(
+            word,
+            0xFF01
+                | 0xFF02
+                | 0xFF07
+                | 0xFF08
+                | 0xFF09
+                | 0xFF0C
+                | 0xFF0E
+                | 0xFF0F
+                | 0xFF1A
+                | 0xFF1B
+                | 0xFF1F
+                | 0xFF3B
+                | 0xFF3D
+                | 0xFF40
+                | 0xFF5B
+                | 0xFF5C
+                | 0xFF5D
+                | 0xFF61
+                | 0xFF62
+                | 0xFF63
+                | 0xFF64
+                | 0xFF65
+                | 0xFF9E
+                | 0xFF9F
+        );
+    }
+    false
+}
+
+fn cpvt_is_cjk(ch: char) -> bool {
+    let word = ch as u32;
+    if matches!(
+        word,
+        0x1100..=0x11FF
+            | 0x2E80..=0x2FFF
+            | 0x3040..=0x9FBF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0x20000..=0x2A6DF
+            | 0x2F800..=0x2FA1F
+    ) {
+        return true;
+    }
+    if (0x3000..=0x303F).contains(&word) {
+        return matches!(
+            word,
+            0x3005
+                | 0x3006
+                | 0x3021..=0x3029
+                | 0x3031..=0x3035
+        );
+    }
+    (0xFF66..=0xFF9D).contains(&word)
+}
+
+fn cpvt_is_prefix_symbol(ch: char) -> bool {
+    let word = ch as u32;
+    let currency = matches!(
+        word,
+        0x0024 | 0x0080 | 0x00A2 | 0x00A3 | 0x00A4 | 0x00A5 | 0xFE69 | 0xFF04 | 0xFFE0
+            | 0xFFE1 | 0xFFE5 | 0xFFE6
+    ) || (0x20A0..=0x20CF).contains(&word);
+    currency || word == 0x2116
+}
+
+/// NeedDivision (cpvt_section.cpp:150-174): a break is allowed between the two
+/// characters.  Latin and digit runs stay whole, punctuation sticks to the
+/// word before it, opening punctuation to the word after it, and any other
+/// script boundary (CJK, currency) may break.
+fn cpvt_need_division(prev: char, cur: char) -> bool {
+    if (cpvt_is_latin(prev) || cpvt_is_digit(prev))
+        && (cpvt_is_latin(cur) || cpvt_is_digit(cur))
+    {
+        return false;
+    }
+    if cpvt_is_space(cur) || cpvt_is_punctuation(cur) {
+        return false;
+    }
+    if cpvt_is_connective(prev) || cpvt_is_connective(cur) {
+        return false;
+    }
+    if cpvt_is_space(prev) || cpvt_is_punctuation(prev) {
+        return true;
+    }
+    if cpvt_is_prefix_symbol(prev) {
+        return false;
+    }
+    if cpvt_is_prefix_symbol(cur) || cpvt_is_cjk(cur) {
+        return true;
+    }
+    cpvt_is_cjk(prev)
+}
+
+/// CPVT_Section::SplitLines (cpvt_section.cpp:542-670): the text is a
+/// per-character word array, NeedDivision marks the breaks, a line fills until
+/// the next character would pass the plate width, and then backs up to the
+/// last break instead of splitting a word.  A single character wider than the
+/// plate still gets a line of its own.
+fn cpvt_split_lines(
+    chars: &[char],
+    max_width: f64,
+    width_of: impl Fn(char) -> f64,
+) -> Vec<std::ops::Range<usize>> {
+    let total = chars.len();
+    if total == 0 {
+        return vec![0..0];
+    }
+    let mut lines = Vec::new();
+    let mut head = 0usize;
+    let mut line_width = 0.0f64;
+    let mut backup_width = 0.0f64;
+    let mut word_start = 0usize;
+    let mut full_word = false;
+    let mut line_full_word_index = 0i32;
+    let mut char_index = 0i32;
+    let mut opened = false;
+    let mut i = 0usize;
+    while i < total {
+        let cur = chars[i];
+        let prev = i.checked_sub(1).map(|index| chars[index]);
+        let advance = width_of(cur);
+        if !opened {
+            if cpvt_is_open_style_punctuation(cur) {
+                opened = true;
+                full_word = true;
+            } else if prev.is_some_and(|prev| cpvt_need_division(prev, cur)) {
+                full_word = true;
+            }
+        } else if !cpvt_is_space(cur) && !cpvt_is_open_style_punctuation(cur) {
+            opened = false;
+        }
+        if full_word {
+            full_word = false;
+            if char_index > 0 {
+                line_full_word_index += 1;
+            }
+            word_start = i;
+            backup_width = line_width;
+        }
+        char_index += 1;
+        if line_width + advance > max_width {
+            if line_full_word_index > 0 {
+                i = word_start;
+                line_width = backup_width;
+            }
+            if char_index == 1 {
+                line_width = advance;
+                i += 1;
+            }
+            lines.push(head..i);
+            head = i;
+            line_width = 0.0;
+            char_index = 0;
+            line_full_word_index = 0;
+            full_word = false;
+        } else {
+            line_width += advance;
+            i += 1;
+        }
+    }
+    if head < total {
+        lines.push(head..total);
+    }
+    lines
+}
+
 /// GenerateBorderAP (cpdf_appearancegenerator_common.cpp:411-503).
 fn emit_free_text_border(
     content: &mut String,
@@ -6759,23 +7029,20 @@ fn emit_widget_text(
             vec![shown.as_str()]
         };
         for paragraph in raw {
-            let mut current = String::new();
-            for word in paragraph.split(' ') {
-                let candidate = if current.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{current} {word}")
-                };
-                if !multi_line || measure(&candidate) <= width || current.is_empty() {
-                    current = candidate;
-                } else {
-                    let x = alignment_x(&current, font, size, width, align) + left;
-                    lines.push((std::mem::take(&mut current), x));
-                    current = word.to_string();
-                }
+            if !multi_line {
+                let x = alignment_x(paragraph, font, size, width, align) + left;
+                lines.push((paragraph.to_string(), x));
+                continue;
             }
-            let x = alignment_x(&current, font, size, width, align) + left;
-            lines.push((current, x));
+            // MultiLine sets AutoReturn, so CPVT wraps the paragraph at the
+            // plate width by its division rules, not by spaces.
+            let chars: Vec<char> = paragraph.chars().collect();
+            let advance = |ch: char| font.width(ch as u32) * size / 1000.0;
+            for range in cpvt_split_lines(&chars, width, advance) {
+                let line: String = chars[range].iter().collect();
+                let x = alignment_x(&line, font, size, width, align) + left;
+                lines.push((line, x));
+            }
         }
     }
 
@@ -13932,6 +14199,51 @@ mod cal_rgb_tests {
         assert!((byte(rgb[0]) - 0).abs() <= 1, "{rgb:?}");
         assert!((byte(rgb[1]) - 10).abs() <= 1, "{rgb:?}");
         assert!((byte(rgb[2]) - 73).abs() <= 1, "{rgb:?}");
+    }
+
+    #[test]
+    fn cpvt_division_points_follow_the_reference_table() {
+        // Latin and digit runs stay whole.
+        assert!(!cpvt_need_division('a', 'b'));
+        assert!(!cpvt_need_division('1', 'a'));
+        // Punctuation sticks to the word before it and space to either side.
+        assert!(!cpvt_need_division('a', ','));
+        assert!(!cpvt_need_division('a', ' '));
+        assert!(cpvt_need_division(' ', 'b'));
+        assert!(cpvt_need_division('?', 'b'));
+        // A connective (comma, hyphen, dot, slash) never breaks either side.
+        assert!(!cpvt_need_division(',', 'b'));
+        assert!(!cpvt_need_division('a', '-'));
+        // Currency prefixes belong to what follows.
+        assert!(!cpvt_need_division('$', '1'));
+        // CJK breaks between characters and at script boundaries.
+        assert!(cpvt_need_division('你', '好'));
+        assert!(cpvt_need_division('你', 'a'));
+        assert!(cpvt_need_division('a', '你'));
+    }
+
+    fn split_text(text: &str, width: f64, advance: f64) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        cpvt_split_lines(&chars, width, |_| advance)
+            .into_iter()
+            .map(|range| chars[range].iter().collect())
+            .collect()
+    }
+
+    #[test]
+    fn cpvt_lines_break_at_division_points_not_between_words() {
+        // Four characters fit: the overflow at "d" rewinds to the space,
+        // which stays on the first line (cpvt_section.cpp:630-655).
+        assert_eq!(split_text("abc def", 45.0, 10.0), vec!["abc ", "def"]);
+        // With no division point to rewind to, CPVT splits the word itself.
+        assert_eq!(split_text("abcdef", 25.0, 10.0), vec!["ab", "cd", "ef"]);
+    }
+
+    #[test]
+    fn cpvt_lines_break_between_cjk_characters() {
+        assert_eq!(split_text("你好世界", 25.0, 10.0), vec!["你好", "世界"]);
+        // An opening bracket binds to the character after it.
+        assert_eq!(split_text("x (yz", 25.0, 10.0), vec!["x ", "(y", "z"]);
     }
 
     #[test]
