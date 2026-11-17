@@ -30,11 +30,14 @@ encoding_rs = "0.8"
 indexmap = "2"
 rustc-hash = "2.1"
 skrifa = "0.45"
-# Always linked: a Type 1 substitute resolves its glyphs by name
-# through FT_Get_Name_Index, which needs the face even when
-# outline hinting is off.
-torcular-freetype = { path = "../torcular-freetype" }
 stet-fonts = "0.8"
+
+# A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
+# so the face is needed even when outline hinting is off.  FreeType is a C
+# library: the wasm target keeps the pure-Rust path (and loses Type 1
+# substitutes, as it already loses the FreeType rasteriser).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+torcular-freetype = { path = "../torcular-freetype" }
 
 [lints]
 workspace = true

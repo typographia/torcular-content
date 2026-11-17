@@ -1507,6 +1507,7 @@ impl Font {
         }
         let substitute = self.substitute.as_ref()?;
         let index = substitute.face_index();
+        #[cfg(not(target_arch = "wasm32"))]
         if substitute.type1_program().is_some() {
             // A Type 1 substitute (the generic Chrome Sans/Serif faces) has no
             // charmap: pdfium addresses its glyphs by the name the font
