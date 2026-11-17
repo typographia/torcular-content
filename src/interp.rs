@@ -5142,49 +5142,6 @@ fn escape_pdf_string(text: &str, out: &mut String) {
     }
 }
 
-/// Wraps one paragraph to the plate width at word boundaries, breaking a word
-/// between characters only when it cannot fit on a line by itself.
-fn wrap_free_text(text: &str, font: &Font, size: f64, width: f64) -> Vec<String> {
-    let measure = |word: &str| {
-        word.chars()
-            .map(|ch| font.width(ch as u32) * size / 1000.0)
-            .sum::<f64>()
-    };
-    let mut lines = Vec::new();
-    for paragraph in text.split(['\r', '\n']) {
-        let mut line = String::new();
-        let mut line_width = 0.0;
-        for word in paragraph.split(' ') {
-            let word_width = measure(word);
-            let space = if line.is_empty() { 0.0 } else { measure(" ") };
-            if !line.is_empty() && line_width + space + word_width > width {
-                lines.push(std::mem::take(&mut line));
-                line_width = 0.0;
-            }
-            if word_width > width {
-                for ch in word.chars() {
-                    let advance = font.width(ch as u32) * size / 1000.0;
-                    if !line.is_empty() && line_width + advance > width {
-                        lines.push(std::mem::take(&mut line));
-                        line_width = 0.0;
-                    }
-                    line.push(ch);
-                    line_width += advance;
-                }
-                continue;
-            }
-            if !line.is_empty() {
-                line.push(' ');
-                line_width += space;
-            }
-            line.push_str(word);
-            line_width += word_width;
-        }
-        lines.push(line);
-    }
-    lines
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FreeTextBorderStyle {
     Solid,
@@ -5370,6 +5327,15 @@ fn emit_free_text_border(
     content.push_str("Q\n");
 }
 
+/// The reference lays a plain box out as ONE line: every run of whitespace
+/// (spaces, CR, LF, tabs) collapses to a single space and the text is never
+/// wrapped (measured with tools/pdfium-annot-freetext.py; the source's
+/// word-wrap at cpdf_richtextlayout.cpp:837-870 is not what the reference
+/// build paints).
+fn collapse_free_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
 /// the /C background, the solid border ring, and /Contents wrapped into the
 /// text plate (the /Rect deflated by twice the border width, FreeTextPlate
@@ -5441,20 +5407,22 @@ fn generated_free_text_appearance(
             appearance_number((box_top - box_bottom) - width)
         ));
     }
-    // The border ring takes /C, and the /DA text colour when the annotation
-    // has none (measured on tools/pdfium-annot-freetext.py: a box without /C
-    // still gets a black ring from /DA "0 0 0 rg").
-    let border = annotation_colour_value.clone().unwrap_or_else(|| colour.clone());
-    emit_free_text_border(
-        &mut content, &style, &border, box_left, box_bottom, box_right, box_top,
-    );
+    // The border takes the /DA text colour, and only when /DA names one: a
+    // /DA without colour operators is transparent, so its box has no ring
+    // (measured: /DA "/Helv 9 Tf" boxes are borderless while "0 0 0 rg" ones
+    // carry a black ring).
+    if let Some(border) = &da.colour {
+        emit_free_text_border(
+            &mut content, &style, border, box_left, box_bottom, box_right, box_top,
+        );
+    }
 
     let plate_width = (plate_right - plate_left).max(0.0);
     let plate_height = (plate_top - plate_bottom).max(0.0);
+    let text = collapse_free_text(&contents);
     // /DA size 0 searches CPVT's ladder, largest first, for the size whose
-    // wrapped block fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
+    // line fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
     let mut size = da.size;
-    let mut lines = Vec::new();
     if size <= 0.0 {
         const AUTO_SIZE_STEPS: [f64; 25] = [
             144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
@@ -5462,26 +5430,21 @@ fn generated_free_text_appearance(
         ];
         for candidate in AUTO_SIZE_STEPS {
             size = candidate;
-            lines = wrap_free_text(&contents, &font, candidate, plate_width);
-            let block_height = lines.len() as f64
-                * (font.ascent - font.descent + 0.2) * candidate;
-            let widest = lines
-                .iter()
-                .map(|line| free_text_line_width(line, &font, candidate))
-                .fold(0.0_f64, f64::max);
-            if block_height <= plate_height + 0.01 && widest <= plate_width + 0.01 {
+            let line_height = (font.ascent - font.descent + 0.2) * candidate;
+            let widest = free_text_line_width(&text, &font, candidate);
+            if line_height <= plate_height + 0.01 && widest <= plate_width + 0.01 {
                 break;
             }
         }
-    } else {
-        lines = wrap_free_text(&contents, &font, size, plate_width);
     }
     let ascent = font.ascent * size;
     let descent = -font.descent * size;
     let line_box = ascent + descent + 0.2 * size;
-    // Top vertical alignment (GetVerticalAlign, cpdf_appearancegenerator_text.cpp:294-303:
-    // a plain box has no EMBD_Metadata and therefore kTop).
-    let top_offset = 0.0;
+    // A plain box centres its block on the plate (measured on 100- and
+    // 300-point boxes; the source's GetVerticalAlign default of kTop is not
+    // what the reference build paints).
+    let block_height = line_box;
+    let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
     let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
     content.push_str("/Tx BMC\nq\n");
     write_point(&mut content, (plate_left, plate_bottom));
@@ -5495,7 +5458,7 @@ fn generated_free_text_appearance(
     content.push_str(&appearance_number(size));
     content.push_str(" Tf\n");
     content.push_str(&appearance_colour_string(&colour, true));
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in [text.as_str()].iter().enumerate() {
         let line_width = free_text_line_width(line, &font, size);
         let slack = (plate_width - line_width).max(0.0);
         let x = plate_left
@@ -10541,7 +10504,7 @@ end
             "Subtype" => "FreeText",
             "Rect" => vec![100.into(), 500.into(), 220.into(), 560.into()],
             "Contents" => Object::string_literal("Auto"),
-            "DA" => Object::string_literal("/F1 0 Tf"),
+            "DA" => Object::string_literal("/F1 0 Tf 0 0 0 rg"),
             "BS" => dictionary! {
                 "W" => 3,
                 "S" => "D",
@@ -10573,6 +10536,49 @@ end
             .and_then(|token| token.parse::<f64>().ok())
             .expect("a /DA size in the content");
         assert!(size > 0.0 && size <= 144.0, "auto size {size}: {content}");
+    }
+
+    #[test]
+    fn free_text_without_a_da_colour_draws_no_border() {
+        // /DA carries the border colour; without any colour operator the
+        // border is transparent and only the /C background paints (measured
+        // on tools/pdfium-annot-freetext.py).
+        let (doc, page_id) = page_with_text("");
+        let mut annotation = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 500.into(), 220.into(), 560.into()],
+            "Contents" => Object::string_literal("Hi"),
+            "DA" => Object::string_literal("/F1 10 Tf"),
+        };
+        let fonts = page_fonts_arc_with_search(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            &mut FontCache::new(),
+        );
+        let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            &annotation,
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(!content.contains("re f*"), "{content}");
+        annotation.set("DA", Object::string_literal("/F1 10 Tf 0 0 0 rg"));
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            &annotation,
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("re f*"), "{content}");
     }
 
     #[test]
