@@ -647,6 +647,10 @@ impl Interpreter {
                 None
             }
             .or_else(|| stored_annotation_appearance(doc, annotation, search))
+            // No stored /AP: pdfium's appearance generator draws Square and
+            // Circle annotations from /IC, /C and the border style
+            // (cpdf_annot.cpp DrawAppearance -> GenerateAPIfNeeded).
+            .or_else(|| generated_shape_appearance(doc, annotation, rect))
             .map_or((None, None), |(form, bbox)| (Some(form), Some(bbox)));
             let (Some(form), Some(bbox)) = (form, bbox) else {
                 continue;
@@ -4601,6 +4605,272 @@ fn form_data(
 }
 
 /// The widget's stored `/AP` normal appearance and its `/BBox`.
+/// One colour component list from an annotation array (/C, /IC).  pdfium's
+/// CFX_Color accepts 1 (gray), 3 (RGB) and 4 (CMYK) components.
+fn annotation_colour(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    key: &[u8],
+) -> Option<Vec<f64>> {
+    let array = annotation.get_deref(key, doc).ok()?.as_array().ok()?;
+    let values = array
+        .iter()
+        .filter_map(|value| {
+            doc.dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .map(f64::from)
+        .collect::<Vec<_>>();
+    matches!(values.len(), 1 | 3 | 4).then_some(values)
+}
+
+fn appearance_number(value: f64) -> String {
+    let mut text = format!("{value:.4}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text.is_empty() || text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// The colour operator for a component list: 1 -> g/G, 3 -> rg/RG,
+/// 4 -> k/K (ISO 32000-1 8.6.8).
+fn appearance_colour_string(values: &[f64], fill: bool) -> String {
+    let mut text = String::new();
+    for value in values {
+        text.push_str(&appearance_number(*value));
+        text.push(' ');
+    }
+    text.push_str(match (values.len(), fill) {
+        (1, true) => "g",
+        (1, false) => "G",
+        (4, true) => "k",
+        (4, false) => "K",
+        (_, true) => "rg",
+        (_, false) => "RG",
+    });
+    text.push(' ');
+    text
+}
+
+/// Border width: /BS /W, else /Border[2], else 1 (cpdf_appearancegenerator_
+/// common.cpp GetBorderWidth).
+fn annotation_border_width(doc: &Document, annotation: &torcular_syntax::Dictionary) -> f64 {
+    if let Ok(bs) = annotation.get_deref(b"BS", doc).and_then(Object::as_dict) {
+        return bs
+            .get_deref(b"W", doc)
+            .ok()
+            .and_then(|object| object.as_float().ok())
+            .map(f64::from)
+            .unwrap_or(1.0);
+    }
+    if let Ok(array) = annotation
+        .get_deref(b"Border", doc)
+        .and_then(Object::as_array)
+    {
+        if array.len() > 2 {
+            if let Ok(value) = array[2].as_float() {
+                return f64::from(value);
+            }
+        }
+    }
+    1.0
+}
+
+/// The dash operator for the border: a dashed /BS draws its /D (a default
+/// dash of 3 when empty); /Border[3] carries its own array
+/// (cpdf_appearancegenerator_common.cpp GetDashPatternString).
+fn annotation_dash_string(doc: &Document, annotation: &torcular_syntax::Dictionary) -> String {
+    fn dash_values(doc: &Document, array: &[Object]) -> Vec<f64> {
+        array
+            .iter()
+            .filter_map(|value| {
+                doc.dereference(value)
+                    .ok()
+                    .and_then(|(_, value)| value.as_float().ok())
+            })
+            .map(f64::from)
+            .filter(|value| *value >= 0.0)
+            .collect()
+    }
+    fn operator(values: &[f64]) -> String {
+        if values.is_empty() {
+            return String::new();
+        }
+        let mut text = String::from("[");
+        for value in values {
+            text.push_str(&appearance_number(*value));
+            text.push(' ');
+        }
+        text.push_str("] 0 d ");
+        text
+    }
+    if let Ok(bs) = annotation.get_deref(b"BS", doc).and_then(Object::as_dict) {
+        let style = bs.get(b"S").and_then(Object::as_name).unwrap_or(b"S");
+        if style != b"D" {
+            return String::new();
+        }
+        let mut values = bs
+            .get_deref(b"D", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| dash_values(doc, array.as_slice()))
+            .unwrap_or_default();
+        if values.is_empty() {
+            values.push(3.0);
+        }
+        return operator(&values);
+    }
+    if let Ok(array) = annotation
+        .get_deref(b"Border", doc)
+        .and_then(Object::as_array)
+    {
+        if array.len() == 4 {
+            if let Ok(dash) = array[3].as_array() {
+                return operator(&dash_values(doc, dash.as_slice()));
+            }
+        }
+    }
+    String::new()
+}
+
+/// pdfium's generated appearance for a Square or Circle annotation without
+/// /AP (cpdf_appearancegenerator_shapes.cpp GenerateSquareAP and
+/// GenerateCircleAP): the /IC interior colour, the /C border colour (black by
+/// default), the /BS or /Border width and dash, and the /Rect (less /RD)
+/// deflated by half the border width.  The content is written in page
+/// coordinates, so the form's matrix is the identity and its bbox is /Rect.
+fn generated_shape_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Option<(FormData, Rect)> {
+    let subtype = annotation.get(b"Subtype").and_then(Object::as_name).ok()?;
+    let circle = match subtype {
+        b"Square" => false,
+        b"Circle" => true,
+        _ => return None,
+    };
+    let mut bounds = rect;
+    if let Ok(array) = annotation.get_deref(b"RD", doc).and_then(Object::as_array) {
+        let values = array
+            .iter()
+            .filter_map(|value| {
+                doc.dereference(value)
+                    .ok()
+                    .and_then(|(_, value)| value.as_float().ok())
+            })
+            .map(|value| to_micro(f64::from(value)))
+            .collect::<Vec<_>>();
+        if values.len() == 4 {
+            let shrunk = Rect::new(
+                bounds.left + values[0],
+                bounds.bottom + values[1],
+                bounds.right - values[2],
+                bounds.top - values[3],
+            );
+            if shrunk.width() > 0 && shrunk.height() > 0 {
+                bounds = shrunk;
+            }
+        }
+    }
+    let width = annotation_border_width(doc, annotation);
+    let stroke = width > 0.0;
+    let fill = annotation_colour(doc, annotation, b"IC");
+    let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let mut content = String::new();
+    if let Some(fill) = &fill {
+        content.push_str(&appearance_colour_string(fill, true));
+    }
+    content.push_str(&appearance_colour_string(&border, false));
+    if stroke {
+        content.push_str(&appearance_number(width));
+        content.push_str(" w ");
+        content.push_str(&annotation_dash_string(doc, annotation));
+    }
+    let mut left = bounds.left as f64 / 1_000_000.0;
+    let mut bottom = bounds.bottom as f64 / 1_000_000.0;
+    let mut right = bounds.right as f64 / 1_000_000.0;
+    let mut top = bounds.top as f64 / 1_000_000.0;
+    if stroke {
+        let half = width / 2.0;
+        left += half;
+        bottom += half;
+        right -= half;
+        top -= half;
+    }
+    if right <= left || top <= bottom {
+        return None;
+    }
+    if circle {
+        const KAPPA: f64 = 0.5523;
+        let middle_x = (left + right) / 2.0;
+        let middle_y = (bottom + top) / 2.0;
+        let delta_x = KAPPA * (right - left) / 2.0;
+        let delta_y = KAPPA * (top - bottom) / 2.0;
+        content.push_str(&format!(
+            "{} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c {} {} {} {} {} {} c {} {} {} {} {} {} c ",
+            appearance_number(middle_x),
+            appearance_number(top),
+            appearance_number(middle_x + delta_x),
+            appearance_number(top),
+            appearance_number(right),
+            appearance_number(middle_y + delta_y),
+            appearance_number(right),
+            appearance_number(middle_y),
+            appearance_number(right),
+            appearance_number(middle_y - delta_y),
+            appearance_number(middle_x + delta_x),
+            appearance_number(bottom),
+            appearance_number(middle_x),
+            appearance_number(bottom),
+            appearance_number(middle_x - delta_x),
+            appearance_number(bottom),
+            appearance_number(left),
+            appearance_number(middle_y - delta_y),
+            appearance_number(left),
+            appearance_number(middle_y),
+            appearance_number(left),
+            appearance_number(middle_y + delta_y),
+            appearance_number(middle_x - delta_x),
+            appearance_number(top),
+            appearance_number(middle_x),
+            appearance_number(top),
+        ));
+    } else {
+        content.push_str(&format!(
+            "{} {} {} {} re ",
+            appearance_number(left),
+            appearance_number(bottom),
+            appearance_number(right - left),
+            appearance_number(top - bottom),
+        ));
+    }
+    content.push_str(match (stroke, fill.is_some()) {
+        (true, true) => "B",
+        (true, false) => "S",
+        (false, true) => "f",
+        (false, false) => "n",
+    });
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(rect),
+            group: None,
+            resources: Arc::new(ResourceMaps::default()),
+        },
+        rect,
+    ))
+}
+
 fn stored_annotation_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
@@ -8421,6 +8691,93 @@ end
             .map(|glyph| page.text(glyph.text))
             .collect::<Vec<_>>();
         assert_eq!(texts.concat(), "On", "got {texts:?}");
+    }
+
+
+    #[test]
+    fn square_annotation_without_ap_is_generated() {
+        // pdfium's appearance generator draws a Square from /IC, /C and the
+        // border width when the annotation has no /AP
+        // (cpdf_appearancegenerator_shapes.cpp:812-864).
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![100.into(), 100.into(), 200.into(), 150.into()],
+            "C" => vec![Object::Real(1.0), Object::Real(0.0), Object::Real(0.0)],
+            "IC" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(0.0)],
+            "BS" => dictionary! { "W" => 2 },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => vec![Object::Reference(annot_id)],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let (_page, display_list) = interpreter.finish_page();
+        // The annotation paints inside its /Rect clip and the form's bbox
+        // clip, so look through nested display lists.
+        fn find_filled(
+            ops: &[DrawOp],
+        ) -> Option<(Option<[f32; 4]>, Option<[f32; 4]>, f32, Rect)> {
+            for op in ops {
+                match op {
+                    DrawOp::Path {
+                        fill,
+                        stroke,
+                        width,
+                        segments,
+                        ..
+                    } if fill.is_some() => {
+                        return Some((*fill, *stroke, *width, path_bbox(segments)));
+                    }
+                    DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => {
+                        if let Some(found) = find_filled(ops) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let (fill, stroke, width, bbox) =
+            find_filled(&display_list.ops).unwrap_or_else(|| panic!("generated square"));
+        let fill = fill.expect("interior fill");
+        assert!(
+            (fill[0] - 1.0).abs() < 1e-6 && (fill[1] - 1.0).abs() < 1e-6 && fill[2] < 1e-6,
+            "interior colour must come from /IC: {fill:?}"
+        );
+        let stroke = stroke.expect("border stroke");
+        assert!(
+            (stroke[0] - 1.0).abs() < 1e-6 && stroke[1] < 1e-6,
+            "border colour must come from /C: {stroke:?}"
+        );
+        assert!((width - 2.0).abs() < 1e-6, "border width from /BS: {width}");
+        assert_eq!(bbox.left, 101_000_000, "{bbox:?}");
+        assert_eq!(bbox.bottom, 101_000_000, "{bbox:?}");
+        assert_eq!(bbox.right, 199_000_000, "{bbox:?}");
+        assert_eq!(bbox.top, 149_000_000, "{bbox:?}");
     }
 
     #[test]
