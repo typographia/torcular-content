@@ -650,7 +650,9 @@ impl Interpreter {
             // No stored /AP: pdfium's appearance generator draws Square and
             // Circle annotations from /IC, /C and the border style
             // (cpdf_annot.cpp DrawAppearance -> GenerateAPIfNeeded).
-            .or_else(|| generated_shape_appearance(doc, annotation, rect))
+            .or_else(|| {
+                generated_shape_appearance(doc, annotation, rect, &self.fonts, search)
+            })
             .map_or((None, None), |(form, bbox)| (Some(form), Some(bbox)));
             let (Some(form), Some(bbox)) = (form, bbox) else {
                 continue;
@@ -4791,8 +4793,11 @@ fn generated_shape_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
+    fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
+    search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
     match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
+        b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts, search),
         b"Ink" => generated_ink_appearance(doc, annotation),
         b"Line" => generated_line_appearance(doc, annotation),
         b"PolyLine" => generated_polyline_appearance(doc, annotation),
@@ -5019,6 +5024,301 @@ fn generated_ink_appearance(
             resources,
         },
         bbox,
+    ))
+}
+
+/// A parsed /DA (GetDefaultAppearanceInfo,
+/// cpdf_appearancegenerator_common.cpp): the font resource name, the size
+/// (0 means auto) and the fill colour.
+struct DefaultAppearance {
+    font: Vec<u8>,
+    size: f64,
+    colour: Option<Vec<f64>>,
+}
+
+fn parse_default_appearance(text: &str) -> Option<DefaultAppearance> {
+    let tokens = text.split_whitespace().collect::<Vec<_>>();
+    let mut font = None;
+    let mut size = 0.0;
+    let mut colour = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        match tokens[index] {
+            "Tf" if index >= 2 => {
+                let name = tokens[index - 2].trim_start_matches('/');
+                font = Some(name.as_bytes().to_vec());
+                size = tokens[index - 1].parse().unwrap_or(0.0);
+            }
+            "g" if index >= 1 => {
+                colour = Some(vec![tokens[index - 1].parse().ok()?]);
+            }
+            "rg" if index >= 3 => {
+                colour = Some(vec![
+                    tokens[index - 3].parse().ok()?,
+                    tokens[index - 2].parse().ok()?,
+                    tokens[index - 1].parse().ok()?,
+                ]);
+            }
+            "k" if index >= 4 => {
+                colour = Some(vec![
+                    tokens[index - 4].parse().ok()?,
+                    tokens[index - 3].parse().ok()?,
+                    tokens[index - 2].parse().ok()?,
+                    tokens[index - 1].parse().ok()?,
+                ]);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Some(DefaultAppearance {
+        font: font?,
+        size,
+        colour,
+    })
+}
+
+/// The annotation's own /DA, else the AcroForm /DA, else the spec default
+/// (CPDF_DefaultAppearance).
+fn free_text_default_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    acroform: Option<&torcular_syntax::Dictionary>,
+) -> String {
+    let read = |dict: &torcular_syntax::Dictionary| {
+        dict.get_deref(b"DA", doc)
+            .ok()
+            .and_then(|object| object.as_str().ok())
+            .map(crate::metadata::decode_pdf_string)
+    };
+    read(annotation)
+        .or_else(|| acroform.and_then(read))
+        .unwrap_or_else(|| "/Helv 0 Tf 0 g".to_string())
+}
+
+/// Resolves a /DA font name: the page resources, the AcroForm /DR font
+/// dictionary, then the Helvetica face pdfium synthesises for a name the
+/// document does not define (GetFontFromDrFontDictOrGenerateFallback).
+fn free_text_font(
+    doc: &Document,
+    name: &[u8],
+    fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
+    acroform: Option<&torcular_syntax::Dictionary>,
+    search: &crate::substitute::FontSearch,
+) -> Arc<Font> {
+    if let Some(font) = fonts.get(name) {
+        return Arc::clone(font);
+    }
+    if let Some(dict) = acroform
+        .and_then(|acroform| acroform.get_deref(b"DR", doc).ok())
+        .and_then(|dr| dr.as_dict().ok().and_then(|dr| dr.get_deref(b"Font", doc).ok()))
+        .and_then(|list| list.as_dict().ok())
+        .and_then(|list| list.get(name).ok())
+        .and_then(|value| match value {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        })
+    {
+        return Arc::new(Font::from_dict_with_search(doc, dict, search));
+    }
+    let fallback = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    };
+    Arc::new(Font::from_dict_with_search(doc, &fallback, search))
+}
+
+fn escape_pdf_string(text: &str, out: &mut String) {
+    for byte in text.bytes() {
+        match byte {
+            b'(' | b')' | b'\\' => {
+                out.push('\\');
+                out.push(byte as char);
+            }
+            _ => out.push(byte as char),
+        }
+    }
+}
+
+/// Wraps one paragraph to the plate width at word boundaries, breaking a word
+/// between characters only when it cannot fit on a line by itself.
+fn wrap_free_text(text: &str, font: &Font, size: f64, width: f64) -> Vec<String> {
+    let measure = |word: &str| {
+        word.chars()
+            .map(|ch| font.width(ch as u32) * size / 1000.0)
+            .sum::<f64>()
+    };
+    let mut lines = Vec::new();
+    for paragraph in text.split(['\r', '\n']) {
+        let mut line = String::new();
+        let mut line_width = 0.0;
+        for word in paragraph.split(' ') {
+            let word_width = measure(word);
+            let space = if line.is_empty() { 0.0 } else { measure(" ") };
+            if !line.is_empty() && line_width + space + word_width > width {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0.0;
+            }
+            if word_width > width {
+                for ch in word.chars() {
+                    let advance = font.width(ch as u32) * size / 1000.0;
+                    if !line.is_empty() && line_width + advance > width {
+                        lines.push(std::mem::take(&mut line));
+                        line_width = 0.0;
+                    }
+                    line.push(ch);
+                    line_width += advance;
+                }
+                continue;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+                line_width += space;
+            }
+            line.push_str(word);
+            line_width += word_width;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
+/// the /C background, the solid border ring, and /Contents wrapped into the
+/// text plate (the /Rect deflated by twice the border width, FreeTextPlate
+/// :251-272) at the /DA size, /Q alignment and top vertical alignment.
+fn generated_free_text_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
+    search: &crate::substitute::FontSearch,
+) -> Option<(FormData, Rect)> {
+    let acroform = doc
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get_deref(b"AcroForm", doc).ok())
+        .and_then(|object| object.as_dict().ok());
+    let contents = annotation
+        .get_deref(b"Contents", doc)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(crate::metadata::decode_pdf_string)
+        .unwrap_or_default();
+    let da_text = free_text_default_appearance(doc, annotation, acroform);
+    let da = parse_default_appearance(&da_text)?;
+    let font = free_text_font(doc, &da.font, fonts, acroform, search);
+    let size = if da.size > 0.0 { da.size } else { 12.0 };
+    let colour = da
+        .colour
+        .clone()
+        .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+
+    let width = annotation_border_width(doc, annotation);
+    let box_left = rect.left as f64 / 1_000_000.0;
+    let box_bottom = rect.bottom as f64 / 1_000_000.0;
+    let box_right = rect.right as f64 / 1_000_000.0;
+    let box_top = rect.top as f64 / 1_000_000.0;
+    let inset = 2.0 * width.max(0.0);
+    let (plate_left, plate_bottom, plate_right, plate_top) =
+        if box_right - box_left > 2.0 * inset && box_top - box_bottom > 2.0 * inset {
+            (
+                box_left + inset,
+                box_bottom + inset,
+                box_right - inset,
+                box_top - inset,
+            )
+        } else {
+            let half_width = ((box_right - box_left) - 2.0 * inset).max(0.0) / 2.0;
+            let half_height = ((box_top - box_bottom) - 2.0 * inset).max(0.0) / 2.0;
+            let cx = (box_left + box_right) / 2.0;
+            let cy = (box_bottom + box_top) / 2.0;
+            (cx - half_width, cy - half_height, cx + half_width, cy + half_height)
+        };
+
+    let mut maps = generated_appearance_maps(annotation, BlendMode::Normal);
+    maps.fonts.insert(da.font.clone(), Arc::clone(&font));
+    let mut content = String::from("/GS gs\n");
+
+    if let Some(background) = annotation_colour(doc, annotation, b"C") {
+        content.push_str("q\n");
+        content.push_str(&appearance_colour_string(&background, true));
+        let half = width / 2.0;
+        write_point(&mut content, (box_left + half, box_bottom + half));
+        content.push_str(&format!(
+            " {} {} re f\nQ\n",
+            appearance_number((box_right - box_left) - width),
+            appearance_number((box_top - box_bottom) - width)
+        ));
+    }
+    let border = annotation_colour(doc, annotation, b"C");
+    if width > 0.0 && border.is_some() {
+        let border = border.expect("checked above");
+        content.push_str("q\n");
+        content.push_str(&appearance_colour_string(&border, true));
+        write_point(&mut content, (box_left, box_bottom));
+        content.push_str(&format!(
+            " {} {} re\n",
+            appearance_number(box_right - box_left),
+            appearance_number(box_top - box_bottom)
+        ));
+        write_point(&mut content, (box_left + width, box_bottom + width));
+        content.push_str(&format!(
+            " {} {} re f*\nQ\n",
+            appearance_number((box_right - box_left) - 2.0 * width),
+            appearance_number((box_top - box_bottom) - 2.0 * width)
+        ));
+    }
+
+    let plate_width = (plate_right - plate_left).max(0.0);
+    let lines = wrap_free_text(&contents, &font, size, plate_width);
+    let ascent = font.ascent * size;
+    let descent = -font.descent * size;
+    let line_box = ascent + descent + 0.2 * size;
+    let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
+    content.push_str("/Tx BMC\nq\n");
+    write_point(&mut content, (plate_left, plate_bottom));
+    content.push_str(&format!(
+        " {} {} re W n\nBT\n/",
+        appearance_number(plate_width),
+        appearance_number(plate_top - plate_bottom)
+    ));
+    content.push_str(&String::from_utf8_lossy(&da.font));
+    content.push(' ');
+    content.push_str(&appearance_number(size));
+    content.push_str(" Tf\n");
+    content.push_str(&appearance_colour_string(&colour, true));
+    for (index, line) in lines.iter().enumerate() {
+        let line_width = line
+            .chars()
+            .map(|ch| font.width(ch as u32) * size / 1000.0)
+            .sum::<f64>();
+        let slack = (plate_width - line_width).max(0.0);
+        let x = plate_left
+            + match align {
+                1 => slack / 2.0,
+                2 => slack,
+                _ => 0.0,
+            };
+        let baseline = plate_top - ascent - index as f64 * line_box;
+        write_point(&mut content, (x, baseline));
+        content.push_str(" Td (");
+        escape_pdf_string(line, &mut content);
+        content.push_str(") Tj\n0 0 Td\n");
+    }
+    content.push_str("ET\nQ\nEMC\n");
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(rect),
+            group: None,
+            resources: Arc::new(maps),
+        },
+        rect,
     ))
 }
 
@@ -5938,6 +6238,18 @@ fn generated_appearance_state(
     annotation: &torcular_syntax::Dictionary,
     default_blend: BlendMode,
 ) -> (String, Arc<ResourceMaps>) {
+    (
+        "/GS gs ".to_string(),
+        Arc::new(generated_appearance_maps(annotation, default_blend)),
+    )
+}
+
+/// The resource maps behind the "\/GS gs" prefix, owned so a caller can add
+/// the fonts a generated appearance names.
+fn generated_appearance_maps(
+    annotation: &torcular_syntax::Dictionary,
+    default_blend: BlendMode,
+) -> ResourceMaps {
     let opacity = annotation
         .get(b"CA")
         .and_then(Object::as_float)
@@ -5968,11 +6280,10 @@ fn generated_appearance_state(
             font: None,
         },
     );
-    let resources = ResourceMaps {
+    ResourceMaps {
         extgstates: Arc::new(extgstates),
         ..ResourceMaps::default()
-    };
-    ("/GS gs ".to_string(), Arc::new(resources))
+    }
 }
 
 fn stored_annotation_appearance(
@@ -9961,6 +10272,57 @@ end
         assert_eq!(bbox.bottom, 98_000_000, "{bbox:?}");
         assert_eq!(bbox.right, 202_000_000, "{bbox:?}");
         assert_eq!(bbox.top, 182_000_000, "{bbox:?}");
+    }
+
+    #[test]
+    fn free_text_annotation_without_ap_lays_out_its_contents() {
+        // GenerateFreeTextAP's plain path: /C fills the box, the plate is the
+        // /Rect deflated by twice the border width (FreeTextPlate :251-272),
+        // and /Contents draws at the /DA size and colour above it.
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 260.into(), 630.into()],
+            "Contents" => Object::string_literal("Hi there"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 1 rg"),
+            "C" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(0.0)],
+            "Border" => vec![0.into(), 0.into(), 1.into()],
+            "Q" => 0,
+        });
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", vec![Object::Reference(annot_id)]);
+        let fonts = page_fonts_arc_with_search(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            &mut FontCache::new(),
+        );
+        let rect = Rect::new(100_000_000, 600_000_000, 260_000_000, 630_000_000);
+        let (form, bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        // /C yellow fills the box (inside the border band) and the 1-point
+        // border punches out its middle with the even-odd rule.
+        assert!(content.contains("1 1 0 rg"), "{content}");
+        assert!(content.contains("re f*"), "{content}");
+        // The /DA face, size and colour.
+        assert!(content.contains("/F1 10 Tf"), "{content}");
+        assert!(content.contains("0 0 1 rg"), "{content}");
+        // The text starts at the plate's left edge (the /Rect plus twice the
+        // border width) and ends with the closing EMC.
+        assert!(content.contains("102 "), "{content}");
+        assert!(content.contains("Td (Hi there) Tj"), "{content}");
+        assert!(content.ends_with("EMC
+"), "{content}");
+        assert_eq!(bbox, rect);
     }
 
     #[test]
