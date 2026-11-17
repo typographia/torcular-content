@@ -3529,6 +3529,85 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
     Vec::new()
 }
 
+/// Extracts axis-aligned table rules (borders, gridlines) from a page's
+/// display list, in page micro-points.  A born-digital table draws its grid
+/// as vector paths, so the cell structure is recoverable deterministically —
+/// without a structure model — from the rules that cross the region.
+pub fn page_rules(display: &DisplayList) -> torcular_layout::PageRules {
+    const PT: i64 = torcular_layout::MICRO_POINTS_PER_POINT;
+    use torcular_layout::Point;
+
+    fn push(a: Point, b: Point, rules: &mut torcular_layout::PageRules) {
+        let dx = (b.x - a.x).abs();
+        let dy = (b.y - a.y).abs();
+        if dy <= PT * 3 / 2 && dx >= PT * 3 {
+            rules.horizontal.push((
+                a.x.min(b.x),
+                a.x.max(b.x),
+                (a.y + b.y) / 2,
+            ));
+        } else if dx <= PT * 3 / 2 && dy >= PT * 3 {
+            rules.vertical.push((
+                a.y.min(b.y),
+                a.y.max(b.y),
+                (a.x + b.x) / 2,
+            ));
+        }
+    }
+
+    fn walk(ops: &[DrawOp], rules: &mut torcular_layout::PageRules) {
+        for op in ops {
+            match op {
+                DrawOp::Path {
+                    segments,
+                    fill,
+                    stroke,
+                    ..
+                } => {
+                    // Invisible paths carry no border.
+                    if fill.is_none() && stroke.is_none() {
+                        continue;
+                    }
+                    let mut previous: Option<torcular_layout::Point> = None;
+                    for segment in segments {
+                        match segment {
+                            PathSegment::MoveTo(point) => previous = Some(*point),
+                            PathSegment::LineTo(point) => {
+                                if let Some(from) = previous {
+                                    push(from, *point, rules);
+                                }
+                                previous = Some(*point);
+                            }
+                            // Rules are straight; a curved outline
+                            // contributes only its chord.
+                            PathSegment::CubicTo { to, .. } => {
+                                if let Some(from) = previous {
+                                    push(from, *to, rules);
+                                }
+                                previous = Some(*to);
+                            }
+                            PathSegment::Close => previous = None,
+                        }
+                    }
+                }
+                DrawOp::Group { ops, .. }
+                | DrawOp::Clip { ops, .. }
+                | DrawOp::StencilMask { ops, .. } => walk(ops, rules),
+                DrawOp::SoftMask { mask, ops, .. } => {
+                    walk(&mask.ops, rules);
+                    walk(ops, rules);
+                }
+                DrawOp::TilingPattern { pattern, .. } => walk(&pattern.cell.ops, rules),
+                _ => {}
+            }
+        }
+    }
+
+    let mut rules = torcular_layout::PageRules::default();
+    walk(&display.ops, &mut rules);
+    rules
+}
+
 pub fn page_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Font> {
     page_fonts_with_search(doc, page_id, &crate::substitute::FontSearch::default())
 }
