@@ -6865,6 +6865,135 @@ fn bezier_weights(t: f32) -> [f32; 4] {
     [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t]
 }
 
+/// Coverage-by-pixel-centre fill for a tessellated Coons/tensor patch.  The
+/// reference draws those patches as paths, which antialias and overlap at the
+/// seams; a centre test is the closest cheap equivalent and, unlike the
+/// scanline rule, leaves no gap between neighbouring patch rows.
+fn fill_mesh_triangle(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    tri: [(f32, f32); 3],
+    colors: [[f32; 4]; 3],
+) {
+    let [(ax, ay), (bx, by), (cx, cy)] = tri;
+    let denominator = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if denominator.abs() < 1e-9 {
+        return;
+    }
+    let min_x = ax.min(bx).min(cx).floor().max(0.0) as usize;
+    let max_x = ax.max(bx).max(cx).ceil().min(width as f32 - 1.0) as usize;
+    let min_y = ay.min(by).min(cy).floor().max(0.0) as usize;
+    let max_y = ay.max(by).max(cy).ceil().min(height as f32 - 1.0) as usize;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let wa = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denominator;
+            let wb = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denominator;
+            let wc = 1.0 - wa - wb;
+            if wa < -0.001 || wb < -0.001 || wc < -0.001 {
+                continue;
+            }
+            let index = (y * width + x) * 4;
+            for channel in 0..3 {
+                let value = wa * colors[0][channel]
+                    + wb * colors[1][channel]
+                    + wc * colors[2][channel];
+                pixels[index + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            pixels[index + 3] = 255;
+        }
+    }
+}
+
+/// pdfium's mesh rasteriser (`DrawGouraud`, cpdf_rendershading.cpp:357-456):
+/// a scanline fill with binary coverage.  The scanline is the integer row (not
+/// a pixel centre), the span runs from `floor(left)` to `ceil(right)`, and the
+/// colour is interpolated along the two edges of the row and then across the
+/// span with truncating quantisation.  Adjacent triangles therefore overlap by
+/// a pixel instead of leaving a seam, and the silhouette reaches one pixel
+/// further out than a coverage-correct fill — which is what the reference
+/// paints.
+fn draw_mesh_triangle(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    tri: [(f32, f32); 3],
+    colors: [[f32; 4]; 3],
+) {
+    let min_y = tri[0].1.min(tri[1].1).min(tri[2].1);
+    let max_y = tri[0].1.max(tri[1].1).max(tri[2].1);
+    if min_y == max_y || height == 0 || width == 0 {
+        return;
+    }
+    let min_yi = (min_y.floor() as i64).max(0);
+    let max_yi = (max_y.ceil() as i64).min(height as i64 - 1);
+    let intersect = |y: f32, first: (f32, f32), second: (f32, f32)| -> Option<f32> {
+        if first.1 == second.1 {
+            return None;
+        }
+        if (first.1 < second.1 && (y < first.1 || y > second.1))
+            || (first.1 >= second.1 && (y < second.1 || y > first.1))
+        {
+            return None;
+        }
+        Some(first.0 + (second.0 - first.0) * (y - first.1) / (second.1 - first.1))
+    };
+    for yi in min_yi..=max_yi {
+        let y = yi as f32;
+        let mut xs = [0.0f32; 3];
+        let mut rgb = [[0.0f32; 3]; 3];
+        let mut count = 0usize;
+        for i in 0..3 {
+            let first = tri[i];
+            let second = tri[(i + 1) % 3];
+            let Some(x) = intersect(y, first, second) else {
+                continue;
+            };
+            let distance = (y - first.1) / (second.1 - first.1);
+            for channel in 0..3 {
+                rgb[count][channel] = colors[i][channel]
+                    + (colors[(i + 1) % 3][channel] - colors[i][channel]) * distance;
+            }
+            xs[count] = x;
+            count += 1;
+        }
+        if count != 2 {
+            continue;
+        }
+        let (min_x, max_x, start_index, end_index) = if xs[0] < xs[1] {
+            (xs[0].floor(), xs[1].ceil(), 0usize, 1usize)
+        } else {
+            (xs[1].floor(), xs[0].ceil(), 1usize, 0usize)
+        };
+        let min_x = min_x as i64;
+        let max_x = max_x as i64;
+        let start_x = min_x.clamp(0, width as i64) as usize;
+        let end_x = max_x.clamp(0, width as i64) as usize;
+        let range_x = max_x - min_x;
+        if range_x <= 0 || start_x >= end_x {
+            continue;
+        }
+        let mut unit = [0.0f32; 3];
+        let mut value = [0.0f32; 3];
+        for channel in 0..3 {
+            unit[channel] =
+                (rgb[end_index][channel] - rgb[start_index][channel]) / range_x as f32;
+            value[channel] =
+                rgb[start_index][channel] + (start_x as i64 - min_x) as f32 * unit[channel];
+        }
+        for x in start_x..end_x {
+            let index = (yi as usize * width + x) * 4;
+            for channel in 0..3 {
+                value[channel] += unit[channel];
+                pixels[index + channel] = (value[channel].clamp(0.0, 1.0) * 255.0) as u8;
+            }
+            pixels[index + 3] = 255;
+        }
+    }
+}
+
 fn parse_mesh_shading(
     doc: &Document,
     dict: &torcular_syntax::Dictionary,
@@ -7188,11 +7317,14 @@ fn parse_mesh_shading(
     }
     // Mesh coordinates are often normalized to a 0..1 square; a texture at
     // one sample per shading unit would collapse the mesh to a solid colour.
+    // One texture pixel per point, exactly like the reference's device-space
+    // bitmap; only a mesh whose bounds are already tiny (normalised to a 0..1
+    // square) is upsampled, or it would collapse to a handful of samples.
     let width = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize)
-        .max(256)
+        .max(128)
         .clamp(1, 512);
     let height = ((bounds.height() as f64 / 1_000_000.0).ceil() as usize)
-        .max(256)
+        .max(128)
         .clamp(1, 512);
     if !patches.is_empty() {
         let steps = (width.max(height) / 16).clamp(4, 24);
@@ -7273,37 +7405,23 @@ fn parse_mesh_shading(
                 * height as f32,
         )
     };
+    // Types 4 and 5 feed triangles straight from the stream, and pdfium
+    // rasterises them with DrawGouraud; types 6 and 7 draw each patch as a
+    // path on the bitmap device (DrawCoonPatchMeshes -> PatchDrawer), so their
+    // tessellation must not use the scanline rule: its floor/ceil spans leave
+    // a one-pixel seam between adjacent patch rows.
+    let scanline = patches.is_empty();
     for [a, b, c] in triangles {
-        let (ax, ay) = to_pixel(&vertices[a]);
-        let (bx, by) = to_pixel(&vertices[b]);
-        let (cx, cy) = to_pixel(&vertices[c]);
-        let denominator = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-        if denominator.abs() < 1e-9 {
-            continue;
-        }
-        let min_x = ax.min(bx).min(cx).floor().max(0.0) as usize;
-        let max_x = ax.max(bx).max(cx).ceil().min(width as f32 - 1.0) as usize;
-        let min_y = ay.min(by).min(cy).floor().max(0.0) as usize;
-        let max_y = ay.max(by).max(cy).ceil().min(height as f32 - 1.0) as usize;
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                let wa = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denominator;
-                let wb = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denominator;
-                let wc = 1.0 - wa - wb;
-                if wa < -0.001 || wb < -0.001 || wc < -0.001 {
-                    continue;
-                }
-                let index = (y * width + x) * 4;
-                for channel in 0..3 {
-                    let value = wa * vertices[a].color[channel]
-                        + wb * vertices[b].color[channel]
-                        + wc * vertices[c].color[channel];
-                    pixels[index + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-                pixels[index + 3] = 255;
-            }
+        let tri = [
+            to_pixel(&vertices[a]),
+            to_pixel(&vertices[b]),
+            to_pixel(&vertices[c]),
+        ];
+        let colors = [vertices[a].color, vertices[b].color, vertices[c].color];
+        if scanline {
+            draw_mesh_triangle(&mut pixels, width, height, tri, colors);
+        } else {
+            fill_mesh_triangle(&mut pixels, width, height, tri, colors);
         }
     }
     Some(ShadingData {
