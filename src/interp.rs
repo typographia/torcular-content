@@ -4794,6 +4794,9 @@ fn generated_shape_appearance(
 ) -> Option<(FormData, Rect)> {
     match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
         b"Ink" => generated_ink_appearance(doc, annotation),
+        b"Line" => generated_line_appearance(doc, annotation),
+        b"PolyLine" => generated_polyline_appearance(doc, annotation),
+        b"Polygon" => generated_polygon_appearance(doc, annotation),
         b"Highlight" | b"Underline" | b"Squiggly" | b"StrikeOut" => {
             generated_markup_appearance(doc, annotation, rect)
         }
@@ -5017,6 +5020,508 @@ fn generated_ink_appearance(
         },
         bbox,
     ))
+}
+
+/// A line ending (`CPDF_Annot::StringToLineEnding`, cpdf_annot.cpp:947-979).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnding {
+    None,
+    Square,
+    Circle,
+    Diamond,
+    OpenArrow,
+    ClosedArrow,
+    ROpenArrow,
+    RClosedArrow,
+    Butt,
+    Slash,
+    Unknown,
+}
+
+fn line_ending(name: &[u8]) -> LineEnding {
+    match name {
+        b"None" => LineEnding::None,
+        b"Square" => LineEnding::Square,
+        b"Circle" => LineEnding::Circle,
+        b"Diamond" => LineEnding::Diamond,
+        b"OpenArrow" => LineEnding::OpenArrow,
+        b"ClosedArrow" => LineEnding::ClosedArrow,
+        b"ROpenArrow" => LineEnding::ROpenArrow,
+        b"RClosedArrow" => LineEnding::RClosedArrow,
+        b"Butt" => LineEnding::Butt,
+        b"Slash" => LineEnding::Slash,
+        _ => LineEnding::Unknown,
+    }
+}
+
+/// `/LE` holds names in current files and strings in older ones
+/// (`ReadLineEndingToken`, cpdf_appearancegenerator_shapes.cpp:415-433).
+fn line_ending_token(doc: &Document, array: &[Object], index: usize) -> LineEnding {
+    let Some(value) = array.get(index) else {
+        return LineEnding::None;
+    };
+    let (_, value) = doc.dereference(value).unwrap_or((None, value));
+    match value {
+        Object::Name(name) => line_ending(name),
+        Object::String(bytes, _) => line_ending(bytes),
+        _ => LineEnding::Unknown,
+    }
+}
+
+/// The bbox of an ending's path in its local frame, so the form's /BBox can
+/// cover what the ending paints (pdfium measures the painted box instead,
+/// cpdf_appearancegenerator_common.cpp:149-164).
+fn line_ending_bounds(ending: LineEnding, width: f64) -> Option<(f64, f64, f64, f64)> {
+    const ARROW_ANGLE: f64 = std::f64::consts::PI / 6.0;
+    const ARROW_LEN_FACTOR: f64 = 9.0;
+    match ending {
+        LineEnding::ClosedArrow | LineEnding::OpenArrow | LineEnding::RClosedArrow
+        | LineEnding::ROpenArrow => {
+            let length = ARROW_LEN_FACTOR * width;
+            let x = -length * ARROW_ANGLE.cos();
+            let y = length * ARROW_ANGLE.sin();
+            Some((x, -y, 0.0, y))
+        }
+        LineEnding::Circle => Some((-2.5 * width, -2.5 * width, 2.5 * width, 2.5 * width)),
+        LineEnding::Square | LineEnding::Diamond => {
+            Some((-3.0 * width, -3.0 * width, 3.0 * width, 3.0 * width))
+        }
+        LineEnding::Butt => Some((-3.0 * width, 0.0, 3.0 * width, 0.0)),
+        LineEnding::Slash => Some((-9.0 * width, 0.0, 9.0 * width, 0.0)),
+        LineEnding::None | LineEnding::Unknown => None,
+    }
+}
+
+fn emit_arrow_path(content: &mut String, width: f64, closed: bool, do_fill: bool) {
+    const ARROW_ANGLE: f64 = std::f64::consts::PI / 6.0;
+    const ARROW_LEN_FACTOR: f64 = 9.0;
+    let length = ARROW_LEN_FACTOR * width;
+    let x = -length * ARROW_ANGLE.cos();
+    let y = length * ARROW_ANGLE.sin();
+    if !closed {
+        write_point(content, (x, y));
+        content.push_str(" m ");
+        write_point(content, (0.0, 0.0));
+        content.push_str(" l ");
+        write_point(content, (x, -y));
+        content.push_str(" l S\n");
+        return;
+    }
+    write_point(content, (0.0, 0.0));
+    content.push_str(" m ");
+    write_point(content, (x, y));
+    content.push_str(" l ");
+    write_point(content, (x, -y));
+    content.push_str(match do_fill {
+        true => " l b\n",
+        false => " l h S\n",
+    });
+}
+
+fn emit_circle_path(content: &mut String, width: f64, filled: bool) {
+    let radius = width * 2.5;
+    const KAPPA: f64 = 0.5523;
+    let delta = KAPPA * radius;
+    write_point(content, (radius, 0.0));
+    content.push_str(" m ");
+    write_point(content, (radius, delta));
+    content.push(' ');
+    write_point(content, (delta, radius));
+    content.push(' ');
+    write_point(content, (0.0, radius));
+    content.push_str(" c ");
+    write_point(content, (-delta, radius));
+    content.push(' ');
+    write_point(content, (-radius, delta));
+    content.push(' ');
+    write_point(content, (-radius, 0.0));
+    content.push_str(" c ");
+    write_point(content, (-radius, -delta));
+    content.push(' ');
+    write_point(content, (-delta, -radius));
+    content.push(' ');
+    write_point(content, (0.0, -radius));
+    content.push_str(" c ");
+    write_point(content, (delta, -radius));
+    content.push(' ');
+    write_point(content, (radius, -delta));
+    content.push(' ');
+    write_point(content, (radius, 0.0));
+    content.push_str(match filled {
+        true => " c B\n",
+        false => " c S\n",
+    });
+}
+
+fn emit_square_path(content: &mut String, width: f64, filled: bool) {
+    let half = width * 3.0;
+    write_point(content, (-half, -half));
+    content.push_str(" m ");
+    write_point(content, (half, -half));
+    content.push_str(" l ");
+    write_point(content, (half, half));
+    content.push_str(" l ");
+    write_point(content, (-half, half));
+    content.push_str(match filled {
+        true => " l h B\n",
+        false => " l h S\n",
+    });
+}
+
+fn emit_diamond_path(content: &mut String, width: f64, filled: bool) {
+    let half = width * 3.0;
+    write_point(content, (0.0, -half));
+    content.push_str(" m ");
+    write_point(content, (half, 0.0));
+    content.push_str(" l ");
+    write_point(content, (0.0, half));
+    content.push_str(" l ");
+    write_point(content, (-half, 0.0));
+    content.push_str(match filled {
+        true => " l h B\n",
+        false => " l h S\n",
+    });
+}
+
+fn emit_butt_or_slash_path(content: &mut String, width: f64, length_factor: f64) {
+    let half = width * length_factor / 2.0;
+    write_point(content, (-half, 0.0));
+    content.push_str(" m ");
+    write_point(content, (half, 0.0));
+    content.push_str(" l S\n");
+}
+
+fn emit_ending(
+    content: &mut String,
+    ending: LineEnding,
+    tip: (f64, f64),
+    angle: f64,
+    width: f64,
+    has_fill: bool,
+) {
+    let (sin, cos) = angle.sin_cos();
+    content.push_str("q ");
+    content.push_str(&appearance_number(cos));
+    content.push(' ');
+    content.push_str(&appearance_number(sin));
+    content.push(' ');
+    content.push_str(&appearance_number(-sin));
+    content.push(' ');
+    content.push_str(&appearance_number(cos));
+    content.push(' ');
+    content.push_str(&appearance_number(tip.0));
+    content.push(' ');
+    content.push_str(&appearance_number(tip.1));
+    content.push_str(" cm\n");
+    match ending {
+        LineEnding::ClosedArrow | LineEnding::RClosedArrow => {
+            emit_arrow_path(content, width, true, has_fill)
+        }
+        LineEnding::OpenArrow | LineEnding::ROpenArrow => {
+            emit_arrow_path(content, width, false, false)
+        }
+        LineEnding::Circle => emit_circle_path(content, width, has_fill),
+        LineEnding::Square => emit_square_path(content, width, has_fill),
+        LineEnding::Diamond => emit_diamond_path(content, width, has_fill),
+        LineEnding::Butt => emit_butt_or_slash_path(content, width, 6.0),
+        LineEnding::Slash => emit_butt_or_slash_path(content, width, 18.0),
+        LineEnding::None | LineEnding::Unknown => {}
+    }
+    content.push_str("Q\n");
+}
+
+/// The angle an ending's local frame turns to, from the segment's direction
+/// (`GenerateLineEndings`, cpdf_appearancegenerator_shapes.cpp:91-296).
+fn ending_angle(ending: LineEnding, direction: (f64, f64), reverse_arrows: bool) -> f64 {
+    let line_angle = direction.1.atan2(direction.0);
+    let mut angle = line_angle
+        + match ending {
+            LineEnding::Butt => std::f64::consts::FRAC_PI_2,
+            LineEnding::Slash => -std::f64::consts::PI / 1.5,
+            LineEnding::RClosedArrow | LineEnding::ROpenArrow => std::f64::consts::PI,
+            _ => 0.0,
+        };
+    if reverse_arrows
+        && matches!(
+            ending,
+            LineEnding::OpenArrow
+                | LineEnding::ClosedArrow
+                | LineEnding::ROpenArrow
+                | LineEnding::RClosedArrow
+        )
+    {
+        angle += std::f64::consts::PI;
+    }
+    angle
+}
+
+/// Draws the /LE endings of a line or polyline.
+fn generate_line_endings(
+    content: &mut String,
+    points: &[(f64, f64)],
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    width: f64,
+    has_fill: bool,
+    reverse_arrows: bool,
+    bounds: &mut (f64, f64, f64, f64),
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let endings = annotation.get_deref(b"LE", doc).ok().and_then(|object| object.as_array().ok());
+    let (start_ending, end_ending) = match endings {
+        Some(array) => (
+            if array.len() >= 1 { line_ending_token(doc, array, 0) } else { LineEnding::None },
+            if array.len() >= 2 { line_ending_token(doc, array, 1) } else { LineEnding::None },
+        ),
+        None => (LineEnding::None, LineEnding::None),
+    };
+    if start_ending == LineEnding::None && end_ending == LineEnding::None {
+        return;
+    }
+    let first = markup_unit(markup_sub(points[1], points[0]));
+    let last = markup_unit(markup_sub(points[points.len() - 1], points[points.len() - 2]));
+    for (ending, tip, direction) in [
+        (start_ending, points[0], (-first.0, -first.1)),
+        (end_ending, points[points.len() - 1], last),
+    ] {
+        if matches!(ending, LineEnding::None | LineEnding::Unknown) {
+            continue;
+        }
+        let angle = ending_angle(ending, direction, reverse_arrows);
+        emit_ending(content, ending, tip, angle, width, has_fill);
+        if let Some(local) = line_ending_bounds(ending, width) {
+            let (sin, cos) = angle.sin_cos();
+            for corner in [
+                (local.0, local.1),
+                (local.0, local.3),
+                (local.2, local.1),
+                (local.2, local.3),
+            ] {
+                let x = cos * corner.0 - sin * corner.1 + tip.0;
+                let y = sin * corner.0 + cos * corner.1 + tip.1;
+                bounds.0 = bounds.0.min(x);
+                bounds.1 = bounds.1.min(y);
+                bounds.2 = bounds.2.max(x);
+                bounds.3 = bounds.3.max(y);
+            }
+        }
+    }
+}
+
+fn annotation_points(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    key: &[u8],
+) -> Option<Vec<(f64, f64)>> {
+    let array = annotation.get_deref(key, doc).ok()?.as_array().ok()?;
+    let values = array
+        .iter()
+        .filter_map(|value| {
+            doc.dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .map(f64::from)
+        .collect::<Vec<_>>();
+    let mut points = Vec::new();
+    let mut chunks = values.chunks_exact(2);
+    while let Some(point) = chunks.next() {
+        points.push((point[0], point[1]));
+    }
+    Some(points)
+}
+
+fn points_bounds(points: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+    let mut bounds = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for point in points {
+        bounds.0 = bounds.0.min(point.0);
+        bounds.1 = bounds.1.min(point.1);
+        bounds.2 = bounds.2.max(point.0);
+        bounds.3 = bounds.3.max(point.1);
+    }
+    bounds
+}
+
+fn generated_points_form(
+    content: String,
+    resources: Arc<ResourceMaps>,
+    bounds: (f64, f64, f64, f64),
+) -> Option<(FormData, Rect)> {
+    if !(bounds.2 > bounds.0) && !(bounds.3 > bounds.1) {
+        return None;
+    }
+    let bbox = Rect::new(
+        to_micro(bounds.0),
+        to_micro(bounds.1),
+        to_micro(bounds.2),
+        to_micro(bounds.3),
+    );
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(bbox),
+            group: None,
+            resources,
+        },
+        bbox,
+    ))
+}
+
+/// GenerateLineAP (cpdf_appearancegenerator_shapes.cpp:637-686).  A line with
+/// measurement keys (/Cap, /LL, /LLE, /LLO) takes pdfium's dimension-line path,
+/// which is not ported, so it keeps drawing nothing.
+fn generated_line_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<(FormData, Rect)> {
+    if annotation.get(b"Cap").is_ok()
+        || annotation.get(b"LL").is_ok()
+        || annotation.get(b"LLE").is_ok()
+        || annotation.get(b"LLO").is_ok()
+    {
+        return None;
+    }
+    let points = annotation_points(doc, annotation, b"L")?;
+    if points.len() < 2 {
+        return None;
+    }
+    let width = annotation_border_width(doc, annotation);
+    let fill = annotation_colour(doc, annotation, b"IC");
+    let stroke = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let (mut content, resources) =
+        generated_appearance_state(annotation, BlendMode::Normal);
+    content.push('\n');
+    if let Some(fill) = &fill {
+        content.push_str(&appearance_colour_string(fill, true));
+    }
+    content.push_str(&appearance_colour_string(&stroke, false));
+    if width > 0.0 {
+        content.push_str(&appearance_number(width));
+        content.push_str(" w ");
+        content.push_str(&annotation_dash_string(doc, annotation));
+    }
+    write_point(&mut content, points[0]);
+    content.push_str(" m ");
+    write_point(&mut content, points[1]);
+    content.push_str(" l S\n");
+    let mut bounds = points_bounds(&points);
+    let half = width / 2.0;
+    bounds.0 -= half;
+    bounds.1 -= half;
+    bounds.2 += half;
+    bounds.3 += half;
+    generate_line_endings(
+        &mut content,
+        &points,
+        doc,
+        annotation,
+        width,
+        fill.is_some(),
+        false,
+        &mut bounds,
+    );
+    generated_points_form(content, resources, bounds)
+}
+
+/// GeneratePolyLineAP (:688-746).
+fn generated_polyline_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<(FormData, Rect)> {
+    let points = annotation_points(doc, annotation, b"Vertices")?;
+    if points.len() < 2 {
+        return None;
+    }
+    let width = annotation_border_width(doc, annotation);
+    let fill = annotation_colour(doc, annotation, b"IC");
+    let stroke = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let (mut content, resources) =
+        generated_appearance_state(annotation, BlendMode::Normal);
+    content.push('\n');
+    if let Some(fill) = &fill {
+        content.push_str(&appearance_colour_string(fill, true));
+    }
+    content.push_str(&appearance_colour_string(&stroke, false));
+    if width > 0.0 {
+        content.push_str(&appearance_number(width));
+        content.push_str(" w ");
+        content.push_str(&annotation_dash_string(doc, annotation));
+    }
+    write_point(&mut content, points[0]);
+    content.push_str(" m ");
+    for point in &points[1..] {
+        write_point(&mut content, *point);
+        content.push_str(" l ");
+    }
+    content.push_str("S\n");
+    let mut bounds = points_bounds(&points);
+    let half = width / 2.0;
+    bounds.0 -= half;
+    bounds.1 -= half;
+    bounds.2 += half;
+    bounds.3 += half;
+    generate_line_endings(
+        &mut content,
+        &points,
+        doc,
+        annotation,
+        width,
+        fill.is_some(),
+        true,
+        &mut bounds,
+    );
+    generated_points_form(content, resources, bounds)
+}
+
+/// GeneratePolygonAP (:561-635).  A cloud border is not ported, so a cloudy
+/// polygon keeps drawing its plain outline.
+fn generated_polygon_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<(FormData, Rect)> {
+    let points = annotation_points(doc, annotation, b"Vertices")?;
+    if points.len() < 3 {
+        return None;
+    }
+    let width = annotation_border_width(doc, annotation);
+    let stroke = width > 0.0;
+    let fill = annotation_colour(doc, annotation, b"IC");
+    let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let (mut content, resources) =
+        generated_appearance_state(annotation, BlendMode::Normal);
+    if let Some(fill) = &fill {
+        content.push_str(&appearance_colour_string(fill, true));
+    }
+    content.push_str(&appearance_colour_string(&border, false));
+    if stroke {
+        content.push_str(&appearance_number(width));
+        content.push_str(" w ");
+        content.push_str(&annotation_dash_string(doc, annotation));
+    }
+    write_point(&mut content, points[0]);
+    content.push_str(" m ");
+    for point in &points[1..] {
+        write_point(&mut content, *point);
+        content.push_str(" l ");
+    }
+    content.push_str("h ");
+    content.push_str(match (stroke, fill.is_some()) {
+        (true, true) => "B",
+        (true, false) => "S",
+        (false, true) => "f",
+        (false, false) => "n",
+    });
+    let mut bounds = points_bounds(&points);
+    let half = width / 2.0;
+    bounds.0 -= half;
+    bounds.1 -= half;
+    bounds.2 += half;
+    bounds.3 += half;
+    generated_points_form(content, resources, bounds)
 }
 
 /// One text-markup quad, in PDF's QuadPoints order: upper-start, upper-end,
@@ -9456,6 +9961,39 @@ end
         assert_eq!(bbox.bottom, 98_000_000, "{bbox:?}");
         assert_eq!(bbox.right, 202_000_000, "{bbox:?}");
         assert_eq!(bbox.top, 182_000_000, "{bbox:?}");
+    }
+
+    #[test]
+    fn line_annotation_without_ap_draws_its_endings() {
+        // GenerateLineAP (cpdf_appearancegenerator_shapes.cpp:637-686) plus
+        // GenerateLineEndings (:91-296): the /L segment, /C stroke, /BS width
+        // and one `cm`-placed path per /LE ending.
+        let doc = Document::new();
+        let annotation = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Line",
+            "Rect" => vec![100.into(), 100.into(), 300.into(), 200.into()],
+            "L" => vec![110.into(), 110.into(), 290.into(), 190.into()],
+            "C" => vec![Object::Real(1.0), Object::Real(0.0), Object::Real(0.0)],
+            "BS" => dictionary! { "W" => 3 },
+            "LE" => vec![
+                Object::Name(PdfName::from("ClosedArrow")),
+                Object::Name(PdfName::from("Circle")),
+            ],
+        };
+        let (form, bbox) = generated_line_appearance(&doc, &annotation).expect("generated line");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("1 0 0 RG"), "{content}");
+        assert!(content.contains("3 w"), "{content}");
+        assert!(content.contains("110 110 m 290 190 l S"), "{content}");
+        assert_eq!(content.matches(" cm").count(), 2, "{content}");
+        assert!(content.contains("h S"), "{content}");
+        // The closed arrow reaches 9 border widths back from its tip, so the
+        // /BBox has to cover more than the segment.
+        assert!(bbox.left < 110_000_000 - 3_000_000, "{bbox:?}");
+        assert!(bbox.bottom < 110_000_000 - 3_000_000, "{bbox:?}");
+        assert!(bbox.right > 290_000_000, "{bbox:?}");
+        assert!(bbox.top > 190_000_000, "{bbox:?}");
     }
 
     #[test]
