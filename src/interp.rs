@@ -991,7 +991,11 @@ impl Interpreter {
         self.line_matrix = Matrix::IDENTITY;
         self.current_font = None;
         self.type3_depth += 1;
+        // Text inside the CharProc paints but is not page text (pdfium renders
+        // the Type3 form outside the page object list).
+        self.core.type3_char_depth += 1;
         let _ = self.run(&data);
+        self.core.type3_char_depth -= 1;
         self.type3_depth -= 1;
         while self.frames.len() > saved_frame_depth {
             let frame = self.frames.pop().expect("checked above");

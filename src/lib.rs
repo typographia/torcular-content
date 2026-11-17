@@ -391,6 +391,11 @@ pub struct ContentInterpreter {
     /// Interned font names for this page.
     font_ids: FxHashMap<Arc<str>, FontId>,
     font_ptr_ids: FxHashMap<usize, FontId>,
+    /// Nesting depth of a Type3 CharProc execution.  Text drawn inside a
+    /// CharProc paints, but is not a page text object: pdfium's text page
+    /// sees only the Type3 character that showed it (CPDF_Type3Char renders
+    /// the form outside the page object list).
+    pub(crate) type3_char_depth: usize,
 }
 
 impl ContentInterpreter {
@@ -405,6 +410,7 @@ impl ContentInterpreter {
             paint_glyphs: true,
             font_ids: FxHashMap::default(),
             font_ptr_ids: FxHashMap::default(),
+            type3_char_depth: 0,
         }
     }
 
@@ -554,7 +560,9 @@ impl ContentInterpreter {
             || column_length(trm.a, trm.b).min(column_length(trm.c, trm.d)),
             |metrics| metrics.effective_size,
         );
-        let visible = effective_size >= MIN_TEXT_SIZE && !input.text.is_ignorable();
+        let visible = effective_size >= MIN_TEXT_SIZE
+            && !input.text.is_ignorable()
+            && self.type3_char_depth == 0;
         if visible {
             let advance = Point::new(to_micro(next_x - base_x), to_micro(next_y - base_y));
             let origin = Point::new(to_micro(origin_x), to_micro(origin_y));
