@@ -382,6 +382,19 @@ impl FontRequest {
     /// `ABCDEE+` and style suffixes (`Bold`, `Italic`, `BoldItalic`, `MT`) are
     /// removed from the family name.
     pub fn from_base_font(base_name: &str) -> Self {
+        Self::from_base_font_with_flags(base_name, None)
+    }
+
+    /// Like [`Self::from_base_font`], with the `/FontDescriptor` `/Flags`
+    /// value (only when the font has a descriptor).
+    ///
+    /// pdf.js derives the serif and monospace classes from those bits (2 and
+    /// 1), and its serif table holds only western families.  A CJK name
+    /// therefore never becomes serif by name, so an unembedded `SimSun` falls
+    /// back to the generic sans-serif (`Font` in `src/core/fonts.js`).  That
+    /// decision is the difference between the two engines on the ch_1 GBK
+    /// fixtures.
+    pub fn from_base_font_with_flags(base_name: &str, flags: Option<i32>) -> Self {
         let name = base_name
             .split_once('+')
             .map_or(base_name, |(_, rest)| rest);
@@ -409,17 +422,28 @@ impl FontRequest {
             }
         }
         let family = family.trim().to_string();
-        let serif = !lower.contains("sans")
-            && (lower.contains("serif")
-                || lower.contains("times")
-                || lower.contains("roman")
-                || lower.contains("georgia")
-                || lower.contains("cambria")
-                || lower.contains("garamond")
-                || lower.contains("palatino")
-                || lower.contains("bookman")
-                || lower.contains("schoolbook"));
-        let monospace = lower.contains("courier")
+        // pdf.js's serif table (src/core/standard_fonts.js) holds only western
+        // families, and a CJK descriptor normally carries no Serif flag, so an
+        // unembedded SimSun/STKaiti lands on the generic sans-serif.  Western
+        // names keep the historical word list, which reaches the same face as
+        // pdf.js's std/nonstd substitution map (Times -> Times-Roman -> serif).
+        let serif = if is_cjk_family(&normalize_name(&family)) {
+            flags.is_some_and(|flags| flags & 0x2 != 0)
+        } else {
+            flags.is_some_and(|flags| flags & 0x2 != 0 || pdfjs_serif_name(base_name))
+                || (!lower.contains("sans")
+                    && (lower.contains("serif")
+                        || lower.contains("times")
+                        || lower.contains("roman")
+                        || lower.contains("georgia")
+                        || lower.contains("cambria")
+                        || lower.contains("garamond")
+                        || lower.contains("palatino")
+                        || lower.contains("bookman")
+                        || lower.contains("schoolbook")))
+        };
+        let monospace = flags.is_some_and(|flags| flags & 0x1 != 0)
+            || lower.contains("courier")
             || lower.contains("mono")
             || lower.contains("consol")
             || lower.contains("menlo")
@@ -521,29 +545,34 @@ impl FontRequest {
         candidates.push(self.family.as_str());
         // A known CJK family never falls back to the western generic faces:
         // those lack CJK glyphs entirely, so the runs would render nothing.
-        // Alias to the installed CJK families instead (see cjk_style_alias).
-        if let Some(prefer_serif) = cjk_style_alias(&key) {
-            let cjk: &[&str] = if prefer_serif {
-                &[
-                    "Noto Serif CJK SC",
-                    "Noto Serif CJK TC",
-                    "Noto Serif CJK",
-                    "Source Han Serif",
-                    "AR PL UMing",
-                    "SimSun",
-                    "NSimSun",
-                ]
+        // Follow pdf.js's generic choice (sans-serif unless the descriptor
+        // says serif) and keep the other style behind it so a bundle that
+        // ships only one CJK face still resolves.
+        if is_cjk_family(&key) {
+            const CJK_SERIF: &[&str] = &[
+                "Noto Serif CJK SC",
+                "Noto Serif CJK TC",
+                "Noto Serif CJK",
+                "Source Han Serif",
+                "AR PL UMing",
+                "SimSun",
+                "NSimSun",
+            ];
+            const CJK_SANS: &[&str] = &[
+                "Noto Sans CJK SC",
+                "Noto Sans CJK",
+                "Source Han Sans",
+                "WenQuanYi Zen Hei",
+                "SimHei",
+                "Microsoft YaHei",
+            ];
+            if self.serif {
+                candidates.extend_from_slice(CJK_SERIF);
+                candidates.extend_from_slice(CJK_SANS);
             } else {
-                &[
-                    "Noto Sans CJK SC",
-                    "Noto Sans CJK",
-                    "Source Han Sans",
-                    "WenQuanYi Zen Hei",
-                    "SimHei",
-                    "Microsoft YaHei",
-                ]
-            };
-            candidates.extend_from_slice(cjk);
+                candidates.extend_from_slice(CJK_SANS);
+                candidates.extend_from_slice(CJK_SERIF);
+            }
         } else {
             let generic: &[&str] = if self.monospace {
                 &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"]
@@ -1007,10 +1036,16 @@ impl FontSearch {
             // CJK-capable faces (Noto CJK, Source Han, WenQuanYi…) even when
             // the requested family is absent from the system.
             None => {
-                let prefer_serif = request
+                // Only CJK requests borrow a CJK-capable face wholesale; a
+                // missing western family keeps pdf.js's generic fallback.
+                if !request
                     .candidates()
                     .iter()
-                    .find_map(|c| cjk_style_alias(&normalize_name(c)))?;
+                    .any(|c| is_cjk_family(&normalize_name(c)))
+                {
+                    return None;
+                }
+                let prefer_serif = request.serif;
                 let mut best_score: Option<(u8, usize)> = None;
                 for (entry_index, entry) in state.entries.iter().enumerate() {
                     let Some(score) = cjk_fallback_score(&entry.normalized, prefer_serif) else {
@@ -1431,9 +1466,185 @@ fn be_u32(bytes: &[u8]) -> Option<u32> {
 /// prefer when falling back to an installed CJK face.  pdfium resolves these
 /// through fontconfig aliases; without the same fallback the runs render no
 /// glyphs at all (`ch_1.pdf`).
-fn cjk_style_alias(normalized_family: &str) -> Option<bool> {
-    // (family, prefer-serif).  Song/Kai/Fang faces are brush or song style
-    // (serif-like); Hei/YaHei/Gothic faces are sans.
+/// pdf.js getSerifFonts() (src/core/standard_fonts.js): families that
+/// mark a font as serif when its descriptor has no Serif flag.  The table is
+/// the reference implementation's data, reproduced verbatim.
+const PDFJS_SERIF_FAMILIES: &[&str] = &[
+    "Adobe Jenson", "Adobe Text", "Albertus", "Aldus", "Alexandria", "Algerian",
+    "American Typewriter", "Antiqua", "Apex", "Arno", "Aster", "Aurora", "Baskerville", "Bell",
+    "Bembo", "Bembo Schoolbook", "Benguiat", "Berkeley Old Style", "Bernhard Modern",
+    "Berthold City", "Bodoni", "Bauer Bodoni", "Book Antiqua", "Bookman", "Bordeaux Roman",
+    "Californian FB", "Calisto", "Calvert", "Capitals", "Cambria", "Cartier", "Caslon",
+    "Catull", "Centaur", "Century Old Style", "Century Schoolbook", "Chaparral", "Charis SIL",
+    "Cheltenham", "Cholla Slab", "Clarendon", "Clearface", "Cochin", "Colonna",
+    "Computer Modern", "Concrete Roman", "Constantia", "Cooper Black", "Corona", "Ecotype",
+    "Egyptienne", "Elephant", "Excelsior", "Fairfield", "FF Scala", "Folkard", "Footlight",
+    "FreeSerif", "Friz Quadrata", "Garamond", "Gentium", "Georgia", "Gloucester",
+    "Goudy Old Style", "Goudy Schoolbook", "Goudy Pro Font", "Granjon", "Guardian Egyptian",
+    "Heather", "Hercules", "High Tower Text", "Hiroshige", "Hoefler Text", "Humana Serif",
+    "Imprint", "Ionic No. 5", "Janson", "Joanna", "Korinna", "Lexicon", "LiberationSerif",
+    "Liberation Serif", "Linux Libertine", "Literaturnaya", "Lucida", "Lucida Bright", "Melior",
+    "Memphis", "Miller", "Minion", "Modern", "Mona Lisa", "Mrs Eaves", "MS Serif", "Museo Slab",
+    "New York", "Nimbus Roman", "NPS Rawlinson Roadway", "NuptialScript", "Palatino",
+    "Perpetua", "Plantin", "Plantin Schoolbook", "Playbill", "Poor Richard",
+    "Rawlinson Roadway", "Renault", "Requiem", "Rockwell", "Roman", "Rotis Serif", "Sabon",
+    "Scala", "Seagull", "Sistina", "Souvenir", "STIX", "Stone Informal", "Stone Serif",
+    "Sylfaen", "Times", "Trajan", "Trinité", "Trump Mediaeval", "Utopia", "Vale Type",
+    "Bitstream Vera", "Vera Serif", "Versailles", "Wanted", "Weiss", "Wide Latin", "Windsor",
+    "XITS",
+];
+
+/// pdf.js getStdFontMap() / getNonStdFontMap(): the name aliases applied
+/// before the serif-family lookup (Font in src/core/fonts.js).
+fn pdfjs_font_name_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "Times-Roman" => Some("Times-Roman"),
+        "Helvetica" => Some("Helvetica"),
+        "Courier" => Some("Courier"),
+        "Symbol" => Some("Symbol"),
+        "Times-Bold" => Some("Times-Bold"),
+        "Helvetica-Bold" => Some("Helvetica-Bold"),
+        "Courier-Bold" => Some("Courier-Bold"),
+        "ZapfDingbats" => Some("ZapfDingbats"),
+        "Times-Italic" => Some("Times-Italic"),
+        "Helvetica-Oblique" => Some("Helvetica-Oblique"),
+        "Courier-Oblique" => Some("Courier-Oblique"),
+        "Times-BoldItalic" => Some("Times-BoldItalic"),
+        "Helvetica-BoldOblique" => Some("Helvetica-BoldOblique"),
+        "Courier-BoldOblique" => Some("Courier-BoldOblique"),
+        "ArialNarrow" => Some("Helvetica"),
+        "ArialNarrow-Bold" => Some("Helvetica-Bold"),
+        "ArialNarrow-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "ArialNarrow-Italic" => Some("Helvetica-Oblique"),
+        "ArialBlack" => Some("Helvetica"),
+        "ArialBlack-Bold" => Some("Helvetica-Bold"),
+        "ArialBlack-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "ArialBlack-Italic" => Some("Helvetica-Oblique"),
+        "Arial-Black" => Some("Helvetica"),
+        "Arial-Black-Bold" => Some("Helvetica-Bold"),
+        "Arial-Black-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "Arial-Black-Italic" => Some("Helvetica-Oblique"),
+        "Arial" => Some("Helvetica"),
+        "Arial-Bold" => Some("Helvetica-Bold"),
+        "Arial-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "Arial-Italic" => Some("Helvetica-Oblique"),
+        "ArialMT" => Some("Helvetica"),
+        "Arial-BoldItalicMT" => Some("Helvetica-BoldOblique"),
+        "Arial-BoldMT" => Some("Helvetica-Bold"),
+        "Arial-ItalicMT" => Some("Helvetica-Oblique"),
+        "Arial-BoldItalicMT-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "Arial-BoldMT-Bold" => Some("Helvetica-Bold"),
+        "Arial-ItalicMT-Italic" => Some("Helvetica-Oblique"),
+        "ArialUnicodeMS" => Some("Helvetica"),
+        "ArialUnicodeMS-Bold" => Some("Helvetica-Bold"),
+        "ArialUnicodeMS-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "ArialUnicodeMS-Italic" => Some("Helvetica-Oblique"),
+        "Courier-BoldItalic" => Some("Courier-BoldOblique"),
+        "Courier-Italic" => Some("Courier-Oblique"),
+        "CourierNew" => Some("Courier"),
+        "CourierNew-Bold" => Some("Courier-Bold"),
+        "CourierNew-BoldItalic" => Some("Courier-BoldOblique"),
+        "CourierNew-Italic" => Some("Courier-Oblique"),
+        "CourierNewPS-BoldItalicMT" => Some("Courier-BoldOblique"),
+        "CourierNewPS-BoldMT" => Some("Courier-Bold"),
+        "CourierNewPS-ItalicMT" => Some("Courier-Oblique"),
+        "CourierNewPSMT" => Some("Courier"),
+        "Helvetica-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "Helvetica-Italic" => Some("Helvetica-Oblique"),
+        "HelveticaLTStd-Bold" => Some("Helvetica-Bold"),
+        "Symbol-Bold" => Some("Symbol"),
+        "Symbol-BoldItalic" => Some("Symbol"),
+        "Symbol-Italic" => Some("Symbol"),
+        "TimesNewRoman" => Some("Times-Roman"),
+        "TimesNewRoman-Bold" => Some("Times-Bold"),
+        "TimesNewRoman-BoldItalic" => Some("Times-BoldItalic"),
+        "TimesNewRoman-Italic" => Some("Times-Italic"),
+        "TimesNewRomanPS" => Some("Times-Roman"),
+        "TimesNewRomanPS-Bold" => Some("Times-Bold"),
+        "TimesNewRomanPS-BoldItalic" => Some("Times-BoldItalic"),
+        "TimesNewRomanPS-BoldItalicMT" => Some("Times-BoldItalic"),
+        "TimesNewRomanPS-BoldMT" => Some("Times-Bold"),
+        "TimesNewRomanPS-Italic" => Some("Times-Italic"),
+        "TimesNewRomanPS-ItalicMT" => Some("Times-Italic"),
+        "TimesNewRomanPSMT" => Some("Times-Roman"),
+        "TimesNewRomanPSMT-Bold" => Some("Times-Bold"),
+        "TimesNewRomanPSMT-BoldItalic" => Some("Times-BoldItalic"),
+        "TimesNewRomanPSMT-Italic" => Some("Times-Italic"),
+        "Calibri" => Some("Helvetica"),
+        "Calibri-Bold" => Some("Helvetica-Bold"),
+        "Calibri-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "Calibri-Italic" => Some("Helvetica-Oblique"),
+        "CenturyGothic" => Some("Helvetica"),
+        "CenturyGothic-Bold" => Some("Helvetica-Bold"),
+        "CenturyGothic-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "CenturyGothic-Italic" => Some("Helvetica-Oblique"),
+        "ComicSansMS" => Some("Comic Sans MS"),
+        "ComicSansMS-Bold" => Some("Comic Sans MS-Bold"),
+        "ComicSansMS-BoldItalic" => Some("Comic Sans MS-BoldItalic"),
+        "ComicSansMS-Italic" => Some("Comic Sans MS-Italic"),
+        "GillSansMT" => Some("Helvetica"),
+        "GillSansMT-Bold" => Some("Helvetica-Bold"),
+        "GillSansMT-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "GillSansMT-Italic" => Some("Helvetica-Oblique"),
+        "Impact" => Some("Helvetica"),
+        "ItcSymbol-Bold" => Some("Helvetica-Bold"),
+        "ItcSymbol-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "ItcSymbol-Book" => Some("Helvetica"),
+        "ItcSymbol-BookItalic" => Some("Helvetica-Oblique"),
+        "ItcSymbol-Medium" => Some("Helvetica"),
+        "ItcSymbol-MediumItalic" => Some("Helvetica-Oblique"),
+        "LucidaConsole" => Some("Courier"),
+        "LucidaConsole-Bold" => Some("Courier-Bold"),
+        "LucidaConsole-BoldItalic" => Some("Courier-BoldOblique"),
+        "LucidaConsole-Italic" => Some("Courier-Oblique"),
+        "LucidaSans-Demi" => Some("Helvetica-Bold"),
+        "MS-Gothic" => Some("MS Gothic"),
+        "MS-Gothic-Bold" => Some("MS Gothic-Bold"),
+        "MS-Gothic-BoldItalic" => Some("MS Gothic-BoldItalic"),
+        "MS-Gothic-Italic" => Some("MS Gothic-Italic"),
+        "MS-Mincho" => Some("MS Mincho"),
+        "MS-Mincho-Bold" => Some("MS Mincho-Bold"),
+        "MS-Mincho-BoldItalic" => Some("MS Mincho-BoldItalic"),
+        "MS-Mincho-Italic" => Some("MS Mincho-Italic"),
+        "MS-PGothic" => Some("MS PGothic"),
+        "MS-PGothic-Bold" => Some("MS PGothic-Bold"),
+        "MS-PGothic-BoldItalic" => Some("MS PGothic-BoldItalic"),
+        "MS-PGothic-Italic" => Some("MS PGothic-Italic"),
+        "MS-PMincho" => Some("MS PMincho"),
+        "MS-PMincho-Bold" => Some("MS PMincho-Bold"),
+        "MS-PMincho-BoldItalic" => Some("MS PMincho-BoldItalic"),
+        "MS-PMincho-Italic" => Some("MS PMincho-Italic"),
+        "NuptialScript" => Some("Times-Italic"),
+        "SegoeUISymbol" => Some("Helvetica"),
+        "TrebuchetMS" => Some("Helvetica"),
+        "TrebuchetMS-Bold" => Some("Helvetica-Bold"),
+        "TrebuchetMS-BoldItalic" => Some("Helvetica-BoldOblique"),
+        "TrebuchetMS-Italic" => Some("Helvetica-Oblique"),
+        _ => None,
+    }
+}
+/// pdf.js name-based serif test (the Font constructor): run each
+/// plus-separated part of the base name through the standard/non-standard
+/// font aliases, take the family before the first dash, and look it up in the
+/// serif table.  Only consulted when the font has a descriptor.
+fn pdfjs_serif_name(base_name: &str) -> bool {
+    base_name.split('+').any(|part| {
+        let normalized: String = part
+            .replace([',', '_'], "-")
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let mapped = pdfjs_font_name_alias(&normalized).unwrap_or(normalized.as_str());
+        let family = mapped.split('-').next().unwrap_or(mapped);
+        PDFJS_SERIF_FAMILIES.contains(&family)
+    })
+}
+
+fn is_cjk_family(normalized_family: &str) -> bool {
+    // Known CJK family names: Song/Kai/Fang are brush or song style,
+    // Hei/YaHei/Gothic are sans.  The style itself now comes from the font
+    // descriptor's /Flags (see FontRequest), matching pdf.js; this table only
+    // decides whether the western generic faces can be skipped.
     const SERIF: &[&str] = &[
         "simsun",
         "nsimsun",
@@ -1458,13 +1669,7 @@ fn cjk_style_alias(normalized_family: &str) -> Option<bool> {
         "gothic",
         "hei",
     ];
-    if SERIF.iter().any(|alias| normalized_family.contains(alias)) {
-        return Some(true);
-    }
-    if SANS.iter().any(|alias| normalized_family.contains(alias)) {
-        return Some(false);
-    }
-    None
+    SERIF.iter().chain(SANS).any(|alias| normalized_family.contains(alias))
 }
 
 /// Ranks an installed face as a CJK fallback for the requested style.
@@ -1564,6 +1769,28 @@ mod tests {
         assert!(request.bold);
         assert!(request.italic);
         assert!(request.monospace);
+    }
+
+    #[test]
+    fn cjk_fonts_take_the_generic_from_the_descriptor_flags() {
+        // pdf.js's serif table has no CJK names, so SimSun/STKaiti with the
+        // usual /Flags 32 (Nonsymbolic) fall back to sans-serif; only the
+        // Serif bit makes them serif.
+        for name in ["ABCDEE+SimSun", "STKaiti"] {
+            assert!(!FontRequest::from_base_font(name).serif, "{name}");
+            assert!(
+                FontRequest::from_base_font_with_flags(name, Some(32)).serif == false,
+                "{name}"
+            );
+            assert!(
+                FontRequest::from_base_font_with_flags(name, Some(0x22)).serif,
+                "{name}"
+            );
+        }
+        // Western families keep the name path: pdf.js maps TimesNewRomanPS to
+        // Times-Roman through getNonStdFontMap.
+        assert!(FontRequest::from_base_font("TimesNewRomanPS-BoldMT").serif);
+        assert!(FontRequest::from_base_font_with_flags("Baskerville", Some(32)).serif);
     }
 
     #[test]

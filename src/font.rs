@@ -1054,13 +1054,15 @@ impl Font {
     }
 
     fn font_request(&self) -> FontRequest {
-        let mut request = FontRequest::from_base_font(&self.base_name);
+        // pdf.js treats a missing /FontDescriptor as simulated flags and skips
+        // the name-based serif guess; only a real descriptor lets the /Flags
+        // Serif bit or the serif family table decide (Font in fonts.js).
+        let flags = self.has_descriptor.then_some(self.flags as i32);
+        let mut request = FontRequest::from_base_font_with_flags(&self.base_name, flags);
         request.bold |=
             self.font_weight.is_some_and(|weight| weight >= 600.0) || self.flags & (1 << 18) != 0;
         request.italic |=
             self.italic_angle.is_some_and(|angle| angle != 0.0) || self.flags & 0x40 != 0;
-        request.serif |= self.flags & 0x2 != 0;
-        request.monospace |= self.flags & 0x1 != 0;
         request
     }
 
