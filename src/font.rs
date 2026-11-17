@@ -1870,6 +1870,47 @@ impl Font {
         normalize(&decoded) == normalize(text)
     }
 
+    /// The best source code for `ch` when the caller knows the glyph's
+    /// expected advance: math faces contain several visually different
+    /// variants of the same character (sized braces/parens/operators share
+    /// one ToUnicode destination), and the reverse map's first entry can be
+    /// the wrong variant.  Among the codes that decode to `ch`, pick the one
+    /// whose width matches `advance_pt` at `size_pt`.
+    pub fn pick_code_for_char(&self, ch: char, advance_pt: Option<f64>, size_pt: f64) -> Option<u32> {
+        let mut candidates: Vec<u32> = Vec::new();
+        if let Some(map) = &self.to_unicode {
+            let mut units = [0u16; 2];
+            let units = ch.encode_utf16(&mut units);
+            if let Some(entries) = map.get_source_codes_for_unicode(units) {
+                for entry in entries {
+                    if (1..=4).contains(&entry.code_len) {
+                        candidates.push(entry.source_code);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            if let Some(code) = self.reverse_code_for_char(ch) {
+                candidates.push(code);
+            }
+        }
+        if candidates.len() <= 1 {
+            return candidates.first().copied();
+        }
+        match (advance_pt, size_pt > 0.0) {
+            (Some(advance), true) if advance > 0.0 => {
+                let target = advance / size_pt * 1000.0;
+                candidates.sort_by(|a, b| {
+                    let da = (self.width(*a) - target).abs();
+                    let db = (self.width(*b) - target).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            _ => {}
+        }
+        candidates.first().copied()
+    }
+
     /// The character code whose extraction text is `ch`: the reverse
     /// ToUnicode entry first (it preserves the logical text), then the
     /// embedded face's own cmap with the Identity code = glyph-id identity.
