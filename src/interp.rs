@@ -2915,7 +2915,18 @@ impl Interpreter {
         self.fill_alpha = 1.0;
         self.stroke_alpha = 1.0;
         self.blend = BlendMode::Normal;
+        // An uncoloured cell paints with the caller's colour, so pdfium hands
+        // the cell the *path object's* graphic state
+        // (cpdf_rendertiling.cpp:154-159).  That state's fill colour is the
+        // pattern itself, and text painted with a pattern colour takes the
+        // outline path (cpdf_renderstatus.cpp:953-957), never the glyph
+        // bitmap: its coverage is a path fill, not a FreeType bitmap.
+        let saved_ft_text = self.ft_text;
+        if !pattern.colored {
+            self.ft_text = false;
+        }
         let cell = self.build_form_display_list_at(&pattern.form, pattern_to_page);
+        self.ft_text = saved_ft_text;
         self.fill_alpha = saved_fill_alpha;
         self.stroke_alpha = saved_stroke_alpha;
         self.blend = saved_blend;
