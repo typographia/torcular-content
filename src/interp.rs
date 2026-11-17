@@ -4794,6 +4794,9 @@ fn generated_shape_appearance(
 ) -> Option<(FormData, Rect)> {
     match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
         b"Ink" => generated_ink_appearance(doc, annotation),
+        b"Highlight" | b"Underline" | b"Squiggly" | b"StrikeOut" => {
+            generated_markup_appearance(doc, annotation, rect)
+        }
         _ => generated_box_appearance(doc, annotation, rect),
     }
 }
@@ -4839,7 +4842,8 @@ fn generated_box_appearance(
     let stroke = width > 0.0;
     let fill = annotation_colour(doc, annotation, b"IC");
     let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
-    let (mut content, resources) = generated_appearance_state(doc, annotation);
+    let (mut content, resources) =
+        generated_appearance_state(annotation, BlendMode::Normal);
     if let Some(fill) = &fill {
         content.push_str(&appearance_colour_string(fill, true));
     }
@@ -4942,7 +4946,8 @@ fn generated_ink_appearance(
         return None;
     }
     let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
-    let (mut content, resources) = generated_appearance_state(doc, annotation);
+    let (mut content, resources) =
+        generated_appearance_state(annotation, BlendMode::Normal);
     content.push_str(&appearance_colour_string(&border, false));
     content.push_str(&appearance_number(width));
     // GenerateInkAP strokes with round caps and round joins.
@@ -5014,12 +5019,419 @@ fn generated_ink_appearance(
     ))
 }
 
+/// One text-markup quad, in PDF's QuadPoints order: upper-start, upper-end,
+/// lower-start, lower-end (ISO 32000-1 Table 179).
+#[derive(Clone, Copy)]
+struct MarkupQuad {
+    upper_start: (f64, f64),
+    upper_end: (f64, f64),
+    lower_start: (f64, f64),
+    lower_end: (f64, f64),
+}
+
+const MARKUP_QUAD_TOLERANCE: f64 = 1e-4;
+
+fn markup_unit(value: (f64, f64)) -> (f64, f64) {
+    let length = value.0.hypot(value.1);
+    if length <= 0.0 {
+        (1.0, 0.0)
+    } else {
+        (value.0 / length, value.1 / length)
+    }
+}
+
+fn markup_length(value: (f64, f64)) -> f64 {
+    value.0.hypot(value.1)
+}
+
+fn markup_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 - b.0, a.1 - b.1)
+}
+
+fn markup_dot(a: (f64, f64), b: (f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1
+}
+
+fn markup_cross(a: (f64, f64), b: (f64, f64)) -> f64 {
+    a.0 * b.1 - a.1 * b.0
+}
+
+/// `ReadMarkupQuad` (cpdf_appearancegenerator_markup.cpp:85-134): a quad is
+/// usable as an oriented frame only when both edges have length, the two
+/// horizontal edges point the same way, the two vertical edges do too, and the
+/// two corner areas agree in sign and are not degenerate.
+fn read_markup_quad(values: &[f64], index: usize) -> Option<MarkupQuad> {
+    let offset = index * 8;
+    let value = |slot: usize| values.get(offset + slot).copied();
+    let quad = MarkupQuad {
+        upper_start: (value(0)?, value(1)?),
+        upper_end: (value(2)?, value(3)?),
+        lower_start: (value(4)?, value(5)?),
+        lower_end: (value(6)?, value(7)?),
+    };
+    let points = [
+        quad.upper_start,
+        quad.upper_end,
+        quad.lower_start,
+        quad.lower_end,
+    ];
+    if points
+        .iter()
+        .any(|point| !point.0.is_finite() || !point.1.is_finite())
+    {
+        return None;
+    }
+    let upper_edge = markup_sub(quad.upper_end, quad.upper_start);
+    let lower_edge = markup_sub(quad.lower_end, quad.lower_start);
+    let start_edge = markup_sub(quad.lower_start, quad.upper_start);
+    let end_edge = markup_sub(quad.lower_end, quad.upper_end);
+    let upper_length = markup_length(upper_edge);
+    let lower_length = markup_length(lower_edge);
+    let start_length = markup_length(start_edge);
+    let end_length = markup_length(end_edge);
+    if upper_length <= MARKUP_QUAD_TOLERANCE
+        || lower_length <= MARKUP_QUAD_TOLERANCE
+        || start_length <= MARKUP_QUAD_TOLERANCE
+        || end_length <= MARKUP_QUAD_TOLERANCE
+    {
+        return None;
+    }
+    if markup_dot(upper_edge, lower_edge) <= 0.0 || markup_dot(start_edge, end_edge) <= 0.0 {
+        return None;
+    }
+    let start_area = markup_cross(upper_edge, start_edge);
+    let end_area = markup_cross(lower_edge, end_edge);
+    if start_area.is_sign_negative() != end_area.is_sign_negative()
+        || start_area.abs() <= MARKUP_QUAD_TOLERANCE * upper_length * start_length
+        || end_area.abs() <= MARKUP_QUAD_TOLERANCE * lower_length * end_length
+    {
+        return None;
+    }
+    Some(quad)
+}
+
+/// `IsAxisAlignedZigZag` (:136-150): the edges are horizontal and the ends
+/// vertical within the quad's own scale, so the axis-aligned rectangle path
+/// draws the same shape with cheaper numbers.
+fn is_axis_aligned_zig_zag(quad: &MarkupQuad) -> bool {
+    let scale = 1.0_f64
+        .max(markup_length(markup_sub(quad.upper_end, quad.upper_start)))
+        .max(markup_length(markup_sub(quad.lower_end, quad.lower_start)))
+        .max(markup_length(markup_sub(quad.lower_start, quad.upper_start)))
+        .max(markup_length(markup_sub(quad.lower_end, quad.upper_end)));
+    let tolerance = MARKUP_QUAD_TOLERANCE * scale;
+    (quad.upper_start.1 - quad.upper_end.1).abs() <= tolerance
+        && (quad.lower_start.1 - quad.lower_end.1).abs() <= tolerance
+        && (quad.upper_start.0 - quad.lower_start.0).abs() <= tolerance
+        && (quad.upper_end.0 - quad.lower_end.0).abs() <= tolerance
+}
+
+/// The box around a quad's four points (`RectFromQuadPoints`,
+/// cpdf_annot.cpp:470-499): producer order agnostic, in rectangle order.
+fn markup_quad_rect(quad: &MarkupQuad) -> (f64, f64, f64, f64) {
+    let xs = [
+        quad.upper_start.0,
+        quad.upper_end.0,
+        quad.lower_start.0,
+        quad.lower_end.0,
+    ];
+    let ys = [
+        quad.upper_start.1,
+        quad.upper_end.1,
+        quad.lower_start.1,
+        quad.lower_end.1,
+    ];
+    (
+        xs.into_iter().fold(f64::INFINITY, f64::min),
+        ys.into_iter().fold(f64::INFINITY, f64::min),
+        xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        ys.into_iter().fold(f64::NEG_INFINITY, f64::max),
+    )
+}
+
+/// `LowerToUpperUnit` (:46-50): the direction from the lower edge to the
+/// upper one, averaged over both ends.
+fn lower_to_upper_unit(quad: &MarkupQuad) -> (f64, f64) {
+    markup_unit((
+        (quad.upper_start.0 - quad.lower_start.0) + (quad.upper_end.0 - quad.lower_end.0),
+        (quad.upper_start.1 - quad.lower_start.1) + (quad.upper_end.1 - quad.lower_end.1),
+    ))
+}
+
+fn write_point(content: &mut String, point: (f64, f64)) {
+    content.push_str(&appearance_number(point.0));
+    content.push(' ');
+    content.push_str(&appearance_number(point.1));
+}
+
+/// `EmitOrientedSquiggle` (:52-77): a zigzag of `delta` amplitude along the
+/// quad's lower edge, starting on the upper side.
+fn emit_oriented_squiggle(content: &mut String, quad: &MarkupQuad, delta: f64) {
+    let lower_edge = markup_sub(quad.lower_end, quad.lower_start);
+    let length = markup_length(lower_edge);
+    let along = markup_unit(lower_edge);
+    let toward_upper = lower_to_upper_unit(quad);
+    write_point(
+        content,
+        (
+            quad.lower_start.0 + delta * toward_upper.0,
+            quad.lower_start.1 + delta * toward_upper.1,
+        ),
+    );
+    content.push_str(" m ");
+    let mut distance = delta;
+    let mut is_upwards = false;
+    while distance < length {
+        let mut point = (
+            quad.lower_start.0 + distance * along.0,
+            quad.lower_start.1 + distance * along.1,
+        );
+        if is_upwards {
+            point.0 += delta * toward_upper.0;
+            point.1 += delta * toward_upper.1;
+        }
+        write_point(content, point);
+        content.push_str(" l ");
+        distance += delta;
+        is_upwards = !is_upwards;
+    }
+    let remainder = length - (distance - delta);
+    let height = if is_upwards { remainder } else { delta - remainder };
+    write_point(
+        content,
+        (
+            quad.lower_end.0 + height * toward_upper.0,
+            quad.lower_end.1 + height * toward_upper.1,
+        ),
+    );
+    content.push_str(" l S\n");
+}
+
+/// pdfium's generated appearances for the text markup annotations
+/// (cpdf_appearancegenerator_markup.cpp GenerateHighlightAP, GenerateUnderlineAP,
+/// GenerateSquigglyAP and GenerateStrikeOutAP).  Each quad is drawn as an
+/// oriented frame when its data is consistent, and as its bounding rectangle
+/// otherwise.  The form's /BBox is the union of every quad's rectangle
+/// (BuildAPStreamDict, cpdf_appearancegenerator_common.cpp:94-113).
+fn generated_markup_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Option<(FormData, Rect)> {
+    let subtype = annotation.get(b"Subtype").and_then(Object::as_name).ok()?;
+    let highlight = subtype == b"Highlight";
+    let default_colour = if highlight {
+        vec![1.0, 1.0, 0.0]
+    } else {
+        vec![0.0, 0.0, 0.0]
+    };
+    let colour = annotation_colour(doc, annotation, b"C").unwrap_or(default_colour);
+    let default_blend = if highlight {
+        BlendMode::Multiply
+    } else {
+        BlendMode::Normal
+    };
+    let (mut content, resources) =
+        generated_appearance_state(annotation, default_blend);
+    let values = annotation
+        .get_deref(b"QuadPoints", doc)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|value| {
+                    doc.dereference(value)
+                        .ok()
+                        .and_then(|(_, value)| value.as_float().ok())
+                })
+                .map(f64::from)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let count = values.len() / 8;
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let quad_at = |index: usize| {
+        let offset = index * 8;
+        let value = |slot: usize| values.get(offset + slot).copied().unwrap_or(0.0);
+        MarkupQuad {
+            upper_start: (value(0), value(1)),
+            upper_end: (value(2), value(3)),
+            lower_start: (value(4), value(5)),
+            lower_end: (value(6), value(7)),
+        }
+    };
+    if highlight {
+        content.push_str(&appearance_colour_string(&colour, true));
+        for index in 0..count {
+            let raw = quad_at(index);
+            let quad = read_markup_quad(&values, index);
+            let (left, bottom, right, top) = markup_quad_rect(&raw);
+            bounds = Some(match bounds {
+                None => (left, bottom, right, top),
+                Some((l, b, r, t)) => (l.min(left), b.min(bottom), r.max(right), t.max(top)),
+            });
+            match quad {
+                Some(quad) if !is_axis_aligned_zig_zag(&quad) => {
+                    write_point(&mut content, quad.upper_start);
+                    content.push_str(" m ");
+                    write_point(&mut content, quad.upper_end);
+                    content.push_str(" l ");
+                    write_point(&mut content, quad.lower_end);
+                    content.push_str(" l ");
+                    write_point(&mut content, quad.lower_start);
+                    content.push_str(" l h f\n");
+                }
+                _ => {
+                    write_point(&mut content, (left, top));
+                    content.push_str(" m ");
+                    write_point(&mut content, (right, top));
+                    content.push_str(" l ");
+                    write_point(&mut content, (right, bottom));
+                    content.push_str(" l ");
+                    write_point(&mut content, (left, bottom));
+                    content.push_str(" l h f\n");
+                }
+            }
+        }
+    } else {
+        content.push_str(&appearance_colour_string(&colour, false));
+        const LINE_WIDTH: f64 = 1.0;
+        for index in 0..count {
+            let raw = quad_at(index);
+            let quad = read_markup_quad(&values, index);
+            let (left, bottom, right, top) = markup_quad_rect(&raw);
+            bounds = Some(match bounds {
+                None => (left, bottom, right, top),
+                Some((l, b, r, t)) => (l.min(left), b.min(bottom), r.max(right), t.max(top)),
+            });
+            let oriented = quad.filter(|quad| !is_axis_aligned_zig_zag(quad));
+            match subtype {
+                b"Underline" => {
+                    content.push_str(&appearance_number(LINE_WIDTH));
+                    content.push_str(" w ");
+                    match oriented {
+                        Some(quad) => {
+                            let inset = lower_to_upper_unit(&quad);
+                            write_point(
+                                &mut content,
+                                (
+                                    quad.lower_start.0 + LINE_WIDTH * inset.0,
+                                    quad.lower_start.1 + LINE_WIDTH * inset.1,
+                                ),
+                            );
+                            content.push_str(" m ");
+                            write_point(
+                                &mut content,
+                                (
+                                    quad.lower_end.0 + LINE_WIDTH * inset.0,
+                                    quad.lower_end.1 + LINE_WIDTH * inset.1,
+                                ),
+                            );
+                            content.push_str(" l S\n");
+                        }
+                        None => {
+                            write_point(&mut content, (left, bottom + LINE_WIDTH));
+                            content.push_str(" m ");
+                            write_point(&mut content, (right, bottom + LINE_WIDTH));
+                            content.push_str(" l S\n");
+                        }
+                    }
+                }
+                b"Squiggly" => {
+                    const DELTA: f64 = 2.0;
+                    content.push_str(&appearance_number(LINE_WIDTH));
+                    content.push_str(" w ");
+                    match oriented {
+                        Some(quad) => emit_oriented_squiggle(&mut content, &quad, DELTA),
+                        None => {
+                            let zigzag_top = bottom + DELTA;
+                            write_point(&mut content, (left, bottom));
+                            content.push_str(" m ");
+                            let mut x = left + DELTA;
+                            let mut upwards = false;
+                            while x < right {
+                                write_point(
+                                    &mut content,
+                                    (x, if upwards { zigzag_top } else { bottom }),
+                                );
+                                content.push_str(" l ");
+                                x += DELTA;
+                                upwards = !upwards;
+                            }
+                            let remainder = right - (x - DELTA);
+                            if upwards {
+                                write_point(&mut content, (right, bottom + remainder));
+                            } else {
+                                write_point(&mut content, (right, zigzag_top - remainder));
+                            }
+                            content.push_str(" l S\n");
+                        }
+                    }
+                }
+                _ => {
+                    // StrikeOut: the line between the two edges' midpoints.
+                    content.push_str(&appearance_number(LINE_WIDTH));
+                    content.push_str(" w ");
+                    match oriented {
+                        Some(quad) => {
+                            write_point(
+                                &mut content,
+                                (
+                                    (quad.upper_start.0 + quad.lower_start.0) / 2.0,
+                                    (quad.upper_start.1 + quad.lower_start.1) / 2.0,
+                                ),
+                            );
+                            content.push_str(" m ");
+                            write_point(
+                                &mut content,
+                                (
+                                    (quad.upper_end.0 + quad.lower_end.0) / 2.0,
+                                    (quad.upper_end.1 + quad.lower_end.1) / 2.0,
+                                ),
+                            );
+                            content.push_str(" l S\n");
+                        }
+                        None => {
+                            let middle = (top + bottom) / 2.0;
+                            write_point(&mut content, (left, middle));
+                            content.push_str(" m ");
+                            write_point(&mut content, (right, middle));
+                            content.push_str(" l S\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bbox = match bounds {
+        Some((left, bottom, right, top)) if right > left && top > bottom => Rect::new(
+            to_micro(left),
+            to_micro(bottom),
+            to_micro(right),
+            to_micro(top),
+        ),
+        _ => rect,
+    };
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(bbox),
+            group: None,
+            resources,
+        },
+        bbox,
+    ))
+}
+
 /// The `/GS` ExtGState and operator prefix pdfium writes at the head of every
 /// generated appearance (cpdf_appearancegenerator_common.cpp:569-586): constant
 /// alpha /CA for both fill and stroke, and the annotation's /BM.
 fn generated_appearance_state(
-    doc: &Document,
     annotation: &torcular_syntax::Dictionary,
+    default_blend: BlendMode,
 ) -> (String, Arc<ResourceMaps>) {
     let opacity = annotation
         .get(b"CA")
@@ -5031,7 +5443,7 @@ fn generated_appearance_state(
         .get(b"BM")
         .and_then(Object::as_name)
         .map(BlendMode::from_pdf_name)
-        .unwrap_or_default();
+        .unwrap_or(default_blend);
     let mut extgstates = ExtGStateMap::default();
     extgstates.insert(
         b"GS".to_vec(),
@@ -9047,6 +9459,51 @@ end
     }
 
     #[test]
+    fn markup_annotation_without_ap_draws_each_quad() {
+        // GenerateHighlightAP (cpdf_appearancegenerator_markup.cpp:152-187)
+        // fills every quad with /C (yellow by default), draws an oriented
+        // quad as itself and an axis-aligned one as its rectangle, and
+        // blends Multiply when /BM is absent (DefaultBlendModeFor, :262-269).
+        let doc = Document::new();
+        let annotation = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Highlight",
+            "Rect" => vec![100.into(), 100.into(), 200.into(), 200.into()],
+            "QuadPoints" => vec![
+                Object::Integer(100), Object::Integer(180),
+                Object::Integer(150), Object::Integer(180),
+                Object::Integer(100), Object::Integer(160),
+                Object::Integer(150), Object::Integer(160),
+                Object::Integer(160), Object::Integer(140),
+                Object::Integer(200), Object::Integer(120),
+                Object::Integer(160), Object::Integer(120),
+                Object::Integer(200), Object::Integer(100),
+            ],
+        };
+        let rect = Rect::new(100_000_000, 100_000_000, 200_000_000, 200_000_000);
+        let (form, bbox) =
+            generated_markup_appearance(&doc, &annotation, rect).expect("generated highlight");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.starts_with("/GS gs "), "{content}");
+        assert!(content.contains("1 1 0 rg"), "{content}");
+        assert_eq!(content.matches("h f").count(), 2, "{content}");
+        // The second quad is rotated, so it keeps its own corners.
+        assert!(content.contains("160 140 m"), "{content}");
+        let state = form
+            .resources
+            .extgstates
+            .get(b"GS".as_slice())
+            .expect("generated ExtGState");
+        assert_eq!(state.blend, BlendMode::Multiply);
+        // The /BBox is the union of every quad (`BuildAPStreamDict`,
+        // cpdf_appearancegenerator_common.cpp:94-113).
+        assert_eq!(bbox.left, 100_000_000, "{bbox:?}");
+        assert_eq!(bbox.bottom, 100_000_000, "{bbox:?}");
+        assert_eq!(bbox.right, 200_000_000, "{bbox:?}");
+        assert_eq!(bbox.top, 180_000_000, "{bbox:?}");
+    }
+
+    #[test]
     fn generated_appearance_carries_the_annotation_opacity() {
         // The `/GS` ExtGState pdfium writes at the head of a generated
         // appearance sets /CA and /ca from the annotation's /CA
@@ -9058,7 +9515,7 @@ end
             "Rect" => vec![100.into(), 100.into(), 200.into(), 150.into()],
             "CA" => Object::Real(0.3),
         };
-        let (prefix, resources) = generated_appearance_state(&doc, &annotation);
+        let (prefix, resources) = generated_appearance_state(&annotation, BlendMode::Normal);
         assert_eq!(prefix, "/GS gs ");
         let state = resources
             .extgstates
