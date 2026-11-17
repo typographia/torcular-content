@@ -1731,6 +1731,12 @@ impl Font {
         }
     }
 
+    /// The CharProc program for a character code (Type3 fonts only).
+    pub fn type3_charproc(&self, code: u32) -> Option<Arc<Vec<u8>>> {
+        let name = self.type3_encoding.get(code as usize)?;
+        self.type3_charprocs.get(name).cloned()
+    }
+
     fn type3_outline_to(&self, code: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
         if !self.type3 {
             return false;

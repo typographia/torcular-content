@@ -187,6 +187,10 @@ pub struct FontCache {
 
 const FONT_CACHE_LIMIT: usize = 256;
 
+/// Maximum nesting of Type3 CharProc executions.  A CharProc may draw text in
+/// another Type3 font; a self-referential one must not recurse forever.
+const MAX_TYPE3_RUN_DEPTH: usize = 8;
+
 impl FontCache {
     pub fn new() -> Self {
         Self::default()
@@ -260,6 +264,9 @@ pub struct Interpreter {
     hidden_depth: usize,
     hidden_frame_depth: Option<usize>,
     form_depth: usize,
+    /// Nesting depth of Type3 CharProc executions (a CharProc may draw text
+    /// in another Type3 font).
+    type3_depth: usize,
     active_forms: Vec<FormKey>,
     marked_stack: Vec<Option<MarkedSpan>>,
     frames: Vec<Frame>,
@@ -494,6 +501,7 @@ impl Interpreter {
             hidden_depth: 0,
             hidden_frame_depth: None,
             form_depth: 0,
+            type3_depth: 0,
             active_forms: Vec::new(),
             marked_stack: Vec::new(),
             frames: vec![Frame {
@@ -905,6 +913,122 @@ impl Interpreter {
     /// (damaged writers do), so its internal stack must not become the caller's
     /// stack; otherwise a later `Q` pops the wrong state and the form's CTM
     /// leaks into the rest of the page.
+    /// Paints one Type3 glyph by executing its CharProc stream with the
+    /// caller's graphics state (pdfium ProcessType3Text, cpdf_renderstatus.cpp:
+    /// 1004-1075): the glyph matrix is FontMatrix x font size, offset by the
+    /// glyph position, then the text matrix and CTM.  A CharProc that sets its
+    /// own colour, line width or pattern therefore comes out as written
+    /// instead of being flattened to one path in the text colour.
+    fn run_type3_char(&mut self, font: &Font, code: u32, text_to_user: Matrix) -> bool {
+        if self.type3_depth >= MAX_TYPE3_RUN_DEPTH {
+            return false;
+        }
+        let Some(data) = font.type3_charproc(code) else {
+            return false;
+        };
+        let size = self.core.text_state.font_size;
+        let fm = font.font_matrix;
+        let glyph_to_text = Matrix::new(
+            fm[0] * size,
+            fm[1] * size,
+            fm[2] * size,
+            fm[3] * size,
+            fm[4] / 1000.0 * size,
+            fm[5] / 1000.0 * size,
+        );
+        // GlyphPen applies the horizontal scale and the rise before the text
+        // matrix; keep the same composition so an executed CharProc lands on
+        // the geometry the flattened outline would have produced.
+        let pen = Matrix::new(
+            self.core.text_state.h_scale,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            self.core.text_state.rise,
+        );
+        let ctm = glyph_to_text.then(pen).then(text_to_user);
+
+        let saved_ctm = self.core.ctm;
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_text_matrix = self.core.text_matrix;
+        let saved_line_matrix = self.line_matrix;
+        let saved_text_state = self.core.text_state;
+        let saved_font = self.current_font.clone();
+        let saved_path = std::mem::take(&mut self.path);
+        let saved_pending_clip = self.pending_clip.take();
+        let saved_current_point = self.current_point;
+        let saved_subpath_start = self.subpath_start;
+        let saved_fill = self.fill;
+        let saved_stroke = self.stroke;
+        let saved_fill_alpha = self.fill_alpha;
+        let saved_stroke_alpha = self.stroke_alpha;
+        let saved_line_width = self.line_width;
+        let saved_line_cap = self.line_cap;
+        let saved_line_join = self.line_join;
+        let saved_miter_limit = self.miter_limit;
+        let saved_dash = self.dash.clone();
+        let saved_dash_offset = self.dash_offset;
+        let saved_blend = self.blend;
+        let saved_fill_space = self.fill_space.clone();
+        let saved_stroke_space = self.stroke_space.clone();
+        let saved_fill_pattern = self.fill_pattern.clone();
+        let saved_stroke_pattern = self.stroke_pattern.clone();
+        let saved_fill_shading_pattern = self.fill_shading_pattern.clone();
+        let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
+        let saved_frame_depth = self.frames.len();
+
+        // The font's own /Resources /Font are visible to text inside the
+        // CharProc; images and colour spaces keep the caller's maps.
+        let mut merged_fonts = self.fonts.clone();
+        for (name, nested) in &font.type3_text_fonts {
+            merged_fonts.insert(name.as_bytes().to_vec(), Arc::clone(nested));
+        }
+        let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
+
+        self.core.ctm = ctm;
+        self.core.text_matrix = Matrix::IDENTITY;
+        self.line_matrix = Matrix::IDENTITY;
+        self.current_font = None;
+        self.type3_depth += 1;
+        let _ = self.run(&data);
+        self.type3_depth -= 1;
+        while self.frames.len() > saved_frame_depth {
+            let frame = self.frames.pop().expect("checked above");
+            self.push_frame_to_parent(frame);
+        }
+
+        self.fonts = saved_fonts;
+        self.core.ctm = saved_ctm;
+        self.stack = saved_stack;
+        self.core.text_matrix = saved_text_matrix;
+        self.line_matrix = saved_line_matrix;
+        self.core.text_state = saved_text_state;
+        self.current_font = saved_font;
+        self.path = saved_path;
+        self.pending_clip = saved_pending_clip;
+        self.current_point = saved_current_point;
+        self.subpath_start = saved_subpath_start;
+        self.fill = saved_fill;
+        self.stroke = saved_stroke;
+        self.fill_alpha = saved_fill_alpha;
+        self.stroke_alpha = saved_stroke_alpha;
+        self.line_width = saved_line_width;
+        self.line_cap = saved_line_cap;
+        self.line_join = saved_line_join;
+        self.miter_limit = saved_miter_limit;
+        self.dash = saved_dash;
+        self.dash_offset = saved_dash_offset;
+        self.blend = saved_blend;
+        self.fill_space = saved_fill_space;
+        self.stroke_space = saved_stroke_space;
+        self.fill_pattern = saved_fill_pattern;
+        self.stroke_pattern = saved_stroke_pattern;
+        self.fill_shading_pattern = saved_fill_shading_pattern;
+        self.stroke_shading_pattern = saved_stroke_shading_pattern;
+        true
+    }
+
     fn run_form(&mut self, form: &FormData) {
         self.run_form_with_matrix(form, Matrix::IDENTITY);
     }
@@ -3336,7 +3460,17 @@ impl Interpreter {
         // layout box would be visible output no reference produces
         // (bug_481_*: a malformed `Tf` at 298 pt).  The glyph is still in
         // the layout for text extraction and selection.
-        if mode != 3 && has_outline && !pen.segments.is_empty() {
+        //
+        // Type3 glyphs are painted by *executing* their CharProc stream with
+        // the text object's graphics state (pdfium ProcessType3Text,
+        // cpdf_renderstatus.cpp:1004-1075), so a CharProc that sets its own
+        // colour or paints several paths comes out as written.  The flattened
+        // outline below stays for layout-only runs and for glyphs without a
+        // CharProc.
+        if font.type3 && mode != 3 && !self.text_only && self.hidden_depth == 0 {
+            let _ = self.run_type3_char(font, code, glyph_to_user);
+        }
+        if mode != 3 && !font.type3 && has_outline && !pen.segments.is_empty() {
             let bbox = path_bbox(&pen.segments);
             if (4..=7).contains(&mode) && self.hidden_depth == 0 {
                 self.text_clip.extend_from_slice(&pen.segments);
@@ -10492,6 +10626,77 @@ end
         assert!(
             stroke.is_none(),
             "Type3 text must not stroke: {display_list:?}"
+        );
+    }
+
+
+    #[test]
+    fn type3_charproc_paints_with_its_own_colour() {
+        // pdfium executes the CharProc as a content stream (ProcessType3Text),
+        // so a fill colour set inside it wins over the text fill.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let proc_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "FontMatrix" => vec![
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ],
+            "CharProcs" => dictionary! { "A" => Object::Reference(proc_id) },
+            "Encoding" => dictionary! {
+                "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec().into())],
+            },
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![10.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 0 0 1 rg 10 10 Td (A) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Path { fill, .. }) = display_list.ops.first() else {
+            panic!("expected a CharProc path, got {:?}", display_list.ops);
+        };
+        let fill = fill.expect("CharProc fill");
+        assert!(
+            (fill[0] - 1.0).abs() < 1e-6 && fill[1] < 1e-6 && fill[2] < 1e-6,
+            "CharProc colour must win over the text colour: {fill:?}"
         );
     }
 
