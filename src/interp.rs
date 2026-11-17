@@ -2145,11 +2145,12 @@ impl Interpreter {
                                 depth += 1;
                             }
                         }
+                        let flip_y = shading_flip_y(&shading, &ctm);
                         self.push_op(DrawOp::Shading {
                             bbox,
                             shading,
                             alpha: self.fill_alpha,
-                            flip_y: ctm.d < 0.0,
+                            flip_y,
                             blend: self.blend,
                             via_pattern: false,
                         });
@@ -2781,11 +2782,16 @@ impl Interpreter {
                 depth += 1;
             }
         }
+        // The page CTM stays out of the row order: pdfium renders the
+        // shading into a bitmap whose own matrix carries the same device
+        // flip (cfx_renderdevice/skia), so the two cancel and only the
+        // pattern matrix decides which way the rows run.
+        let flip_y = shading_flip_y(&shading, &pattern.matrix);
         self.push_op(DrawOp::Shading {
             bbox: gradient_bbox,
             shading,
             alpha,
-            flip_y: combined.d < 0.0,
+            flip_y,
             blend: self.blend,
             via_pattern: true,
         });
@@ -7308,6 +7314,7 @@ fn parse_mesh_shading(
             background,
             width: width as u32,
             height: height as u32,
+            bottom_up: false,
             pixels: Arc::new(pixels),
         },
         stops: Vec::new(),
@@ -7315,6 +7322,44 @@ fn parse_mesh_shading(
         background: None,
         bbox: None,
     })
+}
+
+/// Whether a sampled shading's pixmap rows must be flipped when it is drawn.
+///
+/// Row 0 of the buffer holds the domain's y minimum (parse_sampled_shading
+/// fills it bottom-up), while the renderer places row 0 at the top of the
+/// device box unless `flip_y` is set.  A positive y scale means domain +y
+/// points up, so the minimum row belongs at the bottom and the pixmap has to
+/// be flipped; a negative scale already lands row 0 at the top.  pdfium
+/// states the same thing the other way round: it fills its bitmap rows in
+/// device order, with the y flip folded into mtObject2Bitmap
+/// (cpdf_rendershading.cpp DrawFuncShading:277-330).
+///
+/// `combined` must be the mapping whose y direction the rows follow: the
+/// pattern matrix for a /PatternType 2, the content CTM for `sh`.  The
+/// page -> device flip is *not* part of it (the shading bitmap carries the
+/// same flip, so the two cancel).
+fn shading_flip_y(shading: &ShadingData, combined: &Matrix) -> bool {
+    match &shading.kind {
+        ShadingKind::Sampled { bottom_up: true, .. } => {
+            sampled_flip_y(&shading.matrix, combined)
+        }
+        // A mesh rasterises with row 0 at the top of its bounds, so it only
+        // needs the flip when the mapping itself turns the page upside down.
+        _ => combined.d < 0.0,
+    }
+}
+
+fn sampled_flip_y(matrix: &[f32; 6], combined: &Matrix) -> bool {
+    let domain_to_shading = Matrix::new(
+        f64::from(matrix[0]),
+        f64::from(matrix[1]),
+        f64::from(matrix[2]),
+        f64::from(matrix[3]),
+        f64::from(matrix[4]),
+        f64::from(matrix[5]),
+    );
+    domain_to_shading.then(*combined).d > 0.0
 }
 
 fn parse_sampled_shading(
@@ -7409,10 +7454,9 @@ fn parse_sampled_shading(
     let width = steps_x + 1;
     let height = steps_y + 1;
     let mut pixels = Vec::with_capacity(width * height * 4);
-    // Row 0 is the domain's y minimum and rides `flip_y` in
-    // DrawOp::Shading: a PatternType 2 matrix that flips y (the Skia sweep
-    // gradients) must still land row 0 at the page bottom, which only the
-    // bottom-up order gives.
+    // Row 0 is the domain's y minimum; DrawOp::Shading::flip_y places it at
+    // the page bottom exactly when the final domain -> page y scale is
+    // positive (see sampled_flip_y).
     for row in 0..height {
         let y =
             domain[2] as f64 + (domain[3] as f64 - domain[2] as f64) * row as f64 / steps_y as f64;
@@ -7454,13 +7498,23 @@ fn parse_sampled_shading(
         })
         .map(|components| color_space.to_rgba(&components));
     Some(ShadingData {
-        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        // The domain -> shading-space /Matrix stays on the op so the caller can
+        // order the pixmap rows by the sign of the final y scale.
+        matrix: [
+            matrix.a as f32,
+            matrix.b as f32,
+            matrix.c as f32,
+            matrix.d as f32,
+            matrix.e as f32,
+            matrix.f as f32,
+        ],
         kind: ShadingKind::Sampled {
             bounds,
             clip,
             background,
             width: width as u32,
             height: height as u32,
+            bottom_up: true,
             pixels: Arc::new(pixels),
         },
         stops: Vec::new(),
