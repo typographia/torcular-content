@@ -56,6 +56,15 @@ fn hinting_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// One piece of re-encoded text from [`Font::encode_text_pieces`]: character
+/// codes, or a pure advance for whitespace the font has no code for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextPiece {
+    Codes(Vec<u8>),
+    /// Rightward advance in 1/1000 em (the magnitude of a TJ number).
+    Gap(f64),
+}
+
 #[derive(Clone)]
 pub struct Font {
     pub base_name: std::sync::Arc<str>,
@@ -1662,6 +1671,25 @@ impl Font {
             }
         }
 
+        if self.composite && self.to_unicode.is_some() {
+            // Second chance per character: an incomplete ToUnicode map must
+            // never fall through to the codepoint-as-code identity branch —
+            // for an Identity-H font that turns a space into 0x0020 (which
+            // the ToUnicode map extracts as '=') and a non-BMP character
+            // into UTF-16 surrogates (extracted as U+FFFD).  The embedded
+            // face's own cmap reaches characters the map omits; whitespace
+            // has no code at all and stays None here (callers that emit
+            // text use [`Self::encode_text_pieces`] to turn it into an
+            // advance instead).
+            let mut bytes = Vec::with_capacity(text.len() * usize::from(self.code_len.max(1)));
+            for ch in text.chars() {
+                let code = self.reverse_code_for_char(ch)?;
+                let be = code.to_be_bytes();
+                bytes.extend_from_slice(&be[4 - usize::from(self.code_len.max(1))..]);
+            }
+            return Some(bytes);
+        }
+
         if !self.composite && !self.simple_text.is_empty() {
             let mut bytes = Vec::with_capacity(text.len());
             for ch in text.chars() {
@@ -1705,7 +1733,8 @@ impl Font {
             return Some(bytes.into_owned());
         }
 
-        if self.composite && (self.identity_encoding || self.unicode_utf16) {
+        if self.composite && self.unicode_utf16 {
+            // A predefined UTF16 CMap stores UTF-16BE code units directly.
             let mut bytes = Vec::with_capacity(text.len() * 2);
             for ch in text.chars() {
                 let mut units = [0u16; 2];
@@ -1716,6 +1745,115 @@ impl Font {
             return Some(bytes);
         }
 
+        if self.composite && self.identity_encoding && self.to_unicode.is_none() {
+            // An Identity-H font with no ToUnicode map extracts the CID
+            // itself as a UTF-16 code unit (pdfium CPDF_Font semantics), so
+            // the codepoint is the code.  With a ToUnicode map present the
+            // code is a CID, not a codepoint — the per-character ladder
+            // above already failed and emitting codepoints here would paint
+            // unrelated glyphs.
+            let mut bytes = Vec::with_capacity(text.len() * 2);
+            for ch in text.chars() {
+                let mut units = [0u16; 2];
+                for unit in ch.encode_utf16(&mut units) {
+                    bytes.extend_from_slice(&unit.to_be_bytes());
+                }
+            }
+            return Some(bytes);
+        }
+
+        None
+    }
+
+    /// Encodes `text` into code runs and advances for callers that emit a
+    /// show operation.  Characters outside the font's repertoire become a
+    /// [`TextPiece::Gap`] when they are whitespace (subset fonts routinely
+    /// omit the space glyph from their ToUnicode map, so a line laid out
+    /// with spaces has no code for them); any other missing character
+    /// returns `None` and the caller falls back to a substitute font.
+    pub fn encode_text_pieces(&self, text: &str) -> Option<Vec<TextPiece>> {
+        if let Some(bytes) = self.encode_text(text) {
+            return Some(vec![TextPiece::Codes(bytes)]);
+        }
+        if !self.composite {
+            return None;
+        }
+        let code_len = usize::from(self.code_len.max(1).min(4));
+        let mut pieces = Vec::new();
+        let mut codes: Vec<u8> = Vec::new();
+        for ch in text.chars() {
+            if let Some(code) = self.reverse_code_for_char(ch) {
+                let be = code.to_be_bytes();
+                codes.extend_from_slice(&be[4 - code_len..]);
+            } else if ch.is_whitespace() {
+                if !codes.is_empty() {
+                    pieces.push(TextPiece::Codes(std::mem::take(&mut codes)));
+                }
+                pieces.push(TextPiece::Gap(if ch == '\t' { 500.0 } else { 250.0 }));
+            } else {
+                return None;
+            }
+        }
+        if !codes.is_empty() {
+            pieces.push(TextPiece::Codes(codes));
+        }
+        if pieces.is_empty() {
+            return None;
+        }
+        Some(pieces)
+    }
+
+    /// The character code whose extraction text is `ch`: the reverse
+    /// ToUnicode entry first (it preserves the logical text), then the
+    /// embedded face's own cmap with the Identity code = glyph-id identity.
+    fn reverse_code_for_char(&self, ch: char) -> Option<u32> {
+        if let Some(map) = &self.to_unicode {
+            let mut units = [0u16; 2];
+            let units = ch.encode_utf16(&mut units);
+            if let Some(entries) = map.get_source_codes_for_unicode(units) {
+                if let Some(entry) = entries
+                    .iter()
+                    .find(|entry| entry.code_len == self.code_len.max(1))
+                    .or_else(|| entries.first())
+                {
+                    if (1..=4).contains(&entry.code_len) {
+                        return Some(entry.source_code);
+                    }
+                }
+            }
+        }
+        if self.identity_encoding {
+            // An Identity encoding extracts a code with no ToUnicode entry as
+            // the code value itself (pdfium CPDF_Font semantics), so a
+            // character whose own value decodes back to it has exactly that
+            // code.  Subset fonts carry Latin residue glyphs this way: the
+            // producer never gave the glyph a ToUnicode entry, extraction
+            // reads '~' (U+007E) or 'ı' (U+0131), and the embedded cmap has
+            // no such character — only the identity round-trip recovers the
+            // code that paints the original glyph.
+            let candidate = ch as u32;
+            if candidate <= u32::from(u16::MAX)
+                && self.decode(candidate, self.code_len.max(1)) == ch.to_string()
+            {
+                return Some(candidate);
+            }
+            let data = self.font_data.as_ref()?;
+            let face = FontRef::new(data).ok()?;
+            let gid = face.charmap().map(ch)?.to_u32();
+            if gid == 0 {
+                return None;
+            }
+            let code = match &self.cid_to_gid {
+                None => gid,
+                Some(map) => map
+                    .iter()
+                    .position(|&candidate| u32::from(candidate) == gid)
+                    .map(|cid| cid as u32)?,
+            };
+            if code <= u32::from(u16::MAX) && self.glyph_id(&face, code, self.code_len.max(1)) == Some(gid) {
+                return Some(code);
+            }
+        }
         None
     }
 
@@ -3499,6 +3637,134 @@ end"
         assert_eq!(font.decode(1, 2), "A");
         let base = unicode_for_cid(2, false, false).expect("standard-font CID 2");
         assert_eq!(font.decode(2, 2), base.to_string());
+    }
+
+    /// A subset Identity-H font whose ToUnicode maps the math glyphs but has
+    /// no destination for U+0020 — CambriaMath subsets omit the space glyph,
+    /// so the source line's word spaces have no code at all.  Falling
+    /// through to the codepoint-as-code identity branch emitted 0x0020,
+    /// which this map extracts as '=', plus UTF-16 surrogates for the
+    /// non-BMP math letters, which extract as U+FFFD: 16 verbatim lines on
+    /// TUD_thesis came back as gibberish.
+    fn math_subset_font() -> Font {
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let to_unicode_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000><ffff>
+endcodespacerange
+3 beginbfchar
+<0D4E><D835DC3C>
+<0D6B><D835DC5A>
+<12C6><003D>
+endbfchar
+2 beginbfchar
+<0020><003D>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+            .to_vec(),
+        ));
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "LKUKNY+CambriaMath",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Identity".to_vec()),
+                "Supplement" => 0,
+            },
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "LKUKNY+CambriaMath",
+            "Encoding" => Object::Name(b"Identity-H".to_vec().into()),
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => to_unicode_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        Font::from_dict(&doc, &dict)
+    }
+
+    #[test]
+    fn incomplete_to_unicode_does_not_fall_back_to_codepoint_codes() {
+        let font = math_subset_font();
+        assert!(font.composite && font.identity_encoding);
+        // The mapped characters still encode through the reverse map.
+        assert_eq!(font.encode_text("𝐼"), Some(vec![0x0D, 0x4E]));
+        assert_eq!(font.encode_text("𝑚"), Some(vec![0x0D, 0x6B]));
+        // Code 0x0020 extracts as '=' through this very map; emitting the
+        // space codepoint would paint '=' into the clone.
+        assert_eq!(font.decode(0x0020, 2), "=");
+        assert_eq!(font.encode_text(" = "), None);
+        // A code without a ToUnicode entry extracts as its own value
+        // (pdfium identity semantics), so ',' has the exact code 0x002C —
+        // the same code the source page painted for it.
+        assert_eq!(font.encode_text(","), Some(vec![0x00, 0x2C]));
+        // A character beyond the two-byte code space has no identity code
+        // and no mapping: the line stays unencodable.
+        assert_eq!(font.encode_text("\u{1D465}"), None);
+    }
+
+    #[test]
+    fn encode_text_pieces_turns_unmapped_whitespace_into_advances() {
+        let font = math_subset_font();
+        assert_eq!(
+            font.encode_text_pieces(" = "),
+            Some(vec![
+                TextPiece::Gap(250.0),
+                TextPiece::Codes(vec![0x12, 0xC6]),
+                TextPiece::Gap(250.0),
+            ])
+        );
+        assert_eq!(
+            font.encode_text_pieces("𝐼 𝑚"),
+            Some(vec![
+                TextPiece::Codes(vec![0x0D, 0x4E]),
+                TextPiece::Gap(250.0),
+                TextPiece::Codes(vec![0x0D, 0x6B]),
+            ])
+        );
+        // A line with a character the font cannot represent still fails
+        // whole (the writer then falls back to the substitute font).
+        assert_eq!(font.encode_text_pieces("𝐼\u{1D465}"), None);
+    }
+
+    #[test]
+    fn identity_font_without_to_unicode_keeps_codepoint_codes() {
+        // pdfium extracts an Identity-H font's CID as a UTF-16 code unit
+        // when no ToUnicode exists; the identity encoding is the only
+        // sensible mapping and must survive the incomplete-map guard.
+        let mut doc = torcular_syntax::lopdf::Document::new();
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "Arial",
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "Arial",
+            "Encoding" => Object::Name(b"Identity-H".to_vec().into()),
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert_eq!(font.encode_text("A"), Some(vec![0x00, 0x41]));
     }
 
     #[test]
