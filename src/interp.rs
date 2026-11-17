@@ -72,9 +72,15 @@ struct GraphicsState {
 
 #[derive(Clone, Debug)]
 struct ExtGState {
-    fill_alpha: f32,
-    stroke_alpha: f32,
-    blend: BlendMode,
+    /// ISO 32000-1 Table 58: a `gs` changes only the parameters its
+    /// dictionary carries.  An omitted /ca, /CA or /BM leaves the current
+    /// value, which is why a mask-only state keeps an earlier /BM.
+    fill_alpha: Option<f32>,
+    stroke_alpha: Option<f32>,
+    blend: Option<BlendMode>,
+    /// `/SMask` was present.  `/SMask /None` clears the mask; an absent key
+    /// keeps it.
+    soft_mask_specified: bool,
     soft_mask: Option<FormData>,
     soft_mask_luminosity: bool,
     soft_mask_transfer: Option<ShadingFunction>,
@@ -1712,19 +1718,31 @@ impl Interpreter {
             "gs" => {
                 if let Some(Object::Name(name)) = operands.first() {
                     if let Some(state) = self.extgstate_lookup(name) {
-                        self.fill_alpha = state.fill_alpha.clamp(0.0, 1.0);
-                        self.stroke_alpha = state.stroke_alpha.clamp(0.0, 1.0);
-                        // A later `gs` replaces the current soft mask rather
-                        // than nesting another mask frame.
-                        if let Some(frame) = self.frames.pop_if(|frame| frame.soft_mask.is_some()) {
-                            self.push_frame_to_parent(frame);
+                        // ISO 32000-1 Table 58: only the parameters the
+                        // dictionary carries change; an omitted /ca, /CA or
+                        // /BM leaves the current graphics state alone.
+                        if let Some(alpha) = state.fill_alpha {
+                            self.fill_alpha = alpha.clamp(0.0, 1.0);
+                        }
+                        if let Some(alpha) = state.stroke_alpha {
+                            self.stroke_alpha = alpha.clamp(0.0, 1.0);
+                        }
+                        // A `gs` that carries /SMask replaces the current
+                        // mask rather than nesting another frame; one that
+                        // does not carry it leaves the mask in place.
+                        if state.soft_mask_specified {
+                            if let Some(frame) = self.frames.pop_if(|frame| frame.soft_mask.is_some()) {
+                                self.push_frame_to_parent(frame);
+                            }
                         }
                         // Per ISO 32000 the blend mode is a graphics-state
                         // parameter: each following marking operation blends
                         // against the current backdrop directly, so it is
                         // carried on the emitted ops instead of forcing the
                         // content into an isolated group.
-                        self.blend = state.blend;
+                        if let Some(blend) = state.blend {
+                            self.blend = blend;
+                        }
                         if let Some(width) = state.line_width {
                             self.line_width = width;
                         }
@@ -1747,7 +1765,7 @@ impl Interpreter {
                                 self.core.text_state.font_size = f64::from(size);
                             }
                         }
-                        if let Some(mask) = state.soft_mask {
+                        if let Some(mask) = state.soft_mask.filter(|_| state.soft_mask_specified) {
                             if let Some(mask_list) = self.build_form_display_list(&mask) {
                                 let transfer = state.soft_mask_transfer.as_ref().map(|function| {
                                     let mut table = [0u8; 256];
@@ -4159,16 +4177,19 @@ fn extend_extgstates(
         let fill_alpha = dict
             .get_deref(b"ca", doc)
             .and_then(Object::as_float)
-            .unwrap_or(1.0);
+            .ok()
+            .map(|value| f64::from(value));
         let stroke_alpha = dict
             .get_deref(b"CA", doc)
             .and_then(Object::as_float)
-            .unwrap_or(1.0);
+            .ok()
+            .map(|value| f64::from(value));
         let blend = dict
             .get_deref(b"BM", doc)
             .and_then(Object::as_name)
-            .map(BlendMode::from_pdf_name)
-            .unwrap_or_default();
+            .ok()
+            .map(BlendMode::from_pdf_name);
+        let soft_mask_specified = dict.has(b"SMask");
         let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only {
             // A soft mask only affects pixels; skipping it also avoids
             // decoding the mask form's images during text extraction.
@@ -4266,9 +4287,10 @@ fn extend_extgstates(
         states.insert(
             name.to_vec(),
             ExtGState {
-                fill_alpha: fill_alpha.clamp(0.0, 1.0),
-                stroke_alpha: stroke_alpha.clamp(0.0, 1.0),
+                fill_alpha: fill_alpha.map(|value| value.clamp(0.0, 1.0) as f32),
+                stroke_alpha: stroke_alpha.map(|value| value.clamp(0.0, 1.0) as f32),
                 blend,
+                soft_mask_specified,
                 soft_mask,
                 soft_mask_luminosity,
                 soft_mask_transfer,
@@ -6300,9 +6322,10 @@ fn generated_appearance_maps(
     extgstates.insert(
         b"GS".to_vec(),
         ExtGState {
-            fill_alpha: opacity,
-            stroke_alpha: opacity,
-            blend,
+            fill_alpha: Some(opacity),
+            stroke_alpha: Some(opacity),
+            blend: Some(blend),
+            soft_mask_specified: false,
             soft_mask: None,
             soft_mask_luminosity: true,
             soft_mask_transfer: None,
@@ -11687,7 +11710,7 @@ end
             .extgstates
             .get(b"GS".as_slice())
             .expect("generated ExtGState");
-        assert_eq!(state.blend, BlendMode::Multiply);
+        assert_eq!(state.blend, Some(BlendMode::Multiply));
         // The /BBox is the union of every quad (`BuildAPStreamDict`,
         // cpdf_appearancegenerator_common.cpp:94-113).
         assert_eq!(bbox.left, 100_000_000, "{bbox:?}");
@@ -11714,8 +11737,8 @@ end
             .extgstates
             .get(b"GS".as_slice())
             .expect("generated ExtGState");
-        assert!((state.fill_alpha - 0.3).abs() < 1e-6, "{state:?}");
-        assert!((state.stroke_alpha - 0.3).abs() < 1e-6, "{state:?}");
+        assert!((state.fill_alpha.unwrap() - 0.3).abs() < 1e-6, "{state:?}");
+        assert!((state.stroke_alpha.unwrap() - 0.3).abs() < 1e-6, "{state:?}");
     }
 
     #[test]
@@ -12504,6 +12527,29 @@ end
             ),
             [0.0, 0.0, 0.0, 1.0]
         );
+    }
+
+    #[test]
+    fn a_gstate_without_blend_keeps_the_current_mode() {
+        // ISO 32000-1 Table 58: a `gs` sets only the parameters its
+        // dictionary carries.  xfermodes3 applies a state that carries the
+        // soft mask and nothing else after /Multiply; the fill must stay
+        // Multiply rather than fall back to Normal
+        // (CPDF_AllStates::ProcessExtGS applies each key only when present).
+        let (doc, page_id) = page_with_group_form(
+            None,
+            "",
+            "/GS2 gs /GS1 gs 0 0 50 50 re 0 0 1 rg f",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Path { blend, fill, .. }) = display_list.ops.first() else {
+            panic!("expected a path, got {display_list:?}");
+        };
+        assert_eq!(*blend, BlendMode::Multiply);
+        // /GS1 still carries its own parameter, the 50% alpha.
+        assert!((fill.expect("fill")[3] - 0.5).abs() < 1e-6, "{fill:?}");
     }
 
     #[test]
