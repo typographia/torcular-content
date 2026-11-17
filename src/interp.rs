@@ -1279,7 +1279,27 @@ impl Interpreter {
 
     /// The non-default stroking parameters for a `DrawOp::Path`, or `None`
     /// when the PDF defaults are in force.
+    /// pdfium's `CFX_AggDeviceDriver::DrawPath` splits the object -> device
+    /// matrix into an isotropic scale and a shape: `matrix1.a` is
+    /// `max(|a|, |b|)`, the path is built with it and the stroker receives
+    /// `line_width * matrix1.a`.  Path segments here are already in page
+    /// space, so the same factor comes from the user -> page matrix.
+    fn stroke_scale(&self) -> f64 {
+        self.core.ctm.a.abs().max(self.core.ctm.b.abs())
+    }
+
+    /// The stroke width in page units (see [`Self::stroke_scale`]).
+    fn stroke_width(&self) -> f32 {
+        (f64::from(self.line_width) * self.stroke_scale()) as f32
+    }
+
     fn stroke_style(&self) -> Option<Arc<StrokeStyle>> {
+        self.stroke_style_with(self.stroke_scale())
+    }
+
+    /// `scale` converts the user-space dash array to page units; the text
+    /// path passes the text rendering matrix's factor instead of the CTM's.
+    fn stroke_style_with(&self, scale: f64) -> Option<Arc<StrokeStyle>> {
         if self.line_cap == StrokeCap::Butt
             && self.line_join == StrokeJoin::Miter
             && (self.miter_limit - 10.0).abs() < f32::EPSILON
@@ -1291,8 +1311,12 @@ impl Interpreter {
             cap: self.line_cap,
             join: self.line_join,
             miter_limit: self.miter_limit,
-            dash: self.dash.clone(),
-            dash_offset: self.dash_offset,
+            dash: self
+                .dash
+                .iter()
+                .map(|value| (f64::from(*value) * scale) as f32)
+                .collect(),
+            dash_offset: (f64::from(self.dash_offset) * scale) as f32,
         }))
     }
 
@@ -1449,6 +1473,13 @@ impl Interpreter {
                     }
                     let phase = number(&operands, 1).unwrap_or(0.0);
                     if valid && phase.is_finite() && phase >= 0.0 {
+                        // ISO 32000-1 8.4.3.6: an odd-length array repeats
+                        // once to give an even number of entries.  tiny-skia's
+                        // StrokeDash rejects odd arrays (and single entries),
+                        // which used to turn such patterns into solid lines.
+                        if values.len() % 2 == 1 {
+                            values.extend_from_within(..);
+                        }
                         self.dash = values;
                         self.dash_offset = phase as f32;
                     }
@@ -2270,7 +2301,7 @@ impl Interpreter {
                     bbox,
                     fill: None,
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                    width: self.line_width,
+                    width: self.stroke_width(),
                     stroke_style: self.stroke_style(),
                     even_odd,
                     glyph: None,
@@ -2288,7 +2319,7 @@ impl Interpreter {
                     bbox,
                     fill: None,
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                    width: self.line_width,
+                    width: self.stroke_width(),
                     stroke_style: self.stroke_style(),
                     even_odd,
                     glyph: None,
@@ -2308,7 +2339,7 @@ impl Interpreter {
                     bbox,
                     fill: None,
                     stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                    width: self.line_width,
+                    width: self.stroke_width(),
                     stroke_style: self.stroke_style(),
                     even_odd,
                     glyph: None,
@@ -2322,7 +2353,7 @@ impl Interpreter {
                 fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
                 stroke: (stroke && !stroke_patterned)
                     .then(|| with_alpha(self.stroke, self.stroke_alpha)),
-                width: self.line_width,
+                width: self.stroke_width(),
                 stroke_style: self.stroke_style(),
                 even_odd,
                 glyph: None,
@@ -2714,7 +2745,7 @@ impl Interpreter {
     ) {
         // The pattern only has to cover the stroke band; the miter limit is
         // the furthest a join can extend beyond the path's bbox.
-        let half = f64::from(self.line_width) * f64::from(self.miter_limit.max(1.0)) * 0.5;
+        let half = f64::from(self.stroke_width()) * f64::from(self.miter_limit.max(1.0)) * 0.5;
         let half_micro = to_micro(half);
         let extent = Rect::new(
             bbox.left - half_micro,
@@ -2766,7 +2797,7 @@ impl Interpreter {
             segments: segments.to_vec(),
             even_odd: false,
             stroke: Some(Arc::new(ClipStroke {
-                width: self.line_width,
+                width: self.stroke_width(),
                 style: self.stroke_style(),
             })),
             ops: frame.ops,
@@ -3402,7 +3433,7 @@ impl Interpreter {
                         bbox,
                         fill: None,
                         stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
-                        width: self.line_width,
+                        width: self.stroke_width(),
                         stroke_style: self.stroke_style(),
                         even_odd: false,
                         glyph: None,
@@ -5127,8 +5158,12 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                         .unwrap_or(0)
                         .clamp(0, 65535) as usize;
                     let lookup = doc.dereference(array.get(3)?).ok()?;
-                    let lookup = match lookup.1 {
-                        Object::String(bytes, _) => bytes.clone(),
+                    // ISO 32000-1 Table 92: the lookup may be a string or a
+                    // stream; pdfium reads both (cpdf_colorspace.cpp
+                    // CPDF_IndexedCS::v_Load reads the stream's plain bytes).
+                    let lookup: Vec<u8> = match lookup.1 {
+                        Object::String(bytes, _) => bytes.to_vec(),
+                        Object::Stream(stream) => stream.get_plain_content().ok()?,
                         _ => return None,
                     };
                     let components = base.components();
@@ -6307,6 +6342,10 @@ fn parse_sampled_shading(
     let width = steps_x + 1;
     let height = steps_y + 1;
     let mut pixels = Vec::with_capacity(width * height * 4);
+    // Row 0 is the domain's y minimum and rides `flip_y` in
+    // DrawOp::Shading: a PatternType 2 matrix that flips y (the Skia sweep
+    // gradients) must still land row 0 at the page bottom, which only the
+    // bottom-up order gives.
     for row in 0..height {
         let y =
             domain[2] as f64 + (domain[3] as f64 - domain[2] as f64) * row as f64 / steps_y as f64;
@@ -9246,6 +9285,64 @@ end
         assert_eq!(third.cap, StrokeCap::Round);
         assert_eq!(third.join, StrokeJoin::Bevel);
         assert_eq!(third.dash, vec![3.0, 1.0]);
+    }
+
+    #[test]
+    fn stroke_width_and_dash_follow_the_ctm() {
+        // pdfium's AGG driver scales the line width by max(|a|, |b|) of the
+        // object -> device matrix (cfx_agg_devicedriver.cpp:335), and an odd
+        // dash array repeats once (ISO 32000-1 8.4.3.6).
+        let (doc, page_id) = page_with_text(
+            "q 0.5 0 0 0.5 0 0 cm 4 w [2] 0 d 0 0 m 100 0 l S Q 1 w 0 0 m 100 0 l S",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let stroked = display_list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Path {
+                    stroke: Some(_),
+                    width,
+                    stroke_style,
+                    ..
+                } => Some((*width, stroke_style.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stroked.len(), 2, "{stroked:?}");
+        assert!((stroked[0].0 - 2.0).abs() < 1e-6, "{stroked:?}");
+        let style = stroked[0].1.as_ref().expect("dash style");
+        assert_eq!(style.dash.len(), 2, "{style:?}");
+        assert!((style.dash[0] - 1.0).abs() < 1e-6, "{style:?}");
+        assert!((style.dash[1] - 1.0).abs() < 1e-6, "{style:?}");
+        assert!((stroked[1].0 - 1.0).abs() < 1e-6, "{stroked:?}");
+    }
+
+    #[test]
+    fn indexed_palette_may_be_a_stream() {
+        // ISO 32000-1 Table 92 allows the lookup to be a stream; pdfium reads
+        // its plain bytes (CPDF_IndexedCS::v_Load).
+        let mut doc = Document::new();
+        let palette = doc.add_object(Stream::new(
+            dictionary! {},
+            vec![10, 20, 30, 200, 100, 50],
+        ));
+        let space = parse_color_space(
+            &doc,
+            &Object::Array(vec![
+                Object::Name(b"Indexed".to_vec().into()),
+                Object::Name(b"DeviceRGB".to_vec().into()),
+                1.into(),
+                Object::Reference(palette),
+            ]),
+        )
+        .expect("indexed colour space");
+        let high = space.to_rgba(&[1.0]);
+        assert!((high[0] - 200.0 / 255.0).abs() < 1e-6, "{high:?}");
+        assert!((high[1] - 100.0 / 255.0).abs() < 1e-6, "{high:?}");
+        assert!((high[2] - 50.0 / 255.0).abs() < 1e-6, "{high:?}");
     }
 
     #[test]
