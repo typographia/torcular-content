@@ -647,9 +647,11 @@ impl Interpreter {
                 None
             }
             .or_else(|| stored_annotation_appearance(doc, annotation, search))
-            // No stored /AP: pdfium's appearance generator draws Square and
-            // Circle annotations from /IC, /C and the border style
-            // (cpdf_annot.cpp DrawAppearance -> GenerateAPIfNeeded).
+            // No stored /AP: pdfium generates a widget appearance from /FT,
+            // /V, /MK and /BS (cpdf_appearancegenerator_forms.cpp), whatever
+            // /NeedAppearances says, and a shape appearance for Square,
+            // Circle and the other geometric subtypes.
+            .or_else(|| generated_annotation_appearance(doc, annotation, rect, acroform, search))
             .or_else(|| {
                 generated_shape_appearance(doc, annotation, rect, &self.fonts, search)
             })
@@ -6113,8 +6115,11 @@ fn generated_annotation_appearance(
     acroform: Option<&torcular_syntax::Dictionary>,
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
+    // A widget inherits /FT, /Ff, /V, /DA, /MK and /BS from its field
+    // through the /Parent chain (ISO 32000-1 12.7.3.1).
     let mut current = Some(annotation);
-    let (mut field_type, mut value, mut da) = (None, None, None);
+    let (mut field_type, mut flags, mut value, mut da, mut mk) =
+        (None, 0i64, None, None, None);
     let mut depth = 0;
     while let Some(dict) = current {
         if depth > 32 {
@@ -6126,6 +6131,13 @@ fn generated_annotation_appearance(
                 .get(b"FT")
                 .ok()
                 .and_then(|object| object.as_name().ok());
+        }
+        if flags == 0 {
+            flags = dict
+                .get(b"Ff")
+                .ok()
+                .and_then(|object| object.as_i64().ok())
+                .unwrap_or(0);
         }
         if value.is_none() {
             value = dict
@@ -6141,84 +6153,546 @@ fn generated_annotation_appearance(
                 .and_then(|object| object.as_str().ok())
                 .map(crate::metadata::decode_pdf_string);
         }
+        if mk.is_none() {
+            mk = dict
+                .get_deref(b"MK", doc)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+                .cloned();
+        }
         current = dict
             .get(b"Parent")
             .ok()
             .and_then(|object| object.as_reference().ok())
             .and_then(|id| doc.get_dictionary(id).ok());
     }
-    if !matches!(field_type, Some(b"Tx") | Some(b"Ch")) {
+    let field_type = field_type?;
+    let is_push = field_type == b"Btn" && flags & 65536 != 0;
+    let is_radio = field_type == b"Btn" && flags & 32768 != 0;
+    let is_checkbox = field_type == b"Btn" && !is_push && !is_radio;
+    let is_combo = field_type == b"Ch" && flags & 131072 != 0;
+    if field_type != b"Tx" && field_type != b"Btn" && field_type != b"Ch" {
         return None;
     }
-    let value = value.filter(|value| !value.is_empty())?;
-    let da = da.or_else(|| {
-        acroform
-            .and_then(|acroform| acroform.get_deref(b"DA", doc).ok())
-            .and_then(|object| object.as_str().ok())
-            .map(crate::metadata::decode_pdf_string)
-    })?;
-    let width = rect.width() as f64 / 1_000_000.0;
-    let height = rect.height() as f64 / 1_000_000.0;
-    if width <= 0.0 || height <= 0.0 {
+
+    // /MK carries the colours and the caption; /BS the border.
+    let mk_colour = |key: &[u8]| -> Option<Vec<f64>> {
+        let array = mk
+            .as_ref()?
+            .get_deref(key, doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())?;
+        let values: Vec<f64> = array
+            .iter()
+            .filter_map(|object| {
+                doc.dereference(object)
+                    .ok()
+                    .and_then(|(_, object)| object.as_float().ok())
+            })
+            .map(f64::from)
+            .collect();
+        (!values.is_empty()).then_some(values)
+    };
+    let background = mk_colour(b"BG");
+    let border_colour = mk_colour(b"BC");
+    let caption = mk
+        .as_ref()
+        .and_then(|dict| dict.get_deref(b"CA", doc).ok())
+        .and_then(|object| object.as_str().ok())
+        .map(crate::metadata::decode_pdf_string);
+    let state = appearance_state(doc, annotation).unwrap_or_else(|| b"Off".to_vec());
+    let on = state != b"Off";
+
+    let style = free_text_border_style(doc, annotation);
+    let width = style.width;
+    let left = rect.left as f64 / 1_000_000.0;
+    let bottom = rect.bottom as f64 / 1_000_000.0;
+    let right = rect.right as f64 / 1_000_000.0;
+    let top = rect.top as f64 / 1_000_000.0;
+    if right <= left || top <= bottom {
         return None;
     }
-    // Escape the PDF literal string.
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '(' => escaped.push_str("\\("),
-            ')' => escaped.push_str("\\)"),
-            '\r' | '\n' => escaped.push(' '),
-            _ => escaped.push(ch),
+
+    let mut maps = generated_appearance_maps(annotation, BlendMode::Normal);
+    let mut content = String::from("/GS gs\n");
+
+    let da_text = da
+        .or_else(|| {
+            acroform
+                .and_then(|acroform| acroform.get_deref(b"DA", doc).ok())
+                .and_then(|object| object.as_str().ok())
+                .map(crate::metadata::decode_pdf_string)
+        })
+        .unwrap_or_else(|| "/Helv 0 Tf 0 0 0 rg".to_string());
+    let parsed = parse_default_appearance(&da_text).unwrap_or(DefaultAppearance {
+        font: b"Helv".to_vec(),
+        size: 0.0,
+        colour: Some(vec![0.0, 0.0, 0.0]),
+    });
+    let size = if parsed.size > 0.0 { parsed.size } else { 12.0 };
+    let text_colour = parsed
+        .colour
+        .clone()
+        .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+
+    // The symbol a widget shows when on, named by /MK /CA
+    // (CheckStyleFromCaption, forms.cpp:525-542).
+    let symbol = caption.as_deref().and_then(|caption| caption.chars().next());
+    let check_style = match symbol {
+        Some('4') => Some(CheckStyle::Check),
+        Some('8') => Some(CheckStyle::Cross),
+        Some('H') => Some(CheckStyle::Star),
+        Some('l') => Some(CheckStyle::Circle),
+        Some('n') => Some(CheckStyle::Square),
+        Some('u') => Some(CheckStyle::Diamond),
+        _ => None,
+    };
+    // A circle radio draws its own round border instead of the box
+    // (GenerateRadioButtonFormAP -> BuildRadioCircleStream).
+    let radio_circle =
+        is_radio && (check_style.is_none() || check_style == Some(CheckStyle::Circle));
+
+    // Background and border (GenerateTextFieldFormAP, forms.cpp:288-303): the
+    // background fills the box, a solid border strokes the box inset by half
+    // its width, and the other styles reuse the FreeText border drawing.
+    if let Some(background) = &background {
+        if radio_circle {
+            // The circle below paints it.
+        } else {
+        content.push_str("q\n");
+        content.push_str(&appearance_colour_string(background, true));
+        write_point(&mut content, (left, bottom));
+        content.push_str(&format!(
+            " {} {} re f\nQ\n",
+            appearance_number(right - left),
+            appearance_number(top - bottom)
+        ));
         }
     }
-    // Use the field's font size from `/DA`; a missing or zero size fits the
-    // box (the writer's generator has the full auto-size rules).
-    let mut font_size = da
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .find(|window| window[1] == "Tf")
-        .and_then(|window| window[0].parse::<f64>().ok())
-        .unwrap_or(0.0);
-    if font_size <= 0.0 {
-        font_size = (height * 0.7).clamp(4.0, 12.0);
+    if width > 0.0 && !radio_circle {
+        if let Some(border) = &border_colour {
+            let solid = matches!(style.style, FreeTextBorderStyle::Solid);
+            if solid {
+                let half = width / 2.0;
+                content.push_str("q\n");
+                content.push_str(&appearance_colour_string(border, false));
+                content.push_str(&appearance_number(width));
+                content.push_str(" w\n");
+                write_point(&mut content, (left + half, bottom + half));
+                content.push_str(&format!(
+                    " {} {} re s\nQ\n",
+                    appearance_number((right - left) - width),
+                    appearance_number((top - bottom) - width)
+                ));
+            } else {
+                emit_free_text_border(&mut content, &style, border, left, bottom, right, top);
+            }
+        }
     }
-    let baseline = (height - font_size).max(1.0) * 0.15 + font_size * 0.2;
-    let da = if da.trim().is_empty() {
-        format!("/Helv {font_size:.2} Tf 0 g")
+
+    // The body: the box inside the border (GenerateTextFieldFormAP:286).
+    let body_left = left + 2.0 * width;
+    let body_right = right - 2.0 * width;
+    let body_bottom = bottom + width;
+    let body_top = top - width;
+    let font = free_text_font(
+        doc,
+        &parsed.font,
+        &std::collections::BTreeMap::new(),
+        acroform,
+        search,
+    );
+    maps.fonts.insert(parsed.font.clone(), Arc::clone(&font));
+    let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
+
+    if is_checkbox || is_radio {
+        if radio_circle {
+            // A radio is a circle: the off state strokes it, the on state adds
+            // a filled dot at half the radius (GenerateRadioButtonFormAP).
+            let cx = (left + right) / 2.0;
+            let cy = (bottom + top) / 2.0;
+            let rx = (right - left) / 2.0;
+            let ry = (top - bottom) / 2.0;
+            if let Some(border) = &border_colour {
+                content.push_str("q\n");
+                content.push_str(&appearance_colour_string(border, false));
+                if width > 0.0 {
+                    content.push_str(&appearance_number(width));
+                    content.push_str(" w\n");
+                }
+                write_ellipse(&mut content, cx, cy, rx - width / 2.0, ry - width / 2.0);
+                content.push_str("S\nQ\n");
+            }
+            if on {
+                content.push_str("q\n");
+                content.push_str(&appearance_colour_string(&text_colour, true));
+                write_ellipse(
+                    &mut content,
+                    cx,
+                    cy,
+                    (rx - width) * 0.5,
+                    (ry - width) * 0.5,
+                );
+                content.push_str("f*\nQ\n");
+            }
+        } else if on {
+            if let Some(check_style) = check_style {
+                let checkbox_body = (left + width, bottom + width, right - width, top - width);
+                write_check_symbol(
+                    &mut content,
+                    check_style,
+                    checkbox_body,
+                    &text_colour,
+                    is_radio,
+                );
+            }
+        }
+    } else if field_type == b"Ch" && !is_combo {
+        // A list box draws every visible option from the top, the selected
+        // ones on the dark blue bar (GenerateListBoxAP, forms.cpp:196-262).
+        let options = annotation
+            .get_deref(b"Opt", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(|item| {
+                        let (_, item) = doc.dereference(item).ok()?;
+                        match item {
+                            Object::String(bytes, _) => {
+                                Some(crate::metadata::decode_pdf_string(bytes))
+                            }
+                            Object::Array(values) => values
+                                .get(1)
+                                .and_then(|value| doc.dereference(value).ok())
+                                .and_then(|(_, value)| value.as_str().ok())
+                                .map(crate::metadata::decode_pdf_string),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let selected = annotation
+            .get_deref(b"I", doc)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(|item| item.as_i64().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let top_index = annotation
+            .get(b"TI")
+            .and_then(Object::as_i64)
+            .unwrap_or(0)
+            .max(0) as usize;
+        // /I lists the selected indexes; a field that only carries /V selects
+        // the option whose text matches (CPDF_FormField::GetSelectedItems).
+        let selected = if selected.is_empty() {
+            value
+                .as_deref()
+                .and_then(|value| {
+                    options
+                        .iter()
+                        .position(|option| option == value)
+                        .map(|index| vec![index as i64])
+                })
+                .unwrap_or_default()
+        } else {
+            selected
+        };
+        let ascent = font.ascent * size;
+        let descent = -font.descent * size;
+        // The row pitch pdfium's CPVT uses for a single line.
+        let line_height = ascent - descent + 0.2 * size;
+        let mut baseline = body_top - ascent;
+        for (index, option) in options.iter().enumerate().skip(top_index) {
+            if baseline + descent < body_bottom {
+                break;
+            }
+            let is_selected = selected.iter().any(|value| *value == index as i64);
+            if is_selected {
+                content.push_str("q
+0 0.2 0.443 rg
+");
+                write_point(&mut content, (body_left, baseline + descent));
+                content.push_str(&format!(
+                    " {} {} re f
+Q
+",
+                    appearance_number(body_right - body_left),
+                    appearance_number(line_height)
+                ));
+            }
+            content.push_str("BT
+/");
+            content.push_str(&String::from_utf8_lossy(&parsed.font));
+            content.push(' ');
+            content.push_str(&appearance_number(size));
+            content.push_str(" Tf
+");
+            let colour = if is_selected {
+                vec![1.0, 1.0, 1.0]
+            } else {
+                text_colour.clone()
+            };
+            content.push_str(&appearance_colour_string(&colour, true));
+            content.push_str("1 0 0 1 ");
+            write_point(&mut content, (body_left + 2.0, baseline));
+            content.push_str(" Tm (");
+            let mut line = String::new();
+            escape_pdf_string(option, &mut line);
+            content.push_str(&line);
+            content.push_str(") Tj
+ET
+");
+            baseline -= line_height;
+        }
     } else {
-        da
-    };
-    let content = format!("q BT {da} 1 0 0 1 2 {baseline:.2} Tm ({escaped}) Tj ET Q");
-    let resources = acroform
-        .and_then(|acroform| acroform.get_deref(b"DR", doc).ok())
-        .cloned()
-        .unwrap_or_else(|| Object::Dictionary(Dictionary::default()));
-    let stream = torcular_syntax::lopdf::Stream::new(
-        dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Form",
-            "BBox" => vec![
-                Object::Integer(0),
-                Object::Integer(0),
-                Object::Real(width as f32),
-                Object::Real(height as f32),
-            ],
-            "Resources" => resources,
+        let text = if is_push {
+            caption.clone().unwrap_or_default()
+        } else {
+            value.clone().unwrap_or_default()
+        };
+        let text = collapse_free_text(&text);
+        if !text.is_empty() {
+            let text_width = free_text_line_width(&text, &font, size);
+            let body_width = (body_right - body_left).max(0.0);
+            let x = body_left
+                + if is_push {
+                    ((body_width - text_width) / 2.0).max(0.0)
+                } else {
+                    match align {
+                        1 => ((body_width - text_width) / 2.0).max(0.0),
+                        2 => (body_width - text_width).max(0.0),
+                        _ => 0.0,
+                    }
+                };
+            let ascent = font.ascent * size;
+            let descent = -font.descent * size;
+            let baseline = if is_push {
+                (body_bottom + body_top) / 2.0 - (ascent - descent) / 2.0
+            } else {
+                body_top - ascent
+            };
+            content.push_str("BT\n/");
+            content.push_str(&String::from_utf8_lossy(&parsed.font));
+            content.push(' ');
+            content.push_str(&appearance_number(size));
+            content.push_str(" Tf\n");
+            content.push_str(&appearance_colour_string(&text_colour, true));
+            content.push_str("1 0 0 1 ");
+            write_point(&mut content, (x, baseline));
+            content.push_str(" Tm (");
+            let mut line = String::new();
+            escape_pdf_string(&text, &mut line);
+            content.push_str(&line);
+            content.push_str(") Tj\nET\n");
+        }
+        if is_combo {
+            // The dropdown button: a 6-unit triangle just inside the border
+            // (GenerateComboBoxAP, forms.cpp:150-170).
+            let button_right = right - width;
+            let centre_x = button_right - 8.0;
+            let centre_y = (bottom + top) / 2.0;
+            if button_right - left > 16.0 && top - bottom > 6.0 {
+                content.push_str("q\n0 g\n");
+                write_point(&mut content, (centre_x - 3.0, centre_y + 1.5));
+                content.push_str(" m\n");
+                write_point(&mut content, (centre_x + 3.0, centre_y + 1.5));
+                content.push_str(" l\n");
+                write_point(&mut content, (centre_x, centre_y - 1.5));
+                content.push_str(" l f\nQ\n");
+            }
+        }
+    }
+
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(rect),
+            group: None,
+            resources: Arc::new(maps),
         },
-        content.into_bytes(),
-    );
-    let mut cache = ResourceCache::default();
-    let form = form_data(doc, &stream, 0, search, false, &mut cache)?;
-    let bbox = Rect::new(
-        0,
-        0,
-        to_micro(width),
-        to_micro(height),
-    );
-    Some((form, bbox))
+        rect,
+    ))
+}
+
+/// The symbol styles a check box or radio button can show
+/// (CheckStyleFromCaption, cpdf_appearancegenerator_forms.cpp:523-542).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckStyle {
+    Check,
+    Cross,
+    Star,
+    Circle,
+    Square,
+    Diamond,
+}
+
+/// One ellipse through four Bezier quarters (GenerateRadioButtonFormAP).
+fn write_ellipse(content: &mut String, cx: f64, cy: f64, rx: f64, ry: f64) {
+    const KAPPA: f64 = 0.5523;
+    let dx = KAPPA * rx;
+    let dy = KAPPA * ry;
+    write_point(content, (cx, cy + ry));
+    content.push_str(" m\n");
+    write_point(content, (cx + dx, cy + ry));
+    content.push(' ');
+    write_point(content, (cx + rx, cy + dy));
+    content.push(' ');
+    write_point(content, (cx + rx, cy));
+    content.push_str(" c\n");
+    write_point(content, (cx + rx, cy - dy));
+    content.push(' ');
+    write_point(content, (cx + dx, cy - ry));
+    content.push(' ');
+    write_point(content, (cx, cy - ry));
+    content.push_str(" c\n");
+    write_point(content, (cx - dx, cy - ry));
+    content.push(' ');
+    write_point(content, (cx - rx, cy - dy));
+    content.push(' ');
+    write_point(content, (cx - rx, cy));
+    content.push_str(" c\n");
+    write_point(content, (cx - rx, cy + dy));
+    content.push(' ');
+    write_point(content, (cx - dx, cy + ry));
+    content.push(' ');
+    write_point(content, (cx, cy + ry));
+    content.push_str(" c\nh\n");
+}
+
+/// The symbol of the given style centred in the body box (CheckSymbolRect and
+/// WriteCheckSymbol, cpdf_appearancegenerator_forms.cpp:559-681).  A cross is
+/// stroked, every other symbol filled.
+fn write_check_symbol(
+    content: &mut String,
+    style: CheckStyle,
+    body: (f64, f64, f64, f64),
+    colour: &[f64],
+    radio: bool,
+) {
+    let (left, bottom, right, top) = body;
+    let size = (right - left).min(top - bottom);
+    let cx = (left + right) / 2.0;
+    let cy = (bottom + top) / 2.0;
+    let scale = match style {
+        CheckStyle::Check | CheckStyle::Cross => 1.0,
+        CheckStyle::Circle if radio => 0.5,
+        _ => 2.0 / 3.0,
+    };
+    let half = size * scale / 2.0;
+    let (left, bottom, right, top) = (cx - half, cy - half, cx + half, cy + half);
+    let width = right - left;
+    let height = top - bottom;
+    content.push_str("q\n");
+    content.push_str(&appearance_colour_string(
+        colour,
+        style == CheckStyle::Cross,
+    ));
+    match style {
+        CheckStyle::Check => {
+            const POINTS: [[(f64, f64); 3]; 8] = [
+                [(0.28, 0.52), (0.27, 0.48), (0.29, 0.40)],
+                [(0.30, 0.33), (0.31, 0.29), (0.31, 0.28)],
+                [(0.39, 0.28), (0.49, 0.29), (0.77, 0.67)],
+                [(0.76, 0.68), (0.78, 0.69), (0.76, 0.75)],
+                [(0.76, 0.75), (0.73, 0.80), (0.68, 0.75)],
+                [(0.68, 0.74), (0.68, 0.74), (0.44, 0.47)],
+                [(0.43, 0.47), (0.40, 0.47), (0.41, 0.58)],
+                [(0.40, 0.60), (0.28, 0.66), (0.30, 0.56)],
+            ];
+            const BEZIER: f64 = 0.5523;
+            let point = |p: (f64, f64)| (left + p.0 * width, bottom + p.1 * height);
+            write_point(content, point(POINTS[0][0]));
+            content.push_str(" m\n");
+            for index in 0..POINTS.len() {
+                let row = POINTS[index];
+                let next = POINTS[(index + 1) % POINTS.len()][0];
+                let start = point(row[0]);
+                let control1 = point(row[1]);
+                let control2 = point(row[2]);
+                let end = point(next);
+                write_point(
+                    content,
+                    (
+                        start.0 + (control1.0 - start.0) * BEZIER,
+                        start.1 + (control1.1 - start.1) * BEZIER,
+                    ),
+                );
+                content.push(' ');
+                write_point(
+                    content,
+                    (
+                        end.0 + (control2.0 - end.0) * BEZIER,
+                        end.1 + (control2.1 - end.1) * BEZIER,
+                    ),
+                );
+                content.push(' ');
+                write_point(content, end);
+                content.push_str(" c\n");
+            }
+            content.push_str("f\n");
+        }
+        CheckStyle::Cross => {
+            write_point(content, (left, top));
+            content.push_str(" m\n");
+            write_point(content, (right, bottom));
+            content.push_str(" l\n");
+            write_point(content, (left, bottom));
+            content.push_str(" m\n");
+            write_point(content, (right, top));
+            content.push_str(" l S\n");
+        }
+        CheckStyle::Diamond => {
+            write_point(content, (left, cy));
+            content.push_str(" m\n");
+            write_point(content, (cx, top));
+            content.push_str(" l\n");
+            write_point(content, (right, cy));
+            content.push_str(" l\n");
+            write_point(content, (cx, bottom));
+            content.push_str(" l h f\n");
+        }
+        CheckStyle::Square => {
+            write_point(content, (left, top));
+            content.push_str(" m\n");
+            write_point(content, (right, top));
+            content.push_str(" l\n");
+            write_point(content, (right, bottom));
+            content.push_str(" l\n");
+            write_point(content, (left, bottom));
+            content.push_str(" l h f\n");
+        }
+        CheckStyle::Circle => {
+            write_ellipse(content, cx, cy, (right - left) / 2.0, (top - bottom) / 2.0);
+            content.push_str("f\n");
+        }
+        CheckStyle::Star => {
+            let radius = height / (1.0 + (std::f64::consts::PI / 5.0).cos());
+            let mut tips = Vec::new();
+            let mut angle = std::f64::consts::PI / 10.0;
+            for _ in 0..5 {
+                tips.push((cx + radius * angle.cos(), cy + radius * angle.sin()));
+                angle += std::f64::consts::PI * 2.0 / 5.0;
+            }
+            write_point(content, tips[0]);
+            content.push_str(" m\n");
+            for index in [2usize, 4, 1, 3] {
+                write_point(content, tips[index]);
+                content.push_str(" l\n");
+            }
+            content.push_str("h f\n");
+        }
+    }
+    content.push_str("Q\n");
 }
 
 /// The appearance state a widget selects: `/AS`, then `/V` on the widget or
@@ -10201,6 +10675,71 @@ end
         assert_eq!(bbox.bottom, 98_000_000, "{bbox:?}");
         assert_eq!(bbox.right, 202_000_000, "{bbox:?}");
         assert_eq!(bbox.top, 182_000_000, "{bbox:?}");
+    }
+
+    #[test]
+    fn widget_without_ap_generates_its_box_and_value() {
+        // GenerateTextFieldFormAP: /MK /BG fills the box, /MK /BC strokes it
+        // inset by half the border width, and /V draws at the /DA size
+        // (cpdf_appearancegenerator_forms.cpp:263-330).
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 630.into()],
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 1 rg"),
+            "V" => Object::string_literal("Hello"),
+            "MK" => dictionary! {
+                "BG" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(0.0)],
+                "BC" => vec![Object::Real(0.0), Object::Real(0.0), Object::Real(0.0)],
+            },
+            "BS" => dictionary! { "W" => 1, "S" => "S" },
+        });
+        let mut annotation = doc.get_dictionary(annot_id).unwrap().clone();
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", vec![Object::Reference(annot_id)]);
+        let acroform = None;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 630_000_000);
+        let (form, bbox) = generated_annotation_appearance(
+            &doc,
+            &annotation,
+            rect,
+            acroform,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated widget");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.starts_with("/GS gs"), "{content}");
+        assert!(content.contains("1 1 0 rg"), "background: {content}");
+        assert!(content.contains("re f"), "background: {content}");
+        assert!(content.contains(" re s"), "solid border: {content}");
+        assert!(content.contains("(Hello) Tj"), "{content}");
+        assert!(content.contains("0 0 1 rg"), "the /DA colour: {content}");
+        assert_eq!(bbox, rect);
+
+        // A checked box draws the check mark instead of a value
+        // (CheckStyleFromCaption '4' and GenerateCheckmarkPath).
+        annotation.set("FT", Object::Name(PdfName::from("Btn")));
+        annotation.set("AS", Object::Name(PdfName::from("Yes")));
+        annotation.set("MK", dictionary! {
+            "BG" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(1.0)],
+            "BC" => vec![Object::Real(0.0), Object::Real(0.0), Object::Real(0.0)],
+            "CA" => Object::string_literal("4"),
+        });
+        annotation.remove(b"V");
+        let (form, _bbox) = generated_annotation_appearance(
+            &doc,
+            &annotation,
+            rect,
+            acroform,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated check box");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains(" c\n"), "the check curves: {content}");
+        assert!(!content.contains("Tj"), "no text: {content}");
     }
 
     #[test]
