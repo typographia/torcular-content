@@ -543,46 +543,58 @@ impl FontRequest {
             _ => Vec::new(),
         };
         candidates.push(self.family.as_str());
-        // A known CJK family never falls back to the western generic faces:
-        // those lack CJK glyphs entirely, so the runs would render nothing.
-        // Follow pdf.js's generic choice (sans-serif unless the descriptor
-        // says serif) and keep the other style behind it so a bundle that
-        // ships only one CJK face still resolves.
+        // pdfium's Linux CJK alias table (core/fxge/linux/fx_linux_impl.cpp:
+        // 36-57,91-138): the Windows family name comes first, then the
+        // packaged faces pdfium falls back to for that language, before any
+        // generic CJK face.
+        candidates.extend_from_slice(linux_cjk_aliases(&key));
+        // A CJK family takes the CJK faces first — the language decides the
+        // order, so a Japan1 font reaches a Japanese face before the Chinese
+        // ones — and keeps the western generic behind them as the last
+        // resort, which is what pdfium's folder lookup does when no CJK face
+        // is installed (`FindFont(..., bCJK)`, cfx_folderfontinfo.cpp).
+        const CJK_SERIF: &[&str] = &[
+            "Noto Serif CJK SC",
+            "Noto Serif CJK TC",
+            "Noto Serif CJK",
+            "Source Han Serif",
+            "AR PL UMing",
+            "SimSun",
+            "NSimSun",
+        ];
+        const CJK_SANS: &[&str] = &[
+            "Noto Sans CJK SC",
+            "Noto Sans CJK",
+            "Source Han Sans",
+            "WenQuanYi Zen Hei",
+            "SimHei",
+            "Microsoft YaHei",
+        ];
         if is_cjk_family(&key) {
-            const CJK_SERIF: &[&str] = &[
-                "Noto Serif CJK SC",
-                "Noto Serif CJK TC",
-                "Noto Serif CJK",
-                "Source Han Serif",
-                "AR PL UMing",
-                "SimSun",
-                "NSimSun",
-            ];
-            const CJK_SANS: &[&str] = &[
-                "Noto Sans CJK SC",
-                "Noto Sans CJK",
-                "Source Han Sans",
-                "WenQuanYi Zen Hei",
-                "SimHei",
-                "Microsoft YaHei",
-            ];
-            if self.serif {
-                candidates.extend_from_slice(CJK_SERIF);
-                candidates.extend_from_slice(CJK_SANS);
-            } else {
-                candidates.extend_from_slice(CJK_SANS);
-                candidates.extend_from_slice(CJK_SERIF);
+            let mut serif: Vec<&str> = Vec::new();
+            let mut sans: Vec<&str> = Vec::new();
+            if is_japanese_family(&key) {
+                serif.extend_from_slice(&["Noto Serif CJK JP", "Source Han Serif JP", "Yu Mincho"]);
+                sans.extend_from_slice(&["Noto Sans CJK JP", "Source Han Sans JP", "Yu Gothic", "Meiryo"]);
             }
-        } else {
-            let generic: &[&str] = if self.monospace {
-                &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"]
-            } else if self.serif {
-                &["Liberation Serif", "DejaVu Serif", "Noto Serif"]
+            serif.extend_from_slice(CJK_SERIF);
+            sans.extend_from_slice(CJK_SANS);
+            if self.serif {
+                candidates.extend(serif);
+                candidates.extend(sans);
             } else {
-                &["Liberation Sans", "DejaVu Sans", "Noto Sans"]
-            };
-            candidates.extend_from_slice(generic);
+                candidates.extend(sans);
+                candidates.extend(serif);
+            }
         }
+        let generic: &[&str] = if self.monospace {
+            &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"]
+        } else if self.serif {
+            &["Liberation Serif", "DejaVu Serif", "Noto Serif"]
+        } else {
+            &["Liberation Sans", "DejaVu Sans", "Noto Sans"]
+        };
+        candidates.extend_from_slice(generic);
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         for candidate in candidates {
@@ -1642,9 +1654,10 @@ fn pdfjs_serif_name(base_name: &str) -> bool {
 
 fn is_cjk_family(normalized_family: &str) -> bool {
     // Known CJK family names: Song/Kai/Fang are brush or song style,
-    // Hei/YaHei/Gothic are sans.  The style itself now comes from the font
-    // descriptor's /Flags (see FontRequest), matching pdf.js; this table only
-    // decides whether the western generic faces can be skipped.
+    // Hei/YaHei/Gothic are sans, Mincho/Batang are the Japanese and Korean
+    // song faces.  The style itself now comes from the font descriptor's
+    // /Flags (see FontRequest), matching pdf.js; this table only decides
+    // whether the western generic faces can be skipped.
     const SERIF: &[&str] = &[
         "simsun",
         "nsimsun",
@@ -1658,6 +1671,9 @@ fn is_cjk_family(normalized_family: &str) -> bool {
         "fangsong",
         "ming",
         "uming",
+        "mincho",
+        "batang",
+        "myeongjo",
     ];
     const SANS: &[&str] = &[
         "simhei",
@@ -1666,10 +1682,89 @@ fn is_cjk_family(normalized_family: &str) -> bool {
         "microsoftyahei",
         "yahei",
         "msung",
-        "gothic",
         "hei",
+        "gulim",
+        "dotum",
+        "malgun",
+        "meiryo",
+        "nanum",
     ];
     SERIF.iter().chain(SANS).any(|alias| normalized_family.contains(alias))
+        || is_japanese_family(normalized_family)
+}
+
+/// Whether a normalized family name is one of the Japanese faces pdfium's
+/// Linux table knows (`GetJapanesePreference`, fx_linux_impl.cpp:59-79).
+fn is_japanese_family(normalized_family: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "msgothic",
+        "mspgothic",
+        "msmincho",
+        "mspmincho",
+        "takaogothic",
+        "takaopgothic",
+        "takaomincho",
+        "takaopmincho",
+        "ipagothic",
+        "ipapgothic",
+        "ipamincho",
+        "ipapmincho",
+        "vlgothic",
+        "vlpgothic",
+        "kochigothic",
+        "kochimincho",
+        "yugothic",
+        "yumincho",
+        "gothicbbb",
+        "meiryo",
+        "hiragino",
+        "osaka",
+    ];
+    NAMES
+        .iter()
+        .any(|alias| normalized_family.contains(alias))
+}
+
+/// The Linux faces pdfium falls back to for a CJK family name
+/// (core/fxge/linux/fx_linux_impl.cpp:36-57): the Japanese table is picked by
+/// the requested face (Mincho vs Gothic, proportional forms first), the
+/// Chinese and Korean lists are flat.
+fn linux_cjk_aliases(normalized_family: &str) -> &'static [&'static str] {
+    const JP_PGOTHIC: &[&str] = &["TakaoPGothic", "VL PGothic", "IPAPGothic", "VL Gothic"];
+    const JP_GOTHIC: &[&str] = &["TakaoGothic", "VL Gothic", "IPAGothic", "Kochi Gothic"];
+    const JP_PMINCHO: &[&str] = &["TakaoPMincho", "IPAPMincho", "VL Gothic", "Kochi Mincho"];
+    const JP_MINCHO: &[&str] = &["TakaoMincho", "IPAMincho", "VL Gothic", "Kochi Mincho"];
+    const GB: &[&str] = &["AR PL UMing CN Light", "WenQuanYi Micro Hei", "AR PL UKai CN"];
+    const B5: &[&str] = &["AR PL UMing TW Light", "WenQuanYi Micro Hei", "AR PL UKai TW"];
+    const HG: &[&str] = &["UnDotum"];
+    if is_japanese_family(normalized_family) {
+        if normalized_family.contains("pgothic") {
+            return JP_PGOTHIC;
+        }
+        if normalized_family.contains("gothic") {
+            return JP_GOTHIC;
+        }
+        if normalized_family.contains("pmincho") {
+            return JP_PMINCHO;
+        }
+        return JP_MINCHO;
+    }
+    if ["simsun", "nsimsun", "stsong", "song", "sung", "simhei", "heiti", "yahei", "fangsong"]
+        .iter()
+        .any(|alias| normalized_family.contains(alias))
+    {
+        return GB;
+    }
+    if ["ming", "uming", "kai", "ukai"].iter().any(|alias| normalized_family.contains(alias)) {
+        return B5;
+    }
+    if ["batang", "gulim", "dotum", "malgun", "nanum", "undotum"]
+        .iter()
+        .any(|alias| normalized_family.contains(alias))
+    {
+        return HG;
+    }
+    &[]
 }
 
 /// Ranks an installed face as a CJK fallback for the requested style.
@@ -1909,11 +2004,43 @@ mod tests {
     }
 
     #[test]
+    fn japanese_families_follow_pdfiums_linux_alias_table() {
+        // core/fxge/linux/fx_linux_impl.cpp:36-41: MS Mincho -> TakaoMincho,
+        // IPAMincho, ...; MS Gothic -> TakaoGothic, ...  A Japanese /BaseFont
+        // (or a Japan1 CID font, which font.rs requests as `MS Mincho`) must
+        // not fall through to a Latin face.
+        assert_eq!(linux_cjk_aliases("msmincho")[0], "TakaoMincho");
+        assert_eq!(linux_cjk_aliases("mspmincho")[0], "TakaoPMincho");
+        assert_eq!(linux_cjk_aliases("msgothic")[0], "TakaoGothic");
+        assert_eq!(linux_cjk_aliases("mspgothic")[0], "TakaoPGothic");
+        assert!(is_cjk_family("msmincho"));
+        assert!(is_cjk_family("msgothic"));
+        assert!(is_cjk_family("yumincho"));
+        // A western face whose name merely ends in "Gothic" keeps the
+        // generic list: it must not borrow the Japanese alias table.
+        assert!(!is_cjk_family("centurygothic"));
+        assert!(linux_cjk_aliases("centurygothic").is_empty());
+
+        let candidates = FontRequest::from_base_font("MS Mincho").candidates();
+        let takao = candidates
+            .iter()
+            .position(|name| name == "TakaoMincho")
+            .unwrap_or_else(|| panic!("MS Mincho candidates: {candidates:?}"));
+        let noto = candidates
+            .iter()
+            .position(|name| name == "Noto Serif CJK SC")
+            .unwrap_or_else(|| panic!("MS Mincho candidates: {candidates:?}"));
+        assert!(takao < noto, "pdfium's Linux faces come first: {candidates:?}");
+    }
+
+    #[test]
     fn cjk_family_aliases_resolve_to_installed_cjk_faces() {
         // The CLI search includes installed system fonts; the bundled package
         // has no CJK faces, so this test needs the environment scan.
         let search = FontSearch::from_environment();
-        for family in ["STKaiti", "SimSun", "KaiTi", "SimHei"] {
+        for family in [
+            "STKaiti", "SimSun", "KaiTi", "SimHei", "MS Mincho", "MS Gothic", "Yu Mincho",
+        ] {
             let request = FontRequest::from_base_font(family);
             let resolved = search.resolve(&request);
             let font = resolved.unwrap_or_else(|| panic!("{family} did not resolve"));
