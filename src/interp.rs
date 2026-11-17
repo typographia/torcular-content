@@ -1681,6 +1681,14 @@ impl Interpreter {
             }
             "d" => {
                 if let Some(Object::Array(array)) = operands.first() {
+                    // An empty array is a valid pattern meaning "solid":
+                    // CPDF_AllStates::SetLineDash stores whatever the array
+                    // holds (cpdf_allstates.cpp:34-37), so `[] 0 d` clears
+                    // a dash instead of leaving the previous one in place.
+                    if array.is_empty() {
+                        self.dash.clear();
+                        self.dash_offset = 0.0;
+                    }
                     let mut values = Vec::with_capacity(array.len());
                     let mut valid = !array.is_empty();
                     for item in array {
