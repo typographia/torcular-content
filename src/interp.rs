@@ -1010,7 +1010,16 @@ impl Interpreter {
                     clip_segments: None,
                     clip_even_odd: false,
                     alpha: Some(invocation_alpha),
-                    blend: self.blend,
+                    // pdfium composites a form's transparency group with the
+                    // *form object's* blend mode, and the content parser does
+                    // not copy /BM into a form object (cpdf_renderstatus.cpp:
+                    // 680 reads pPageObj->general_state()).  The /BM from an
+                    // ExtGState therefore stays inside the group, where it
+                    // applies to each mark against the group backdrop: a
+                    // Screen form over white paints its own colour at
+                    // group_alpha (group_xobject.pdf: 0.75 cyan over white
+                    // gives 64,255,255, not white).
+                    blend: BlendMode::Normal,
                     isolated: group.isolated,
                     knockout: group.knockout,
                     soft_mask: None,
@@ -1019,20 +1028,7 @@ impl Interpreter {
                     soft_mask_backdrop: None,
                     ops: Vec::new(),
                 });
-                // pdfium paints the group's contents with the graphics
-                // state AS INHERITED at Do (CPDF_RenderStatus::
-                // ProcessTransparency renders the object with its own
-                // state; the fill inside carries ca) and then multiplies
-                // the buffer by group_alpha at composite
-                // (cpdf_renderstatus.cpp:796-798): a ca of 0.5 around a
-                // grouped form therefore composites 0.5 x 0.5 = 0.25.
-                // Only the blend resets — the composite applies the group's
-                // blend once and blending inside a (transparent) buffer is
-                // a no-op anyway.
-                let saved_blend = self.blend;
-                self.blend = BlendMode::Normal;
                 let _ = self.run(&form.content);
-                self.blend = saved_blend;
                 let frame = self.frames.pop().expect("pushed above");
                 self.push_frame_to_parent(frame);
             } else {
@@ -6720,6 +6716,30 @@ fn image_data_depth(
             palette = Some(Arc::new(colors));
         }
         ImageColorSpace::Indexed
+    } else if matches!(color_name.as_deref(), Some(b"Separation"))
+        || matches!(color_name.as_deref(), Some(b"DeviceN"))
+    {
+        // A Separation (or single-component DeviceN) image stores one tint
+        // sample per pixel; the colour comes from the tint transform and its
+        // alternate space.  Fold the whole 0..1 range into a 256-entry
+        // palette so the renderer's Indexed path applies it unchanged.
+        match color_object.and_then(|object| parse_color_space(doc, object)) {
+            Some(space) if space.components() == 1 => {
+                let mut colors = Vec::with_capacity(256);
+                for index in 0..256usize {
+                    let tint = index as f32 / 255.0;
+                    let rgba = space.to_rgba(&[tint]);
+                    colors.push([
+                        (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ]);
+                }
+                palette = Some(Arc::new(colors));
+                ImageColorSpace::Indexed
+            }
+            _ => ImageColorSpace::Rgb,
+        }
     } else {
         color_name
             .map(|name| {
