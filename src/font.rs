@@ -1554,10 +1554,37 @@ impl Font {
             return None;
         }
         if let Some(data) = &self.font_data {
-            let font = FontRef::new(data).ok()?;
-            let gid = self.glyph_id(&font, code, code_len)?;
-            let hinted = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf);
-            return Some((Arc::clone(data), 0, gid, hinted));
+            if let Ok(font) = FontRef::new(data) {
+                let gid = self.glyph_id(&font, code, code_len)?;
+                let hinted = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf);
+                return Some((Arc::clone(data), 0, gid, hinted));
+            }
+            // A bare CFF (/Type1C) is not an sfnt, so skrifa cannot open it.
+            // FreeType can, and pdfium rasterises such a face through it with
+            // FT_LOAD_NO_HINTING (cfx_face.cpp), addressing the glyph through
+            // the CFF charset - the same index the outline path uses.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let gid = self.cff_glyph_index(code, code_len)?;
+                return Some((Arc::clone(data), 0, gid, false));
+            }
+        }
+        // A bare Type 1 program (/FontFile) has no sfnt tables, so skrifa
+        // cannot open it and the glyph used to fall back to an outline.  pdfium
+        // rasterises it with FreeType and addresses the glyph by the name the
+        // encoding produced (cpdf_type1font.cpp, FT_Get_Name_Index), with
+        // FT_LOAD_NO_HINTING for a Type 1 face (cfx_face.cpp).  Handing it to
+        // the same bitmap path is what makes the text gamma apply; without it
+        // every Type 1 stem came out about 1.5% lighter than the reference.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(data) = &self.type1_data {
+            let name = self
+                .simple_glyph_names
+                .get(code as usize)
+                .filter(|name| !name.is_empty())
+                .cloned()?;
+            let gid = torcular_freetype::glyph_index_by_name(data, 0, &name)?;
+            return Some((Arc::clone(data), 0, gid, false));
         }
         let substitute = self.substitute.as_ref()?;
         let index = substitute.face_index();
@@ -2231,10 +2258,26 @@ impl Font {
             return true;
         }
         if let Some(font) = &self.parsed_cff {
-            let cid = self.cid(code) as usize;
-            let gid = if font.is_cid {
-                font.cid_to_gid.get(cid).copied()
-            } else {
+            let Some(gid) = self.cff_glyph_index(code, 1) else {
+                return false;
+            };
+            return self.cff_outline_to(font, gid, size, pen);
+        }
+        false
+    }
+
+    /// The glyph index an embedded CFF program uses for a character code.
+    ///
+    /// The PDF /Encoding /Differences is authoritative over the CFF's own
+    /// /Encoding, which producers often leave as a standard encoding unrelated
+    /// to the subset codes, and subset charsets spell glyphs uniXXXX often
+    /// enough that the ToUnicode text is tried as well.
+    fn cff_glyph_index(&self, code: u32, code_len: u8) -> Option<u32> {
+        let font = self.parsed_cff.as_ref()?;
+        let cid = self.cid(code) as usize;
+        let gid = if font.is_cid {
+            font.cid_to_gid.get(cid).copied()
+        } else {
                 // The PDF `/Encoding /Differences` is authoritative over the
                 // CFF's built-in `/Encoding`, which PDF producers often leave
                 // as a standard encoding unrelated to the subset codes.
@@ -2253,20 +2296,15 @@ impl Font {
                 // Differences name is `lessequal` still finds the charset
                 // entry `uni2264`.
                 let by_unicode = self
-                    .decode(code, 1)
+                    .decode(code, code_len)
                     .chars()
                     .find_map(|ch| charset_pos_by_unicode(&font.charset, u32::from(ch)));
-                by_name
-                    .or(by_unicode)
-                    .or_else(|| font.encoding.get(cid).copied())
-                    .filter(|gid| *gid != 0)
-            };
-            let Some(gid) = gid else {
-                return false;
-            };
-            return self.cff_outline_to(font, u32::from(gid), size, pen);
-        }
-        false
+            by_name
+                .or(by_unicode)
+                .or_else(|| font.encoding.get(cid).copied())
+                .filter(|gid| *gid != 0)
+        };
+        gid.map(u32::from)
     }
 
     fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
@@ -4390,6 +4428,52 @@ mod tests {
         assert_eq!(first_char_glyph(33, 32), 0);
     }
 
+    /// A Type 1 font whose outlines are a bare CFF (/FontFile3 /Type1C) has no
+    /// sfnt tables, so skrifa cannot open it and the glyph used to fall back
+    /// to an outline.  pdfium rasterises such a face with FreeType, unhinted,
+    /// and applies its text gamma; drawing the outline instead left every stem
+    /// about 1.5% lighter (3bigpreview 0.0132 -> 0.0054 once routed).  The
+    /// bundled FoxitSans CFF is the fixture.
+    #[test]
+    fn a_type1c_face_is_rasterised_through_freetype() {
+        let mut doc = Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! {},
+            include_bytes!("../data/fonts/FoxitSans.cff").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "FoxitSans",
+            "Flags" => 4,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+            "FontFile3" => file_id,
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "FoxitSans",
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![600.into()],
+            "Encoding" => "WinAnsiEncoding",
+            "FontDescriptor" => descriptor_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert!(
+            font.cff_glyph_index(65, 1).is_some(),
+            "the CFF charset must resolve the code for A"
+        );
+        let face = font
+            .render_face(65, 1)
+            .expect("a Type1C face must reach the bitmap path");
+        assert!(!face.3, "a CFF face loads unhinted");
+    }
+
     #[test]
     fn missing_widths_use_face_advance_and_missing_width() {
         let mut doc = torcular_syntax::lopdf::Document::new();
@@ -6062,4 +6146,5 @@ mod notdef_tests {
         assert!(!notdef_gate(true, false));
         assert!(notdef_gate(true, true));
     }
+
 }
