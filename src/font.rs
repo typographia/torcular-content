@@ -1578,11 +1578,22 @@ impl Font {
         // every Type 1 stem came out about 1.5% lighter than the reference.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(data) = &self.type1_data {
+            // Without /Encoding /Differences the code has no name from the
+            // PDF side; pdfium then falls back to the program's built-in
+            // encoding (cpdf_type1font.cpp), which is what the outline path
+            // already uses.
             let name = self
                 .simple_glyph_names
                 .get(code as usize)
                 .filter(|name| !name.is_empty())
-                .cloned()?;
+                .cloned()
+                .or_else(|| {
+                    self.parsed_type1
+                        .as_ref()
+                        .and_then(|font| font.encoding.get(code as usize))
+                        .filter(|name| !name.is_empty())
+                        .cloned()
+                })?;
             let gid = torcular_freetype::glyph_index_by_name(data, 0, &name)?;
             return Some((Arc::clone(data), 0, gid, false));
         }
