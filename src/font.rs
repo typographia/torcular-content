@@ -4485,6 +4485,47 @@ mod tests {
         assert!(!face.3, "a CFF face loads unhinted");
     }
 
+    /// A bare Type 1 program (/FontFile) with no /Encoding has no name from
+    /// the PDF side, so the bitmap path has to take the program's built-in
+    /// encoding - which is what pdfium does (cpdf_type1font.cpp) and what our
+    /// outline path already used.  example_065 is the page that exposed the
+    /// gap: 313 glyphs of outline text, 0.0072 -> 0.0003 once routed.
+    #[test]
+    fn a_bare_type1_face_without_differences_uses_its_builtin_names() {
+        let mut doc = Document::new();
+        let file_id = doc.add_object(Stream::new(
+            dictionary! {},
+            include_bytes!("../data/fonts/FoxitSansMM.t1").to_vec(),
+        ));
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "FoxitSansMM",
+            "Flags" => 4,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+            "FontFile" => file_id,
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "FoxitSansMM",
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![600.into()],
+            "FontDescriptor" => descriptor_id,
+        });
+        let dict = doc
+            .get_object(font_id)
+            .and_then(Object::as_dict)
+            .unwrap()
+            .clone();
+        let font = Font::from_dict(&doc, &dict);
+        assert!(font.simple_glyph_names.iter().all(|name| name.is_empty()));
+        let face = font
+            .render_face(65, 1)
+            .expect("a bare Type 1 face must reach the bitmap path");
+        assert!(!face.3, "a Type 1 face loads unhinted");
+    }
+
     #[test]
     fn missing_widths_use_face_advance_and_missing_width() {
         let mut doc = torcular_syntax::lopdf::Document::new();
