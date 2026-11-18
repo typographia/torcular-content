@@ -14089,6 +14089,107 @@ end
     }
 
 
+    /// ISO 32000-1 9.6.5 paints a Type3 glyph by interpreting its CharProc in
+    /// the graphics state in force, and 8.6.8 lets the fill colour be a
+    /// pattern, so a glyph description that just fills a path takes the
+    /// pattern.  pdfium cannot: ProcessType3Text reduces the text fill colour
+    /// to an ARGB and GetFillArgbForType3 returns 0 for a pattern
+    /// (cpdf_renderstatus.cpp:524-533), so it paints nothing.  We follow the
+    /// standard; bug_743 is the corpus page that shows the difference and the
+    /// item in docs/notes/raster-parity.md.
+    #[test]
+    fn a_type3_charproc_inherits_a_pattern_fill() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 1.into(), 0.into()],
+            "C1" => vec![1.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Function" => function_id,
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "PatternType" => 2,
+            "Shading" => shading_id,
+        });
+        let proc_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 10 10 re f".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "FontMatrix" => vec![
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ],
+            "CharProcs" => dictionary! { "A" => Object::Reference(proc_id) },
+            "Encoding" => dictionary! {
+                "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec().into())],
+            },
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![10.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P1 scn BT /F1 12 Tf 10 10 Td (A) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        fn paints_a_shading(ops: &[DrawOp]) -> bool {
+            ops.iter().any(|op| match op {
+                DrawOp::Shading { .. } => true,
+                DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } | DrawOp::SoftMask { ops, .. } => {
+                    paints_a_shading(ops)
+                }
+                _ => false,
+            })
+        }
+        let shaded = paints_a_shading(&display_list.ops);
+        assert!(
+            shaded,
+            "the CharProc must paint the pattern, not drop the glyph: {display_list:?}"
+        );
+    }
+
     #[test]
     fn type3_charproc_paints_with_its_own_colour() {
         // pdfium executes the CharProc as a content stream (ProcessType3Text),
