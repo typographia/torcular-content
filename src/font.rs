@@ -58,6 +58,13 @@ fn notdef_for_composite_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a missing glyph paints the face's .notdef: always for a simple
+/// font (ISO 32000-1 9.6.6), only on request for a composite one, where the
+/// standard has no such rule and pdfium paints nothing.
+pub(crate) fn notdef_gate(composite: bool, forced: bool) -> bool {
+    !composite || forced
+}
+
 fn hinting_enabled() -> bool {
     std::env::var("TORCULAR_HINTING")
         .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
@@ -1838,7 +1845,7 @@ impl Font {
         // rule, and pdfium paints nothing there, which is what the caller sees
         // when this returns false.  TORCULAR_NOTDEF=1 asks for the mark in the
         // composite case too.
-        if !self.composite || notdef_for_composite_enabled() {
+        if notdef_gate(self.composite, notdef_for_composite_enabled()) {
             return self.notdef_outline_to(size, pen);
         }
         false
@@ -6038,5 +6045,21 @@ cleartomark
             .clone();
         let font = Font::from_dict(&doc, &dict);
         assert_eq!(font.decode(33, 1), "!"); // decimal mode keeps 33 -> '!'
+    }
+}
+
+#[cfg(test)]
+mod notdef_tests {
+    use super::notdef_gate;
+
+    #[test]
+    fn a_missing_glyph_marks_simple_fonts_only() {
+        // ISO 32000-1 9.6.6: simple fonts paint .notdef, composite fonts do
+        // not (pdfium leaves them blank); TORCULAR_NOTDEF asks for the mark in
+        // both cases.
+        assert!(notdef_gate(false, false));
+        assert!(notdef_gate(false, true));
+        assert!(!notdef_gate(true, false));
+        assert!(notdef_gate(true, true));
     }
 }
