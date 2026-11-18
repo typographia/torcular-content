@@ -1214,6 +1214,16 @@ impl Interpreter {
             // A group with no visible effect (opaque, normal, not isolated
             // or knockout) needs no buffer.
             let invocation_alpha = self.fill_alpha.clamp(0.0, 1.0);
+            // The invocation alpha belongs to the group as a whole, so the
+            // content must not carry it too: pdfium sets the initial fill
+            // alpha of a form to 1 before rendering it
+            // (cpdf_renderstatus.cpp:443-445) and applies group_alpha once
+            // when the buffer is composited (:793-795).  Passing it in as
+            // well squares it - /ca 0.8 became 0.64, which is what
+            // tcpdf/example_062 showed.
+            let saved_alphas = (self.fill_alpha, self.stroke_alpha);
+            self.fill_alpha = 1.0;
+            self.stroke_alpha = 1.0;
             if invocation_alpha < 0.999
                 || self.blend != BlendMode::Normal
                 || group.isolated
@@ -1247,6 +1257,8 @@ impl Interpreter {
             } else {
                 let _ = self.run(&form.content);
             }
+            self.fill_alpha = saved_alphas.0;
+            self.stroke_alpha = saved_alphas.1;
         } else {
             // A form without /Group inherits the caller's alpha per object
             // (ISO 32000-1 11.6.6); nothing is buffered.
@@ -10712,10 +10724,15 @@ end
     }
 
     #[test]
-    fn group_alpha_composite_matches_pdfium_double_application() {
+    fn a_group_applies_its_invocation_alpha_once() {
+        // The /ca at the Do belongs to the group as a whole.  The marks
+        // inside carry only their own alpha, so an inner 0.5 is what stacks
+        // in the buffer (two overlap to 0.75) and the group fades the result
+        // by its 0.5: 0.375, i.e. 159 on white.  pdfium gives 160 and pdf.js
+        // 158 on this fixture.
         let (doc, page_id) = page_with_group_form(
             Some(dictionary! { "S" => "Transparency" }),
-            "1 0 0 rg 0 0 100 100 re f 0 0 100 100 re f",
+            "q /GS1 gs 1 0 0 rg 0 0 100 100 re f 0 0 100 100 re f Q",
             "q /GS1 gs /Fm1 Do Q",
         );
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
@@ -10733,19 +10750,43 @@ end
         };
         assert!((alpha - 0.5).abs() < 1e-6, "group alpha {}", alpha);
         assert!(!*isolated && !*knockout);
-        // pdfium paints the marks with the inherited ca AND fades the
-        // buffer by group_alpha at composite (cpdf_renderstatus.cpp:796):
-        // each mark carries 0.5.
+        // Only the inner /ca reaches the marks; the invocation alpha stays on
+        // the group (pdfium resets a form's initial fill alpha to 1 before
+        // rendering its content, cpdf_renderstatus.cpp:443-445).
         assert!(path_alpha(ops).iter().all(|alpha| (*alpha - 0.5).abs() < 1e-6));
-        // Two overlapping 0.5 marks stack to 0.75 inside the buffer, the
-        // composite fades to 0.375 — confirmed against pdfium's own output
-        // on the nested_form_alpha corpus fixture (nested_form_alpha, 192
-        // gray on white for the single-mark case).
         let pixel = centre_pixel(&display_list);
         assert!(
             pixel[0] > 240 && (150..=168).contains(&pixel[1]),
             "{pixel:?}"
         );
+    }
+
+    #[test]
+    fn a_group_does_not_pass_its_alpha_to_the_marks() {
+        // tcpdf/example_062 painted a form under /ca 0.8 and came out at
+        // 0.64: the invocation alpha was pushed into the marks as well as
+        // onto the group.  pdfium sets a form's initial fill alpha to 1
+        // (cpdf_renderstatus.cpp:443-445), so a mark without an alpha of its
+        // own stays opaque inside the buffer and the group fades once.
+        let (doc, page_id) = page_with_group_form(
+            Some(dictionary! { "S" => "Transparency" }),
+            "1 0 0 rg 0 0 100 100 re f",
+            "q /GS1 gs /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let Some(DrawOp::Group { alpha, ops, .. }) = find_group(&display_list.ops) else {
+            panic!("expected a transparency group");
+        };
+        assert!((alpha - 0.5).abs() < 1e-6, "group alpha {}", alpha);
+        assert!(
+            path_alpha(ops).iter().all(|alpha| (*alpha - 1.0).abs() < 1e-6),
+            "{:?}",
+            path_alpha(ops)
+        );
+        let pixel = centre_pixel(&display_list);
+        assert!((120..=136).contains(&pixel[1]), "{pixel:?}");
     }
 
     #[test]
