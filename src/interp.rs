@@ -2583,6 +2583,7 @@ impl Interpreter {
                     stroke_style: self.stroke_style(),
                     even_odd,
                     glyph: None,
+                    rect_aa: self.core.type3_char_depth > 0,
                     blend: self.blend,
                 });
             }
@@ -2601,6 +2602,7 @@ impl Interpreter {
                     stroke_style: self.stroke_style(),
                     even_odd,
                     glyph: None,
+                    rect_aa: self.core.type3_char_depth > 0,
                     blend: self.blend,
                 });
             }
@@ -2621,6 +2623,7 @@ impl Interpreter {
                     stroke_style: self.stroke_style(),
                     even_odd,
                     glyph: None,
+                    rect_aa: self.core.type3_char_depth > 0,
                     blend: self.blend,
                 });
             }
@@ -2635,6 +2638,7 @@ impl Interpreter {
                 stroke_style: self.stroke_style(),
                 even_odd,
                 glyph: None,
+                rect_aa: self.core.type3_char_depth > 0,
                 blend: self.blend,
             });
         }
@@ -3721,6 +3725,7 @@ impl Interpreter {
                             stroke_style: None,
                             even_odd: false,
                             glyph: glyph_snap,
+                            rect_aa: self.core.type3_char_depth > 0,
                             blend: self.blend,
                         });
                     }
@@ -3746,6 +3751,7 @@ impl Interpreter {
                         stroke_style: self.stroke_style(),
                         even_odd: false,
                         glyph: None,
+                        rect_aa: self.core.type3_char_depth > 0,
                         blend: self.blend,
                     });
                 }
@@ -10195,6 +10201,7 @@ fn fill_rect_op(rect: Rect, color: [f32; 4], blend: BlendMode) -> DrawOp {
         stroke_style: None,
         even_odd: false,
         glyph: None,
+        rect_aa: false,
         blend,
     }
 }
@@ -14332,6 +14339,7 @@ mod display_list_budget_tests {
             stroke_style: None,
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend: BlendMode::Normal,
         };
         for _ in 0..(Interpreter::MAX_DISPLAY_LIST_OPS + 2000) {
