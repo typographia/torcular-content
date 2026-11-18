@@ -580,8 +580,10 @@ impl Interpreter {
             message: format!("content stream decode failed: {err}"),
         })?;
 
-        // Tiling patterns anchor /Matrix at the CTM the stream began with
-        // (pdfium parent_matrix); shading patterns use the live object CTM.
+        // A pattern's /Matrix is anchored at the CTM the stream began with
+        // (pdfium CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix,
+        // cpdf_pattern.cpp:36, and parent_matrix is fixed by
+        // SetCTMAtBeginningOfContent, cpdf_streamcontentparser.cpp:1398-1405).
         let saved_stream_ctm = self.stream_ctm;
         self.stream_ctm = self.core.ctm;
         let result = self.run_operations(&content.operations);
@@ -2200,7 +2202,6 @@ impl Interpreter {
                             alpha: self.fill_alpha,
                             flip_y,
                             blend: self.blend,
-                            via_pattern: false,
                         });
                         for _ in 0..depth {
                             let frame = self.frames.pop().expect("pushed above");
@@ -2678,7 +2679,7 @@ impl Interpreter {
         let Some(shading_data) = &pattern.shading else {
             return false;
         };
-        let combined = pattern.matrix.then(self.core.ctm);
+        let combined = pattern.matrix.then(self.stream_ctm);
         // The shading geometry stays in PATTERN space (raw /Coords scaled
         // to micro-points); the pattern matrix rides on the op and the
         // renderer composes the full inverse for its per-pixel evaluation
@@ -2712,9 +2713,9 @@ impl Interpreter {
             ),
             ShadingKind::Axial { start, end } => {
                 let mut shading = (**shading_data).clone();
-                // pattern space -> page space (points), including the
-                // content-stream CTM at the scn.
-                let full = pattern.matrix.then(self.core.ctm);
+                // pattern space -> page space (points), anchored at the
+                // CTM the content stream began with (pdfium parent_matrix).
+                let full = pattern.matrix.then(self.stream_ctm);
                 shading.matrix = [
                     full.a as f32,
                     full.b as f32,
@@ -2735,7 +2736,7 @@ impl Interpreter {
                 end,
                 end_radius,
             } => {
-                let full = pattern.matrix.then(self.core.ctm);
+                let full = pattern.matrix.then(self.stream_ctm);
                 let mut shading = (**shading_data).clone();
                 shading.matrix = [
                     full.a as f32,
@@ -2825,7 +2826,6 @@ impl Interpreter {
             alpha,
             flip_y,
             blend: self.blend,
-            via_pattern: true,
         });
         for _ in 0..depth {
             let frame = self.frames.pop().expect("pushed above");
@@ -13272,8 +13272,17 @@ end
         assert!(pixel[2] > 240 && pixel[0] < 16, "{pixel:?}");
     }
 
+    /// A shading pattern's /Matrix is anchored at the CTM the content stream
+    /// began with, and only then mapped to the device: pdfium
+    /// CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix
+    /// (cpdf_pattern.cpp:36) with parent_matrix fixed at the top of the stream
+    /// (cpdf_streamcontentparser.cpp:1398-1405), composed once more with
+    /// mtObj2Device (cpdf_renderstatus.cpp:1256).  A `cm` before the fill
+    /// therefore moves the filled path but not the gradient, which is also
+    /// what ISO 32000-1 8.7.3.1 says: the pattern matrix maps pattern space
+    /// to the page's default space.
     #[test]
-    fn shading_pattern_matrix_composes_with_the_object_ctm() {
+    fn shading_pattern_matrix_is_anchored_at_the_stream_start() {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let function_id = doc.add_object(dictionary! {
@@ -13326,10 +13335,10 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, display_list) = interpreter.finish_page();
-        // The `cm` moves path and gradient together to 5..15: x=8 is 30%
-        // toward blue.
+        // The `cm` moves the filled path to 5..15 but the gradient stays
+        // anchored at the stream start, so x=8 is 80% toward blue.
         let pixel = pixel_at(&display_list, 8, 90);
-        assert!(pixel[0] > 150 && pixel[2] < 120, "{pixel:?}");
+        assert!(pixel[2] > 150 && pixel[0] < 120, "{pixel:?}");
     }
 
     /// `/Background` is only painted when the shading is used through a
