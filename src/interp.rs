@@ -980,10 +980,8 @@ impl Interpreter {
     /// caller's graphics state (pdfium ProcessType3Text, cpdf_renderstatus.cpp:
     /// 1004-1075): the glyph matrix is FontMatrix x font size, offset by the
     /// glyph position, then the text matrix and CTM.  A CharProc that sets its
-    /// own colour or line width therefore comes out as written instead of
-    /// being flattened to one path in the text colour.  The one exception is a
-    /// pattern fill: pdfium reduces the text fill colour to an ARGB and a
-    /// pattern has none, so the CharProc starts transparent (see below).
+    /// own colour, line width or pattern therefore comes out as written
+    /// instead of being flattened to one path in the text colour.
     fn run_type3_char(&mut self, font: &Font, code: u32, text_to_user: Matrix) -> bool {
         if self.type3_depth >= MAX_TYPE3_RUN_DEPTH {
             return false;
@@ -1052,19 +1050,6 @@ impl Interpreter {
         }
         let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
 
-        // pdfium paints a Type3 CharProc in the text fill colour reduced to an
-        // ARGB (SetFillColor, cpdf_renderstatus.cpp:994-996 and 1081-1090).
-        // A pattern fill has no solid colour, so GetFillArgbForType3 returns 0
-        // (:524-533): a CharProc mark that does not set a colour of its own
-        // paints nothing, while one that does still paints.  Handing the
-        // CharProc the pattern instead (as the caller state carried it) is what
-        // made bug_743 gradient glyph appear where pdfium and its golden are
-        // blank.
-        if self.fill_pattern.is_some() || self.fill_shading_pattern.is_some() {
-            self.fill_pattern = None;
-            self.fill_shading_pattern = None;
-            self.fill = [0.0, 0.0, 0.0, 0.0];
-        }
         self.core.ctm = ctm;
         self.core.text_matrix = Matrix::IDENTITY;
         self.line_matrix = Matrix::IDENTITY;
@@ -14103,114 +14088,6 @@ end
         );
     }
 
-
-    /// A Type3 CharProc is painted in the text fill colour reduced to an ARGB
-    /// (pdfium SetFillColor, cpdf_renderstatus.cpp:994-996 and 1081-1090).  A
-    /// pattern has no solid colour, so GetFillArgbForType3 returns 0
-    /// (:524-533) and a mark that does not set a colour of its own paints
-    /// nothing; a mark that does still paints.  bug_743 paints a gradient
-    /// glyph this way and both pdfium and its golden leave the page blank.
-    #[test]
-    fn a_type3_charproc_under_a_pattern_fill_paints_nothing() {
-        // charproc body, expected: whether a visible mark survives
-        for (body, visible) in [
-            (b"0 0 10 10 re f".to_vec(), false),
-            (b"1 0 0 rg 0 0 10 10 re f".to_vec(), true),
-        ] {
-            let mut doc = Document::new();
-            let pages_id = doc.new_object_id();
-            let function_id = doc.add_object(dictionary! {
-                "FunctionType" => 2,
-                "Domain" => vec![0.into(), 1.into()],
-                "C0" => vec![1.into(), 1.into(), 0.into()],
-                "C1" => vec![1.into(), 0.into(), 1.into()],
-                "N" => 1,
-            });
-            let shading_id = doc.add_object(dictionary! {
-                "ShadingType" => 2,
-                "ColorSpace" => "DeviceRGB",
-                "Coords" => vec![0.into(), 0.into(), 10.into(), 10.into()],
-                "Function" => function_id,
-                "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
-            });
-            let pattern_id = doc.add_object(dictionary! {
-                "PatternType" => 2,
-                "Shading" => shading_id,
-            });
-            let proc_id = doc.add_object(Stream::new(dictionary! {}, body.clone()));
-            let font_id = doc.add_object(dictionary! {
-                "Type" => "Font",
-                "Subtype" => "Type3",
-                "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
-                "FontMatrix" => vec![
-                    Object::Real(0.1),
-                    Object::Real(0.0),
-                    Object::Real(0.0),
-                    Object::Real(0.1),
-                    Object::Real(0.0),
-                    Object::Real(0.0),
-                ],
-                "CharProcs" => dictionary! { "A" => Object::Reference(proc_id) },
-                "Encoding" => dictionary! {
-                    "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec().into())],
-                },
-                "FirstChar" => 65,
-                "LastChar" => 65,
-                "Widths" => vec![10.into()],
-            });
-            let resources_id = doc.add_object(dictionary! {
-                "Font" => dictionary! { "F1" => font_id },
-                "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
-            });
-            let content_id = doc.add_object(Stream::new(
-                dictionary! {},
-                b"/Pattern cs /P1 scn BT /F1 12 Tf 10 10 Td (A) Tj ET".to_vec(),
-            ));
-            let page_id = doc.add_object(dictionary! {
-                "Type" => "Page",
-                "Parent" => pages_id,
-                "Contents" => content_id,
-                "Resources" => resources_id,
-            });
-            doc.objects.insert(
-                pages_id,
-                Object::Dictionary(dictionary! {
-                    "Type" => "Pages",
-                    "Kids" => vec![Object::Reference(page_id)],
-                    "Count" => 1,
-                }),
-            );
-            let catalog_id = doc.add_object(dictionary! {
-                "Type" => "Catalog",
-                "Pages" => pages_id,
-            });
-            doc.trailer.set("Root", catalog_id);
-
-            let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
-            interpreter.run_page(&doc, page_id).unwrap();
-            let (_layout, display_list) = interpreter.finish_page();
-            // Any mark counts: with the pattern still in force the CharProc
-            // emits a Shading op rather than a Path, which is exactly what
-            // has to disappear.
-            fn paints_anything(ops: &[DrawOp]) -> bool {
-                ops.iter().any(|op| match op {
-                    DrawOp::Path { fill, .. } => {
-                        fill.map(|color| color[3] > 0.001).unwrap_or(false)
-                    }
-                    DrawOp::Shading { .. } | DrawOp::TilingPattern { .. } | DrawOp::Image { .. } => true,
-                    DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } | DrawOp::SoftMask { ops, .. } => {
-                        paints_anything(ops)
-                    }
-                    _ => false,
-                })
-            }
-            assert_eq!(
-                paints_anything(&display_list.ops),
-                visible,
-                "{body:?} -> {display_list:?}"
-            );
-        }
-    }
 
     #[test]
     fn type3_charproc_paints_with_its_own_colour() {
