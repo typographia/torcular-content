@@ -14193,6 +14193,115 @@ end
         );
     }
 
+    /// A 1.9 KB subset of Droid Sans Fallback (Apache-2.0, see the README next
+    /// to it) keeps .notdef and two CJK glyphs and nothing Latin.  Asking it
+    /// for "A" is a simple font with no glyph for the code, which ISO 32000-1
+    /// 9.6.6 says must paint the face's .notdef; asking for a CJK code through
+    /// /ToUnicode paints the real glyph.
+    #[test]
+    fn a_simple_font_paints_notdef_from_a_host_face() {
+        fn draw(unicode: Option<&str>) -> Vec<DrawOp> {
+            let mut doc = Document::new();
+            let pages_id = doc.new_object_id();
+            let mut font = dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "DroidSansFallback",
+                "Encoding" => "WinAnsiEncoding",
+                "FirstChar" => 65,
+                "LastChar" => 65,
+                "Widths" => vec![500.into()],
+            };
+            if let Some(hex) = unicode {
+                let cmap = format!(
+                    "/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+                     1 begincodespacerange
+<00> <FF>
+endcodespacerange
+                     1 beginbfchar
+<41> <{hex}>
+endbfchar
+endcmap
+                     CMapName currentdict /CMap defineresource pop
+end
+end
+"
+                );
+                let stream = Stream::new(dictionary! {}, cmap.into_bytes());
+                font.set("ToUnicode", doc.add_object(stream));
+            }
+            let font_id = doc.add_object(font);
+            let resources_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            });
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                b"BT /F1 60 Tf 20 40 Td (A) Tj ET".to_vec(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+                "Resources" => resources_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![Object::Reference(page_id)],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+
+            let search = crate::substitute::FontSearch::with_host_fonts(vec![
+                crate::substitute::HostFont {
+                    family: "Droid Sans Fallback".to_string(),
+                    data: include_bytes!("../data/fonts/test/droid-fallback-subset.ttf")
+                        .to_vec(),
+                    bold: false,
+                    italic: false,
+                },
+            ]);
+            let mut interpreter =
+                Interpreter::for_page_with_search(&doc, page_id, 1, PageBox::default(), &search);
+            interpreter.run_page(&doc, page_id).unwrap();
+            let (_layout, display_list) = interpreter.finish_page();
+            display_list.ops
+        }
+
+        let segments_of = |ops: &[DrawOp]| match ops.first() {
+            Some(DrawOp::Path { segments, .. }) => segments.clone(),
+            _ => Vec::new(),
+        };
+
+        // Droid's .notdef is a double box: two closed rectangles, ten segments.
+        let missing = draw(None);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        let segments = segments_of(&missing);
+        assert_eq!(segments.len(), 10, "{segments:?}");
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| matches!(segment, PathSegment::Close))
+                .count(),
+            2,
+            "{segments:?}"
+        );
+
+        // Mapped to U+65E5 the subset has the glyph, so a real outline is
+        // painted instead - 19 segments for 日 in this face.
+        let cjk = draw(Some("65E5"));
+        assert_eq!(cjk.len(), 1, "{cjk:?}");
+        assert_eq!(segments_of(&cjk).len(), 19, "{cjk:?}");
+    }
+
     #[test]
     fn type3_charproc_paints_with_its_own_colour() {
         // pdfium executes the CharProc as a content stream (ProcessType3Text),
