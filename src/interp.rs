@@ -3061,6 +3061,12 @@ impl Interpreter {
             mcid,
             tfs: clamp_i32(tfs_micro),
             rise: clamp_i32(rise_device),
+            // The face's own /ItalicAngle drives the synthetic-oblique
+            // shear in the translation writer (tan(angle)); 0 = upright.
+            italic_angle_mdeg: font
+                .italic_angle
+                .map(|angle| clamp_i32((angle * 1000.0) as i64))
+                .unwrap_or(0),
             vertical: font.vertical,
             fill_rgb,
             metric_bits: GlyphStyle::compute_metrics(trm_abcd, font.vertical),
@@ -3167,6 +3173,10 @@ impl Interpreter {
                 bbox_loose,
                 origin_offset,
                 word_space: !font.composite && code == 32,
+                italic_angle_mdeg: font
+                    .italic_angle
+                    .map(|angle| clamp_i32((angle * 1000.0) as i64))
+                    .unwrap_or(0),
                 vertical: font.vertical,
                 w_vertical: if font.vertical {
                     font.vertical_width(code)

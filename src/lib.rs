@@ -368,6 +368,10 @@ pub struct GlyphInput {
     /// Text rise (Ts) in unscaled text space, threaded for the pdf.js
     /// textRise-corrected line-jump delta (evaluator.js:2927-2934).
     pub rise: f64,
+    /// The face's /FontDescriptor /ItalicAngle in millidegrees (0 =
+    /// upright/unknown) — the translation writer's synthetic-oblique
+    /// shear is tan(angle).
+    pub italic_angle_mdeg: i32,
     /// Pre-interned style id; `u32::MAX` asks the recorder to build one.
     pub style_id: u32,
 }
@@ -605,6 +609,7 @@ impl ContentInterpreter {
                     mcid,
                     tfs: clamp_i32(tfs_micro),
                     rise: clamp_i32(rise_device),
+                    italic_angle_mdeg: input.italic_angle_mdeg,
                     vertical: input.vertical,
                     fill_rgb: input.fill_rgb,
                     metric_bits: GlyphStyle::compute_metrics(trm_abcd, input.vertical),
@@ -748,7 +753,8 @@ mod tests {
             w_vertical: 0.0,
             rise: 0.0,
             style_id: u32::MAX,
-        });
+                        italic_angle_mdeg: 0,
+});
         assert_eq!(
             interp.page.styles[interp.page.glyphs[0].style as usize].font_size,
             12_000_000
@@ -777,7 +783,8 @@ mod tests {
             w_vertical: 0.0,
             rise: 0.0,
             style_id: u32::MAX,
-        });
+                        italic_angle_mdeg: 0,
+});
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
     }
