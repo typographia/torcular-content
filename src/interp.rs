@@ -3617,9 +3617,12 @@ impl Interpreter {
         if font.type3 && mode != 3 {
             mode = 0;
         }
-        // No outline means nothing is painted here.  pdfium has no
-        // placeholder marks for a missing font or glyph: a diagnostic
-        // layout box would be visible output no reference produces
+        // No outline means nothing is painted here.  For a *simple* font the
+        // font layer has already painted the face's .notdef box for a code it
+        // has no glyph for (ISO 32000-1 9.6.6), so this branch is the missing
+        // font case and the composite one: pdfium has no placeholder marks for
+        // either, and a diagnostic layout box there would be visible output no
+        // reference produces
         // (bug_481_*: a malformed `Tf` at 298 pt).  The glyph is still in
         // the layout for text extraction and selection.
         //

@@ -50,6 +50,14 @@ fn freetype_hinting_enabled() -> bool {
     std::env::var_os("TORCULAR_NO_FREETYPE").is_none()
 }
 
+/// TORCULAR_NOTDEF=1 extends the .notdef mark to composite (CID) fonts, which
+/// the standard leaves unpainted.
+fn notdef_for_composite_enabled() -> bool {
+    std::env::var("TORCULAR_NOTDEF")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
 fn hinting_enabled() -> bool {
     std::env::var("TORCULAR_HINTING")
         .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
@@ -1821,7 +1829,47 @@ impl Font {
         if self.stet_outline_to(code, size, pen) {
             return true;
         }
-        self.type3_outline_to(code, size, pen)
+        if self.type3_outline_to(code, size, pen) {
+            return true;
+        }
+        // ISO 32000-1 9.6.6: a *simple* font paints its .notdef glyph for a
+        // character code it has no glyph for, so a missing character shows the
+        // face's box instead of nothing.  A composite (CID) font has no such
+        // rule, and pdfium paints nothing there, which is what the caller sees
+        // when this returns false.  TORCULAR_NOTDEF=1 asks for the mark in the
+        // composite case too.
+        if !self.composite || notdef_for_composite_enabled() {
+            return self.notdef_outline_to(size, pen);
+        }
+        false
+    }
+
+    /// The face's own .notdef outline (glyph 0), the mark 9.6.6 prescribes
+    /// for a simple font with no glyph for a code.
+    fn notdef_outline_to(&self, size: f64, pen: &mut impl OutlinePen) -> bool {
+        if let Some(data) = &self.font_data {
+            if let Ok(font) = FontRef::new(data) {
+                let settings =
+                    DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+                if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(0)) {
+                    if glyph.draw(settings, pen).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(substitute) = &self.substitute {
+            if let Some(font) = substitute.font_ref() {
+                let settings =
+                    DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+                if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(0)) {
+                    if glyph.draw(settings, pen).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn parse_legacy_program(&mut self) {
