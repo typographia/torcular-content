@@ -13553,6 +13553,83 @@ end
         assert!(!pattern.cell.ops.is_empty());
     }
 
+    /// ISO 32000-1 11.6.4.4: a pattern paint is an ordinary painting
+    /// operation, so the constant alpha of the graphics state applies to it.
+    /// pdfium drops it for tiling patterns - the tiled screen is composited
+    /// with alpha 1.0 (cpdf_renderstatus.cpp:1304-1306) - which is the whole
+    /// residual of xfermodes3.  We keep the standard behaviour; this test is
+    /// what stops a future "align with pdfium" change from removing it.
+    #[test]
+    fn a_tiling_pattern_fill_keeps_the_constant_alpha() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "XStep" => 5,
+                "YStep" => 5,
+                "BBox" => vec![0.into(), 0.into(), 5.into(), 5.into()],
+                "Resources" => Dictionary::default(),
+            },
+            b"0 0 5 5 re f".to_vec(),
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "ca" => 0.5,
+            "CA" => 0.5,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /GS1 gs /Pattern cs /P1 scn 0 0 100 100 re f Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+
+        fn alpha_of(ops: &[DrawOp]) -> Option<f32> {
+            for op in ops {
+                match op {
+                    DrawOp::TilingPattern { alpha, .. } => return Some(*alpha),
+                    DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => {
+                        if let Some(alpha) = alpha_of(ops) {
+                            return Some(alpha);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        assert_eq!(alpha_of(&display_list.ops), Some(0.5), "{:?}", display_list.ops);
+    }
+
     #[test]
     fn uncoloured_tiling_pattern_carries_the_paint_colour() {
         // PaintType 2: the cell is an alpha mask painted with the fill
