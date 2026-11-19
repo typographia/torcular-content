@@ -612,6 +612,9 @@ impl ContentInterpreter {
                     italic_angle_mdeg: input.italic_angle_mdeg,
                     vertical: input.vertical,
                     fill_rgb: input.fill_rgb,
+                    band_top: 0,
+                    band_bottom: 0,
+
                     metric_bits: GlyphStyle::compute_metrics(trm_abcd, input.vertical),
                 })
             };
