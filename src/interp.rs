@@ -11127,6 +11127,40 @@ end
         );
     }
 
+    /// A stream with a single decoder carries `/DecodeParms` as a plain
+    /// dictionary rather than the array form; the same entries apply.
+    #[test]
+    fn a_ccitt_image_reads_a_dictionary_decode_parms() {
+        let mut doc = Document::new();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 8,
+                "Height" => 8,
+                "BitsPerComponent" => 1,
+                "ImageMask" => true,
+                "Filter" => Object::Name(b"CCITTFaxDecode".to_vec().into()),
+                "DecodeParms" => dictionary! {
+                    "K" => -1,
+                    "Columns" => 8,
+                    "BlackIs1" => true,
+                },
+            },
+            vec![38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64],
+        ));
+        let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
+        let image = image_data(&doc, stream).expect("builds");
+        assert_eq!(
+            image.filter,
+            ImageFilter::Ccitt {
+                k: -1,
+                columns: 8,
+                black_is_1: true,
+            }
+        );
+    }
+
     #[test]
     fn interpolate_flag_reaches_the_image_data() {
         let mut doc = Document::new();
@@ -14545,6 +14579,100 @@ end
         shading_matrices(&display_list.ops, &mut matrices);
         assert_eq!(matrices.len(), 2, "{display_list:?}");
         assert_eq!(matrices[0], matrices[1], "{matrices:?}");
+    }
+
+    /// End to end for the tile placement rule: a 7.2 px step (8 units under a
+    /// 0.9 matrix) must put the tenth stripe 72 px from the first.  Stepping
+    /// by the cell bitmap's rounded-up width (what pdfium 8125 and the
+    /// goldens do) puts it at 80 instead, and the error keeps growing.
+    #[test]
+    fn a_fractional_tiling_step_does_not_drift_across_tiles() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 8.into(), 8.into()],
+                "XStep" => 8,
+                "YStep" => 8,
+                "Matrix" => vec![
+                    Object::Real(0.9),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(0.9),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                ],
+                "Resources" => dictionary! {},
+            },
+            b"1 0 0 rg 0 0 8 2 re f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P0" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P0 scn 0 0 200 200 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&display_list, &viewport).expect("renders");
+        let red_at = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            let px = &pixmap.data()[offset..offset + 4];
+            px[0] > 200 && px[1] < 100
+        };
+        // Stripe starts down the middle column, in device rows.
+        let mut starts = Vec::new();
+        for y in 0..pixmap.height() as usize {
+            if red_at(100, y) && (y == 0 || !red_at(100, y - 1)) {
+                starts.push(y);
+            }
+        }
+        assert!(
+            starts.len() > 11,
+            "expected a striped field, got {} stripes: {starts:?}",
+            starts.len()
+        );
+        // 10 steps of 7.2 px, within the anti-aliased edge's tolerance.
+        let span = starts[10] as i64 - starts[0] as i64;
+        assert!(
+            (70..=74).contains(&span),
+            "ten tiles should span 72 px, got {span}: {starts:?}"
+        );
     }
 
     /// End to end for the pattern anchor: a Type3 glyph filled with a page
