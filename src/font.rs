@@ -1565,6 +1565,15 @@ impl Font {
             // the CFF charset - the same index the outline path uses.
             #[cfg(not(target_arch = "wasm32"))]
             {
+                // A CID-keyed CFF is not addressable by FreeType's glyph
+                // index here: FT_Load_Glyph answers kInvalid_GlyphIndex
+                // (0x06) for every glyph of the face, so no bitmap comes
+                // back and the text would vanish.  The outline path resolves
+                // the CID through the CFF charset and the per-FD local subrs
+                // instead, so those glyphs are drawn as outlines.
+                if self.composite && self.parsed_cff.as_ref().is_some_and(|cff| cff.is_cid) {
+                    return None;
+                }
                 let gid = self.cff_glyph_index(code, code_len)?;
                 return Some((Arc::clone(data), 0, gid, false));
             }
@@ -1717,6 +1726,20 @@ impl Font {
                         if glyph.draw(settings, pen).is_ok() {
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        if let Some(cff) = self.parsed_cff.clone() {
+            let bare = self
+                .font_data
+                .as_deref()
+                .is_some_and(|data| FontRef::new(data).is_err());
+            if bare && self.composite && cff.is_cid {
+                let cid = self.cid(code);
+                if let Some(gid) = cff.cid_to_gid.get(cid as usize).copied() {
+                    if self.cff_outline_to(&cff, u32::from(gid), size, pen) {
+                        return true;
                     }
                 }
             }
@@ -2171,12 +2194,37 @@ impl Font {
         let Some(charstring) = font.char_strings.get(gid as usize) else {
             return false;
         };
+        // A CID-keyed font selects its Private DICT (and therefore its local
+        // subroutines) per glyph through /FDSelect (CFF spec, FDSelect).  The
+        // top-level local subrs are empty for such a face, so using them makes
+        // every charstring that calls a subroutine come out wrong
+        // (2404.02827.pdf's FandolSong: glyphs drew, faint and incomplete).
+        let fd = if font.is_cid {
+            font.fd_select
+                .get(gid as usize)
+                .copied()
+                .and_then(|index| font.fd_array.get(index as usize))
+        } else {
+            None
+        };
+        let (local_subrs, default_width_x, nominal_width_x) = match fd {
+            Some(entry) => (
+                &entry.local_subrs,
+                entry.default_width_x,
+                entry.nominal_width_x,
+            ),
+            None => (
+                &font.local_subrs,
+                font.default_width_x,
+                font.nominal_width_x,
+            ),
+        };
         let Ok(result) = execute_type2_charstring(
             charstring,
-            &font.local_subrs,
+            local_subrs,
             &font.global_subrs,
-            font.default_width_x,
-            font.nominal_width_x,
+            default_width_x,
+            nominal_width_x,
             false,
         ) else {
             return false;
@@ -2762,6 +2810,7 @@ impl Font {
         {
             self.read_descriptor(doc, descriptor);
         }
+        self.parse_legacy_program();
     }
 
     fn read_encoding(&mut self, doc: &Document, dict: &Dictionary) {
