@@ -950,8 +950,6 @@ impl Interpreter {
         let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
         let merged_forms = merge_resources(&self.forms, &form.resources.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
-        self.xobject_name_scopes
-            .push(Arc::clone(&form.resources.xobject_names));
 
         self.run_form_with_ctm(form, ctm);
         let result = Some(self.take_display_list());
@@ -1199,8 +1197,6 @@ impl Interpreter {
         let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
         let merged_forms = merge_resources(&self.forms, &form.resources.forms);
         let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
-        self.xobject_name_scopes
-            .push(Arc::clone(&form.resources.xobject_names));
 
         self.core.ctm = ctm;
         // A form XObject is one page object: pdfium buffers it, multiplies its
@@ -4341,60 +4337,28 @@ fn extend_fonts_arc(
 
 fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
     let mut images = BTreeMap::new();
+    let mut names = std::collections::BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_images(doc, resource, &mut images);
+        extend_xobjects(doc, resource, Some(&mut images), &mut names);
     }
     images
 }
 
-/// Records the names of `/XObject` entries that are images — without
-/// touching the image data.  Text-only interpretation keeps this name set
-/// so an image reference can never fall through to the FORMS map.
-fn extend_xobject_names(
+/// Collects a resource scope's XObject entries once: every name gets its
+/// classification, and - unless images is None, which is the text-only mode
+/// that deliberately skips image data - every image gets its decoded pixels.
+///
+/// One pass keeps the two records consistent by construction.  When they came
+/// from separate passes a name could be classified as an image while its data
+/// was never collected, and Do then neither painted it nor fell back to the
+/// forms map (xfermodes painted those swatches blank that way).
+fn extend_xobjects(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
+    mut images: Option<&mut BTreeMap<Vec<u8>, Arc<ImageData>>>,
     names: &mut std::collections::BTreeMap<Vec<u8>, bool>,
 ) {
     let Ok(xobjects) = resource.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
-        return;
-    };
-    for (name, value) in xobjects.iter() {
-        let is_image = match value {
-            Object::Reference(id) => doc
-                .get_object(*id)
-                .ok()
-                .and_then(|object| {
-                    object
-                        .as_stream()
-                        .ok()
-                        .and_then(|stream| {
-                            stream
-                                .dict
-                                .get(b"Subtype")
-                                .ok()
-                                .and_then(|value| value.as_name().ok())
-                        })
-                }),
-            Object::Stream(stream) => stream
-                .dict
-                .get(b"Subtype")
-                .ok()
-                .and_then(|value| value.as_name().ok()),
-            _ => None,
-        };
-        names.insert(name.to_vec(), is_image == Some(b"Image"));
-    }
-}
-
-fn extend_images(
-    doc: &Document,
-    resource: &torcular_syntax::Dictionary,
-    images: &mut BTreeMap<Vec<u8>, Arc<ImageData>>,
-) {
-    let Ok(xobjects) = resource
-        .get_deref(b"XObject", doc)
-        .and_then(Object::as_dict)
-    else {
         return;
     };
     for (name, value) in xobjects.iter() {
@@ -4403,14 +4367,25 @@ fn extend_images(
             Object::Stream(stream) => Some(stream),
             _ => None,
         };
+        // An entry whose object cannot be read is not recorded at all: the
+        // name is then unknown here and Do falls back to the forms map
+        // instead of treating it as an image that paints nothing.
         let Some(stream) = stream else {
             continue;
         };
-        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
+        let is_image = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(Object::as_name)
+            .is_ok_and(|subtype| subtype == b"Image");
+        names.insert(name.to_vec(), is_image);
+        if !is_image {
             continue;
         }
-        if let Some(image) = image_data(doc, stream) {
-            images.insert(name.to_vec(), Arc::new(image));
+        if let Some(images) = images.as_deref_mut() {
+            if let Some(image) = image_data(doc, stream) {
+                images.insert(name.to_vec(), Arc::new(image));
+            }
         }
     }
 }
@@ -4903,10 +4878,13 @@ fn build_resource_maps(
     let mut font_cache = FontCache::default();
     extend_fonts_arc(doc, resource, search, &mut maps.fonts, &mut font_cache);
     let mut xobject_names = std::collections::BTreeMap::new();
-    extend_xobject_names(doc, resource, &mut xobject_names);
+    if text_only {
+        extend_xobjects(doc, resource, None, &mut xobject_names);
+    } else {
+        extend_xobjects(doc, resource, Some(&mut maps.images), &mut xobject_names);
+    }
     maps.xobject_names = Arc::new(xobject_names);
     if !text_only {
-        extend_images(doc, resource, &mut maps.images);
         extend_shadings(doc, resource, &mut maps.shadings);
         extend_patterns(
             doc,
@@ -7802,7 +7780,7 @@ fn collect_xobject_names(
 ) -> std::collections::BTreeMap<Vec<u8>, bool> {
     let mut names = std::collections::BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
-        extend_xobject_names(doc, resource, &mut names);
+        extend_xobjects(doc, resource, None, &mut names);
     }
     names
 }
@@ -15852,5 +15830,109 @@ mod cal_rgb_tests {
             ]),
         );
         assert!(matches!(space, Some(PdfColorSpace::Rgb)));
+    }
+}
+
+#[cfg(test)]
+mod form_scope_tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Stream};
+
+    /// A form's XObject scope is pushed once and popped once.  The two push
+    /// sites (the cached form list and the direct run) both used to fire, so
+    /// after a form returned its scope stayed on the stack and outranked the
+    /// page.  Here the form declares /A0 as an image while the page declares
+    /// /A0 as a form: with the leak the page-level /A0 Do saw "image" with no
+    /// image data and painted nothing; the blue square proves it ran.
+    #[test]
+    fn a_form_scope_does_not_outlive_the_form() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![0u8, 0, 0],
+        ));
+        let form_zero_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "A0" => Object::Reference(image_id) },
+                },
+            },
+            b" ".to_vec(),
+        ));
+        let form_a_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {},
+            },
+            b"0 0 1 rg 0 0 50 50 re f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "F0" => Object::Reference(form_zero_id),
+                "A0" => Object::Reference(form_a_id),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/F0 Do /A0 Do".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        assert_eq!(
+            interpreter.xobject_name_scopes.len(),
+            1,
+            "the page's own scope is all that may remain"
+        );
+        let (_layout, display_list) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&display_list, &viewport).expect("renders");
+        // User (25, 25) sits in the middle of form A's blue square.
+        let offset = (75 * pixmap.width() as usize + 25) * 4;
+        let pixel = &pixmap.data()[offset..offset + 4];
+        assert!(
+            pixel[2] > 200 && pixel[0] < 100,
+            "the page-level form A0 should have painted blue, got {pixel:?}"
+        );
     }
 }
