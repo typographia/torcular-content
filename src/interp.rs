@@ -10928,6 +10928,79 @@ end
         assert!((55..=72).contains(&pixel[1]), "{pixel:?}");
     }
 
+    /// End to end for the CCITT path: the stream keeps its compressed bytes
+    /// (ASCII85-decoded), the renderer decodes them, and the 8x8 stencil
+    /// paints through the image-mask rules.  The rows below are what pdfium,
+    /// libtiff and `fax` all decode from this exact payload (the corpus page
+    /// fx/other/3bigpreview.pdf, object 212).
+    #[test]
+    fn a_ccitt_stencil_pdf_renders_the_decoded_rows() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 8,
+                "Height" => 8,
+                "BitsPerComponent" => 1,
+                "ImageMask" => true,
+                "Filter" => vec![
+                    Object::Name(b"ASCII85Decode".to_vec().into()),
+                    Object::Name(b"CCITTFaxDecode".to_vec().into()),
+                ],
+                "DecodeParms" => vec![
+                    Object::Null,
+                    Object::Dictionary(dictionary! {
+                        "K" => -1,
+                        "Columns" => 8,
+                    }),
+                ],
+            },
+            b"-Ec0X#V&PH9QUOd8\\bH/5Q~>\n".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // Row 0 is `####....`: the left half paints, the right half does not.
+        assert_eq!(pixel_at(&display_list, 10, 5), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&display_list, 62, 5), [255, 255, 255, 255]);
+        // Row 3 is `.#....#.`: columns 1 and 6 paint, 0, 2..5 and 7 do not
+        // (each cell is 12.5 px wide at this scale).
+        assert_eq!(pixel_at(&display_list, 18, 43), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&display_list, 50, 43), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&display_list, 80, 43), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&display_list, 95, 43), [255, 255, 255, 255]);
+    }
+
     #[test]
     fn an_image_mask_is_tinted_with_the_fill_pattern() {
         let mut doc = Document::new();
@@ -14472,6 +14545,110 @@ end
         shading_matrices(&display_list.ops, &mut matrices);
         assert_eq!(matrices.len(), 2, "{display_list:?}");
         assert_eq!(matrices[0], matrices[1], "{matrices:?}");
+    }
+
+    /// End to end for the pattern anchor: a Type3 glyph filled with a page
+    /// gradient paints the gradient in *page* space, so the glyph shows a
+    /// slice of it.  Composing the pattern with the CharProc's own CTM (glyph
+    /// space, FontMatrix x size = 4 here) collapsed the 100-unit axis into
+    /// 25 px and left the glyph flat magenta.
+    #[test]
+    fn a_type3_glyph_shows_the_page_space_gradient() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 1.into(), 0.into()],
+            "C1" => vec![1.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Function" => function_id,
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "PatternType" => 2,
+            "Shading" => shading_id,
+        });
+        let proc_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 10 10 re f".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "FontMatrix" => vec![
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ],
+            "CharProcs" => dictionary! { "A" => Object::Reference(proc_id) },
+            "Encoding" => dictionary! {
+                "Differences" => vec![Object::Integer(65), Object::Name(b"A".to_vec().into())],
+            },
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![10.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+        });
+        // 40 pt: the glyph square covers page (10,10)-(50,50), where the
+        // 0..100 axial gradient runs from t=0.1 to t=0.5.
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P1 scn BT /F1 40 Tf 10 10 Td (A) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // Device y is flipped: page (15,15) is pixel (15,85) and page
+        // (45,45) is pixel (45,55).
+        // t = (x + y) / 200 in pattern space, so page (15,15) is t=0.15
+        // (green 217, blue 38) and page (45,45) is t=0.45 (green 140,
+        // blue 115).  A glyph-space anchor would leave both at magenta.
+        let near = pixel_at(&display_list, 15, 85);
+        let far = pixel_at(&display_list, 45, 55);
+        assert_eq!(near[0], 255, "red stays saturated: {near:?}");
+        assert!(
+            (26..=50).contains(&near[2]) && (205..=229).contains(&near[1]),
+            "t=0.15 should give green 205..229 / blue 26..50 (a glyph-space \
+             anchor stretches the axis and lands outside): {near:?}"
+        );
+        assert!(
+            (103..=127).contains(&far[2]) && (128..=152).contains(&far[1]),
+            "further along it has moved towards magenta: {far:?}"
+        );
     }
 
     /// A 1.9 KB subset of Droid Sans Fallback (Apache-2.0, see the README next
