@@ -11127,6 +11127,60 @@ end
         );
     }
 
+    /// `/DecodeParms` may be an indirect reference.  The stream decoder has
+    /// no document to resolve it with, so the loader inlines it; without that
+    /// the Flate predictor is skipped and an image keeps its predicted rows
+    /// (`Sugarscape_Social_Science.pdf` drew a full-page image as noise).
+    #[test]
+    fn an_indirect_decode_parms_still_applies_the_predictor() {
+        let mut doc = Document::new();
+        let params_id = doc.add_object(dictionary! {
+            "Predictor" => 15,
+            "Columns" => 1,
+            "Colors" => 3,
+        });
+        // Forty 1-pixel RGB rows, all [255,0,0]: filter 0 (None) on the first
+        // row and filter 2 (Up) on the rest, so every later row is stored as
+        // its difference from the row above (zeros).  The payload has to
+        // shrink for `compress()` to write /Filter.
+        let mut encoded = vec![0u8, 255, 0, 0];
+        for _ in 0..39 {
+            encoded.extend_from_slice(&[2, 0, 0, 0]);
+        }
+        let mut stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 40,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            encoded,
+        );
+        stream.compress().expect("compress fixture");
+        stream
+            .dict
+            .set("DecodeParms", Object::Reference(params_id));
+        let image_id = doc.add_object(stream);
+        doc.objects.get_mut(&image_id).unwrap();
+        // The eager loader runs `inline_indirect_decode_params`; do the same
+        // here since the test builds the document object by object.
+        doc.inline_indirect_decode_params();
+        let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
+        assert!(
+            matches!(stream.dict.get(b"DecodeParms"), Ok(Object::Dictionary(_))),
+            "DecodeParms should be inlined: {:?}",
+            stream.dict.get(b"DecodeParms")
+        );
+        let image = image_data(&doc, stream).expect("builds");
+        let mut expected = Vec::new();
+        for _ in 0..40 {
+            expected.extend_from_slice(&[255, 0, 0]);
+        }
+        assert_eq!(*image.data, expected, "the Up predictor should be undone");
+    }
+
     /// A stream with a single decoder carries `/DecodeParms` as a plain
     /// dictionary rather than the array form; the same entries apply.
     #[test]
