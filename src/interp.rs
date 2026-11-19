@@ -14667,6 +14667,90 @@ end
         assert_eq!(pixel_at(&display_list, 50, 50), [255, 255, 255, 255]);
     }
 
+    /// A form that *inherits* a stroke pattern keeps the anchor of the stream
+    /// that named it: the page sets /P0 and invokes Fm1 under `2 0 0 2 0 0`,
+    /// so the gradient still spans 0..100 page units and the band reads
+    /// t = x/100.  pdf.js composes the pattern with the form's CTM instead
+    /// and reads t = x/200 here (203,0,51 at page x=40, where the page-space
+    /// anchor gives 152,0,103); ISO 32000-1 8.7.3.1 and pdfium's
+    /// SetCTMAtBeginningOfContent (cpdf_streamcontentparser.cpp:1398-1405)
+    /// both anchor to the naming stream.
+    #[test]
+    fn an_inherited_stroke_pattern_keeps_the_page_anchor() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 0.into()],
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+            "Function" => function_id,
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "Type" => "Pattern",
+            "PatternType" => 2,
+            "Shading" => shading_id,
+        });
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"/Pattern CS 10 w 20 20 60 60 re S".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P0" => Object::Reference(pattern_id) },
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern CS /P0 SCN q 2 0 0 2 0 0 cm /Fm1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // The 20-wide band around the doubled rect covers page x 30..50;
+        // device row 10 is inside the rect, so only that band is inked.
+        let band = pixel_at(&display_list, 40, 10);
+        assert!(
+            band[..3]
+                .iter()
+                .zip(&[152u8, 0, 103])
+                .all(|(got, want)| i16::from(*got).abs_diff(i16::from(*want)) <= 4),
+            "page-space anchor gives t=0.4 (152,0,103); a form-space anchor would give pdf.js's (203,0,51): {band:?}"
+        );
+        assert_eq!(pixel_at(&display_list, 60, 10), [255, 255, 255, 255]);
+    }
+
     /// End to end for the tile placement rule: a 7.2 px step (8 units under a
     /// 0.9 matrix) must put the tenth stripe 72 px from the first.  Stepping
     /// by the cell bitmap's rounded-up width (what pdfium 8125 and the
