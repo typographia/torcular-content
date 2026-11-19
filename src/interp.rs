@@ -3725,8 +3725,24 @@ impl Interpreter {
             // DrawTextPath), which also skips hinting and the text gamma.
             let device_em = trm.a.abs() + trm.b.abs();
             let mut glyph_op_drawn = false;
+            // A glyph whose text matrix is rotated away from the page axes
+            // needs a rotated bitmap, and the bitmap path composites an
+            // axis-aligned one, so it is drawn as an outline instead.
+            // ER2003PT1Dori.pdf is a landscape slide on a /Rotate 90 page:
+            // its text matrix carries the 90-degree rotation, and the bitmap
+            // path (which undoes the page transpose) turned every glyph 180
+            // degrees - 0.0996 against PyMuPDF where the outlines give 0.0128.
+            // Only the combination is wrong: a rotated page displays through a
+            // transposed matrix, and the bitmap path undoes that transpose,
+            // which turns a glyph that is itself rotated 180 degrees.  Upright
+            // text on a rotated page, and rotated text (vertical CJK) on an
+            // upright page, both keep their bitmaps.
+            let rotated_glyph = trm.b.abs() >= 1e-4 || trm.c.abs() >= 1e-4;
+            let rotated_page = self.core.page.page_box.rotate % 180 == 90;
+            let axis_aligned_glyph = !(rotated_glyph && rotated_page);
             if mode == 0
                 && self.ft_text
+                && axis_aligned_glyph
                 && device_em <= 50.0
                 && self.hidden_depth == 0
                 && !font.vertical
