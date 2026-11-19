@@ -21,6 +21,7 @@ pub mod metadata;
 pub mod outline;
 pub mod page;
 pub mod standard_font_cid;
+pub mod spans;
 pub mod structure;
 pub mod textpage;
 pub mod substitute;
@@ -28,7 +29,7 @@ mod symbol_encoding;
 
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
-pub use font::Font;
+pub use font::{Font, TextPiece};
 pub use forms::{build_submit_request, document_form_fields, FieldActions, FieldType, FormField, SubmitRequest};
 pub use interp::{page_fonts, page_fonts_with_search, FontCache, InterpretError, Interpreter};
 pub use labels::{document_page_labels, PageLabel};
@@ -36,6 +37,7 @@ pub use links::{document_links, Link, LinkTarget};
 pub use metadata::{document_metadata, DocumentMetadata};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
+pub use spans::{scan_text_spans, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 
 use torcular_layout::{
@@ -358,9 +360,18 @@ pub struct GlyphInput {
     /// absent the caller falls back to zero and the glyph does not advance.
     pub vertical: bool,
     pub w_vertical: f64,
+    /// The fill colour at the show operation, as sRGB bytes — captured for
+    /// the translation write path so re-emitted text keeps the source
+    /// colour.  Alpha is not carried (invisible text is gated by the
+    /// render mode elsewhere).
+    pub fill_rgb: [u8; 3],
     /// Text rise (Ts) in unscaled text space, threaded for the pdf.js
     /// textRise-corrected line-jump delta (evaluator.js:2927-2934).
     pub rise: f64,
+    /// The face's /FontDescriptor /ItalicAngle in millidegrees (0 =
+    /// upright/unknown) — the translation writer's synthetic-oblique
+    /// shear is tan(angle).
+    pub italic_angle_mdeg: i32,
     /// Pre-interned style id; `u32::MAX` asks the recorder to build one.
     pub style_id: u32,
 }
@@ -615,7 +626,9 @@ impl ContentInterpreter {
                     mcid,
                     tfs: clamp_i32(tfs_micro),
                     rise: clamp_i32(rise_device),
+                    italic_angle_mdeg: input.italic_angle_mdeg,
                     vertical: input.vertical,
+                    fill_rgb: input.fill_rgb,
                     band_top: 0,
                     band_bottom: 0,
                     ink: [0; 4],
@@ -756,11 +769,13 @@ mod tests {
             origin_offset: (0.0, 0.0),
             word_space: false,
             mcid: None,
+            fill_rgb: [0, 0, 0],
             vertical: false,
             w_vertical: 0.0,
             rise: 0.0,
             style_id: u32::MAX,
-        });
+                        italic_angle_mdeg: 0,
+});
         assert_eq!(
             interp.page.styles[interp.page.glyphs[0].style as usize].font_size,
             12_000_000
@@ -784,11 +799,13 @@ mod tests {
             origin_offset: (0.0, 0.0),
             word_space: false,
             mcid: None,
+            fill_rgb: [0, 0, 0],
             vertical: false,
             w_vertical: 0.0,
             rise: 0.0,
             style_id: u32::MAX,
-        });
+                        italic_angle_mdeg: 0,
+});
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
     }
