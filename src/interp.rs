@@ -9655,6 +9655,46 @@ fn jbig2_globals(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Opt
     globals.decompressed_content().ok().map(Arc::new)
 }
 
+/// Reads the `CCITTFaxDecode` parameters (ISO 32000-1 7.4.6, Table 11).
+///
+/// The array form of `/DecodeParms` lines the entries up with `/Filter`, so
+/// the fax dictionary is at the position of `CCITTFaxDecode`; the entries
+/// for the parameterless filters in front of it are `null`.  A dictionary
+/// form applies to a stream with a single decoder.
+fn ccitt_params(
+    doc: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+) -> (i16, u16, bool) {
+    let parms = stream.dict.get_deref(b"DecodeParms", doc).ok();
+    let dict = match parms {
+        Some(Object::Dictionary(dict)) => Some(dict.clone()),
+        Some(Object::Array(array)) => stream.filters().ok().and_then(|filters| {
+            let index = filters
+                .iter()
+                .position(|name| *name == b"CCITTFaxDecode")?;
+            let (_, object) = doc.dereference(array.get(index)?).ok()?;
+            object.as_dict().ok().cloned()
+        }),
+        _ => None,
+    };
+    let Some(dict) = dict else {
+        return (0, 0, false);
+    };
+    let number = |key: &[u8]| {
+        dict.get_deref(key, doc)
+            .ok()
+            .and_then(|object| object.as_i64().ok())
+    };
+    (
+        number(b"K").unwrap_or(0).clamp(-32768, 32767) as i16,
+        number(b"Columns").unwrap_or(0).clamp(0, 65535) as u16,
+        dict.get_deref(b"BlackIs1", doc)
+            .ok()
+            .and_then(|object| object.as_bool().ok())
+            .unwrap_or(false),
+    )
+}
+
 fn image_data_depth(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
@@ -9820,6 +9860,13 @@ fn image_data_depth(
         ImageFilter::Dct
     } else if filters.iter().any(|name| *name == b"JPXDecode") {
         ImageFilter::Jpx
+    } else if filters.iter().any(|name| *name == b"CCITTFaxDecode") {
+        let (k, columns, black_is_1) = ccitt_params(doc, stream);
+        ImageFilter::Ccitt {
+            k,
+            columns,
+            black_is_1,
+        }
     } else {
         ImageFilter::Raw
     };
@@ -10886,6 +10933,55 @@ end
         assert!(
             green[1] > 240 && green[0] < 16 && green[2] < 16,
             "{green:?}"
+        );
+    }
+
+    /// A `[null <<...>>]` /DecodeParms lines up with `/Filter`, so the fax
+    /// dictionary sits at the CCITTFaxDecode position and the `null` belongs
+    /// to ASCII85.  The corpus fixture `fx/other/3bigpreview.pdf` (object
+    /// 212) uses exactly this form; reading the array as a whole would lose
+    /// `/K` and decode the 1-D default.
+    #[test]
+    fn a_ccitt_image_takes_its_params_from_the_filter_position() {
+        let mut doc = Document::new();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 8,
+                "Height" => 8,
+                "BitsPerComponent" => 1,
+                "ImageMask" => true,
+                "Filter" => vec![
+                    Object::Name(b"ASCII85Decode".to_vec().into()),
+                    Object::Name(b"CCITTFaxDecode".to_vec().into()),
+                ],
+                "DecodeParms" => vec![
+                    Object::Null,
+                    Object::Dictionary(dictionary! {
+                        "K" => -1,
+                        "Columns" => 8,
+                        "BlackIs1" => true,
+                    }),
+                ],
+            },
+            b"-Ec0X#V&PH9QUOd8\\bH/5Q~>\n".to_vec(),
+        ));
+        let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
+        let image = image_data(&doc, stream).expect("builds");
+        assert_eq!(
+            image.filter,
+            ImageFilter::Ccitt {
+                k: -1,
+                columns: 8,
+                black_is_1: true,
+            }
+        );
+        // The bytes handed to the renderer are the ones after ASCII85, not
+        // the compressed image payload.
+        assert_eq!(
+            *image.data,
+            vec![38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64]
         );
     }
 
