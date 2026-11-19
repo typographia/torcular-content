@@ -140,6 +140,12 @@ struct FormData {
     /// `/Resources` dictionary on thousands of glyph forms; interning the
     /// parsed maps keeps that to one copy.
     resources: Arc<ResourceMaps>,
+    /// Whether the stream carries its own `/Resources`.  A form without one
+    /// runs in the resources of the stream that invoked it (pdfium
+    /// `fallback_resources_`, cpdf_form.cpp:82); a form with one uses that
+    /// dictionary alone, because resource dictionaries are not merged name by
+    /// name (ISO 32000-1 7.8.3; CPDF_Form::RebindFormStream, cpdf_form.cpp:335).
+    own_resources: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -256,11 +262,13 @@ pub struct Interpreter {
     build_line_text: bool,
     /// Emit fill-only glyphs as FreeType bitmap ops (TORCULAR_FT_TEXT).
     ft_text: bool,
-    fonts: BTreeMap<Vec<u8>, Arc<Font>>,
-    properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
-    color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
-    patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
-    shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
+    /// Resource environments, innermost last.  Each entry is one content
+    /// stream's complete name -> object dictionary; a lookup never falls back
+    /// to an outer entry (ISO 32000-1 7.8.3; pdfium chooses a single
+    /// dictionary per form, `CPDF_Form::ChooseResourcesDict`,
+    /// cpdf_form.cpp:32-40).  The page is entry 0; a form pushes its own
+    /// dictionary, or its caller's when it has none.
+    resource_scopes: Vec<Arc<ResourceMaps>>,
     fill_pattern: Option<Arc<PatternData>>,
     stroke_pattern: Option<Arc<PatternData>>,
     fill_shading_pattern: Option<Arc<ShadingPatternData>>,
@@ -274,20 +282,15 @@ pub struct Interpreter {
     current_font: Option<Arc<Font>>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
-    images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     extgstates: Arc<ExtGStateMap>,
     /// Active form ExtGState overrides, innermost last.  Lookups scan this
     /// before the page map, so entering a form does not merge/clone its map.
     extgstate_scopes: Vec<Arc<ExtGStateMap>>,
-    shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
-    forms: BTreeMap<Vec<u8>, Arc<FormData>>,
-    /// Per-scope XObject classification (name -> is an image), innermost
-    /// last.  Do consults the innermost scope that names the object, so an
-    /// inner form's /ImN image cannot shadow an outer form of the same name,
-    /// and a page-level form name that merely appears in a nested scope is
-    /// still a form.  A flat merged set made xfermodes' /X0 Do look like an
-    /// image at page level and silently skipped 136 forms.
-    xobject_name_scopes: Vec<Arc<std::collections::BTreeMap<Vec<u8>, bool>>>,
+    /// Resource scope used by each Type3 font's CharProcs.  The Font is held
+    /// alongside its scope so the allocation key stays valid: glyph content
+    /// borrows the page's resources (pdfium `GlyphsUseContentResources`,
+    /// cpdf_type3font.cpp:157-160), overlaid with the font's /Font entries.
+    type3_scopes: Vec<(Arc<Font>, Arc<ResourceMaps>)>,
     ocg_states: BTreeMap<ObjectId, bool>,
     hidden_ocg_names: BTreeSet<Vec<u8>>,
     property_ids: BTreeMap<Vec<u8>, ObjectId>,
@@ -501,6 +504,7 @@ impl Interpreter {
             collect_patterns(doc, page_id, search)
         };
         let (ocg_states, hidden_ocg_names) = ocg_visibility(doc);
+        let extgstates = Arc::new(extgstates);
 
         Self {
             core: ContentInterpreter::new(page),
@@ -512,11 +516,18 @@ impl Interpreter {
                 && std::env::var("TORCULAR_FT_TEXT")
                     .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
-            fonts,
-            properties,
-            color_spaces,
-            patterns,
-            shading_patterns,
+            resource_scopes: vec![Arc::new(ResourceMaps {
+                fonts,
+                properties,
+                color_spaces,
+                patterns,
+                shading_patterns,
+                images,
+                extgstates: Arc::clone(&extgstates),
+                shadings,
+                forms,
+                xobject_names: Arc::new(xobject_names),
+            })],
             fill_pattern: None,
             stroke_pattern: None,
             fill_shading_pattern: None,
@@ -528,12 +539,9 @@ impl Interpreter {
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
-            images,
-            xobject_name_scopes: vec![Arc::new(xobject_names)],
-            extgstates: Arc::new(extgstates),
+            extgstates,
             extgstate_scopes: Vec::new(),
-            shadings,
-            forms,
+            type3_scopes: Vec::new(),
             ocg_states,
             hidden_ocg_names,
             property_ids: collect_property_ids(doc, page_id),
@@ -692,7 +700,7 @@ impl Interpreter {
             // Circle and the other geometric subtypes.
             .or_else(|| generated_annotation_appearance(doc, annotation, rect, acroform, search))
             .or_else(|| {
-                generated_shape_appearance(doc, annotation, rect, &self.fonts, search)
+                generated_shape_appearance(doc, annotation, rect, &self.res().fonts, search)
             })
             .map_or((None, None), |(form, bbox)| (Some(form), Some(bbox)));
             let (Some(form), Some(bbox)) = (form, bbox) else {
@@ -927,43 +935,10 @@ impl Interpreter {
         let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_form_depth = self.form_depth;
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
-        let merged_fonts = merge_resources(&self.fonts, &form.resources.fonts);
-        let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
-        let merged_images = merge_resources(&self.images, &form.resources.images);
-        let saved_images = std::mem::replace(&mut self.images, merged_images);
-        self.xobject_name_scopes
-            .push(Arc::clone(&form.resources.xobject_names));
-        let saved_extgstate_scopes = self.extgstate_scopes.len();
-        self.extgstate_scopes
-            .push(Arc::clone(&form.resources.extgstates));
-        let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
-        let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
-        let merged_patterns = merge_resources(&self.patterns, &form.resources.patterns);
-        let saved_patterns = std::mem::replace(&mut self.patterns, merged_patterns);
-        let merged_shading_patterns =
-            merge_resources(&self.shading_patterns, &form.resources.shading_patterns);
-        let saved_shading_patterns =
-            std::mem::replace(&mut self.shading_patterns, merged_shading_patterns);
-        let merged_properties = merge_resources(&self.properties, &form.resources.properties);
-        let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
-        let merged_color_spaces = merge_resources(&self.color_spaces, &form.resources.color_spaces);
-        let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
-        let merged_forms = merge_resources(&self.forms, &form.resources.forms);
-        let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.run_form_with_ctm(form, ctm);
         let result = Some(self.take_display_list());
 
-        self.fonts = saved_fonts;
-        self.images = saved_images;
-        self.xobject_name_scopes.pop();
-        self.extgstate_scopes.truncate(saved_extgstate_scopes);
-        self.shadings = saved_shadings;
-        self.patterns = saved_patterns;
-        self.shading_patterns = saved_shading_patterns;
-        self.properties = saved_properties;
-        self.color_spaces = saved_color_spaces;
-        self.forms = saved_forms;
         self.frames = saved_frames;
         self.core.ctm = saved_ctm;
         self.stack = saved_stack;
@@ -1011,7 +986,7 @@ impl Interpreter {
     /// glyph position, then the text matrix and CTM.  A CharProc that sets its
     /// own colour, line width or pattern therefore comes out as written
     /// instead of being flattened to one path in the text colour.
-    fn run_type3_char(&mut self, font: &Font, code: u32, text_to_user: Matrix) -> bool {
+    fn run_type3_char(&mut self, font: &Arc<Font>, code: u32, text_to_user: Matrix) -> bool {
         if self.type3_depth >= MAX_TYPE3_RUN_DEPTH {
             return false;
         }
@@ -1073,13 +1048,28 @@ impl Interpreter {
         let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_frame_depth = self.frames.len();
 
-        // The font's own /Resources /Font are visible to text inside the
-        // CharProc; images and colour spaces keep the caller's maps.
-        let mut merged_fonts = self.fonts.clone();
-        for (name, nested) in &font.type3_text_fonts {
-            merged_fonts.insert(name.as_bytes().to_vec(), Arc::clone(nested));
-        }
-        let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
+        // A CharProc runs in the page's resources with the font's own /Font
+        // entries overlaid: pdfium lends a Type3 glyph the page's resources
+        // when the font has no /Resources of its own
+        // (`GlyphsUseContentResources`, cpdf_type3font.cpp:157-160).
+        let scope = if let Some((_, scope)) = self
+            .type3_scopes
+            .iter()
+            .find(|(cached, _)| Arc::ptr_eq(cached, font))
+        {
+            Arc::clone(scope)
+        } else {
+            let mut maps = (*Arc::clone(&self.resource_scopes[0])).clone();
+            for (name, nested) in &font.type3_text_fonts {
+                maps.fonts
+                    .insert(name.as_bytes().to_vec(), Arc::clone(nested));
+            }
+            let scope = Arc::new(maps);
+            self.type3_scopes
+                .push((Arc::clone(font), Arc::clone(&scope)));
+            scope
+        };
+        self.resource_scopes.push(scope);
 
         self.core.ctm = ctm;
         self.core.text_matrix = Matrix::IDENTITY;
@@ -1097,7 +1087,7 @@ impl Interpreter {
             self.push_frame_to_parent(frame);
         }
 
-        self.fonts = saved_fonts;
+        self.resource_scopes.pop();
         self.core.ctm = saved_ctm;
         self.stack = saved_stack;
         self.core.text_matrix = saved_text_matrix;
@@ -1174,29 +1164,18 @@ impl Interpreter {
         let saved_frame_depth = self.frames.len();
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
 
-        let merged_fonts = merge_resources(&self.fonts, &form.resources.fonts);
-        let saved_fonts = std::mem::replace(&mut self.fonts, merged_fonts);
-        let merged_images = merge_resources(&self.images, &form.resources.images);
-        let saved_images = std::mem::replace(&mut self.images, merged_images);
-        self.xobject_name_scopes
-            .push(Arc::clone(&form.resources.xobject_names));
+        // Resources are scoped, not merged: a form with its own /Resources
+        // uses that dictionary alone and one without uses the caller's
+        // (ISO 32000-1 7.8.3; pdfium cpdf_form.cpp:32-40, 335-338).
+        let scope = if form.own_resources {
+            Arc::clone(&form.resources)
+        } else {
+            Arc::clone(self.res_arc())
+        };
+        self.resource_scopes.push(scope);
         let saved_extgstate_scopes = self.extgstate_scopes.len();
         self.extgstate_scopes
             .push(Arc::clone(&form.resources.extgstates));
-        let merged_shadings = merge_resources(&self.shadings, &form.resources.shadings);
-        let saved_shadings = std::mem::replace(&mut self.shadings, merged_shadings);
-        let merged_patterns = merge_resources(&self.patterns, &form.resources.patterns);
-        let saved_patterns = std::mem::replace(&mut self.patterns, merged_patterns);
-        let merged_shading_patterns =
-            merge_resources(&self.shading_patterns, &form.resources.shading_patterns);
-        let saved_shading_patterns =
-            std::mem::replace(&mut self.shading_patterns, merged_shading_patterns);
-        let merged_properties = merge_resources(&self.properties, &form.resources.properties);
-        let saved_properties = std::mem::replace(&mut self.properties, merged_properties);
-        let merged_color_spaces = merge_resources(&self.color_spaces, &form.resources.color_spaces);
-        let saved_color_spaces = std::mem::replace(&mut self.color_spaces, merged_color_spaces);
-        let merged_forms = merge_resources(&self.forms, &form.resources.forms);
-        let saved_forms = std::mem::replace(&mut self.forms, merged_forms);
 
         self.core.ctm = ctm;
         // A form XObject is one page object: pdfium buffers it, multiplies its
@@ -1319,16 +1298,8 @@ impl Interpreter {
             });
         }
 
-        self.fonts = saved_fonts;
-        self.images = saved_images;
-        self.xobject_name_scopes.pop();
+        self.resource_scopes.pop();
         self.extgstate_scopes.truncate(saved_extgstate_scopes);
-        self.shadings = saved_shadings;
-        self.patterns = saved_patterns;
-        self.shading_patterns = saved_shading_patterns;
-        self.properties = saved_properties;
-        self.color_spaces = saved_color_spaces;
-        self.forms = saved_forms;
 
         self.core.ctm = saved_ctm;
         self.stack = saved_stack;
@@ -1872,7 +1843,7 @@ impl Interpreter {
                             self.dash_offset = phase;
                         }
                         if let Some((font_name, size)) = state.font {
-                            if let Some(font) = self.fonts.get(&font_name).cloned() {
+                            if let Some(font) = self.res().fonts.get(&font_name).cloned() {
                                 self.current_font = Some(font);
                                 self.core.text_state.font_size = f64::from(size);
                             }
@@ -1966,7 +1937,7 @@ impl Interpreter {
                         b"DeviceGray" => Some(PdfColorSpace::Gray),
                         b"DeviceRGB" => Some(PdfColorSpace::Rgb),
                         b"DeviceCMYK" => Some(PdfColorSpace::Cmyk),
-                        _ => self.color_spaces.get(name.as_slice()).cloned(),
+                        _ => self.res().color_spaces.get(name.as_slice()).cloned(),
                     };
                     if let Some(space) = space {
                         if operator == "cs" {
@@ -2005,9 +1976,9 @@ impl Interpreter {
                     .iter()
                     .rev()
                     .find_map(|object| object.as_name().ok());
-                let pattern = name.and_then(|name| self.patterns.get(name).cloned());
+                let pattern = name.and_then(|name| self.res().patterns.get(name).cloned());
                 let shading_pattern =
-                    name.and_then(|name| self.shading_patterns.get(name).cloned());
+                    name.and_then(|name| self.res().shading_patterns.get(name).cloned());
                 if let Some(pattern) = pattern {
                     if is_fill {
                         self.fill_pattern = Some(pattern);
@@ -2139,7 +2110,7 @@ impl Interpreter {
             }
             "sh" => {
                 if let Some(Object::Name(name)) = operands.first() {
-                    if let Some(shading) = self.shadings.get(name.as_slice()).cloned() {
+                    if let Some(shading) = self.res().shadings.get(name.as_slice()).cloned() {
                         let page = self.core.page.page_box.crop;
                         let ctm = self.core.ctm;
                         let (bbox, shading, _sampled_background, sampled_clip) = match &shading.kind
@@ -2272,7 +2243,7 @@ impl Interpreter {
             }
             "Do" => {
                 if let Some(Object::Name(name)) = operands.first() {
-                    if let Some(image) = self.images.get(name.as_slice()).cloned() {
+                    if let Some(image) = self.res().images.get(name.as_slice()).cloned() {
                         let bbox = unit_square_bbox(self.core.ctm);
                         let matrix = [
                             self.core.ctm.a as f32,
@@ -2306,7 +2277,7 @@ impl Interpreter {
                         // Figure-2 page painted its companion figure's
                         // text through the badge transform, thousands of
                         // points off-page.
-                    } else if let Some(form) = self.forms.get(name.as_slice()).cloned() {
+                    } else if let Some(form) = self.res().forms.get(name.as_slice()).cloned() {
                         let identity = form
                             .object_id
                             .map(FormKey::Object)
@@ -2362,7 +2333,7 @@ impl Interpreter {
                 let (property, property_id) = match operands.get(1) {
                     Some(Object::Dictionary(dict)) => (Some(dict), None),
                     Some(Object::Name(name)) => (
-                        self.properties.get(name.as_slice()),
+                        self.res().properties.get(name.as_slice()),
                         self.property_ids.get(name.as_slice()).copied(),
                     ),
                     _ => (None, None),
@@ -2377,7 +2348,7 @@ impl Interpreter {
                     .find_map(|object| {
                         let dict = match object {
                             Object::Dictionary(dict) => Some(dict),
-                            Object::Name(name) => self.properties.get(name.as_slice()),
+                            Object::Name(name) => self.res().properties.get(name.as_slice()),
                             _ => None,
                         };
                         dict.and_then(|dict| dict.get_opt(b"ActualText"))
@@ -2388,7 +2359,7 @@ impl Interpreter {
                     .get(1)
                     .and_then(|object| match object {
                         Object::Dictionary(dict) => Some(dict),
-                        Object::Name(name) => self.properties.get(name.as_slice()),
+                        Object::Name(name) => self.res().properties.get(name.as_slice()),
                         _ => None,
                     })
                     .and_then(|dict| dict.get_opt(b"MCID"))
@@ -2453,7 +2424,7 @@ impl Interpreter {
                     .and_then(|index| operands.get(index))
                     .and_then(|object| object.as_name().ok());
                 if let Some(name) = name {
-                    match self.fonts.get(name) {
+                    match self.res().fonts.get(name) {
                         Some(font) => self.current_font = Some(font.clone()),
                         None => {
                             // Damaged files routinely reference a missing or
@@ -3616,7 +3587,7 @@ impl Interpreter {
     #[inline]
     fn show_code(
         &mut self,
-        font: &Font,
+        font: &Arc<Font>,
         chunk: &[u8],
         metrics: Option<GlyphMetrics>,
         trm: Matrix,
@@ -5009,6 +4980,7 @@ fn form_data(
         .get_deref(b"Resources", doc)
         .and_then(Object::as_dict)
         .ok();
+    let own_resources = resource.is_some();
     let resources = match resource {
         Some(resource) => {
             // Interning pays for the fingerprint scan only on the large
@@ -5036,6 +5008,7 @@ fn form_data(
         bbox,
         group,
         resources,
+        own_resources,
     })
 }
 
@@ -5322,6 +5295,7 @@ fn generated_box_appearance(
             bbox: Some(rect),
             group: None,
             resources,
+            own_resources: true,
         },
         rect,
     ))
@@ -5411,6 +5385,7 @@ fn generated_ink_appearance(
             bbox: Some(bbox),
             group: None,
             resources,
+            own_resources: true,
         },
         bbox,
     ))
@@ -6143,6 +6118,7 @@ fn generated_free_text_appearance(
             bbox: Some(rect),
             group: None,
             resources: Arc::new(maps),
+            own_resources: true,
         },
         rect,
     ))
@@ -6550,6 +6526,7 @@ fn generated_markup_appearance(
             bbox: Some(bbox),
             group: None,
             resources,
+            own_resources: true,
         },
         bbox,
     ))
@@ -7166,6 +7143,7 @@ ET
             bbox: Some(rect),
             group: None,
             resources: Arc::new(maps),
+            own_resources: true,
         },
         rect,
     ))
@@ -7621,7 +7599,7 @@ fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
     )
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
@@ -7785,31 +7763,28 @@ fn collect_xobject_names(
     names
 }
 
-fn merge_resources<K: Ord + Clone, V: Clone>(
-    parent: &BTreeMap<K, V>,
-    child: &BTreeMap<K, V>,
-) -> BTreeMap<K, V> {
-    let mut merged = parent.clone();
-    for (name, value) in child {
-        merged.insert(name.clone(), value.clone());
-    }
-    merged
-}
-
 impl Interpreter {
     /// Whether the innermost resource scope that names this XObject says it
     /// is an image.  Scopes are consulted innermost first, so an inner form's
     /// image name never resolves through an outer form of the same name and a
     /// page-level form name is never mistaken for a nested image.
-    fn image_name_is_image(&self, name: &[u8]) -> bool {
-        // Only the innermost scope: a `/Name Do` resolves against the current
-        // resources and is not inherited, so an outer scope's classification
-        // must not decide what an inner stream names (falls back to the forms
-        // map, which is what the badge case needs).
-        self.xobject_name_scopes
+    /// The resource dictionary of the content stream being interpreted.
+    fn res_arc(&self) -> &Arc<ResourceMaps> {
+        self.resource_scopes
             .last()
-            .and_then(|scope| scope.get(name).copied())
-            .unwrap_or(false)
+            .expect("the page scope is always present")
+    }
+
+    fn res(&self) -> &ResourceMaps {
+        self.res_arc()
+    }
+
+    fn image_name_is_image(&self, name: &[u8]) -> bool {
+        // Only the current stream's dictionary: a `/Name Do` resolves against
+        // those resources and is not inherited, so an outer scope's
+        // classification must not decide what an inner stream names (falls
+        // back to the forms map, which is what the badge case needs).
+        self.res().xobject_names.get(name).copied().unwrap_or(false)
     }
 
     fn extgstate_lookup(&self, name: &[u8]) -> Option<ExtGState> {
@@ -15838,6 +15813,90 @@ mod form_scope_tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
 
+    /// A form with its own /Resources resolves names against that dictionary
+    /// only.  The page's /X0 image must not be found inside it, so /X0 Do
+    /// runs the form's own /X0 form: pdfium picks one dictionary per form
+    /// (CPDF_Form::ChooseResourcesDict, cpdf_form.cpp:32-40) instead of
+    /// merging the caller's names.
+    #[test]
+    fn a_form_with_its_own_resources_shadows_the_callers_image() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![255u8, 0, 0],
+        ));
+        let inner_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {},
+            },
+            b"0 0 1 rg 0 0 50 50 re f".to_vec(),
+        ));
+        let outer_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "X0" => Object::Reference(inner_id) },
+                },
+            },
+            b"/X0 Do".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "F0" => Object::Reference(outer_id),
+                "X0" => Object::Reference(image_id),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/F0 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport {
+            x: 0.0, y: 0.0, width: 100.0, height: 100.0, scale: 1.0, rotate: 0,
+        };
+        let pixmap = torcular_render::render(&display_list, &viewport).expect("renders");
+        let px = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        // The inner form's blue square, not the page's red 1x1 image.
+        assert!(
+            px(25, 75)[2] > 200 && px(25, 75)[0] < 100,
+            "the form's own /X0 should run, got {:?}",
+            px(25, 75)
+        );
+    }
+
     /// A form's XObject scope is pushed once and popped once.  The two push
     /// sites (the cached form list and the direct run) both used to fire, so
     /// after a form returned its scope stayed on the stack and outranked the
@@ -15913,7 +15972,7 @@ mod form_scope_tests {
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         assert_eq!(
-            interpreter.xobject_name_scopes.len(),
+            interpreter.resource_scopes.len(),
             1,
             "the page's own scope is all that may remain"
         );
