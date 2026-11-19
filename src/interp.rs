@@ -11390,6 +11390,25 @@ end
         (doc, page_id)
     }
 
+    /// End to end through the interpreter: a literal string whose content
+    /// holds a balanced pair of parentheses keeps both characters, so the
+    /// glyphs and the line text match the file (`weblinks.pdf` writes
+    /// `(javascript:alert(0).  This might be a JS link.)`).
+    #[test]
+    fn balanced_parentheses_reach_the_glyph_and_line_text() {
+        let (doc, page_id) = page_with_text(
+            "BT /F1 12 Tf 50 700 Td (javascript:alert(0).  This might be a JS link.) Tj ET",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (page, _display_list) = interpreter.finish_page();
+        let glyphs: String = page.glyphs.iter().map(|glyph| page.text(glyph.text)).collect();
+        assert_eq!(
+            glyphs,
+            "javascript:alert(0).  This might be a JS link."
+        );
+    }
+
     #[test]
     fn need_appearances_generates_a_text_widget_on_the_read_path() {
         let mut doc = Document::new();
