@@ -14581,6 +14581,92 @@ end
         assert_eq!(matrices[0], matrices[1], "{matrices:?}");
     }
 
+    /// A `/PatternType 2` used as the *stroke* colour paints the stroke band
+    /// with the gradient.  The expected pixels come from pdf.js rendering the
+    /// corpus fixture `gradient_pattern_stroke_order.pdf` page 3 (stroke-only
+    /// `20 20 60 60 re S`, 10 w): ours and pdf.js agree to within one channel
+    /// there (MAE 0.000157), while pdfium drops the stroke whenever the same
+    /// path also fills (its pages 1-2).
+    #[test]
+    fn a_shading_pattern_strokes_the_band_with_the_gradient() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 0.into()],
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+            "Function" => function_id,
+        });
+        let pattern_id = doc.add_object(dictionary! {
+            "Type" => "Pattern",
+            "PatternType" => 2,
+            "Shading" => shading_id,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P0" => Object::Reference(pattern_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern CS /P0 SCN 10 w 20 20 60 60 re S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let close_to = |pixel: [u8; 4], expected: [u8; 4]| {
+            pixel[..3]
+                .iter()
+                .zip(&expected[..3])
+                .all(|(got, want)| i16::from(*got).abs_diff(i16::from(*want)) <= 4)
+        };
+        // The 10-wide band is centred on the rect: page x 15..25 and 75..85.
+        let left = pixel_at(&display_list, 20, 50);
+        let right = pixel_at(&display_list, 80, 50);
+        let top = pixel_at(&display_list, 50, 20);
+        assert!(
+            close_to(left, [203, 0, 52, 255]),
+            "left band is red at t=0.2: {left:?}"
+        );
+        assert!(
+            close_to(right, [51, 0, 204, 255]),
+            "right band is blue at t=0.8: {right:?}"
+        );
+        assert!(
+            close_to(top, [127, 0, 128, 255]),
+            "the top band runs through the middle of the gradient: {top:?}"
+        );
+        // Stroke only: the rect's interior stays white.
+        assert_eq!(pixel_at(&display_list, 50, 50), [255, 255, 255, 255]);
+    }
+
     /// End to end for the tile placement rule: a 7.2 px step (8 units under a
     /// 0.9 matrix) must put the tenth stripe 72 px from the first.  Stepping
     /// by the cell bitmap's rounded-up width (what pdfium 8125 and the
