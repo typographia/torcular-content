@@ -81,6 +81,13 @@ struct GraphicsState {
     stroke_pattern: Option<Arc<PatternData>>,
     fill_shading_pattern: Option<Arc<ShadingPatternData>>,
     stroke_shading_pattern: Option<Arc<ShadingPatternData>>,
+    /// The CTM at the start of the content stream that *named* each pattern.
+    /// A CharProc or form that inherits the fill keeps the pattern anchored in
+    /// the coordinate system where `scn` ran, not in its own stream's space
+    /// (ISO 32000-1 8.7.3.1: the parent content stream is the one that names
+    /// the pattern).
+    fill_pattern_ctm: Matrix,
+    stroke_pattern_ctm: Matrix,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +265,10 @@ pub struct Interpreter {
     stroke_pattern: Option<Arc<PatternData>>,
     fill_shading_pattern: Option<Arc<ShadingPatternData>>,
     stroke_shading_pattern: Option<Arc<ShadingPatternData>>,
+    /// See `GraphicsState::fill_pattern_ctm`: the stream-start CTM of the
+    /// stream that named the fill and stroke patterns.
+    fill_pattern_ctm: Matrix,
+    stroke_pattern_ctm: Matrix,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
     current_font: Option<Arc<Font>>,
@@ -502,6 +513,8 @@ impl Interpreter {
             stroke_pattern: None,
             fill_shading_pattern: None,
             stroke_shading_pattern: None,
+            fill_pattern_ctm: Matrix::IDENTITY,
+            stroke_pattern_ctm: Matrix::IDENTITY,
             fill_space: PdfColorSpace::Gray,
             stroke_space: PdfColorSpace::Gray,
             current_font: None,
@@ -901,6 +914,8 @@ impl Interpreter {
         let saved_stroke_pattern = self.stroke_pattern.clone();
         let saved_fill_shading_pattern = self.fill_shading_pattern.clone();
         let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
+        let saved_fill_pattern_ctm = self.fill_pattern_ctm;
+        let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_form_depth = self.form_depth;
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
         let merged_fonts = merge_resources(&self.fonts, &form.resources.fonts);
@@ -964,6 +979,8 @@ impl Interpreter {
         self.stroke_pattern = saved_stroke_pattern;
         self.fill_shading_pattern = saved_fill_shading_pattern;
         self.stroke_shading_pattern = saved_stroke_shading_pattern;
+        self.fill_pattern_ctm = saved_fill_pattern_ctm;
+        self.stroke_pattern_ctm = saved_stroke_pattern_ctm;
         self.form_depth = saved_form_depth;
         self.marked_stack = saved_marked_stack;
         result
@@ -1040,6 +1057,8 @@ impl Interpreter {
         let saved_stroke_pattern = self.stroke_pattern.clone();
         let saved_fill_shading_pattern = self.fill_shading_pattern.clone();
         let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
+        let saved_fill_pattern_ctm = self.fill_pattern_ctm;
+        let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_frame_depth = self.frames.len();
 
         // The font's own /Resources /Font are visible to text inside the
@@ -1095,6 +1114,8 @@ impl Interpreter {
         self.stroke_pattern = saved_stroke_pattern;
         self.fill_shading_pattern = saved_fill_shading_pattern;
         self.stroke_shading_pattern = saved_stroke_shading_pattern;
+        self.fill_pattern_ctm = saved_fill_pattern_ctm;
+        self.stroke_pattern_ctm = saved_stroke_pattern_ctm;
         true
     }
 
@@ -1136,6 +1157,8 @@ impl Interpreter {
         let saved_stroke_pattern = self.stroke_pattern.clone();
         let saved_fill_shading_pattern = self.fill_shading_pattern.clone();
         let saved_stroke_shading_pattern = self.stroke_shading_pattern.clone();
+        let saved_fill_pattern_ctm = self.fill_pattern_ctm;
+        let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_frame_depth = self.frames.len();
         let saved_marked_stack = std::mem::take(&mut self.marked_stack);
 
@@ -1320,6 +1343,8 @@ impl Interpreter {
         self.stroke_pattern = saved_stroke_pattern;
         self.fill_shading_pattern = saved_fill_shading_pattern;
         self.stroke_shading_pattern = saved_stroke_shading_pattern;
+        self.fill_pattern_ctm = saved_fill_pattern_ctm;
+        self.stroke_pattern_ctm = saved_stroke_pattern_ctm;
         self.marked_stack = saved_marked_stack;
     }
 
@@ -1685,6 +1710,8 @@ impl Interpreter {
                 stroke_pattern: self.stroke_pattern.clone(),
                 fill_shading_pattern: self.fill_shading_pattern.clone(),
                 stroke_shading_pattern: self.stroke_shading_pattern.clone(),
+                fill_pattern_ctm: self.fill_pattern_ctm,
+                stroke_pattern_ctm: self.stroke_pattern_ctm,
             }),
             "Q" => {
                 if let Some(state) = self.stack.pop() {
@@ -1711,6 +1738,8 @@ impl Interpreter {
                     self.stroke_pattern = state.stroke_pattern;
                     self.fill_shading_pattern = state.fill_shading_pattern;
                     self.stroke_shading_pattern = state.stroke_shading_pattern;
+                    self.fill_pattern_ctm = state.fill_pattern_ctm;
+                    self.stroke_pattern_ctm = state.stroke_pattern_ctm;
                     while self.frames.len() > state.frame_depth {
                         let frame = self.frames.pop().expect("checked above");
                         self.push_frame_to_parent(frame);
@@ -1968,17 +1997,21 @@ impl Interpreter {
                     if is_fill {
                         self.fill_pattern = Some(pattern);
                         self.fill_shading_pattern = None;
+                        self.fill_pattern_ctm = self.stream_ctm;
                     } else {
                         self.stroke_pattern = Some(pattern);
                         self.stroke_shading_pattern = None;
+                        self.stroke_pattern_ctm = self.stream_ctm;
                     }
                 } else if let Some(pattern) = shading_pattern {
                     if is_fill {
                         self.fill_shading_pattern = Some(pattern);
                         self.fill_pattern = None;
+                        self.fill_pattern_ctm = self.stream_ctm;
                     } else {
                         self.stroke_shading_pattern = Some(pattern);
                         self.stroke_pattern = None;
+                        self.stroke_pattern_ctm = self.stream_ctm;
                     }
                 } else if !components.is_empty() {
                     if is_fill {
@@ -2583,7 +2616,13 @@ impl Interpreter {
             .flatten();
         let stroke_patterned = stroke_pattern.is_some() || stroke_shading.is_some();
         let shading_drawn = shading_pattern.as_ref().is_some_and(|shading_pattern| {
-            self.emit_shading_pattern(shading_pattern, &segments, bbox, self.fill_alpha)
+            self.emit_shading_pattern(
+                shading_pattern,
+                self.fill_pattern_ctm,
+                &segments,
+                bbox,
+                self.fill_alpha,
+            )
         });
         if shading_drawn {
             if stroke && !stroke_patterned {
@@ -2622,6 +2661,7 @@ impl Interpreter {
         } else if let Some(pattern) = pattern {
             self.emit_tiling_pattern(
                 &pattern,
+                self.fill_pattern_ctm,
                 &segments,
                 bbox,
                 with_alpha(self.fill, self.fill_alpha),
@@ -2679,9 +2719,13 @@ impl Interpreter {
         self.subpath_start = None;
     }
 
+    /// `anchor` is the CTM at the start of the stream that named the pattern;
+    /// a CharProc or form that inherits it keeps the pattern in that space
+    /// rather than in its own (ISO 32000-1 8.7.3.1).
     fn emit_shading_pattern(
         &mut self,
         pattern: &ShadingPatternData,
+        anchor: Matrix,
         segments: &[PathSegment],
         bbox: Rect,
         alpha: f32,
@@ -2691,7 +2735,7 @@ impl Interpreter {
         let Some(shading_data) = &pattern.shading else {
             return false;
         };
-        let combined = pattern.matrix.then(self.stream_ctm);
+        let combined = pattern.matrix.then(anchor);
         // The shading geometry stays in PATTERN space (raw /Coords scaled
         // to micro-points); the pattern matrix rides on the op and the
         // renderer composes the full inverse for its per-pixel evaluation
@@ -2727,7 +2771,7 @@ impl Interpreter {
                 let mut shading = (**shading_data).clone();
                 // pattern space -> page space (points), anchored at the
                 // CTM the content stream began with (pdfium parent_matrix).
-                let full = pattern.matrix.then(self.stream_ctm);
+                let full = pattern.matrix.then(anchor);
                 shading.matrix = [
                     full.a as f32,
                     full.b as f32,
@@ -2748,7 +2792,7 @@ impl Interpreter {
                 end,
                 end_radius,
             } => {
-                let full = pattern.matrix.then(self.stream_ctm);
+                let full = pattern.matrix.then(anchor);
                 let mut shading = (**shading_data).clone();
                 shading.matrix = [
                     full.a as f32,
@@ -2886,12 +2930,19 @@ impl Interpreter {
         self.blend = BlendMode::Normal;
         let mut drawn = false;
         if let Some(shading) = &shading_pattern {
-            drawn = self.emit_shading_pattern(shading, &segments, bbox, self.fill_alpha);
+            drawn = self.emit_shading_pattern(
+                shading,
+                self.fill_pattern_ctm,
+                &segments,
+                bbox,
+                self.fill_alpha,
+            );
         }
         if !drawn {
             if let Some(pattern) = &pattern {
                 self.emit_tiling_pattern(
                     pattern,
+                    self.fill_pattern_ctm,
                     &segments,
                     bbox,
                     with_alpha(self.fill, self.fill_alpha),
@@ -2924,6 +2975,7 @@ impl Interpreter {
     fn emit_tiling_pattern(
         &mut self,
         pattern: &PatternData,
+        anchor: Matrix,
         segments: &[PathSegment],
         bbox: Rect,
         paint: [f32; 4],
@@ -2942,10 +2994,11 @@ impl Interpreter {
         if right <= left || top <= bottom {
             return;
         }
-        let paint_ctm = self.stream_ctm;
-        let pattern_to_page = pattern.form.matrix.then(paint_ctm);
+        let pattern_to_page = pattern.form.matrix.then(anchor);
         let saved_fill_pattern = self.fill_pattern.take();
         let saved_stroke_pattern = self.stroke_pattern.take();
+        let saved_fill_pattern_ctm = self.fill_pattern_ctm;
+        let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_glyphs = self.core.page.glyphs.len();
         // The cell marks carry no object alpha or blend: pdfium composites
         // the whole tiled result once, so the op carries them instead.
@@ -2973,6 +3026,8 @@ impl Interpreter {
         self.core.page.glyphs.truncate(saved_glyphs);
         self.fill_pattern = saved_fill_pattern;
         self.stroke_pattern = saved_stroke_pattern;
+        self.fill_pattern_ctm = saved_fill_pattern_ctm;
+        self.stroke_pattern_ctm = saved_stroke_pattern_ctm;
         let Some(cell) = cell else {
             return;
         };
@@ -3056,12 +3111,19 @@ impl Interpreter {
         self.fill_alpha = self.stroke_alpha;
         let mut drawn = false;
         if let Some(shading) = shading {
-            drawn = self.emit_shading_pattern(shading, &[], extent, self.stroke_alpha);
+            drawn = self.emit_shading_pattern(
+                shading,
+                self.stroke_pattern_ctm,
+                &[],
+                extent,
+                self.stroke_alpha,
+            );
         }
         if !drawn {
             if let Some(tiling) = tiling {
                 self.emit_tiling_pattern(
                     tiling,
+                    self.stroke_pattern_ctm,
                     &[],
                     extent,
                     with_alpha(self.stroke, self.stroke_alpha),
@@ -3720,12 +3782,19 @@ impl Interpreter {
                 let shading_pattern = self.fill_shading_pattern.clone();
                 let pattern = self.fill_pattern.clone();
                 let shading_drawn = shading_pattern.as_ref().is_some_and(|shading| {
-                    self.emit_shading_pattern(shading, &pen.segments, bbox, self.fill_alpha)
+                    self.emit_shading_pattern(
+                        shading,
+                        self.fill_pattern_ctm,
+                        &pen.segments,
+                        bbox,
+                        self.fill_alpha,
+                    )
                 });
                 if !shading_drawn {
                     if let Some(pattern) = pattern {
                         self.emit_tiling_pattern(
                             &pattern,
+                            self.fill_pattern_ctm,
                             &pen.segments,
                             bbox,
                             with_alpha(self.fill, self.fill_alpha),
@@ -14325,7 +14394,7 @@ end
         });
         let content_id = doc.add_object(Stream::new(
             dictionary! {},
-            b"/Pattern cs /P1 scn BT /F1 12 Tf 10 10 Td (A) Tj ET".to_vec(),
+            b"/Pattern cs /P1 scn BT /F1 12 Tf 10 10 Td (A) Tj ET BT /F1 36 Tf 10 60 Td (A) Tj ET".to_vec(),
         ));
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
@@ -14364,6 +14433,26 @@ end
             shaded,
             "the CharProc must paint the pattern, not drop the glyph: {display_list:?}"
         );
+        // The pattern was named in the page stream, so its parent coordinate
+        // system is the page's, not the CharProc's: the same gradient must
+        // come out at 12pt and at 36pt instead of scaling with the glyph
+        // (ISO 32000-1 8.7.3.1).
+        fn shading_matrices(ops: &[DrawOp], out: &mut Vec<[f32; 6]>) {
+            for op in ops {
+                match op {
+                    DrawOp::Shading { shading, .. } => out.push(shading.matrix),
+                    DrawOp::Clip { ops, .. }
+                    | DrawOp::Group { ops, .. }
+                    | DrawOp::SoftMask { ops, .. }
+                    | DrawOp::StencilMask { ops, .. } => shading_matrices(ops, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut matrices = Vec::new();
+        shading_matrices(&display_list.ops, &mut matrices);
+        assert_eq!(matrices.len(), 2, "{display_list:?}");
+        assert_eq!(matrices[0], matrices[1], "{matrices:?}");
     }
 
     /// A 1.9 KB subset of Droid Sans Fallback (Apache-2.0, see the README next
