@@ -2467,6 +2467,36 @@ impl Font {
                             return Some(gid);
                         }
                     }
+                    // skrifa's name table needs a well-formed post; a
+                    // truncated stringData array (Apple Keynote exports write
+                    // two extra bytes) leaves it empty, and the glyph then
+                    // fell through to "unsupported" and was drawn as a
+                    // layout box.  FreeType tolerates the same table, and the
+                    // index it returns is the face's, so the skrifa outline
+                    // path agrees (KernelRecipes_Perf_Events page 1).
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(data) = &self.font_data {
+                        if let Some(gid) = torcular_freetype::glyph_index_by_name(data, 0, name) {
+                            if gid != 0 {
+                                return Some(gid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A TrueType subset with no cmap still carries post names.  Apple
+        // exports (Keynote) strip the cmap and keep MacRomanEncoding, so the
+        // code has no glyph through the charmap; pdfium resolves the
+        // encoding's glyph name and asks the face for it
+        // (cpdf_truetypefont.cpp:60-113).  Match the encoded character's
+        // Unicode against the name table instead.
+        if self.is_embedded() && !self.type3 && !cmap_has_unicode(font) {
+            if let Some(ch) = self.decode_char(code, code_len) {
+                for (gid, name) in font.glyph_names().iter() {
+                    if glyph_name_unicode(name.as_str()) == Some(ch) {
+                        return Some(gid.to_u32());
+                    }
                 }
             }
         }
