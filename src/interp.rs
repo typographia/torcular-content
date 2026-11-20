@@ -2387,7 +2387,7 @@ impl Interpreter {
                             // layer usable instead of dropping the whole run.
                             self.current_font = Some(Arc::new(helvetica_font()));
                             self.diagnostics.push(format!(
-                                "font resource /{} is not in the page resources; using Helvetica",
+                                "font resource /{} is not in the current resources; using Helvetica",
                                 String::from_utf8_lossy(name)
                             ));
                         }
@@ -15688,6 +15688,81 @@ mod cal_rgb_tests {
 mod form_scope_tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
+
+    /// A form that carries /Resources is authoritative: a missing category is
+    /// not filled in from the page.  ISO 32000-1 7.8.3 requires the stream's
+    /// dictionary to list every resource it uses and grants page inheritance
+    /// only to the obsolete form-without-/Resources case; pdf.js agrees
+    /// (nothing is painted).  pdfium is lenient - CPDF_Form::
+    /// ChooseResourcesOfType (cpdf_form.cpp:45-59) falls back to the page's
+    /// sub-dictionary for a category the form lacks, reached through
+    /// CPDF_StreamContentParser::FindResourceHolder (:1357-1361) - and paints
+    /// the page image.  We keep the spec answer, so this test pins "nothing";
+    /// it is the reference gap recorded in docs/notes/raster-parity.md.
+    #[test]
+    fn a_form_resource_dictionary_is_authoritative() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![255u8, 0, 0],
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! { "Font" => dictionary! {} },
+            },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "F0" => Object::Reference(form_id),
+                "Im1" => Object::Reference(image_id),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/F0 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport {
+            x: 0.0, y: 0.0, width: 100.0, height: 100.0, scale: 1.0, rotate: 0,
+        };
+        let pixmap = torcular_render::render(&display_list, &viewport).expect("renders");
+        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        let pixel = &pixmap.data()[offset..offset + 4];
+        assert_eq!(
+            pixel,
+            [255, 255, 255, 255],
+            "the form's own dictionary has no /XObject; the page image must not show"
+        );
+    }
 
     /// A form with its own /Resources resolves names against that dictionary
     /// only.  The page's /X0 image must not be found inside it, so /X0 Do
