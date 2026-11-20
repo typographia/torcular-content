@@ -282,10 +282,7 @@ pub struct Interpreter {
     current_font: Option<Arc<Font>>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
-    extgstates: Arc<ExtGStateMap>,
-    /// Active form ExtGState overrides, innermost last.  Lookups scan this
-    /// before the page map, so entering a form does not merge/clone its map.
-    extgstate_scopes: Vec<Arc<ExtGStateMap>>,
+
     /// Resource scope used by each Type3 font's CharProcs.  The Font is held
     /// alongside its scope so the allocation key stays valid: glyph content
     /// borrows the page's resources (pdfium `GlyphsUseContentResources`,
@@ -477,34 +474,8 @@ impl Interpreter {
         text_only: bool,
         font_cache: &mut FontCache,
     ) -> Self {
-        let fonts = page_fonts_arc_with_search(doc, page_id, search, font_cache);
-        let properties = collect_properties(doc, page_id);
-        let color_spaces = if text_only {
-            BTreeMap::new()
-        } else {
-            collect_color_spaces(doc, page_id)
-        };
-
-        let images = if text_only {
-            BTreeMap::new()
-        } else {
-            collect_images(doc, page_id)
-        };
-        let extgstates = collect_extgstates(doc, page_id, search, text_only);
-        let shadings = if text_only {
-            BTreeMap::new()
-        } else {
-            collect_shadings(doc, page_id)
-        };
-        let forms = collect_forms(doc, page_id, search, text_only);
-        let xobject_names = collect_xobject_names(doc, page_id);
-        let (patterns, shading_patterns) = if text_only {
-            (BTreeMap::new(), BTreeMap::new())
-        } else {
-            collect_patterns(doc, page_id, search)
-        };
+        let resources = page_resource_maps(doc, page_id, search, text_only, font_cache);
         let (ocg_states, hidden_ocg_names) = ocg_visibility(doc);
-        let extgstates = Arc::new(extgstates);
 
         Self {
             core: ContentInterpreter::new(page),
@@ -516,18 +487,7 @@ impl Interpreter {
                 && std::env::var("TORCULAR_FT_TEXT")
                     .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
-            resource_scopes: vec![Arc::new(ResourceMaps {
-                fonts,
-                properties,
-                color_spaces,
-                patterns,
-                shading_patterns,
-                images,
-                extgstates: Arc::clone(&extgstates),
-                shadings,
-                forms,
-                xobject_names: Arc::new(xobject_names),
-            })],
+            resource_scopes: vec![Arc::new(resources)],
             fill_pattern: None,
             stroke_pattern: None,
             fill_shading_pattern: None,
@@ -539,8 +499,6 @@ impl Interpreter {
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
-            extgstates,
-            extgstate_scopes: Vec::new(),
             type3_scopes: Vec::new(),
             ocg_states,
             hidden_ocg_names,
@@ -1173,9 +1131,6 @@ impl Interpreter {
             Arc::clone(self.res_arc())
         };
         self.resource_scopes.push(scope);
-        let saved_extgstate_scopes = self.extgstate_scopes.len();
-        self.extgstate_scopes
-            .push(Arc::clone(&form.resources.extgstates));
 
         self.core.ctm = ctm;
         // A form XObject is one page object: pdfium buffers it, multiplies its
@@ -1299,7 +1254,6 @@ impl Interpreter {
         }
 
         self.resource_scopes.pop();
-        self.extgstate_scopes.truncate(saved_extgstate_scopes);
 
         self.core.ctm = saved_ctm;
         self.stack = saved_stack;
@@ -4064,15 +4018,26 @@ fn collect_property_ids(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, 
     ids
 }
 
-fn collect_properties(
+/// The page's complete resource environment.  `page_resource_dicts` returns
+/// the nearest dictionary (inheritance replaces the whole dictionary,
+/// pdfium CPDF_PageObjectHolder::GetResources), so this is one scope; the
+/// same builder serves forms and pattern cells.
+fn page_resource_maps(
     doc: &Document,
     page_id: ObjectId,
-) -> BTreeMap<Vec<u8>, torcular_syntax::Dictionary> {
-    let mut properties = BTreeMap::new();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_properties(doc, resource, &mut properties);
-    }
-    properties
+    search: &crate::substitute::FontSearch,
+    text_only: bool,
+    font_cache: &mut FontCache,
+) -> ResourceMaps {
+    let mut cache = ResourceCache::default();
+    page_resource_dicts(doc, page_id)
+        .first()
+        .map(|resource| {
+            build_resource_maps(
+                doc, resource, search, 0, text_only, &mut cache, font_cache,
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn extend_properties(
@@ -4233,19 +4198,6 @@ pub fn page_fonts_with_search(
 /// `/Widths`, `/ToUnicode` and encoding tables; copying one per `Tf` or `q`
 /// dominated text extraction on font-heavy documents, so the interpreter
 /// keeps every font behind one `Arc` and clones only the handle.
-fn page_fonts_arc_with_search(
-    doc: &Document,
-    page_id: ObjectId,
-    search: &crate::substitute::FontSearch,
-    cache: &mut FontCache,
-) -> BTreeMap<Vec<u8>, Arc<Font>> {
-    let mut fonts = BTreeMap::new();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_fonts_arc(doc, resource, search, &mut fonts, cache);
-    }
-    fonts
-}
-
 fn extend_fonts(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
@@ -4306,15 +4258,6 @@ fn extend_fonts_arc(
     }
 }
 
-fn collect_images(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ImageData>> {
-    let mut images = BTreeMap::new();
-    let mut names = std::collections::BTreeMap::new();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_xobjects(doc, resource, Some(&mut images), &mut names);
-    }
-    images
-}
-
 /// Collects a resource scope's XObject entries once: every name gets its
 /// classification, and - unless images is None, which is the text-only mode
 /// that deliberately skips image data - every image gets its decoded pixels.
@@ -4359,20 +4302,6 @@ fn extend_xobjects(
             }
         }
     }
-}
-
-fn collect_extgstates(
-    doc: &Document,
-    page_id: ObjectId,
-    search: &crate::substitute::FontSearch,
-    text_only: bool,
-) -> ExtGStateMap {
-    let mut states = ExtGStateMap::default();
-    let mut cache = ResourceCache::default();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_extgstates(doc, resource, search, &mut states, text_only, &mut cache);
-    }
-    states
 }
 
 fn extend_extgstates(
@@ -4608,28 +4537,6 @@ fn soft_mask_backdrop(doc: &Document, mask: &Dictionary) -> [f32; 4] {
     }
 }
 
-fn collect_patterns(
-    doc: &Document,
-    page_id: ObjectId,
-    search: &crate::substitute::FontSearch,
-) -> PatternMaps {
-    let mut patterns = BTreeMap::new();
-    let mut shading_patterns = BTreeMap::new();
-    let mut cache = ResourceCache::default();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_patterns(
-            doc,
-            resource,
-            search,
-            &mut patterns,
-            &mut shading_patterns,
-            0,
-            &mut cache,
-        );
-    }
-    (patterns, shading_patterns)
-}
-
 fn extend_patterns(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
@@ -4783,20 +4690,6 @@ fn extend_patterns(
     }
 }
 
-fn collect_forms(
-    doc: &Document,
-    page_id: ObjectId,
-    search: &crate::substitute::FontSearch,
-    text_only: bool,
-) -> BTreeMap<Vec<u8>, Arc<FormData>> {
-    let mut forms = BTreeMap::new();
-    let mut cache = ResourceCache::default();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_forms(doc, resource, search, &mut forms, 0, text_only, &mut cache);
-    }
-    forms
-}
-
 fn extend_forms(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
@@ -4844,10 +4737,10 @@ fn build_resource_maps(
     depth: usize,
     text_only: bool,
     cache: &mut ResourceCache,
+    font_cache: &mut FontCache,
 ) -> ResourceMaps {
     let mut maps = ResourceMaps::default();
-    let mut font_cache = FontCache::default();
-    extend_fonts_arc(doc, resource, search, &mut maps.fonts, &mut font_cache);
+    extend_fonts_arc(doc, resource, search, &mut maps.fonts, font_cache);
     let mut xobject_names = std::collections::BTreeMap::new();
     if text_only {
         extend_xobjects(doc, resource, None, &mut xobject_names);
@@ -4991,7 +4884,15 @@ fn form_data(
             if let Some(cached) = cached {
                 cached
             } else {
-                let maps = build_resource_maps(doc, resource, search, depth, text_only, cache);
+                let maps = build_resource_maps(
+                    doc,
+                    resource,
+                    search,
+                    depth,
+                    text_only,
+                    cache,
+                    &mut FontCache::default(),
+                );
                 if intern {
                     cache.intern(resource, maps)
                 } else {
@@ -7752,17 +7653,6 @@ fn hash_object<H: std::hash::Hasher>(object: &Object, hasher: &mut H, depth: u8)
 /// Page-level image-name collection for the interpreter's `image_names`
 /// scope: walks every resource dictionary of the page (the same walk the
 /// other collectors use).
-fn collect_xobject_names(
-    doc: &Document,
-    page_id: ObjectId,
-) -> std::collections::BTreeMap<Vec<u8>, bool> {
-    let mut names = std::collections::BTreeMap::new();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_xobjects(doc, resource, None, &mut names);
-    }
-    names
-}
-
 impl Interpreter {
     /// Whether the innermost resource scope that names this XObject says it
     /// is an image.  Scopes are consulted innermost first, so an inner form's
@@ -7788,20 +7678,8 @@ impl Interpreter {
     }
 
     fn extgstate_lookup(&self, name: &[u8]) -> Option<ExtGState> {
-        self.extgstate_scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name).cloned())
-            .or_else(|| self.extgstates.get(name).cloned())
+        self.res().extgstates.get(name).cloned()
     }
-}
-
-fn collect_shadings(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Arc<ShadingData>> {
-    let mut shadings = BTreeMap::new();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_shadings(doc, resource, &mut shadings);
-    }
-    shadings
 }
 
 fn extend_shadings(
@@ -8234,14 +8112,6 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
         }
         _ => None,
     }
-}
-
-fn collect_color_spaces(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, PdfColorSpace> {
-    let mut spaces = BTreeMap::new();
-    for resource in page_resource_dicts(doc, page_id) {
-        extend_color_spaces(doc, resource, &mut spaces);
-    }
-    spaces
 }
 
 fn extend_color_spaces(
@@ -12138,12 +12008,14 @@ end
         doc.get_dictionary_mut(page_id)
             .unwrap()
             .set("Annots", vec![Object::Reference(annot_id)]);
-        let fonts = page_fonts_arc_with_search(
+        let fonts = page_resource_maps(
             &doc,
             page_id,
             &crate::substitute::FontSearch::default(),
+            false,
             &mut FontCache::new(),
-        );
+        )
+        .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 260_000_000, 630_000_000);
         let (form, bbox) = generated_free_text_appearance(
             &doc,
@@ -12189,12 +12061,14 @@ end
                 "D" => vec![Object::Integer(3), Object::Integer(2)],
             },
         });
-        let fonts = page_fonts_arc_with_search(
+        let fonts = page_resource_maps(
             &doc,
             page_id,
             &crate::substitute::FontSearch::default(),
+            false,
             &mut FontCache::new(),
-        );
+        )
+        .fonts;
         let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
         let (form, _bbox) = generated_free_text_appearance(
             &doc,
@@ -12229,12 +12103,14 @@ end
             "Contents" => Object::string_literal("Hi"),
             "DA" => Object::string_literal("/F1 10 Tf"),
         };
-        let fonts = page_fonts_arc_with_search(
+        let fonts = page_resource_maps(
             &doc,
             page_id,
             &crate::substitute::FontSearch::default(),
+            false,
             &mut FontCache::new(),
-        );
+        )
+        .fonts;
         let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
         let (form, _bbox) = generated_free_text_appearance(
             &doc,
