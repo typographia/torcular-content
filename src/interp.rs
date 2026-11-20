@@ -146,6 +146,12 @@ struct FormData {
     /// dictionary alone, because resource dictionaries are not merged name by
     /// name (ISO 32000-1 7.8.3; CPDF_Form::RebindFormStream, cpdf_form.cpp:335).
     own_resources: bool,
+    /// A form without `/Resources` normally runs in its caller's resources,
+    /// but a soft-mask form takes the page's: ISO 32000-1 7.8.3 inherits
+    /// obsolete resource-less forms from the page, and pdfium's LoadSMask
+    /// builds the mask form with the page resources
+    /// (cpdf_renderstatus.cpp:1509-1511).
+    page_fallback: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1127,6 +1133,8 @@ impl Interpreter {
         // (ISO 32000-1 7.8.3; pdfium cpdf_form.cpp:32-40, 335-338).
         let scope = if form.own_resources {
             Arc::clone(&form.resources)
+        } else if form.page_fallback {
+            Arc::clone(&self.resource_scopes[0])
         } else {
             Arc::clone(self.res_arc())
         };
@@ -4370,7 +4378,15 @@ fn extend_extgstates(
                     .get_deref(b"G", doc)
                     .and_then(Object::as_stream)
                     .ok()
-                    .and_then(|stream| form_data(doc, stream, 0, search, false, cache));
+                    .and_then(|stream| form_data(doc, stream, 0, search, false, cache))
+                    .map(|mut form| {
+                        // A mask form without /Resources takes the page's
+                        // resources, not the resources of the stream that
+                        // set /SMask (ISO 32000-1 7.8.3; pdfium LoadSMask,
+                        // cpdf_renderstatus.cpp:1509-1511).
+                        form.page_fallback = !form.own_resources;
+                        form
+                    });
                 let transfer = mask
                     .get(b"TR2")
                     .ok()
@@ -4910,6 +4926,7 @@ fn form_data(
         group,
         resources,
         own_resources,
+        page_fallback: false,
     })
 }
 
@@ -5197,6 +5214,7 @@ fn generated_box_appearance(
             group: None,
             resources,
             own_resources: true,
+            page_fallback: false,
         },
         rect,
     ))
@@ -5287,6 +5305,7 @@ fn generated_ink_appearance(
             group: None,
             resources,
             own_resources: true,
+            page_fallback: false,
         },
         bbox,
     ))
@@ -6020,6 +6039,7 @@ fn generated_free_text_appearance(
             group: None,
             resources: Arc::new(maps),
             own_resources: true,
+            page_fallback: false,
         },
         rect,
     ))
@@ -6428,6 +6448,7 @@ fn generated_markup_appearance(
             group: None,
             resources,
             own_resources: true,
+            page_fallback: false,
         },
         bbox,
     ))
@@ -7045,6 +7066,7 @@ ET
             group: None,
             resources: Arc::new(maps),
             own_resources: true,
+            page_fallback: false,
         },
         rect,
     ))
@@ -15688,6 +15710,96 @@ mod cal_rgb_tests {
 mod form_scope_tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
+
+    /// A soft-mask form without /Resources takes the page's resources, not
+    /// those of the stream that set /SMask: ISO 32000-1 7.8.3 inherits
+    /// obsolete resource-less forms from the page, and pdfium builds the mask
+    /// CPDF_Form with the page resources (LoadSMask,
+    /// cpdf_renderstatus.cpp:1509-1511).  The mask resolves /Im1 only from
+    /// the page; being opaque, an Alpha mask keeps the black square black,
+    /// while an unresolvable image leaves the mask empty and the square
+    /// invisible.
+    #[test]
+    fn a_soft_mask_form_falls_back_to_the_page_resources() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![0u8, 255, 0],
+        ));
+        let mask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ExtGState" => dictionary! {
+                        "GS1" => dictionary! {
+                            "Type" => "ExtGState",
+                            "SMask" => dictionary! {
+                                "S" => "Alpha",
+                                "G" => Object::Reference(mask_id),
+                            },
+                        },
+                    },
+                },
+            },
+            b"/GS1 gs 0 0 100 100 re f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "F0" => Object::Reference(form_id),
+                "Im1" => Object::Reference(image_id),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/F0 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport {
+            x: 0.0, y: 0.0, width: 100.0, height: 100.0, scale: 1.0, rotate: 0,
+        };
+        let pixmap = torcular_render::render(&display_list, &viewport).expect("renders");
+        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        let pixel = &pixmap.data()[offset..offset + 4];
+        assert!(
+            pixel[0] < 10 && pixel[0] == pixel[1] && pixel[1] == pixel[2],
+            "the page image should mask the square through the page scope, got {pixel:?}"
+        );
+    }
 
     /// A form that carries /Resources is authoritative: a missing category is
     /// not filled in from the page.  ISO 32000-1 7.8.3 requires the stream's
