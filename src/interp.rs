@@ -289,11 +289,6 @@ pub struct Interpreter {
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
 
-    /// Resource scope used by each Type3 font's CharProcs.  The Font is held
-    /// alongside its scope so the allocation key stays valid: glyph content
-    /// borrows the page's resources (pdfium `GlyphsUseContentResources`,
-    /// cpdf_type3font.cpp:157-160), overlaid with the font's /Font entries.
-    type3_scopes: Vec<(Arc<Font>, Arc<ResourceMaps>)>,
     ocg_states: BTreeMap<ObjectId, bool>,
     hidden_ocg_names: BTreeSet<Vec<u8>>,
     property_ids: BTreeMap<Vec<u8>, ObjectId>,
@@ -505,7 +500,6 @@ impl Interpreter {
             current_font: None,
             stack: Vec::new(),
             diagnostics: Vec::new(),
-            type3_scopes: Vec::new(),
             ocg_states,
             hidden_ocg_names,
             property_ids: collect_property_ids(doc, page_id),
@@ -1012,26 +1006,15 @@ impl Interpreter {
         let saved_stroke_pattern_ctm = self.stroke_pattern_ctm;
         let saved_frame_depth = self.frames.len();
 
-        // A CharProc runs in the page's resources with the font's own /Font
-        // entries overlaid: pdfium lends a Type3 glyph the page's resources
-        // when the font has no /Resources of its own
-        // (`GlyphsUseContentResources`, cpdf_type3font.cpp:157-160).
-        let scope = if let Some((_, scope)) = self
-            .type3_scopes
-            .iter()
-            .find(|(cached, _)| Arc::ptr_eq(cached, font))
-        {
-            Arc::clone(scope)
-        } else {
-            let mut maps = (*Arc::clone(&self.resource_scopes[0])).clone();
-            for (name, nested) in &font.type3_text_fonts {
-                maps.fonts
-                    .insert(name.as_bytes().to_vec(), Arc::clone(nested));
-            }
-            let scope = Arc::new(maps);
-            self.type3_scopes
-                .push((Arc::clone(font), Arc::clone(&scope)));
-            scope
+        // A CharProc runs in the font's own /Resources when it has them and
+        // in the caller's when it does not: pdf.js
+        // `loadType3Data` takes `dict.get("Resources") || resources`
+        // (pdf.worker.mjs), and ISO 32000-1 7.8.3 makes a font's dictionary
+        // the complete list for its charprocs.  pdfium resolves the charproc
+        // image case not at all; pdf.js paints it, so we follow pdf.js.
+        let scope = match font.type3_scope.get() {
+            Some(scope) => Arc::clone(scope),
+            None => Arc::clone(self.res_arc()),
         };
         self.resource_scopes.push(scope);
 
@@ -4042,7 +4025,14 @@ fn page_resource_maps(
         .first()
         .map(|resource| {
             build_resource_maps(
-                doc, resource, search, 0, text_only, &mut cache, font_cache,
+                doc,
+                resource,
+                search,
+                0,
+                text_only,
+                &mut cache,
+                font_cache,
+                true,
             )
         })
         .unwrap_or_default()
@@ -4236,6 +4226,8 @@ fn extend_fonts_arc(
     search: &crate::substitute::FontSearch,
     fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
     cache: &mut FontCache,
+    text_only: bool,
+    build_type3_scopes: bool,
 ) {
     let Ok(entries) = resource.get_deref(b"Font", doc).and_then(Object::as_dict) else {
         return;
@@ -4262,6 +4254,27 @@ fn extend_fonts_arc(
                 font
             }
         };
+        // A Type3 font with its own /Resources gives its CharProcs that
+        // dictionary alone (pdf.js loadType3Data takes
+        // `dict.get("Resources") || resources`); build it here, where the
+        // document and the font search are in hand, and never recursively, so
+        // a font that lists itself cannot loop.
+        if build_type3_scopes && font.type3 && font.type3_scope.get().is_none() {
+            if let Ok(own) = dict.get_deref(b"Resources", doc).and_then(Object::as_dict) {
+                let mut scope_cache = ResourceCache::default();
+                let maps = build_resource_maps(
+                    doc,
+                    own,
+                    search,
+                    0,
+                    text_only,
+                    &mut scope_cache,
+                    cache,
+                    false,
+                );
+                let _ = font.type3_scope.set(Arc::new(maps));
+            }
+        }
         fonts.insert(name.to_vec(), font);
     }
 }
@@ -4754,9 +4767,18 @@ fn build_resource_maps(
     text_only: bool,
     cache: &mut ResourceCache,
     font_cache: &mut FontCache,
+    build_type3_scopes: bool,
 ) -> ResourceMaps {
     let mut maps = ResourceMaps::default();
-    extend_fonts_arc(doc, resource, search, &mut maps.fonts, font_cache);
+    extend_fonts_arc(
+        doc,
+        resource,
+        search,
+        &mut maps.fonts,
+        font_cache,
+        text_only,
+        build_type3_scopes,
+    );
     let mut xobject_names = std::collections::BTreeMap::new();
     if text_only {
         extend_xobjects(doc, resource, None, &mut xobject_names);
@@ -4908,6 +4930,7 @@ fn form_data(
                     text_only,
                     cache,
                     &mut FontCache::default(),
+                    true,
                 );
                 if intern {
                     cache.intern(resource, maps)
@@ -7523,7 +7546,7 @@ fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ResourceMaps {
+pub(crate) struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
@@ -15710,6 +15733,93 @@ mod cal_rgb_tests {
 mod form_scope_tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
+
+    /// A Type3 font that has its own /Resources paints its CharProcs in that
+    /// dictionary: pdf.js passes 'dict.get("Resources") || resources' to the
+    /// CharProc evaluator (pdf.worker.mjs, loadType3Data), and ISO 32000-1
+    /// 7.8.3 makes the font's dictionary the complete list for its content.
+    /// The image here is named only in the font's /Resources, so nothing but
+    /// the font's own scope can resolve it.  pdfium does not paint a CharProc
+    /// image from the font dictionary at all; pdf.js does, and we follow it.
+    #[test]
+    fn a_type3_charproc_reads_its_font_resources() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![0u8, 0, 255],
+        ));
+        let charproc_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 1000 0 0 1000 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![
+                Object::Real(0.001), Object::Real(0.0), Object::Real(0.0),
+                Object::Real(0.001), Object::Real(0.0), Object::Real(0.0),
+            ],
+            "CharProcs" => dictionary! { "A" => Object::Reference(charproc_id) },
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), Object::Name(b"A".to_vec().into())],
+            },
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => vec![1000.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            },
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 20 Tf 20 20 Td (A) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport {
+            x: 0.0, y: 0.0, width: 100.0, height: 100.0, scale: 1.0, rotate: 0,
+        };
+        let pixmap = torcular_render::render(&display_list, &viewport).expect("renders");
+        // The glyph box is user (20,20)-(40,40): device (20..40, 60..80).
+        let offset = (70 * pixmap.width() as usize + 30) * 4;
+        let pixel = &pixmap.data()[offset..offset + 4];
+        assert!(
+            pixel[2] > 200 && pixel[0] < 100,
+            "the font-owned image should paint inside the glyph, got {pixel:?}"
+        );
+    }
 
     /// A soft-mask form without /Resources takes the page's resources, not
     /// those of the stream that set /SMask: ISO 32000-1 7.8.3 inherits

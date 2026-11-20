@@ -183,6 +183,13 @@ pub struct Font {
     pub type3_xobject_boxes: BTreeMap<String, [f64; 4]>,
     /// `/Resources /Font` used by text operators inside Type3 CharProcs.
     pub type3_text_fonts: BTreeMap<String, Arc<Font>>,
+    /// The font's own `/Resources` as the resource scope of its CharProcs.
+    /// pdf.js passes `dict.get("Resources") || resources` to the CharProc
+    /// evaluator (pdf.worker.mjs, loadType3Data), so a font that has one is
+    /// authoritative; the page build fills this because a CharProc runs when
+    /// the document is no longer in hand.
+    pub(crate) type3_scope:
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::interp::ResourceMaps>>>,
     /// A non-embedded font resolved to an installed or bundled program.
     pub substitute: Option<Arc<SubstituteFont>>,
     /// Cached outline bbox for codes without a font-program metric.
@@ -263,6 +270,7 @@ impl Default for Font {
             type3_char_widths: BTreeMap::new(),
             type3_xobject_boxes: BTreeMap::new(),
             type3_text_fonts: BTreeMap::new(),
+            type3_scope: std::sync::Arc::new(std::sync::OnceLock::new()),
             substitute: None,
             outline_bbox_cache: Arc::new(Mutex::new(FxHashMap::default())),
             show_ink_cache: Arc::new(Mutex::new(FxHashMap::default())),
