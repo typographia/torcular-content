@@ -16664,7 +16664,11 @@ mod page_group_tests {
             "Subtype" => "Form",
             "FormType" => 1,
             "BBox" => vec![0.into(), 0.into(), 160.into(), 160.into()],
-            "Resources" => dictionary! {},
+            "Resources" => dictionary! {
+                "ExtGState" => dictionary! {
+                    "M" => dictionary! { "BM" => "Multiply" },
+                },
+            },
         };
         if let Some(group) = appearance_group {
             form_dict.set("Group", group);
@@ -16731,6 +16735,21 @@ mod page_group_tests {
             find_nested_group(&list.ops),
             "expected the appearance's grey group"
         );
+    }
+
+    #[test]
+    fn an_appearance_composites_over_the_greyed_page() {
+        // The appearance is painted after the page group, so its blend sees
+        // the page as the group left it: a /Multiply red over the greyed blue
+        // page multiplies with 18, not with the page's blue.
+        let list = annotated_display_list(
+            Some(dictionary! { "S" => "Transparency", "CS" => "DeviceGray" }),
+            "0 0 1 rg 0 0 200 200 re f",
+            None,
+            "/M gs 1 0 0 rg 0 0 160 160 re f",
+        );
+        let inside = painted_pixel_at(&list, 100, 100);
+        assert_eq!(inside, [18, 0, 0, 255], "{inside:?}");
     }
 
     #[test]
