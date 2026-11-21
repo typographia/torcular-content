@@ -416,7 +416,7 @@ pub struct Interpreter {
     /// The page content's two ink recordings, when the page group is CMYK.
     page_ink: Option<(Vec<DrawOp>, Vec<DrawOp>)>,
     /// How many ops the page content contributed before the annotation
-    /// appearances, which are drawn after it and stay outside the group.
+    /// appearances, which are painted after it and outside the page group.
     page_content_ops: usize,
     /// Whether the page so far can be recorded as CMYK ink passes at all:
     /// a page with an image, a shading or a non-CMYK colour falls back, and
@@ -648,8 +648,8 @@ impl Interpreter {
             ink_unsupported: false,
             page_group: None,
             page_ink: None,
-            page_content_ops: 0,
             page_ink_possible: false,
+            page_content_ops: 0,
             soft_mask: None,
             pending_clip: None,
             pending_tj: None,
@@ -711,7 +711,21 @@ impl Interpreter {
     ///
     /// Text extraction deliberately excludes these appearances; rendering and
     /// viewers include them.  `layout dump` therefore does not call this.
+    /// Paints annotation appearance streams on top of page content.
+    ///
+    /// Paints annotation appearance streams on top of page content.
+    ///
+    /// Text extraction deliberately excludes these appearances; rendering and
+    /// viewers include them, so layout dump does not call this.
+    ///
+    /// An appearance's own /Group is honoured like any form's.  The page's
+    /// own group does not include the appearances, though: pdf.js draws
+    /// annotations on a canvas of their own and MuPDF paints them after the
+    /// page group (measured: an appearance keeps its blend in the device
+    /// space under a /CS /DeviceCMYK page), so wrap_page_group appends them
+    /// after the page's group.
     pub fn run_annotations(
+
         &mut self,
         doc: &Document,
         page_id: ObjectId,
@@ -914,13 +928,20 @@ impl Interpreter {
         self.page_ink_possible = self.page_group == Some(PageGroup::Cmyk);
         let content = doc.get_page_content(page_id);
         self.run_streaming(&content)?;
+        // The annotation appearances painted later are outside the page group,
+        // so the group covers this many ops.
+        self.page_content_ops = if self.page_group.is_some() {
+            self.frames[0].ops.len()
+        } else {
+            0
+        };
         if self.page_group == Some(PageGroup::Cmyk) && self.page_ink_possible {
             // The page content blends in CMYK: keep its normal ops as the
             // fallback and record the two ink passes.  Only a page whose
             // marks all have CMYK tints can be recorded, so a page with an
             // image or a DeviceGray colour costs nothing extra.  The
-            // annotation appearances that follow are drawn outside the group.
-            self.page_content_ops = self.frames[0].ops.len();
+            // annotation appearances are appended to these passes by
+            // run_annotations.
             self.page_ink = self.record_ink_passes(&content);
         }
         Ok(())
@@ -978,11 +999,13 @@ impl Interpreter {
     /// names a non-RGB space and the group is isolated (ISO 32000-1 11.4.7).
     ///
     /// A grey page group greys everything the page painted, annotation
-    /// appearances included.  A CMYK page group needs the two ink recordings
-    /// made while the content ran; what follows them - the annotation
-    /// appearances - is appended after the group, so an appearance's own
-    /// blend modes still run in the device space.
+    /// appearances included.  A CMYK page group is the two ink recordings
+    /// made while the content and then the annotations ran; an appearance
+    /// that has no CMYK tint makes the page fall back as a whole.
     fn wrap_page_group(&mut self, list: &mut DisplayList) {
+        // The page group covers the page content; the annotation
+        // appearances painted after it stay outside, in the device space.
+        let split = self.page_content_ops.min(list.ops.len());
         if let Some((cmy, k)) = self.page_ink.take() {
             let mut ops = Vec::with_capacity(list.ops.len() + 1);
             ops.push(DrawOp::CmykGroup {
@@ -991,10 +1014,10 @@ impl Interpreter {
                 cmy,
                 k,
             });
-            let split = self.page_content_ops.min(list.ops.len());
             ops.extend(list.ops.split_off(split));
             list.ops = ops;
         } else if self.page_group == Some(PageGroup::Gray) {
+            let tail = list.ops.split_off(split);
             let ops = std::mem::take(&mut list.ops);
             list.ops = vec![DrawOp::Group {
                 alpha: 1.0,
@@ -1004,6 +1027,7 @@ impl Interpreter {
                 gray: true,
                 ops,
             }];
+            list.ops.extend(tail);
         }
     }
 
@@ -16593,9 +16617,7 @@ mod page_group_tests {
         interpreter.finish_page().1
     }
 
-    /// The pixel at device (50, 150): inside the painted 0..100 square of the
-    /// 200x200 page.
-    fn painted_pixel(list: &DisplayList) -> [u8; 4] {
+    fn painted_pixel_at(list: &DisplayList, x: usize, y: usize) -> [u8; 4] {
         let viewport = torcular_render::Viewport {
             x: 0.0,
             y: 0.0,
@@ -16605,10 +16627,139 @@ mod page_group_tests {
             rotate: 0,
         };
         let pixmap = torcular_render::render(list, &viewport).expect("renders");
-        let offset = (150 * pixmap.width() as usize + 50) * 4;
+        let offset = (y * pixmap.width() as usize + x) * 4;
         pixmap.data()[offset..offset + 4]
             .try_into()
             .expect("four channels")
+    }
+
+    /// The pixel at device (50, 150): inside the painted 0..100 square of the
+    /// 200x200 page.
+    fn painted_pixel(list: &DisplayList) -> [u8; 4] {
+        painted_pixel_at(list, 50, 150)
+    }
+
+    /// Whether any op is a group nested inside a clip (an appearance's own
+    /// transparency group).
+    fn find_nested_group(ops: &[DrawOp]) -> bool {
+        ops.iter().any(|op| match op {
+            DrawOp::Group { .. } | DrawOp::CmykGroup { .. } => true,
+            DrawOp::Clip { ops, .. } => find_nested_group(ops),
+            _ => false,
+        })
+    }
+
+
+    fn page_with_annotation(
+        page_group: Option<torcular_syntax::Dictionary>,
+        content: &str,
+        appearance_group: Option<torcular_syntax::Dictionary>,
+        appearance: &str,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let mut form_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 160.into(), 160.into()],
+            "Resources" => dictionary! {},
+        };
+        if let Some(group) = appearance_group {
+            form_dict.set("Group", group);
+        }
+        let form_id = doc.add_object(Stream::new(form_dict, appearance.as_bytes().to_vec()));
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![20.into(), 20.into(), 180.into(), 180.into()],
+            "AP" => dictionary! { "N" => form_id },
+            "F" => 4,
+        });
+        let mut page = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Annots" => vec![Object::Reference(annot_id)],
+        };
+        if let Some(group) = page_group {
+            page.set("Group", group);
+        }
+        let page_id = doc.add_object(page);
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn annotated_display_list(
+        page_group: Option<torcular_syntax::Dictionary>,
+        content: &str,
+        appearance_group: Option<torcular_syntax::Dictionary>,
+        appearance: &str,
+    ) -> DisplayList {
+        let (doc, page_id) = page_with_annotation(page_group, content, appearance_group, appearance);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        interpreter.finish_page().1
+    }
+
+    #[test]
+    fn an_appearance_group_is_honoured() {
+        // A form XObject's /Group is a transparency group wherever it is
+        // painted, annotation appearance streams included.
+        let list = annotated_display_list(
+            None,
+            "1 1 1 rg 0 0 200 200 re f",
+            Some(dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceGray" }),
+            "0 0 1 rg 0 0 160 160 re f",
+        );
+        assert!(
+            find_nested_group(&list.ops),
+            "expected the appearance's grey group"
+        );
+    }
+
+    #[test]
+    fn the_page_group_does_not_include_annotation_appearances() {
+        // pdf.js draws annotations on their own canvas and MuPDF paints them
+        // after the page group, so an appearance keeps the device space: the
+        // page content is greyed and the blue appearance stays blue.
+        let list = annotated_display_list(
+            Some(dictionary! { "S" => "Transparency", "CS" => "DeviceGray" }),
+            "0 0 1 rg 0 0 200 200 re f",
+            None,
+            "0 0 1 rg 0 0 160 160 re f",
+        );
+        assert!(
+            matches!(
+                list.ops.first(),
+                Some(DrawOp::Group { gray: true, .. })
+            ),
+            "{:?}",
+            list.ops.first()
+        );
+        assert_eq!(list.ops.len(), 2, "the appearance stays outside the group");
+        let inside = painted_pixel_at(&list, 100, 100);
+        assert!(inside[2] > 240 && inside[0] < 16, "appearance: {inside:?}");
+        let outside = painted_pixel_at(&list, 5, 5);
+        assert!(
+            outside[..3].iter().all(|channel| (17..=19).contains(channel)),
+            "page content: {outside:?}"
+        );
     }
 
     #[test]
