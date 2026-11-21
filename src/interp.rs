@@ -151,6 +151,39 @@ enum InkPass {
     K,
 }
 
+/// The colour space of the page's own transparency group, when it names a
+/// one- or four-component space.
+///
+/// ISO 32000-1 11.4.7: the page is a transparency group of its own and it is
+/// isolated - the paper is its backdrop, not an enclosing group - so its /CS
+/// always applies.  pdfium sets a page's transparency isolated
+/// unconditionally (cpdf_page.cpp:63) and MuPDF greys a page under /CS
+/// /DeviceGray even when /I is absent (measured).  Forms differ: there
+/// Table 145's isolation rule decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageGroup {
+    Gray,
+    Cmyk,
+}
+
+/// Reads the page dictionary's `/Group` (ISO 32000-1 Table 145).
+fn page_group(doc: &Document, page: &torcular_syntax::Dictionary) -> Option<PageGroup> {
+    let group = page.get_deref(b"Group", doc).ok()?.as_dict().ok()?;
+    if group.get_deref(b"S", doc).ok()?.as_name().ok()? != b"Transparency" {
+        return None;
+    }
+    let components = group
+        .get_deref(b"CS", doc)
+        .ok()
+        .and_then(|space| parse_color_space(doc, &space))
+        .map(|space| space.components())?;
+    match components {
+        1 => Some(PageGroup::Gray),
+        4 => Some(PageGroup::Cmyk),
+        _ => None,
+    }
+}
+
 /// The colour an ink pass paints for a DeviceCMYK tint.
 ///
 /// The complement of the pass's ink, so that the RGB blend functions compute
@@ -377,6 +410,18 @@ pub struct Interpreter {
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
+    /// The page's own transparency group, when it is isolated and names a
+    /// non-RGB space (ISO 32000-1 11.4.7; Table 145).
+    page_group: Option<PageGroup>,
+    /// The page content's two ink recordings, when the page group is CMYK.
+    page_ink: Option<(Vec<DrawOp>, Vec<DrawOp>)>,
+    /// How many ops the page content contributed before the annotation
+    /// appearances, which are drawn after it and stay outside the group.
+    page_content_ops: usize,
+    /// Whether the page so far can be recorded as CMYK ink passes at all:
+    /// a page with an image, a shading or a non-CMYK colour falls back, and
+    /// the two extra interpretations are skipped.
+    page_ink_possible: bool,
     /// Set while one ink pass of an isolated DeviceCMYK group is being
     /// recorded (`DrawOp::CmykGroup`); colours are then painted as that
     /// pass's tints instead of their RGB values.
@@ -601,6 +646,10 @@ impl Interpreter {
             blend: BlendMode::Normal,
             ink: None,
             ink_unsupported: false,
+            page_group: None,
+            page_ink: None,
+            page_content_ops: 0,
+            page_ink_possible: false,
             soft_mask: None,
             pending_clip: None,
             pending_tj: None,
@@ -858,8 +907,23 @@ impl Interpreter {
     }
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
+        self.page_group = doc
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page_group(doc, page));
+        self.page_ink_possible = self.page_group == Some(PageGroup::Cmyk);
         let content = doc.get_page_content(page_id);
-        self.run_streaming(&content)
+        self.run_streaming(&content)?;
+        if self.page_group == Some(PageGroup::Cmyk) && self.page_ink_possible {
+            // The page content blends in CMYK: keep its normal ops as the
+            // fallback and record the two ink passes.  Only a page whose
+            // marks all have CMYK tints can be recorded, so a page with an
+            // image or a DeviceGray colour costs nothing extra.  The
+            // annotation appearances that follow are drawn outside the group.
+            self.page_content_ops = self.frames[0].ops.len();
+            self.page_ink = self.record_ink_passes(&content);
+        }
+        Ok(())
     }
 
     /// Page content is interpreted one operation at a time with a reused
@@ -896,7 +960,8 @@ impl Interpreter {
         } else {
             self.core.page.group_for_text();
         }
-        let display_list = self.take_display_list();
+        let mut display_list = self.take_display_list();
+        self.wrap_page_group(&mut display_list);
         (self.core.page, display_list)
     }
 
@@ -907,6 +972,39 @@ impl Interpreter {
     /// constructing a paragraph model they never read.
     pub fn finish_ungrouped(self) -> LayoutPage {
         self.core.page
+    }
+
+    /// Wraps the finished page in its own transparency group when `/Group`
+    /// names a non-RGB space and the group is isolated (ISO 32000-1 11.4.7).
+    ///
+    /// A grey page group greys everything the page painted, annotation
+    /// appearances included.  A CMYK page group needs the two ink recordings
+    /// made while the content ran; what follows them - the annotation
+    /// appearances - is appended after the group, so an appearance's own
+    /// blend modes still run in the device space.
+    fn wrap_page_group(&mut self, list: &mut DisplayList) {
+        if let Some((cmy, k)) = self.page_ink.take() {
+            let mut ops = Vec::with_capacity(list.ops.len() + 1);
+            ops.push(DrawOp::CmykGroup {
+                alpha: 1.0,
+                blend: BlendMode::Normal,
+                cmy,
+                k,
+            });
+            let split = self.page_content_ops.min(list.ops.len());
+            ops.extend(list.ops.split_off(split));
+            list.ops = ops;
+        } else if self.page_group == Some(PageGroup::Gray) {
+            let ops = std::mem::take(&mut list.ops);
+            list.ops = vec![DrawOp::Group {
+                alpha: 1.0,
+                blend: BlendMode::Normal,
+                isolated: true,
+                knockout: false,
+                gray: true,
+                ops,
+            }];
+        }
     }
 
     fn take_display_list(&mut self) -> DisplayList {
@@ -1523,6 +1621,21 @@ impl Interpreter {
         if self.hidden_depth > 0 || self.text_only {
             return;
         }
+        // A page blending in CMYK can only be recorded as two ink passes when
+        // every mark has a CMYK tint; an image, a shading or a pattern makes
+        // it fall back, and then the two extra interpretations are skipped.
+        if self.ink.is_none()
+            && self.page_group == Some(PageGroup::Cmyk)
+            && !matches!(
+                op,
+                DrawOp::Path { .. }
+                    | DrawOp::Glyph { .. }
+                    | DrawOp::Clip { .. }
+                    | DrawOp::Group { .. }
+            )
+        {
+            self.page_ink_possible = false;
+        }
         let op = match &self.soft_mask {
             Some(mask) => DrawOp::SoftMask {
                 mask: Arc::clone(&mask.list),
@@ -1981,6 +2094,9 @@ impl Interpreter {
                     // A gray colour has no CMYK tint of its own: the group
                     // falls back to being drawn as before.
                     self.ink_unsupported |= self.ink.is_some();
+                    if self.ink.is_none() && self.page_group == Some(PageGroup::Cmyk) {
+                        self.page_ink_possible = false;
+                    }
                     let color = [value as f32, value as f32, value as f32, 1.0];
                     if operator == "g" {
                         self.fill = color;
@@ -1992,6 +2108,9 @@ impl Interpreter {
             "rg" | "RG" => {
                 // A DeviceRGB colour has no CMYK tint of its own.
                 self.ink_unsupported |= self.ink.is_some();
+                if self.ink.is_none() && self.page_group == Some(PageGroup::Cmyk) {
+                    self.page_ink_possible = false;
+                }
                 let color = [
                     number(&operands, 0).unwrap_or(0.0) as f32,
                     number(&operands, 1).unwrap_or(0.0) as f32,
@@ -2083,7 +2202,14 @@ impl Interpreter {
                             self.ink_unsupported = true;
                             space.to_rgba(&components)
                         }
-                        None => space.to_rgba(&components),
+                        None => {
+                            if !matches!(space, PdfColorSpace::Cmyk)
+                                && self.page_group == Some(PageGroup::Cmyk)
+                            {
+                                self.page_ink_possible = false;
+                            }
+                            space.to_rgba(&components)
+                        }
                     };
                     if is_fill {
                         self.fill = color;
@@ -16421,5 +16547,132 @@ mod form_scope_tests {
             pixel[2] > 200 && pixel[0] < 100,
             "the page-level form A0 should have painted blue, got {pixel:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod page_group_tests {
+    use super::*;
+    use torcular_syntax::lopdf::Stream;
+
+    fn page_with_own_group(
+        group: Option<torcular_syntax::Dictionary>,
+        content: &str,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let mut page = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        };
+        if let Some(group) = group {
+            page.set("Group", group);
+        }
+        let page_id = doc.add_object(page);
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn page_display_list(group: Option<torcular_syntax::Dictionary>, content: &str) -> DisplayList {
+        let (doc, page_id) = page_with_own_group(group, content);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter.finish_page().1
+    }
+
+    /// The pixel at device (50, 150): inside the painted 0..100 square of the
+    /// 200x200 page.
+    fn painted_pixel(list: &DisplayList) -> [u8; 4] {
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(list, &viewport).expect("renders");
+        let offset = (150 * pixmap.width() as usize + 50) * 4;
+        pixmap.data()[offset..offset + 4]
+            .try_into()
+            .expect("four channels")
+    }
+
+    #[test]
+    fn a_gray_page_group_wraps_the_page() {
+        // ISO 32000-1 11.4.7: the page is a transparency group of its own, so
+        // an isolated page group whose /CS is DeviceGray blends the page in
+        // grey.
+        let list = page_display_list(
+            Some(dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceGray" }),
+            "0 0 1 rg 0 0 100 100 re f",
+        );
+        assert!(matches!(
+            list.ops.as_slice(),
+            [DrawOp::Group { gray: true, .. }]
+        ));
+        let pixel = painted_pixel(&list);
+        assert!(
+            pixel[..3].iter().all(|channel| (17..=19).contains(channel)),
+            "{pixel:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_group_space_applies_without_the_i_entry() {
+        // The page group is isolated whatever /I says - the paper is its
+        // backdrop - and MuPDF greys a page under /CS /DeviceGray with no
+        // /I at all.  A form group would need /I true for this.
+        let list = page_display_list(
+            Some(dictionary! { "S" => "Transparency", "CS" => "DeviceGray" }),
+            "0 0 1 rg 0 0 100 100 re f",
+        );
+        assert!(matches!(
+            list.ops.as_slice(),
+            [DrawOp::Group { gray: true, .. }]
+        ));
+        let pixel = painted_pixel(&list);
+        assert!(
+            pixel[..3].iter().all(|channel| (17..=19).contains(channel)),
+            "{pixel:?}"
+        );
+    }
+
+    #[test]
+    fn a_cmyk_page_group_records_two_ink_passes() {
+        let list = page_display_list(
+            Some(dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceCMYK" }),
+            "0 1 0 0 k 0 0 100 100 re f 0 0 0 1 k 0 0 50 50 re f",
+        );
+        match list.ops.as_slice() {
+            [DrawOp::CmykGroup { cmy, k, .. }] => {
+                assert_eq!(cmy.len(), 2);
+                assert_eq!(k.len(), 2);
+            }
+            other => panic!("expected two ink passes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cmyk_page_group_with_rgb_content_falls_back() {
+        // A colour with no CMYK tint leaves the page drawn as before.
+        let list = page_display_list(
+            Some(dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceCMYK" }),
+            "0 0 1 rg 0 0 100 100 re f",
+        );
+        assert!(matches!(list.ops.as_slice(), [DrawOp::Path { .. }]));
     }
 }
