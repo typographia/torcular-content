@@ -128,6 +128,67 @@ struct FormGroup {
     /// its elements blend in DeviceGray (ISO 32000-1 11.4.7).  A
     /// non-isolated group ignores /CS: it blends in its parent's space.
     gray: bool,
+    /// `/Group /CS` is DeviceCMYK and the group is isolated: its elements
+    /// blend in CMYK, which the interpreter records as two ink passes.
+    cmyk: bool,
+}
+
+/// One of the two recordings an isolated DeviceCMYK group is drawn through.
+///
+/// ISO 32000-1 11.3.4: a group's elements blend in the group's colour
+/// space, and a subtractive space's components are complemented before the
+/// blend function and complemented back after it.  Painting the complement
+/// of C, M and Y as R, G and B makes the ordinary RGB blend functions
+/// compute that subtractive blend; the black pass paints the complement of
+/// K as grey, which also gives 11.3.5.3's K rule for the nonseparable
+/// modes (Hue, Saturation and Color keep the backdrop's grey, Luminosity
+/// takes the source's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InkPass {
+    /// Complemented C, M and Y painted as R, G and B.
+    Cmy,
+    /// Complemented K painted as grey.
+    K,
+}
+
+/// The colour an ink pass paints for a DeviceCMYK tint.
+///
+/// The complement of the pass's ink, so that the RGB blend functions compute
+/// ISO 32000-1 11.3.4's subtractive blend `1 - B(1 - cb, 1 - cs)`; the black
+/// pass paints K as a grey, which is also how 11.3.5.3 treats K in the
+/// nonseparable modes.
+fn ink_pass_color(pass: InkPass, components: &[f32]) -> [f32; 4] {
+    let component = |index: usize| {
+        components
+            .get(index)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    };
+    match pass {
+        InkPass::Cmy => [
+            1.0 - component(0),
+            1.0 - component(1),
+            1.0 - component(2),
+            1.0,
+        ],
+        InkPass::K => {
+            let k = 1.0 - component(3);
+            [k, k, k, 1.0]
+        }
+    }
+}
+
+/// Whether every mark in `ops` has a CMYK tint: solid fills and strokes do,
+/// images, shadings, patterns and soft masks do not, and a nested grey group
+/// blends in a different space.
+fn ink_pass_supported(ops: &[DrawOp]) -> bool {
+    ops.iter().all(|op| match op {
+        DrawOp::Path { .. } | DrawOp::Glyph { .. } => true,
+        DrawOp::Clip { ops, .. } => ink_pass_supported(ops),
+        DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops),
+        _ => false,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +377,13 @@ pub struct Interpreter {
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
+    /// Set while one ink pass of an isolated DeviceCMYK group is being
+    /// recorded (`DrawOp::CmykGroup`); colours are then painted as that
+    /// pass's tints instead of their RGB values.
+    ink: Option<InkPass>,
+    /// A colour in this pass has no CMYK tint (a DeviceRGB or DeviceGray
+    /// colour, an image, a shading): the group is drawn as before.
+    ink_unsupported: bool,
     /// The soft mask of the current graphics state, wrapped around every op
     /// pushed while it is in force.
     soft_mask: Option<ActiveSoftMask>,
@@ -531,6 +599,8 @@ impl Interpreter {
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
+            ink: None,
+            ink_unsupported: false,
             soft_mask: None,
             pending_clip: None,
             pending_tj: None,
@@ -1199,7 +1269,28 @@ impl Interpreter {
             let saved_alphas = (self.fill_alpha, self.stroke_alpha);
             self.fill_alpha = 1.0;
             self.stroke_alpha = 1.0;
-            if invocation_alpha < 0.999
+            if group.cmyk && !group.knockout {
+                // ISO 32000-1 11.4.7: an isolated group whose /CS is
+                // DeviceCMYK blends its elements in CMYK.  Run it normally
+                // first - that pass collects the text page's glyphs and is
+                // the fallback - then record the two ink passes that let the
+                // RGB rasteriser compute the subtractive blend.  A mark
+                // without a CMYK tint makes the passes unusable.
+                let normal = self.run_group_frame(
+                    &form.content,
+                    invocation_alpha,
+                    saved_blend,
+                );
+                match self.record_ink_passes(&form.content) {
+                    Some((cmy, k)) => self.push_op(DrawOp::CmykGroup {
+                        alpha: invocation_alpha,
+                        blend: saved_blend,
+                        cmy,
+                        k,
+                    }),
+                    None => self.push_frame_to_parent(normal),
+                }
+            } else if invocation_alpha < 0.999
                 || self.blend != BlendMode::Normal
                 || group.isolated
                 || group.knockout
@@ -1452,6 +1543,53 @@ impl Interpreter {
             }
             frame.ops.push(op);
         }
+    }
+
+    /// Runs a group's content into a frame carrying its compositing state.
+    fn run_group_frame(&mut self, content: &[u8], alpha: f32, blend: BlendMode) -> Frame {
+        self.frames.push(Frame {
+            clip: None,
+            clip_segments: None,
+            clip_even_odd: false,
+            alpha: Some(alpha),
+            blend,
+            isolated: true,
+            knockout: false,
+            gray: false,
+            ops: Vec::new(),
+        });
+        let saved_inner = std::mem::replace(&mut self.blend, BlendMode::Normal);
+        let _ = self.run(content);
+        self.blend = saved_inner;
+        self.frames.pop().expect("pushed above")
+    }
+
+    /// Records the two ink passes of an isolated DeviceCMYK group.
+    ///
+    /// Each pass re-runs the content with its colours replaced by that
+    /// pass's tints; the glyphs are not collected a second time (the normal
+    /// frame already took them).  `None` when a mark has no CMYK tint.
+    fn record_ink_passes(&mut self, content: &[u8]) -> Option<(Vec<DrawOp>, Vec<DrawOp>)> {
+        let saved_ink = self.ink;
+        let saved_unsupported = self.ink_unsupported;
+        let mut passes = Vec::with_capacity(2);
+        for pass in [InkPass::Cmy, InkPass::K] {
+            let saved_glyphs = self.core.page.glyphs.len();
+            self.ink = Some(pass);
+            self.ink_unsupported = false;
+            let frame = self.run_group_frame(content, 1.0, BlendMode::Normal);
+            self.core.page.glyphs.truncate(saved_glyphs);
+            let unsupported = self.ink_unsupported || !ink_pass_supported(&frame.ops);
+            self.ink = saved_ink;
+            self.ink_unsupported = saved_unsupported;
+            if unsupported {
+                return None;
+            }
+            passes.push(frame.ops);
+        }
+        let k = passes.pop()?;
+        let cmy = passes.pop()?;
+        Some((cmy, k))
     }
 
     fn push_frame_to_parent(&mut self, frame: Frame) {
@@ -1840,6 +1978,9 @@ impl Interpreter {
             }
             "g" | "G" => {
                 if let Some(value) = number(&operands, 0) {
+                    // A gray colour has no CMYK tint of its own: the group
+                    // falls back to being drawn as before.
+                    self.ink_unsupported |= self.ink.is_some();
                     let color = [value as f32, value as f32, value as f32, 1.0];
                     if operator == "g" {
                         self.fill = color;
@@ -1849,6 +1990,8 @@ impl Interpreter {
                 }
             }
             "rg" | "RG" => {
+                // A DeviceRGB colour has no CMYK tint of its own.
+                self.ink_unsupported |= self.ink.is_some();
                 let color = [
                     number(&operands, 0).unwrap_or(0.0) as f32,
                     number(&operands, 1).unwrap_or(0.0) as f32,
@@ -1872,13 +2015,18 @@ impl Interpreter {
                 let m = number(&operands, 1).unwrap_or(0.0) as f32;
                 let y = number(&operands, 2).unwrap_or(0.0) as f32;
                 let k = number(&operands, 3).unwrap_or(0.0) as f32;
-                let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
-                let color = [
-                    f32::from(rgb[0]) / 255.0,
-                    f32::from(rgb[1]) / 255.0,
-                    f32::from(rgb[2]) / 255.0,
-                    1.0,
-                ];
+                let color = match self.ink {
+                    Some(pass) => ink_pass_color(pass, &[c, m, y, k]),
+                    None => {
+                        let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
+                        [
+                            f32::from(rgb[0]) / 255.0,
+                            f32::from(rgb[1]) / 255.0,
+                            f32::from(rgb[2]) / 255.0,
+                            1.0,
+                        ]
+                    }
+                };
                 if operator == "k" {
                     self.fill = color;
                     self.fill_space = PdfColorSpace::Cmyk;
@@ -1925,7 +2073,18 @@ impl Interpreter {
                     } else {
                         &self.stroke_space
                     };
-                    let color = space.to_rgba(&components);
+                    let color = match self.ink {
+                        Some(pass) if matches!(space, PdfColorSpace::Cmyk) => {
+                            ink_pass_color(pass, &components)
+                        }
+                        Some(_) => {
+                            // Every other space's tint is its RGB value, which
+                            // a CMYK group would have to convert; decline.
+                            self.ink_unsupported = true;
+                            space.to_rgba(&components)
+                        }
+                        None => space.to_rgba(&components),
+                    };
                     if is_fill {
                         self.fill = color;
                     } else {
@@ -4906,19 +5065,23 @@ fn form_data(
             // blend in, and Table 145 makes it an isolated-group
             // property - a non-isolated group blends in its parent's
             // space, so its /CS is ignored.
-            let gray = isolated
-                && group
-                    .get_deref(b"CS", doc)
-                    .ok()
-                    .and_then(|space| parse_color_space(doc, &space))
-                    .is_some_and(|space| space.components() == 1);
+            let components = isolated
+                .then(|| {
+                    group
+                        .get_deref(b"CS", doc)
+                        .ok()
+                        .and_then(|space| parse_color_space(doc, &space))
+                        .map(|space| space.components())
+                })
+                .flatten();
             FormGroup {
                 isolated,
                 knockout: group
                     .get_deref(b"K", doc)
                     .and_then(Object::as_bool)
                     .unwrap_or(false),
-                gray,
+                gray: components == Some(1),
+                cmyk: components == Some(4),
             }
         });
     let bbox = stream
@@ -10865,7 +11028,7 @@ end
     fn find_group(ops: &[DrawOp]) -> Option<&DrawOp> {
         for op in ops {
             match op {
-                DrawOp::Group { .. } => return Some(op),
+                DrawOp::Group { .. } | DrawOp::CmykGroup { .. } => return Some(op),
                 DrawOp::Clip { ops, .. } | DrawOp::SoftMask { ops, .. } => {
                     if let Some(group) = find_group(ops) {
                         return Some(group);
@@ -11468,6 +11631,28 @@ end
     }
 
     #[test]
+    fn a_cmyk_group_records_two_ink_passes() {
+        // ISO 32000-1 11.4.7: an isolated group whose /CS is DeviceCMYK
+        // blends in CMYK.  Its content is recorded twice, once for the CMY
+        // tints and once for K.
+        let (doc, page_id) = page_with_group_form(
+            Some(dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceCMYK" }),
+            "0 1 0 0 k 0 0 10 10 re f",
+            "q /Fm1 Do Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        match find_group(&display_list.ops) {
+            Some(DrawOp::CmykGroup { cmy, k, .. }) => {
+                assert_eq!(cmy.len(), 1);
+                assert_eq!(k.len(), 1);
+            }
+            other => panic!("expected two ink passes, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_gray_group_is_flagged_only_when_isolated() {
         // ISO 32000-1 11.4.7: /CS names the space the group's elements
         // blend in; a non-isolated group blends in its parent's space, so
@@ -11488,6 +11673,8 @@ end
             let (_layout, display_list) = interpreter.finish_page();
             match find_group(&display_list.ops) {
                 Some(DrawOp::Group { gray, .. }) => assert_eq!(*gray, expect_gray, "{space} isolated={isolated}"),
+                // A DeviceCMYK group is recorded as two ink passes, not greyed.
+                Some(DrawOp::CmykGroup { .. }) => assert!(!expect_gray, "{space} isolated={isolated}"),
                 Some(_) => panic!("expected a group"),
                 // A non-isolated, opaque, Normal group needs no buffer.
                 None => assert!(!expect_gray, "{space} isolated={isolated}"),
