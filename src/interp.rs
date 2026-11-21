@@ -1196,22 +1196,22 @@ impl Interpreter {
                     clip_segments: None,
                     clip_even_odd: false,
                     alpha: Some(invocation_alpha),
-                    // pdfium composites a form's transparency group with the
-                    // *form object's* blend mode, and the content parser does
-                    // not copy /BM into a form object (cpdf_renderstatus.cpp:
-                    // 680 reads pPageObj->general_state()).  The /BM from an
-                    // ExtGState therefore stays inside the group, where it
-                    // applies to each mark against the group backdrop: a
-                    // Screen form over white paints its own colour at
-                    // group_alpha (group_xobject.pdf: 0.75 cyan over white
-                    // gives 64,255,255, not white).
-                    blend: if group.isolated { saved_blend } else { BlendMode::Normal },
+                    // The group as a whole composites with the blend mode in
+                    // force at `Do`, which pdfium copies onto the form object
+                    // (SetGraphicStates, cpdf_streamcontentparser.cpp:628;
+                    // read back at cpdf_renderstatus.cpp:680 and passed to
+                    // CompositeDIBitmap at :804).  The content itself never
+                    // inherits it, isolated or not (ISO 32000-1 11.4.7: the
+                    // group's blend mode is a property of the group, applied
+                    // when its result is composited; pdfium resets the
+                    // content state to Normal at cpdf_contentparser.cpp:129-133;
+                    // pdf.js canvas.js:3646-3651 sets BM source-over).
+                    blend: saved_blend,
                     isolated: group.isolated,
                     knockout: group.knockout,
                     ops: Vec::new(),
                 });
-                let inner_blend = if group.isolated { BlendMode::Normal } else { self.blend };
-                let saved_inner = std::mem::replace(&mut self.blend, inner_blend);
+                let saved_inner = std::mem::replace(&mut self.blend, BlendMode::Normal);
                 let _ = self.run(&form.content);
                 self.blend = saved_inner;
                 let frame = self.frames.pop().expect("pushed above");
