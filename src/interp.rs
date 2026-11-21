@@ -124,6 +124,10 @@ struct FormGroup {
     /// `/Group /K`: each child composites against the group's initial
     /// backdrop instead of the running group result.
     knockout: bool,
+    /// `/Group /CS` is a one-component space and the group is isolated, so
+    /// its elements blend in DeviceGray (ISO 32000-1 11.4.7).  A
+    /// non-isolated group ignores /CS: it blends in its parent's space.
+    gray: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +192,10 @@ struct Frame {
     isolated: bool,
     /// `/Group /K` for a transparency group frame.
     knockout: bool,
+    /// The group blends in DeviceGray (ISO 32000-1 11.4.7: `/CS` names a
+    /// one-component space and the group is isolated).  Its buffer is
+    /// converted to grey before it is composited.
+    gray: bool,
     ops: Vec<DrawOp>,
 }
 
@@ -519,6 +527,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
@@ -735,6 +744,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             });
             self.run_form_with_matrix(&form, extra);
             let frame = self.frames.pop().expect("pushed above");
@@ -861,6 +871,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             }],
         );
         let saved_ctm = self.core.ctm;
@@ -1141,6 +1152,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             });
         }
         let content_depth = self.frames.len();
@@ -1161,6 +1173,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             });
         }
         if let Some(group) = form.group {
@@ -1209,6 +1222,7 @@ impl Interpreter {
                     blend: saved_blend,
                     isolated: group.isolated,
                     knockout: group.knockout,
+                    gray: group.gray,
                     ops: Vec::new(),
                 });
                 let saved_inner = std::mem::replace(&mut self.blend, BlendMode::Normal);
@@ -1450,6 +1464,7 @@ impl Interpreter {
                 blend: frame.blend,
                 isolated: frame.isolated,
                 knockout: frame.knockout,
+                gray: frame.gray,
                 ops: frame.ops,
             }
         } else if let Some(clip) = frame.clip {
@@ -2038,6 +2053,7 @@ impl Interpreter {
                         ops: Vec::new(),
                         isolated: false,
                         knockout: false,
+                        gray: false,
                     });
                 }
                 self.path.clear();
@@ -2152,6 +2168,7 @@ impl Interpreter {
                                 ops: Vec::new(),
                                 isolated: false,
                                 knockout: false,
+                                gray: false,
                             });
                             depth += 1;
                         }
@@ -2167,6 +2184,7 @@ impl Interpreter {
                                     ops: Vec::new(),
                                     isolated: false,
                                     knockout: false,
+                                    gray: false,
                                 });
                                 depth += 1;
                             }
@@ -2346,6 +2364,7 @@ impl Interpreter {
                             ops: Vec::new(),
                             isolated: false,
                             knockout: false,
+                            gray: false,
                         });
                     }
                 }
@@ -2653,6 +2672,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             });
         }
         self.current_point = None;
@@ -2772,6 +2792,7 @@ impl Interpreter {
             ops: Vec::new(),
             isolated: false,
             knockout: false,
+            gray: false,
         });
         let mut depth = 0usize;
         if let Some(clip) = shading_clip {
@@ -2784,6 +2805,7 @@ impl Interpreter {
                 ops: Vec::new(),
                 isolated: false,
                 knockout: false,
+                gray: false,
             });
             depth += 1;
         }
@@ -2807,6 +2829,7 @@ impl Interpreter {
                     ops: Vec::new(),
                     isolated: false,
                     knockout: false,
+                    gray: false,
                 });
                 depth += 1;
             }
@@ -2863,6 +2886,7 @@ impl Interpreter {
             ops: Vec::new(),
             isolated: false,
             knockout: false,
+            gray: false,
         });
         // The pattern is painted at full alpha and Normal blend; the stencil
         // op applies the graphics-state alpha and blend to the result once.
@@ -3000,6 +3024,7 @@ impl Interpreter {
             ops: Vec::new(),
             isolated: false,
             knockout: false,
+            gray: false,
         });
         self.push_op(DrawOp::TilingPattern {
             bbox,
@@ -3043,6 +3068,7 @@ impl Interpreter {
             ops: Vec::new(),
             isolated: false,
             knockout: false,
+            gray: false,
         });
         // The pattern cell carries the stroke alpha; the extruded band is the
         // clip, not a group, so the alpha applies per mark as pdfium's
@@ -4871,15 +4897,29 @@ fn form_data(
                 .and_then(Object::as_name)
                 .is_ok_and(|subtype| subtype == b"Transparency")
         })
-        .map(|group| FormGroup {
-            isolated: group
+        .map(|group| {
+            let isolated = group
                 .get_deref(b"I", doc)
                 .and_then(Object::as_bool)
-                .unwrap_or(false),
-            knockout: group
-                .get_deref(b"K", doc)
-                .and_then(Object::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(false);
+            // ISO 32000-1 11.4.7: /CS is the space the group's elements
+            // blend in, and Table 145 makes it an isolated-group
+            // property - a non-isolated group blends in its parent's
+            // space, so its /CS is ignored.
+            let gray = isolated
+                && group
+                    .get_deref(b"CS", doc)
+                    .ok()
+                    .and_then(|space| parse_color_space(doc, &space))
+                    .is_some_and(|space| space.components() == 1);
+            FormGroup {
+                isolated,
+                knockout: group
+                    .get_deref(b"K", doc)
+                    .and_then(Object::as_bool)
+                    .unwrap_or(false),
+                gray,
+            }
         });
     let bbox = stream
         .dict
@@ -11425,6 +11465,34 @@ end
         };
         assert!(*isolated);
         assert!(*knockout);
+    }
+
+    #[test]
+    fn a_gray_group_is_flagged_only_when_isolated() {
+        // ISO 32000-1 11.4.7: /CS names the space the group's elements
+        // blend in; a non-isolated group blends in its parent's space, so
+        // its /CS is ignored there.
+        for (isolated, space, expect_gray) in [
+            (true, "DeviceGray", true),
+            (true, "DeviceRGB", false),
+            (true, "DeviceCMYK", false),
+            (false, "DeviceGray", false),
+        ] {
+            let (doc, page_id) = page_with_group_form(
+                Some(dictionary! { "S" => "Transparency", "I" => isolated, "CS" => space }),
+                "0 0 10 10 re f",
+                "q /Fm1 Do Q",
+            );
+            let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+            interpreter.run_page(&doc, page_id).unwrap();
+            let (_layout, display_list) = interpreter.finish_page();
+            match find_group(&display_list.ops) {
+                Some(DrawOp::Group { gray, .. }) => assert_eq!(*gray, expect_gray, "{space} isolated={isolated}"),
+                Some(_) => panic!("expected a group"),
+                // A non-isolated, opaque, Normal group needs no buffer.
+                None => assert!(!expect_gray, "{space} isolated={isolated}"),
+            }
+        }
     }
 
     #[test]
