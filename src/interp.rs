@@ -6371,6 +6371,109 @@ fn collapse_free_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The plain text of an annotation's /RC rich-text body.
+///
+/// Stage 1 of the rich path: pdfium lays /RC out with CPDF_RichTextParser /
+/// CPDF_RichTextLayout, including per-run fonts, colours and wrapping.  The
+/// parser is ported here only far enough to select the body and keep its
+/// paragraph and <br> breaks; style attributes are ignored and the box still
+/// uses the /DA face and size.  A body that is empty falls back to /Contents.
+fn free_text_rich_text(doc: &Document, annotation: &torcular_syntax::Dictionary) -> Option<String> {
+    let rc = annotation
+        .get_deref(b"RC", doc)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(crate::metadata::decode_pdf_string)?;
+    let text = rich_text_plain(&rc);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn rich_text_plain(xml: &str) -> String {
+    let mut out = String::new();
+    let mut index = 0;
+    while index < xml.len() {
+        if xml.as_bytes()[index] == b'<' {
+            if let Some(offset) = xml[index..].find('>') {
+                let raw = &xml[index + 1..index + offset];
+                let name = raw
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if matches!(name.as_str(), "p" | "div" | "li" | "br")
+                    && !out.is_empty()
+                    && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                }
+                index += offset + 1;
+                continue;
+            }
+        }
+        let end = xml[index..]
+            .find('<')
+            .map(|offset| index + offset)
+            .unwrap_or(xml.len());
+        push_rich_text(&mut out, &xml[index..end]);
+        index = end;
+    }
+    let lines = out
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    lines.join("\n")
+}
+
+fn push_rich_text(out: &mut String, chunk: &str) {
+    let mut rest = chunk;
+    while let Some(offset) = rest.find('&') {
+        push_rich_plain(out, &rest[..offset]);
+        let after = &rest[offset..];
+        let Some(end) = after.find(';').filter(|end| *end <= 10) else {
+            push_rich_plain(out, "&");
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(character) => out.push(character),
+            None => push_rich_plain(out, &after[..=end]),
+        }
+        rest = &after[end + 1..];
+    }
+    push_rich_plain(out, rest);
+}
+
+fn push_rich_plain(out: &mut String, chunk: &str) {
+    for character in chunk.chars() {
+        if character.is_whitespace() {
+            if !out.ends_with(' ') && !out.ends_with('\n') {
+                out.push(' ');
+            }
+        } else {
+            out.push(character);
+        }
+    }
+}
+
 /// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
 /// the /C background, the solid border ring, and /Contents wrapped into the
 /// text plate (the /Rect deflated by twice the border width, FreeTextPlate
@@ -6454,9 +6557,14 @@ fn generated_free_text_appearance(
 
     let plate_width = (plate_right - plate_left).max(0.0);
     let plate_height = (plate_top - plate_bottom).max(0.0);
-    let text = collapse_free_text(&contents);
+    let text = free_text_rich_text(doc, annotation).unwrap_or_else(|| collapse_free_text(&contents));
+    let lines = if text.is_empty() {
+        vec![""]
+    } else {
+        text.lines().collect::<Vec<_>>()
+    };
     // /DA size 0 searches CPVT's ladder, largest first, for the size whose
-    // line fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
+    // block fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
     let mut size = da.size;
     if size <= 0.0 {
         const AUTO_SIZE_STEPS: [f64; 25] = [
@@ -6466,8 +6574,13 @@ fn generated_free_text_appearance(
         for candidate in AUTO_SIZE_STEPS {
             size = candidate;
             let line_height = (font.ascent - font.descent + 0.2) * candidate;
-            let widest = free_text_line_width(&text, &font, candidate);
-            if line_height <= plate_height + 0.01 && widest <= plate_width + 0.01 {
+            let widest = lines
+                .iter()
+                .map(|line| free_text_line_width(line, &font, candidate))
+                .fold(0.0, f64::max);
+            if lines.len() as f64 * line_height <= plate_height + 0.01
+                && widest <= plate_width + 0.01
+            {
                 break;
             }
         }
@@ -6478,7 +6591,7 @@ fn generated_free_text_appearance(
     // A plain box centres its block on the plate (measured on 100- and
     // 300-point boxes; the source's GetVerticalAlign default of kTop is not
     // what the reference build paints).
-    let block_height = line_box;
+    let block_height = line_box * lines.len() as f64;
     let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
     let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
     content.push_str("/Tx BMC\nq\n");
@@ -6493,7 +6606,7 @@ fn generated_free_text_appearance(
     content.push_str(&appearance_number(size));
     content.push_str(" Tf\n");
     content.push_str(&appearance_colour_string(&colour, true));
-    for (index, line) in [text.as_str()].iter().enumerate() {
+    for (index, line) in lines.iter().enumerate() {
         let line_width = free_text_line_width(line, &font, size);
         let slack = (plate_width - line_width).max(0.0);
         let x = plate_left
@@ -12880,6 +12993,43 @@ end
         assert!(content.ends_with("EMC
 "), "{content}");
         assert_eq!(bbox, rect);
+    }
+
+    #[test]
+    fn free_text_uses_the_rc_body_and_keeps_its_paragraphs() {
+        // pdfium reads the annotation's /RC rich document when present
+        // (CPDF_RichTextParser::FromAnnotation).  Stage 1 keeps its paragraph
+        // breaks and entities but still draws the /DA face and colour.
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 260.into(), 640.into()],
+            "RC" => Object::string_literal("<body><p>First &amp; Co</p><p>Second</p></body>"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 1 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 260_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("Tm (First & Co) Tj"), "{content}");
+        assert!(content.contains("Tm (Second) Tj"), "{content}");
+        assert_eq!(content.matches(" Tj\n").count(), 2, "{content}");
     }
 
     #[test]
