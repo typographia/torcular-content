@@ -268,14 +268,25 @@ fn shading_for_ink(shading: &ShadingData, ink: Option<InkPass>) -> ShadingData {
 /// an /SMask or /Matte is composited in RGB elsewhere, an ICC profile would
 /// convert the samples, and an indexed palette is RGB by construction.
 fn image_ink_supported(image: &ImageData) -> bool {
-    image.color_space == ImageColorSpace::Cmyk
-        && !image.image_mask
-        && !image.lab
-        && image.bits_per_component == 8
-        && (image.matte.is_none() || image.smask.is_some())
-        && image.icc.is_none()
-        && image.palette.is_none()
-        && image.mask_ranges.is_none()
+    let direct = image.color_space == ImageColorSpace::Cmyk && image.palette.is_none();
+    let indexed = image.color_space == ImageColorSpace::Indexed
+        && image.palette.is_some()
+        && image.cmyk_palette.is_some();
+    if !(direct || indexed)
+        || image.image_mask
+        || image.lab
+        || image.bits_per_component != 8
+        || image.icc.is_some()
+        || image.mask_ranges.is_some()
+    {
+        return false;
+    }
+    if indexed {
+        // Indices are only raw bytes; a /Matte would be in the base space
+        // and the indexed ink decoder does not unmatt.
+        return image.matte.is_none() && matches!(image.filter, ImageFilter::Raw);
+    }
+    (image.matte.is_none() || image.smask.is_some())
         && matches!(
             image.filter,
             ImageFilter::Raw | ImageFilter::Dct | ImageFilter::Jpx
