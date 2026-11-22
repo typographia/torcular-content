@@ -7365,6 +7365,69 @@ fn line_is_complex_ltr(line: &[RichRun]) -> bool {
     complex
 }
 
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn run_is_rtl(run: &RichRun) -> bool {
+    run.text
+        .chars()
+        .find_map(|character| match unicode_bidi::bidi_class(character) {
+            unicode_bidi::BidiClass::R
+            | unicode_bidi::BidiClass::AL
+            | unicode_bidi::BidiClass::AN => Some(true),
+            unicode_bidi::BidiClass::L => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn run_has_complex_ltr(run: &RichRun) -> bool {
+    !run_is_rtl(run) && run.text.chars().any(complex_ltr_script)
+}
+
+/// Reorders whole style runs for a mixed-direction line and reports whether
+/// any RTL content was found.  Run order follows the paragraph level: LTR
+/// paragraph -> RTL runs at level 1; RTL paragraph -> LTR runs at level 2.
+/// The characters inside a run stay logical so HarfBuzz can shape them.
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn reorder_rich_runs(line: &mut Vec<RichRun>) -> bool {
+    let text: String = line.iter().map(|run| run.text.as_str()).collect();
+    let info = unicode_bidi::BidiInfo::new(&text, None);
+    let base = info
+        .paragraphs
+        .first()
+        .map(|paragraph| paragraph.level.number())
+        .unwrap_or(0);
+    let has_rtl = base % 2 == 1 || line.iter().any(run_is_rtl);
+    if !has_rtl {
+        return false;
+    }
+    let mut levels: Vec<u8> = line
+        .iter()
+        .map(|run| match (base % 2, run_is_rtl(run)) {
+            (0, false) => 0,
+            (0, true) => 1,
+            (_, true) => 1,
+            (_, false) => 2,
+        })
+        .collect();
+    for level in (1..=2).rev() {
+        let mut index = 0usize;
+        while index < line.len() {
+            if levels[index] >= level {
+                let start = index;
+                while index < line.len() && levels[index] >= level {
+                    index += 1;
+                }
+                line[start..index].reverse();
+                levels[start..index].reverse();
+            } else {
+                index += 1;
+            }
+        }
+    }
+    true
+}
+
 /// Whether every strong character on the line is right-to-left, so HarfBuzz
 /// can shape the logical text directly instead of the bidi-reordered copy.
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
@@ -7475,9 +7538,10 @@ fn emit_styled_free_text(
     }
     for line in &mut wrapped {
         #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-        if line_is_uniform_rtl(line) {
-            // HarfBuzz shapes the logical text in RTL; reordering first
-            // would reverse it twice and lose joining forms.
+        if reorder_rich_runs(line) {
+            // HarfBuzz shapes each logical run in its own direction; the
+            // run order is already visual, so the character reorder would
+            // reverse RTL runs twice.
             continue;
         }
         reorder_rich_line(line);
@@ -7634,7 +7698,11 @@ fn emit_styled_free_text(
             let (alias, face) = faces.get(&key).expect("resolved above");
             let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            if line_hb {
+            let run_rtl = run_is_rtl(run);
+            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+            let run_hb = line_hb || run_rtl || run_has_complex_ltr(run);
+            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+            if run_hb {
                 let spacing = run.style.letter_spacing.unwrap_or(0.0);
                 if let Some(end) = emit_hb_run(
                     content,
@@ -7644,7 +7712,7 @@ fn emit_styled_free_text(
                     x,
                     baseline + rise,
                     spacing,
-                    line_rtl,
+                    run_rtl,
                     &colour,
                     search,
                     fonts,
