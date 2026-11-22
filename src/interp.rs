@@ -5970,6 +5970,27 @@ fn free_text_border_style(
     style
 }
 
+/// Feature-gated HarfBuzz advance sum for one run.  Returns None when the
+/// face has no program or HarfBuzz cannot shape the text, so the character
+/// width path stays the fallback.
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn shaped_run_advance(font: &Font, text: &str, size: f64) -> Option<f64> {
+    let first = text.chars().next()? as u32;
+    let (face, index, _, _) = font.render_face(first, font.code_len)?;
+    let rtl = text.chars().next().is_some_and(|character| {
+        matches!(
+            unicode_bidi::bidi_class(character),
+            unicode_bidi::BidiClass::R
+                | unicode_bidi::BidiClass::AL
+                | unicode_bidi::BidiClass::AN
+        )
+    });
+    let glyphs = torcular_harfbuzz::shape(text, &face, index, rtl)?;
+    let upem = f64::from(torcular_harfbuzz::units_per_em(&face, index)?);
+    let advance: i64 = glyphs.iter().map(|glyph| i64::from(glyph.x_advance)).sum();
+    Some(advance as f64 / upem * size)
+}
+
 fn free_text_line_width(text: &str, font: &Font, size: f64) -> f64 {
     text.chars()
         .map(|ch| font.width(ch as u32) * size / 1000.0)
@@ -7349,8 +7370,18 @@ fn emit_styled_free_text(
                     .map(|(_, face)| face)
                     .unwrap_or(font);
                 let spacing = run.style.letter_spacing.unwrap_or(0.0);
-                free_text_line_width(&run.text, face, size)
-                    + spacing * run.text.chars().count() as f64
+                let base = {
+                    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+                    {
+                        shaped_run_advance(face, &run.text, size)
+                            .unwrap_or_else(|| free_text_line_width(&run.text, face, size))
+                    }
+                    #[cfg(not(all(feature = "harfbuzz", not(target_arch = "wasm32"))))]
+                    {
+                        free_text_line_width(&run.text, face, size)
+                    }
+                };
+                base + spacing * run.text.chars().count() as f64
             })
             .collect::<Vec<_>>();
         let width: f64 = widths.iter().sum();
