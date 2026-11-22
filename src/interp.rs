@@ -20,6 +20,7 @@ use torcular_render::{
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
 use torcular_syntax::lopdf::dictionary;
+use torcular_syntax::lopdf::Stream;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId, PdfName};
 
 use crate::font::Font;
@@ -5864,6 +5865,83 @@ fn free_text_default_appearance(
 /// Resolves a /DA font name: the page resources, the AcroForm /DR font
 /// dictionary, then the Helvetica face pdfium synthesises for a name the
 /// document does not define (GetFontFromDrFontDictOrGenerateFallback).
+/// Builds an Identity-H Type0/CIDFontType2 (or CFF OpenType) font from a
+/// raw face program, for emitting HarfBuzz glyph ids.  The scratch document
+/// only owns the objects while Font parses them; the returned Font owns its
+/// face data.
+#[allow(clippy::too_many_arguments)]
+fn identity_h_font(
+    face: &[u8],
+    _face_index: u32,
+    base_name: &str,
+    widths: &[(u32, u16)],
+    metrics: &Font,
+    search: &crate::substitute::FontSearch,
+) -> Option<Arc<Font>> {
+    if face.len() < 4 {
+        return None;
+    }
+    let mut document = Document::new();
+    let is_cff = &face[..4] == b"OTTO";
+    let mut face_dict = dictionary! { "Length" => face.len() as i64 };
+    if is_cff {
+        face_dict.set("Subtype", Object::Name("OpenType".into()));
+    }
+    let face_id = document.add_object(Stream::new(face_dict, face.to_vec()));
+    let mut descriptor = dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => base_name,
+        "Flags" => 32,
+        "FontBBox" => vec![
+            Object::Integer((metrics.bbox[0] * 1000.0).round() as i64),
+            Object::Integer((metrics.bbox[1] * 1000.0).round() as i64),
+            Object::Integer((metrics.bbox[2] * 1000.0).round() as i64),
+            Object::Integer((metrics.bbox[3] * 1000.0).round() as i64),
+        ],
+        "ItalicAngle" => 0,
+        "Ascent" => (metrics.ascent * 1000.0).round() as i64,
+        "Descent" => (metrics.descent * 1000.0).round() as i64,
+        "CapHeight" => (metrics.ascent * 1000.0).round() as i64,
+        "StemV" => 80,
+    };
+    if is_cff {
+        descriptor.set("FontFile3", Object::Reference(face_id));
+    } else {
+        descriptor.set("FontFile2", Object::Reference(face_id));
+    }
+    let descriptor_id = document.add_object(descriptor);
+    let mut w = Vec::new();
+    for (glyph, width) in widths {
+        w.push(Object::Integer(i64::from(*glyph)));
+        w.push(Object::Array(vec![Object::Integer(i64::from(*width))]));
+    }
+    let cid_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => base_name,
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "FontDescriptor" => Object::Reference(descriptor_id),
+        "DW" => 1000,
+        "W" => w,
+        "CIDToGIDMap" => "Identity",
+    });
+    let type0_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => base_name,
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![Object::Reference(cid_id)],
+    });
+    let dict = document.get_dictionary(type0_id).ok()?.clone();
+    Some(Arc::new(Font::from_dict_with_search(
+        &document, &dict, search,
+    )))
+}
+
 fn free_text_font(
     doc: &Document,
     name: &[u8],
@@ -14180,6 +14258,26 @@ end
         assert!(cjk_opening('（'));
         assert!(!cjk_closing('一'));
         assert!(!cjk_opening('一'));
+    }
+
+    #[test]
+    fn identity_h_font_embeds_a_face_and_widths() {
+        let Ok(face) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") else {
+            return;
+        };
+        let doc = Document::new();
+        let metrics_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        };
+        let search = crate::substitute::FontSearch::default();
+        let metrics = Font::from_dict_with_search(&doc, &metrics_dict, &search);
+        let font = identity_h_font(&face, 0, "HBTest", &[(5, 600)], &metrics, &search)
+            .expect("identity font");
+        assert!(font.composite);
+        assert_eq!(font.code_len, 2);
+        assert_eq!(font.width(5), 600.0);
     }
 
     #[test]
