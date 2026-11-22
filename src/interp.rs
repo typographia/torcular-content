@@ -7580,7 +7580,7 @@ fn emit_styled_free_text(
             let (alias, face) = faces.get(&key).expect("resolved above");
             let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            {
+            if line_rtl {
                 let spacing = run.style.letter_spacing.unwrap_or(0.0);
                 if let Some(end) = emit_hb_run(
                     content,
