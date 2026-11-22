@@ -6611,13 +6611,37 @@ struct RichRun {
     style: RichStyle,
 }
 
-/// The /RC body as styled lines when it carries inline styles.  Returns None
-/// when every run is plain, so the stage-1 one-line-per-paragraph path stays
-/// in charge of unstyled bodies (and of /Contents).
+/// Paragraph-level properties of an /RC paragraph (cpdf_richtext.h:62-74).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RichParagraphProps {
+    /// 0 left, 1 center, 2 right, 3 justify; None takes the annotation /Q.
+    align: Option<i64>,
+    rtl: bool,
+    margin_top: f64,
+    margin_bottom: f64,
+    margin_left: f64,
+    margin_right: f64,
+    text_indent: f64,
+    /// Points; None is "normal".
+    line_height: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct RichParagraph {
+    props: RichParagraphProps,
+    /// Text split at hard breaks (<br>); each segment wraps on its own.
+    segments: Vec<Vec<RichRun>>,
+}
+
+/// The /RC body as styled paragraphs when it carries inline styles or
+/// paragraph properties.  Returns None when everything is plain, so the
+/// stage-1 one-line-per-paragraph path stays in charge of unstyled bodies
+/// (and of /Contents).
 fn free_text_styled_document(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
-) -> Option<Vec<Vec<RichRun>>> {
+    body_size: f64,
+) -> Option<Vec<RichParagraph>> {
     let rc = annotation
         .get_deref(b"RC", doc)
         .ok()
@@ -6633,19 +6657,27 @@ fn free_text_styled_document(
         .and_then(|object| object.as_str().ok())
         .map(crate::metadata::decode_pdf_string)
         .unwrap_or_default();
-    let base = rich_default_style(&ds);
-    let lines = rich_text_styled(&rc, &base);
+    let (base, ds_props) = rich_default_style(&ds, body_size);
+    let paragraphs = rich_text_styled(&rc, &base, &ds_props, body_size);
     let styled = base != RichStyle::default()
-        || lines
-            .iter()
-            .any(|line| line.iter().any(|run| run.style != base));
-    styled.then_some(lines)
+        || ds_props != RichParagraphProps::default()
+        || paragraphs.iter().any(|paragraph| {
+            paragraph.props != ds_props
+                || paragraph
+                    .segments
+                    .iter()
+                    .flatten()
+                    .any(|run| run.style != base)
+        });
+    styled.then_some(paragraphs)
 }
 
-/// The /DS declaration list as a base style.  The font shorthand is not an
-/// inline declaration: "[bold] [italic] family[,family] size".
-fn rich_default_style(ds: &str) -> RichStyle {
+/// The /DS declaration list: the character style and the paragraph
+/// defaults.  The font shorthand is not an inline declaration:
+/// "[bold] [italic] family[,family] size".
+fn rich_default_style(ds: &str, em_base: f64) -> (RichStyle, RichParagraphProps) {
     let mut style = RichStyle::default();
+    let mut props = RichParagraphProps::default();
     for declaration in ds.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
@@ -6654,9 +6686,72 @@ fn rich_default_style(ds: &str) -> RichStyle {
             apply_font_shorthand(value, &mut style);
         } else {
             apply_rich_style(declaration, &mut style);
+            apply_paragraph_style(declaration, &mut props, em_base);
         }
     }
-    style
+    (style, props)
+}
+
+/// Paragraph declarations use lengths whose em base is the current font
+/// size (cpdf_richtextparser.cpp:483-535).
+fn apply_paragraph_style(css: &str, props: &mut RichParagraphProps, em_base: f64) {
+    for declaration in css.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "text-align" => match value.to_ascii_lowercase().as_str() {
+                "left" | "start" => props.align = Some(0),
+                "center" => props.align = Some(1),
+                "right" | "end" => props.align = Some(2),
+                "justify" => props.align = Some(3),
+                _ => {}
+            },
+            "line-height" => {
+                let lower = value.to_ascii_lowercase();
+                if lower == "normal" {
+                    props.line_height = None;
+                } else if !lower.is_empty()
+                    && lower
+                        .chars()
+                        .all(|character| character.is_ascii_digit() || character == '.')
+                {
+                    if let Ok(factor) = lower.parse::<f64>() {
+                        props.line_height = Some(factor * em_base);
+                    }
+                } else if let Some(height) = parse_css_length_em(value, em_base) {
+                    props.line_height = Some(height);
+                }
+            }
+            "margin-top" => {
+                if let Some(length) = parse_css_length_em(value, em_base) {
+                    props.margin_top = length;
+                }
+            }
+            "margin-bottom" => {
+                if let Some(length) = parse_css_length_em(value, em_base) {
+                    props.margin_bottom = length;
+                }
+            }
+            "margin-left" => {
+                if let Some(length) = parse_css_length_em(value, em_base) {
+                    props.margin_left = length;
+                }
+            }
+            "margin-right" => {
+                if let Some(length) = parse_css_length_em(value, em_base) {
+                    props.margin_right = length;
+                }
+            }
+            "text-indent" => {
+                if let Some(length) = parse_css_length_em(value, em_base) {
+                    props.text_indent = length;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn apply_font_shorthand(value: &str, style: &mut RichStyle) {
@@ -6664,7 +6759,9 @@ fn apply_font_shorthand(value: &str, style: &mut RichStyle) {
     // The size is the trailing token (cpdf_richtextparser.cpp:531-546).
     if let Some(last) = tokens.last() {
         if let Some(size) = parse_css_length(last) {
-            style.size = Some(size);
+            if size > 0.0 {
+                style.size = Some(size);
+            }
             tokens.pop();
         }
     }
@@ -6697,16 +6794,19 @@ fn apply_font_shorthand(value: &str, style: &mut RichStyle) {
     }
 }
 
-fn rich_text_styled(xml: &str, base: &RichStyle) -> Vec<Vec<RichRun>> {
-    let mut lines: Vec<Vec<RichRun>> = Vec::new();
+fn rich_text_styled(
+    xml: &str,
+    base: &RichStyle,
+    props_base: &RichParagraphProps,
+    body_size: f64,
+) -> Vec<RichParagraph> {
+    let mut paragraphs: Vec<RichParagraph> = Vec::new();
+    let mut segments: Vec<Vec<RichRun>> = Vec::new();
     let mut line: Vec<RichRun> = Vec::new();
     let mut stack: Vec<RichStyle> = Vec::new();
     let mut style = base.clone();
-    let mut finish = |line: &mut Vec<RichRun>, lines: &mut Vec<Vec<RichRun>>, force: bool| {
-        if !line.is_empty() || force {
-            lines.push(std::mem::take(line));
-        }
-    };
+    let mut props = props_base.clone();
+    let mut body_props = props_base.clone();
     let mut index = 0;
     while index < xml.len() {
         if xml.as_bytes()[index] == b'<' {
@@ -6721,8 +6821,43 @@ fn rich_text_styled(xml: &str, base: &RichStyle) -> Vec<Vec<RichRun>> {
                     .trim_end_matches('/')
                     .to_ascii_lowercase();
                 match name.as_str() {
-                    "p" | "div" | "li" => finish(&mut line, &mut lines, false),
-                    "br" => finish(&mut line, &mut lines, true),
+                    // A paragraph boundary.  Closing flushes the paragraph;
+                    // opening flushes the previous one and starts a new one
+                    // from the body defaults plus this tag's declarations.
+                    "p" | "div" | "li" => {
+                        if !line.is_empty() {
+                            segments.push(std::mem::take(&mut line));
+                        }
+                        if closing {
+                            if !segments.is_empty() {
+                                paragraphs.push(RichParagraph {
+                                    props: props.clone(),
+                                    segments: std::mem::take(&mut segments),
+                                });
+                            }
+                        } else {
+                            if !segments.is_empty() {
+                                paragraphs.push(RichParagraph {
+                                    props: props.clone(),
+                                    segments: std::mem::take(&mut segments),
+                                });
+                            }
+                            props = body_props.clone();
+                            if let Some(value) = attribute(raw, "style") {
+                                apply_paragraph_style(
+                                    &value,
+                                    &mut props,
+                                    style.size.unwrap_or(body_size),
+                                );
+                            }
+                            if let Some(dir) = attribute(raw, "dir") {
+                                props.rtl = dir.eq_ignore_ascii_case("rtl");
+                            }
+                        }
+                    }
+                    // <br> is a hard break: the current line becomes a
+                    // segment of the same paragraph, even when empty.
+                    "br" => segments.push(std::mem::take(&mut line)),
                     "span" | "font" | "body" => {
                         if closing {
                             style = stack.pop().unwrap_or_else(|| base.clone());
@@ -6730,6 +6865,20 @@ fn rich_text_styled(xml: &str, base: &RichStyle) -> Vec<Vec<RichRun>> {
                             stack.push(style.clone());
                             if let Some(value) = attribute(raw, "style") {
                                 apply_rich_style(&value, &mut style);
+                                let em_base = style.size.unwrap_or(body_size);
+                                // A paragraph property on any element reaches
+                                // the paragraph that contains it (Acrobat
+                                // writes text-align on a span).
+                                apply_paragraph_style(&value, &mut props, em_base);
+                                if name == "body" {
+                                    apply_paragraph_style(&value, &mut body_props, em_base);
+                                }
+                            }
+                            if name == "body" {
+                                if let Some(dir) = attribute(raw, "dir") {
+                                    props.rtl = dir.eq_ignore_ascii_case("rtl");
+                                    body_props.rtl = props.rtl;
+                                }
                             }
                             for (key, target) in [("size", "font-size"), ("color", "color")] {
                                 if let Some(value) = attribute(raw, key) {
@@ -6791,8 +6940,13 @@ fn rich_text_styled(xml: &str, base: &RichStyle) -> Vec<Vec<RichRun>> {
         }
         index = end;
     }
-    finish(&mut line, &mut lines, false);
-    lines
+    if !line.is_empty() {
+        segments.push(std::mem::take(&mut line));
+    }
+    if !segments.is_empty() {
+        paragraphs.push(RichParagraph { props, segments });
+    }
+    paragraphs
 }
 
 /// Reads one XML attribute value from a raw tag body, ignoring case.
@@ -6822,10 +6976,15 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
+        // An em length is relative to the size in force before this
+        // declaration (cpdf_richtextparser.cpp:1146 em_base).
+        let em_base = style.size.unwrap_or(12.0);
         match name.trim().to_ascii_lowercase().as_str() {
             "font-size" => {
-                if let Some(size) = parse_css_length(value.trim()) {
-                    style.size = Some(size);
+                if let Some(size) = parse_css_length_em(value.trim(), em_base) {
+                    if size > 0.0 {
+                        style.size = Some(size);
+                    }
                 }
             }
             "color" => {
@@ -6877,7 +7036,7 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
                 let lower = value.trim().to_ascii_lowercase();
                 if lower == "normal" {
                     style.letter_spacing = Some(0.0);
-                } else if let Some(spacing) = parse_css_length(&lower) {
+                } else if let Some(spacing) = parse_css_length_em(&lower, em_base) {
                     style.letter_spacing = Some(spacing);
                 }
             }
@@ -6895,18 +7054,33 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
 }
 
 fn parse_css_length(value: &str) -> Option<f64> {
+    parse_css_length_em(value, 12.0)
+}
+
+/// ParseLength's units (cpdf_richtextparser.cpp:55-96): pt, px, em, in,
+/// mm, cm and %.  A negative length is legal (text-indent and margins);
+/// callers that need a non-negative value check it.
+fn parse_css_length_em(value: &str, em_base: f64) -> Option<f64> {
     let lower = value.to_ascii_lowercase();
     let (number, scale) = if let Some(number) = lower.strip_suffix("pt") {
         (number, 1.0)
     } else if let Some(number) = lower.strip_suffix("px") {
         (number, 0.75)
     } else if let Some(number) = lower.strip_suffix("em") {
-        (number, 12.0)
+        (number, em_base)
+    } else if let Some(number) = lower.strip_suffix("in") {
+        (number, 72.0)
+    } else if let Some(number) = lower.strip_suffix("mm") {
+        (number, 72.0 / 25.4)
+    } else if let Some(number) = lower.strip_suffix("cm") {
+        (number, 72.0 / 2.54)
+    } else if let Some(number) = lower.strip_suffix('%') {
+        (number, em_base / 100.0)
     } else {
         (lower.as_str(), 1.0)
     };
     let value = number.trim().parse::<f64>().ok()?;
-    (value > 0.0 && value.is_finite()).then_some(value * scale)
+    value.is_finite().then_some(value * scale)
 }
 
 fn parse_css_colour(value: &str) -> Option<Vec<f64>> {
@@ -7291,6 +7465,7 @@ fn mirror_pair(character: char) -> char {
 fn wrap_rich_paragraph(
     runs: &[RichRun],
     width: f64,
+    indent: f64,
     body_size: f64,
     font: &Font,
 ) -> Vec<Vec<RichRun>> {
@@ -7343,6 +7518,12 @@ fn wrap_rich_paragraph(
     let graphemes = crate::rich_break::grapheme_starts(&characters);
     let mut start = 0usize;
     while start < chars.len() {
+        // text-indent narrows the first line only.
+        let avail = if lines.is_empty() {
+            (width - indent).max(0.0)
+        } else {
+            width
+        };
         // A line never starts with a space: the reference breaks after the
         // spaces (LB18), and this skip only matters for the hard fallback.
         while start < chars.len() && crate::rich_break::is_space(chars[start].0) {
@@ -7364,7 +7545,7 @@ fn wrap_rich_paragraph(
             } else {
                 trailing = 0.0;
             }
-            if ink - trailing > width + 1e-6 {
+            if ink - trailing > avail + 1e-6 {
                 break;
             }
             end += 1;
@@ -7629,7 +7810,7 @@ fn emit_hb_run(
 /// Draws styled /RC lines: one Tf/Tm/Tj group per run, with underline
 fn emit_styled_free_text(
     content: &mut String,
-    lines: &[Vec<RichRun>],
+    paragraphs: &[RichParagraph],
     da: &DefaultAppearance,
     font: &Arc<Font>,
     plate_left: f64,
@@ -7644,55 +7825,78 @@ fn emit_styled_free_text(
     let body_size = if da.size > 0.0 { da.size } else { 12.0 };
     let plate_width = (plate_right - plate_left).max(0.0);
     let plate_height = (plate_top - plate_bottom).max(0.0);
-    let mut wrapped: Vec<Vec<RichRun>> = Vec::new();
-    for paragraph in lines {
-        wrapped.extend(wrap_rich_paragraph(paragraph, plate_width, body_size, font));
-    }
-    for line in &mut wrapped {
-        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-        if reorder_rich_runs(line) {
-            // HarfBuzz shapes each logical run in its own direction; the
-            // run order is already visual, so the character reorder would
-            // reverse RTL runs twice.
-            continue;
+
+    // Wrap each paragraph's hard-break segments.  text-indent belongs to the
+    // paragraph's first line only (cpdf_richtextlayout.cpp:829-838).
+    let mut wrapped: Vec<(RichParagraphProps, Vec<Vec<RichRun>>)> = Vec::new();
+    for paragraph in paragraphs {
+        let margin_left = paragraph.props.margin_left.max(0.0);
+        let margin_right = paragraph.props.margin_right.max(0.0);
+        let inner = (plate_width - margin_left - margin_right).max(0.0);
+        let mut lines: Vec<Vec<RichRun>> = Vec::new();
+        let mut first_line = true;
+        for segment in &paragraph.segments {
+            let indent = if first_line {
+                paragraph.props.text_indent
+            } else {
+                0.0
+            };
+            for line in wrap_rich_paragraph(segment, inner, indent, body_size, font) {
+                first_line = false;
+                lines.push(line);
+            }
         }
-        reorder_rich_line(line);
+        if lines.is_empty() {
+            lines.push(Vec::new());
+        }
+        for line in &mut lines {
+            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+            if reorder_rich_runs(line) {
+                // HarfBuzz shapes each logical run in its own direction; the
+                // run order is already visual, so the character reorder would
+                // reverse RTL runs twice.
+                continue;
+            }
+            reorder_rich_line(line);
+        }
+        wrapped.push((paragraph.props.clone(), lines));
     }
-    let lines = &wrapped;
     // Resolve one face per (family, bold, italic), adding a resource alias for
     // each non-body face.  Family names go through the same substitution
     // search as /DA, and bold/italic become the standard base-font suffixes.
     let mut faces: HashMap<(Option<String>, bool, bool), (Vec<u8>, Arc<Font>)> = HashMap::new();
     faces.insert((None, false, false), (da.font.clone(), Arc::clone(font)));
     let mut next_alias = 0usize;
-    for line in lines {
-        for run in line {
-            let key = (
-                run.style.family.clone(),
-                run.style.bold,
-                run.style.italic,
-            );
-            if faces.contains_key(&key) {
-                continue;
+    for (_, lines) in &wrapped {
+        for line in lines {
+            for run in line {
+                let key = (
+                    run.style.family.clone(),
+                    run.style.bold,
+                    run.style.italic,
+                );
+                if faces.contains_key(&key) {
+                    continue;
+                }
+                let base = key.0.clone().unwrap_or_else(|| {
+                    font.base_name
+                        .split('+')
+                        .next_back()
+                        .unwrap_or("Helvetica")
+                        .to_string()
+                });
+                let name = rich_base_font(&base, key.1, key.2);
+                let dict = dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type1",
+                    "BaseFont" => Object::Name(name.into()),
+                };
+                let face = Arc::new(Font::from_dict_with_search(doc, &dict, search));
+                let alias = format!("FR{next_alias}").into_bytes();
+                next_alias += 1;
+                fonts.insert(alias.clone(), Arc::clone(&face));
+                faces.insert(key, (alias, face));
             }
-            let base = key.0.clone().unwrap_or_else(|| {
-                font.base_name
-                    .split('+')
-                    .next_back()
-                    .unwrap_or("Helvetica")
-                    .to_string()
-            });
-            let name = rich_base_font(&base, key.1, key.2);
-            let dict = dictionary! {
-                "Type" => "Font",
-                "Subtype" => "Type1",
-                "BaseFont" => Object::Name(name.into()),
-            };
-            let face = Arc::new(Font::from_dict_with_search(doc, &dict, search));
-            let alias = format!("FR{next_alias}").into_bytes();
-            next_alias += 1;
-            fonts.insert(alias.clone(), Arc::clone(&face));
-            faces.insert(key, (alias, face));
         }
     }
     let scaled_size = |style: &RichStyle| {
@@ -7741,8 +7945,30 @@ fn emit_styled_free_text(
         }
         (ascent, descent, ascent + descent + 0.2 * max_size)
     };
-    let block_height: f64 = lines.iter().map(|line| line_metrics(line).2).sum();
-    let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
+    // line-height replaces the line box only (not the ascent), and paragraph
+    // margins collapse to the larger one (cpdf_richtextlayout.cpp:674-682,
+    // 994-1003).
+    let line_box = |props: &RichParagraphProps, metric: f64| {
+        props
+            .line_height
+            .filter(|height| *height > 0.0)
+            .unwrap_or(metric)
+    };
+    let mut content_height = 0.0f64;
+    for (index, (props, lines)) in wrapped.iter().enumerate() {
+        content_height += if index == 0 {
+            props.margin_top
+        } else {
+            wrapped[index - 1].0.margin_bottom.max(props.margin_top)
+        };
+        for line in lines {
+            content_height += line_box(props, line_metrics(line).2);
+        }
+    }
+    if let Some((props, _)) = wrapped.last() {
+        content_height += props.margin_bottom;
+    }
+    let top_offset = ((plate_height - content_height) / 2.0).max(0.0);
     content.push_str("/Tx BMC\nq\n");
     write_point(content, (plate_left, plate_bottom));
     content.push_str(&format!(
@@ -7756,49 +7982,79 @@ fn emit_styled_free_text(
         .colour
         .clone()
         .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
-    for line in lines {
-        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-        let line_rtl = line_is_uniform_rtl(line);
-        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-        let line_hb = line_rtl || line_is_complex_ltr(line);
-        let (ascent, _descent, line_height) = line_metrics(line);
-        let widths = line
-            .iter()
-            .map(|run| {
-                let size = scaled_size(&run.style);
-                let key = (
-                    run.style.family.clone(),
-                    run.style.bold,
-                    run.style.italic,
-                );
-                let face = faces
-                    .get(&key)
-                    .map(|(_, face)| face)
-                    .unwrap_or(font);
-                let spacing = run.style.letter_spacing.unwrap_or(0.0);
-                let base = {
-                    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-                    {
-                        shaped_run_advance(face, &run.text, size)
-                            .unwrap_or_else(|| free_text_line_width(&run.text, face, size))
-                    }
-                    #[cfg(not(all(feature = "harfbuzz", not(target_arch = "wasm32"))))]
-                    {
-                        free_text_line_width(&run.text, face, size)
-                    }
-                };
-                base + spacing * run.text.chars().count() as f64
-            })
-            .collect::<Vec<_>>();
-        let width: f64 = widths.iter().sum();
-        let slack = (plate_width - width).max(0.0);
-        let mut x = plate_left
-            + match align {
-                1 => slack / 2.0,
-                2 => slack,
-                _ => 0.0,
+    for (paragraph_index, (props, lines)) in wrapped.iter().enumerate() {
+        cursor += if paragraph_index == 0 {
+            props.margin_top
+        } else {
+            wrapped[paragraph_index - 1]
+                .0
+                .margin_bottom
+                .max(props.margin_top)
+        };
+        let margin_left = props.margin_left.max(0.0);
+        let margin_right = props.margin_right.max(0.0);
+        let inner = (plate_width - margin_left - margin_right).max(0.0);
+        for (line_index, line) in lines.iter().enumerate() {
+            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+            let line_rtl = line_is_uniform_rtl(line);
+            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+            let line_hb = line_rtl || line_is_complex_ltr(line);
+            let indent = if line_index == 0 {
+                props.text_indent
+            } else {
+                0.0
             };
-        let baseline = plate_top - top_offset - cursor - ascent;
+            let avail = (inner - indent).max(0.0);
+            let (ascent, _descent, line_height) = line_metrics(line);
+            let widths = line
+                .iter()
+                .map(|run| {
+                    let size = scaled_size(&run.style);
+                    let key = (
+                        run.style.family.clone(),
+                        run.style.bold,
+                        run.style.italic,
+                    );
+                    let face = faces
+                        .get(&key)
+                        .map(|(_, face)| face)
+                        .unwrap_or(font);
+                    let spacing = run.style.letter_spacing.unwrap_or(0.0);
+                    let base = {
+                        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+                        {
+                            shaped_run_advance(face, &run.text, size)
+                                .unwrap_or_else(|| free_text_line_width(&run.text, face, size))
+                        }
+                        #[cfg(not(all(feature = "harfbuzz", not(target_arch = "wasm32"))))]
+                        {
+                            free_text_line_width(&run.text, face, size)
+                        }
+                    };
+                    base + spacing * run.text.chars().count() as f64
+                })
+                .collect::<Vec<_>>();
+            let width: f64 = widths.iter().sum();
+            let slack = (avail - width).max(0.0);
+            // 3 is justify, which stays left-aligned for now; an RTL
+            // paragraph swaps the left and right ends.
+            let mut line_align = props.align.unwrap_or(align);
+            if props.rtl {
+                line_align = match line_align {
+                    0 => 2,
+                    2 => 0,
+                    other => other,
+                };
+            }
+            let mut x = plate_left
+                + margin_left
+                + indent
+                + match line_align {
+                    1 => slack / 2.0,
+                    2 => slack,
+                    _ => 0.0,
+                };
+            let baseline = plate_top - top_offset - cursor - ascent;
         for (run, run_width) in line.iter().zip(widths.iter()) {
             let size = scaled_size(&run.style);
             let rise = run_rise(&run.style);
@@ -7914,7 +8170,8 @@ fn emit_styled_free_text(
             }
             x += run_width;
         }
-        cursor += line_height;
+            cursor += line_box(props, line_height);
+        }
     }
     content.push_str("ET\n");
     for (x0, x1, y, thickness, colour) in decorations {
@@ -8062,7 +8319,8 @@ fn generated_free_text_appearance(
     }
 
     let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
-    if let Some(styled) = free_text_styled_document(doc, annotation) {
+    let body_size = if da.size > 0.0 { da.size } else { 12.0 };
+    if let Some(styled) = free_text_styled_document(doc, annotation, body_size) {
         emit_styled_free_text(
             &mut content,
             &styled,
@@ -14885,7 +15143,7 @@ end
             text: "aa-bbbbbbbb".to_string(),
             style,
         }];
-        let lines = wrap_rich_paragraph(&runs, 25.0, 10.0, &font);
+        let lines = wrap_rich_paragraph(&runs, 25.0, 0.0, 10.0, &font);
         let texts: Vec<String> = lines
             .iter()
             .map(|line| line.iter().map(|run| run.text.as_str()).collect())
@@ -14894,6 +15152,121 @@ end
         // the line into the next word; the tail is then wider than the plate
         // and falls back to grapheme boundaries.
         assert_eq!(texts, ["aa-", "bbbb", "bbbb"]);
+    }
+
+    fn tm_positions(content: &str) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        let mut rest = content;
+        while let Some(at) = rest.find("1 0 0 1 ") {
+            rest = &rest[at + "1 0 0 1 ".len()..];
+            let mut parts = rest.split_whitespace();
+            let x = parts.next().and_then(|value| value.parse().ok());
+            let y = parts.next().and_then(|value| value.parse().ok());
+            if let (Some(x), Some(y)) = (x, y) {
+                out.push((x, y));
+            }
+        }
+        out
+    }
+
+    fn rich_content(rc: &str, ds: Option<&str>) -> String {
+        let (mut doc, page_id) = page_with_text("");
+        let mut annotation = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RC" => Object::string_literal(rc),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        };
+        if let Some(ds) = ds {
+            annotation.set("DS", Object::string_literal(ds));
+        }
+        let annot_id = doc.add_object(annotation);
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated rich text");
+        String::from_utf8(form.content.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn rich_text_aligns_paragraphs() {
+        // Three routes to a paragraph property: /DS, a span (where Acrobat
+        // writes it) and the paragraph tag itself.
+        let left = rich_content("<body><p>Hi</p></body>", Some("text-align:left"));
+        let center = rich_content(
+            "<body><p><span style=\"text-align:center\">Hi</span></p></body>",
+            None,
+        );
+        let right = rich_content(
+            "<body><p style=\"text-align:right\">Hi</p></body>",
+            None,
+        );
+        let left_x = tm_positions(&left)[0].0;
+        let center_x = tm_positions(&center)[0].0;
+        let right_x = tm_positions(&right)[0].0;
+        assert!(
+            center_x > left_x && right_x > center_x,
+            "{left_x} {center_x} {right_x}"
+        );
+        assert!((center_x - left_x - (right_x - center_x)).abs() < 0.01);
+    }
+
+    #[test]
+    fn rich_text_applies_margins_and_first_line_indent() {
+        let content = rich_content(
+            "<body><p style=\"margin-left:40pt;text-indent:30pt\">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</p></body>",
+            None,
+        );
+        let positions = tm_positions(&content);
+        assert!(positions.len() >= 2, "{content}");
+        let plain = rich_content(
+            "<body><p>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</p></body>",
+            None,
+        );
+        let base = tm_positions(&plain)[0].0;
+        // margin-left shifts every line; text-indent only the first one.
+        assert!((positions[0].0 - (base + 70.0)).abs() < 0.01, "{}", positions[0].0);
+        assert!((positions[1].0 - (base + 40.0)).abs() < 0.01, "{}", positions[1].0);
+    }
+
+    #[test]
+    fn rich_text_line_height_sets_the_line_box() {
+        let normal = rich_content("<body><p>A<br/>A</p></body>", None);
+        let tall = rich_content(
+            "<body><p style=\"line-height:30pt\">A<br/>A</p></body>",
+            None,
+        );
+        let normal_dy = (tm_positions(&normal)[1].1 - tm_positions(&normal)[0].1).abs();
+        let tall_dy = (tm_positions(&tall)[1].1 - tm_positions(&tall)[0].1).abs();
+        assert!((tall_dy - 30.0).abs() < 0.01, "tall {tall_dy}");
+        assert!(normal_dy < 20.0, "normal {normal_dy}");
+    }
+
+    #[test]
+    fn rich_text_paragraph_margins_collapse() {
+        let plain = rich_content("<body><p>A</p><p>A</p></body>", None);
+        let spaced = rich_content(
+            "<body><p style=\"margin-bottom:20pt\">A</p><p>A</p></body>",
+            None,
+        );
+        let plain_dy = (tm_positions(&plain)[1].1 - tm_positions(&plain)[0].1).abs();
+        let spaced_dy = (tm_positions(&spaced)[1].1 - tm_positions(&spaced)[0].1).abs();
+        assert!((spaced_dy - plain_dy - 20.0).abs() < 0.01, "{plain_dy} {spaced_dy}");
     }
 
     #[test]
