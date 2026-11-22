@@ -5987,6 +5987,48 @@ fn escape_pdf_string(text: &str, out: &mut String) {
     }
 }
 
+/// Writes one show-text operand and the Tj operator for a face.
+///
+/// A simple font with printable ASCII keeps the literal form the generated
+/// appearance tests compare.  A composite face (Type0/Identity-H, the usual
+/// embedded /DA font) is written as hex code pairs: a literal would be read
+/// as one-byte character codes and paint the wrong glyphs.  When the face
+/// maps none of the text, the caller's original string is kept (the old
+/// behaviour for fonts with no usable encoding table).
+fn push_show_text(content: &mut String, text: &str, font: &Font) {
+    let encoded = font.encode_text(text);
+    let hex = encoded.as_ref().is_some_and(|bytes| {
+        font.composite || bytes.iter().any(|&byte| !(0x20..=0x7e).contains(&byte))
+    });
+    match encoded {
+        Some(bytes) if hex => {
+            content.push('<');
+            for byte in bytes {
+                content.push_str(&format!("{byte:02X}"));
+            }
+            content.push_str("> Tj\n");
+        }
+        Some(bytes) => {
+            content.push('(');
+            for byte in bytes {
+                match byte {
+                    b'(' | b')' | b'\\' => {
+                        content.push('\\');
+                        content.push(byte as char);
+                    }
+                    _ => content.push(byte as char),
+                }
+            }
+            content.push_str(") Tj\n");
+        }
+        None => {
+            content.push('(');
+            escape_pdf_string(text, content);
+            content.push_str(") Tj\n");
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FreeTextBorderStyle {
     Solid,
@@ -7748,9 +7790,8 @@ fn emit_styled_free_text(
             content.push_str(&appearance_colour_string(&colour, true));
             content.push_str("1 0 0 1 ");
             write_point(content, (x, baseline + rise));
-            content.push_str(" Tm (");
-            escape_pdf_string(&run.text, content);
-            content.push_str(") Tj\n");
+            content.push_str(" Tm ");
+            push_show_text(content, &run.text, face);
             if run.style.underline {
                 let descent = -face.descent * size;
                 decorations.push((
@@ -8033,9 +8074,8 @@ fn generated_free_text_appearance(
         // Absolute placement: Td accumulates, so a second line would drift.
         content.push_str("1 0 0 1 ");
         write_point(&mut content, (x, baseline));
-        content.push_str(" Tm (");
-        escape_pdf_string(line, &mut content);
-        content.push_str(") Tj\n");
+        content.push_str(" Tm ");
+        push_show_text(&mut content, line, &font);
     }
     content.push_str("ET\nQ\nEMC\n");
     }
@@ -8952,13 +8992,9 @@ Q
             content.push_str(&appearance_colour_string(&colour, true));
             content.push_str("1 0 0 1 ");
             write_point(&mut content, (body_left + 2.0, baseline));
-            content.push_str(" Tm (");
-            let mut line = String::new();
-            escape_pdf_string(option, &mut line);
-            content.push_str(&line);
-            content.push_str(") Tj
-ET
-");
+            content.push_str(" Tm ");
+            write_widget_text_show(&mut content, &font, option);
+            content.push_str("ET\n");
             baseline -= line_height;
         }
     } else {
@@ -14592,6 +14628,42 @@ end
         assert!(content.contains("/HB0 12 Tf"), "{content}");
         assert!(content.contains(" Tj\n") && content.contains('<'), "{content}");
         assert!(form.resources.fonts.contains_key(b"HB0".as_slice()));
+    }
+
+    #[test]
+    fn show_text_uses_hex_codes_for_a_composite_face() {
+        let Ok(face) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") else {
+            return;
+        };
+        let doc = Document::new();
+        let metrics_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        };
+        let search = crate::substitute::FontSearch::default();
+        let metrics = Font::from_dict_with_search(&doc, &metrics_dict, &search);
+        let font = identity_h_font(&face, 0, "HBTest", &[], &metrics, &search)
+            .expect("identity font");
+        let mut out = String::new();
+        push_show_text(&mut out, "Hi", &font);
+        assert!(out.starts_with('<') && out.ends_with("> Tj\n"), "{out}");
+        assert!(out[1..out.len() - 5].chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn show_text_keeps_literals_for_a_simple_face() {
+        let doc = Document::new();
+        let dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        };
+        let search = crate::substitute::FontSearch::default();
+        let font = Font::from_dict_with_search(&doc, &dict, &search);
+        let mut out = String::new();
+        push_show_text(&mut out, "Hello (x)", &font);
+        assert_eq!(out, "(Hello \\(x\\)) Tj\n");
     }
 
     #[test]
