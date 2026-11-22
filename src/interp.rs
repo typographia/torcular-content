@@ -7011,43 +7011,77 @@ fn reorder_rich_line(line: &mut Vec<RichRun>) {
     if info.levels.iter().all(unicode_bidi::Level::is_ltr) {
         return;
     }
-    let mut levels = Vec::with_capacity(chars.len());
+    // One entry per grapheme-ish cluster: a base character plus its combining
+    // marks (BidiClass NSM), so reversing an RTL run never separates them.
+    let mut entries: Vec<(String, RichStyle, u8)> = Vec::new();
     let mut byte = 0usize;
-    for (character, _) in &chars {
-        levels.push(info.levels[byte].number());
+    for (character, style) in chars {
+        let level = info.levels[byte].number();
         byte += character.len_utf8();
+        if unicode_bidi::bidi_class(character) == unicode_bidi::BidiClass::NSM {
+            if let Some(last) = entries.last_mut() {
+                last.0.push(character);
+                continue;
+            }
+        }
+        // L4: mirror paired punctuation inside an RTL run.
+        let character = if level % 2 == 1 {
+            mirror_pair(character)
+        } else {
+            character
+        };
+        entries.push((character.to_string(), style, level));
     }
-    let highest = levels.iter().copied().max().unwrap_or(0);
+    let highest = entries.iter().map(|entry| entry.2).max().unwrap_or(0);
     for level in (1..=highest).rev() {
         let mut index = 0usize;
-        while index < chars.len() {
-            if levels[index] >= level {
+        while index < entries.len() {
+            if entries[index].2 >= level {
                 let start = index;
-                while index < chars.len() && levels[index] >= level {
+                while index < entries.len() && entries[index].2 >= level {
                     index += 1;
                 }
-                chars[start..index].reverse();
-                levels[start..index].reverse();
+                entries[start..index].reverse();
             } else {
                 index += 1;
             }
         }
     }
     let mut out: Vec<RichRun> = Vec::new();
-    for (character, style) in chars {
+    for (text, style, _) in entries {
         if let Some(last) = out.last_mut() {
             if last.style == style {
-                last.text.push(character);
+                last.text.push_str(&text);
                 continue;
             }
         }
-        out.push(RichRun {
-            text: character.to_string(),
-            style,
-        });
+        out.push(RichRun { text, style });
     }
     *line = out;
 }
+
+fn mirror_pair(character: char) -> char {
+    match character {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '\u{00AB}' => '\u{00BB}',
+        '\u{00BB}' => '\u{00AB}',
+        '\u{2039}' => '\u{203A}',
+        '\u{203A}' => '\u{2039}',
+        '\u{201C}' => '\u{201D}',
+        '\u{201D}' => '\u{201C}',
+        '\u{2018}' => '\u{2019}',
+        '\u{2019}' => '\u{2018}',
+        _ => character,
+    }
+}
+
 
 fn wrap_rich_paragraph(
     runs: &[RichRun],
