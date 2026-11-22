@@ -9077,11 +9077,13 @@ struct MeshVertex {
     x: f32,
     y: f32,
     color: [f32; 4],
+    cmyk: Option<[f32; 4]>,
 }
 
 struct MeshPatch {
     grid: [[[f32; 2]; 4]; 4],
     colors: [[f32; 4]; 4],
+    cmyk: Option<[[f32; 4]; 4]>,
 }
 
 // Coons interior control points (ISO 32000-2 8.7.4.5.8), matching pdfium's
@@ -9116,6 +9118,11 @@ fn coons_point(
 struct DevicePatch {
     grid: [[[f32; 2]; 4]; 4],
     colors: [[f32; 4]; 4],
+    /// The same four corners in the shading's DeviceCMYK components, when the
+    /// mesh is painted into an isolated CMYK group.  Subdivision splits both
+    /// arrays with the same weights, so the component buffer follows the RGB
+    /// geometry exactly.
+    cmyk: Option<[[f32; 4]; 4]>,
 }
 
 /// PatchDrawer (cpdf_rendershading.cpp:700-840).  A patch whose corner
@@ -9126,8 +9133,23 @@ struct DevicePatch {
 /// ways when neither is, and a patch smaller than two device units is always
 /// filled.  Filling the outline keeps a large patch's silhouette on its
 /// Bezier boundary instead of a sampling grid.
+/// The buffers one mesh rasterisation writes: RGBA for the normal path, plus
+/// the DeviceCMYK components when the mesh belongs to an isolated CMYK group.
+/// Both come from the same geometric decisions, so the two group buffers agree
+/// pixel for pixel and `combine_cmyk` has matching alpha.
+struct MeshSink<'a> {
+    rgba: &'a mut [u8],
+    cmyk: Option<&'a mut [u8]>,
+}
+
+fn write_mesh_pixel(pixels: &mut [u8], offset: usize, color: [f32; 4]) {
+    for channel in 0..4 {
+        pixels[offset + channel] = (color[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
 fn draw_patch_mesh(
-    pixels: &mut [u8],
+    sink: &mut MeshSink<'_>,
     width: usize,
     height: usize,
     patch: &DevicePatch,
@@ -9164,29 +9186,56 @@ fn draw_patch_mesh(
             && d_top < COLOUR_THRESHOLD
             && d_right < COLOUR_THRESHOLD)
     {
-        fill_patch_outline(pixels, width, height, patch, bl);
+        fill_patch_outline(
+            sink,
+            width,
+            height,
+            patch,
+            bl,
+            patch.cmyk.map(|colors| colors[0]),
+        );
         return;
     }
     if d_bottom < COLOUR_THRESHOLD && d_top < COLOUR_THRESHOLD {
         let (top, bottom) = split_patch_vertical(patch);
-        draw_patch_mesh(pixels, width, height, &top, depth + 1);
-        draw_patch_mesh(pixels, width, height, &bottom, depth + 1);
+        draw_patch_mesh(sink, width, height, &top, depth + 1);
+        draw_patch_mesh(sink, width, height, &bottom, depth + 1);
     } else if d_left < COLOUR_THRESHOLD && d_right < COLOUR_THRESHOLD {
         let (left, right) = split_patch_horizontal(patch);
-        draw_patch_mesh(pixels, width, height, &left, depth + 1);
-        draw_patch_mesh(pixels, width, height, &right, depth + 1);
+        draw_patch_mesh(sink, width, height, &left, depth + 1);
+        draw_patch_mesh(sink, width, height, &right, depth + 1);
     } else {
         let (top, bottom) = split_patch_vertical(patch);
         let (top_left, top_right) = split_patch_horizontal(&top);
         let (bottom_left, bottom_right) = split_patch_horizontal(&bottom);
         for child in [top_left, top_right, bottom_left, bottom_right] {
-            draw_patch_mesh(pixels, width, height, &child, depth + 1);
+            draw_patch_mesh(sink, width, height, &child, depth + 1);
         }
     }
 }
 
 fn midpoint(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]
+}
+
+fn split_vertical_colors(colors: &[[f32; 4]; 4]) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+    let mut top = *colors;
+    let mut bottom = *colors;
+    top[0] = midpoint_color(colors[0], colors[1]);
+    top[3] = midpoint_color(colors[3], colors[2]);
+    bottom[1] = midpoint_color(colors[0], colors[1]);
+    bottom[2] = midpoint_color(colors[3], colors[2]);
+    (top, bottom)
+}
+
+fn split_horizontal_colors(colors: &[[f32; 4]; 4]) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+    let mut left = *colors;
+    let mut right = *colors;
+    left[2] = midpoint_color(colors[1], colors[2]);
+    left[3] = midpoint_color(colors[0], colors[3]);
+    right[0] = midpoint_color(colors[0], colors[3]);
+    right[1] = midpoint_color(colors[1], colors[2]);
+    (left, right)
 }
 
 fn midpoint_color(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -9225,14 +9274,12 @@ fn split_patch_vertical(patch: &DevicePatch) -> (DevicePatch, DevicePatch) {
         top.grid[2][column] = c;
         top.grid[3][column] = p3;
     }
-    top.colors[0] = midpoint_color(patch.colors[0], patch.colors[1]);
-    top.colors[1] = patch.colors[1];
-    top.colors[2] = patch.colors[2];
-    top.colors[3] = midpoint_color(patch.colors[3], patch.colors[2]);
-    bottom.colors[0] = patch.colors[0];
-    bottom.colors[1] = midpoint_color(patch.colors[0], patch.colors[1]);
-    bottom.colors[2] = midpoint_color(patch.colors[3], patch.colors[2]);
-    bottom.colors[3] = patch.colors[3];
+    (top.colors, bottom.colors) = split_vertical_colors(&patch.colors);
+    if let Some(cmyk) = patch.cmyk {
+        let (top_cmyk, bottom_cmyk) = split_vertical_colors(&cmyk);
+        top.cmyk = Some(top_cmyk);
+        bottom.cmyk = Some(bottom_cmyk);
+    }
     (top, bottom)
 }
 
@@ -9251,14 +9298,12 @@ fn split_patch_horizontal(patch: &DevicePatch) -> (DevicePatch, DevicePatch) {
         left.grid[row] = [p0, a, d, m];
         right.grid[row] = [m, e, c, p3];
     }
-    left.colors[0] = patch.colors[0];
-    left.colors[1] = patch.colors[1];
-    left.colors[2] = midpoint_color(patch.colors[1], patch.colors[2]);
-    left.colors[3] = midpoint_color(patch.colors[0], patch.colors[3]);
-    right.colors[0] = midpoint_color(patch.colors[0], patch.colors[3]);
-    right.colors[1] = midpoint_color(patch.colors[1], patch.colors[2]);
-    right.colors[2] = patch.colors[2];
-    right.colors[3] = patch.colors[3];
+    (left.colors, right.colors) = split_horizontal_colors(&patch.colors);
+    if let Some(cmyk) = patch.cmyk {
+        let (left_cmyk, right_cmyk) = split_horizontal_colors(&cmyk);
+        left.cmyk = Some(left_cmyk);
+        right.cmyk = Some(right_cmyk);
+    }
     (left, right)
 }
 
@@ -9295,11 +9340,12 @@ fn flatten_cubic(control: [[f32; 2]; 4], depth: u32, out: &mut Vec<[f32; 2]>) {
 /// Fill the patch's cubic boundary as one flat colour, a pixel at a time when
 /// its centre is inside (non-zero winding), like a full-cover path fill.
 fn fill_patch_outline(
-    pixels: &mut [u8],
+    sink: &mut MeshSink<'_>,
     width: usize,
     height: usize,
     patch: &DevicePatch,
     color: [f32; 4],
+    cmyk: Option<[f32; 4]>,
 ) {
     let grid = &patch.grid;
     let control = [
@@ -9321,15 +9367,16 @@ fn fill_patch_outline(
             &mut polygon,
         );
     }
-    fill_patch_polygon(pixels, width, height, &polygon, color);
+    fill_patch_polygon(sink, width, height, &polygon, color, cmyk);
 }
 
 fn fill_patch_polygon(
-    pixels: &mut [u8],
+    sink: &mut MeshSink<'_>,
     width: usize,
     height: usize,
     polygon: &[[f32; 2]],
     color: [f32; 4],
+    cmyk: Option<[f32; 4]>,
 ) {
     if width == 0 || height == 0 || polygon.len() < 3 {
         return;
@@ -9372,11 +9419,10 @@ fn fill_patch_polygon(
             let end = crossings[index + 1].0.ceil().max(0.0) as usize;
             for x in start..end.min(width) {
                 let offset = (y * width + x) * 4;
-                for channel in 0..3 {
-                    pixels[offset + channel] =
-                        (color[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+                write_mesh_pixel(sink.rgba, offset, color);
+                if let (Some(buffer), Some(cmyk)) = (sink.cmyk.as_deref_mut(), cmyk) {
+                    write_mesh_pixel(buffer, offset, cmyk);
                 }
-                pixels[offset + 3] = 255;
             }
         }
     }
@@ -9391,11 +9437,12 @@ fn fill_patch_polygon(
 /// further out than a coverage-correct fill — which is what the reference
 /// paints.
 fn draw_mesh_triangle(
-    pixels: &mut [u8],
+    sink: &mut MeshSink<'_>,
     width: usize,
     height: usize,
     tri: [(f32, f32); 3],
     colors: [[f32; 4]; 3],
+    cmyk_colors: Option<[[f32; 4]; 3]>,
 ) {
     let min_y = tri[0].1.min(tri[1].1).min(tri[2].1);
     let max_y = tri[0].1.max(tri[1].1).max(tri[2].1);
@@ -9418,7 +9465,8 @@ fn draw_mesh_triangle(
     for yi in min_yi..=max_yi {
         let y = yi as f32;
         let mut xs = [0.0f32; 3];
-        let mut rgb = [[0.0f32; 3]; 3];
+        let mut rgba = [[0.0f32, 0.0, 0.0, 1.0]; 3];
+        let mut cmyk = [[0.0f32; 4]; 3];
         let mut count = 0usize;
         for i in 0..3 {
             let first = tri[i];
@@ -9427,9 +9475,14 @@ fn draw_mesh_triangle(
                 continue;
             };
             let distance = (y - first.1) / (second.1 - first.1);
-            for channel in 0..3 {
-                rgb[count][channel] = colors[i][channel]
+            for channel in 0..4 {
+                rgba[count][channel] = colors[i][channel]
                     + (colors[(i + 1) % 3][channel] - colors[i][channel]) * distance;
+                if let Some(cmyk_colors) = &cmyk_colors {
+                    cmyk[count][channel] = cmyk_colors[i][channel]
+                        + (cmyk_colors[(i + 1) % 3][channel] - cmyk_colors[i][channel])
+                            * distance;
+                }
             }
             xs[count] = x;
             count += 1;
@@ -9450,21 +9503,44 @@ fn draw_mesh_triangle(
         if range_x <= 0 || start_x >= end_x {
             continue;
         }
-        let mut unit = [0.0f32; 3];
-        let mut value = [0.0f32; 3];
-        for channel in 0..3 {
+        let mut unit = [0.0f32; 4];
+        let mut value = [0.0f32; 4];
+        for channel in 0..4 {
             unit[channel] =
-                (rgb[end_index][channel] - rgb[start_index][channel]) / range_x as f32;
+                (rgba[end_index][channel] - rgba[start_index][channel]) / range_x as f32;
             value[channel] =
-                rgb[start_index][channel] + (start_x as i64 - min_x) as f32 * unit[channel];
+                rgba[start_index][channel] + (start_x as i64 - min_x) as f32 * unit[channel];
         }
+        let mut cmyk_unit = [0.0f32; 4];
+        let mut cmyk_value = [0.0f32; 4];
+        if cmyk_colors.is_some() {
+            for channel in 0..4 {
+                cmyk_unit[channel] =
+                    (cmyk[end_index][channel] - cmyk[start_index][channel]) / range_x as f32;
+                cmyk_value[channel] = cmyk[start_index][channel]
+                    + (start_x as i64 - min_x) as f32 * cmyk_unit[channel];
+            }
+        }
+        let mut cmyk_buffer = match (sink.cmyk.as_deref_mut(), cmyk_colors.is_some()) {
+            (Some(buffer), true) => Some(buffer),
+            _ => None,
+        };
         for x in start_x..end_x {
             let index = (yi as usize * width + x) * 4;
-            for channel in 0..3 {
+            for channel in 0..4 {
                 value[channel] += unit[channel];
-                pixels[index + channel] = (value[channel].clamp(0.0, 1.0) * 255.0) as u8;
             }
-            pixels[index + 3] = 255;
+            for channel in 0..3 {
+                sink.rgba[index + channel] = (value[channel].clamp(0.0, 1.0) * 255.0) as u8;
+            }
+            sink.rgba[index + 3] = 255;
+            if let Some(buffer) = cmyk_buffer.as_deref_mut() {
+                for channel in 0..4 {
+                    cmyk_value[channel] += cmyk_unit[channel];
+                    buffer[index + channel] =
+                        (cmyk_value[channel].clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
         }
     }
 }
@@ -9503,6 +9579,7 @@ fn parse_mesh_shading(
         .ok()
         .and_then(|object| parse_color_space(doc, object))
         .unwrap_or(PdfColorSpace::Rgb);
+    let cmyk = matches!(color_space, PdfColorSpace::Cmyk);
     let function = dict
         .get(b"Function")
         .ok()
@@ -9543,7 +9620,7 @@ fn parse_mesh_shading(
         );
         Some((x, y))
     };
-    let read_color = |reader: &mut MeshBits<'_>| -> Option<[f32; 4]> {
+    let read_color = |reader: &mut MeshBits<'_>| -> Option<([f32; 4], Option<[f32; 4]>)> {
         let mut components = Vec::with_capacity(color_components);
         for index in 0..color_components {
             components.push(scaled(
@@ -9553,12 +9630,17 @@ fn parse_mesh_shading(
                 decode[5 + index * 2],
             ));
         }
-        Some(if let Some(function) = &function {
-            let result = function.eval_inputs(&components);
-            color_space.to_rgba(&result)
+        let components = if let Some(function) = &function {
+            function.eval_inputs(&components)
         } else {
-            color_space.to_rgba(&components)
-        })
+            components
+        };
+        let tint = if cmyk {
+            cmyk_tint(&components)
+        } else {
+            None
+        };
+        Some((color_space.to_rgba(&components), tint))
     };
     let read_vertex = |reader: &mut MeshBits<'_>, with_flag: bool| -> Option<(u8, MeshVertex)> {
         let flag = if with_flag {
@@ -9567,8 +9649,8 @@ fn parse_mesh_shading(
             0
         };
         let (x, y) = read_coordinates(reader)?;
-        let color = read_color(reader)?;
-        Some((flag, MeshVertex { x, y, color }))
+        let (color, cmyk) = read_color(reader)?;
+        Some((flag, MeshVertex { x, y, color, cmyk }))
     };
 
     let mut reader = MeshBits::new(&data);
@@ -9581,6 +9663,7 @@ fn parse_mesh_shading(
         let point_count = if shading_type == 7 { 16 } else { 12 };
         let mut boundary = [[0.0f32; 2]; 16];
         let mut corners = [[0.0f32; 4]; 4];
+        let mut corners_cmyk = [[0.0f32; 4]; 4];
         let mut have_patch = false;
         while reader.has_data() && patches.len() < 1024 {
             let Some(raw_flag) = reader.read(bits_per_flag) else {
@@ -9593,11 +9676,14 @@ fn parse_mesh_shading(
                 }
                 let old_boundary = boundary;
                 let old_corners = corners;
+                let old_corners_cmyk = corners_cmyk;
                 for index in 0..4 {
                     boundary[index] = old_boundary[(flag * 3 + index) % 12];
                 }
                 corners[0] = old_corners[flag];
                 corners[1] = old_corners[(flag + 1) % 4];
+                corners_cmyk[0] = old_corners_cmyk[flag];
+                corners_cmyk[1] = old_corners_cmyk[(flag + 1) % 4];
             }
             let mut complete = true;
             let first_point = if flag == 0 { 0 } else { 4 };
@@ -9614,9 +9700,14 @@ fn parse_mesh_shading(
                 break;
             }
             let first_color = if flag == 0 { 0 } else { 2 };
-            for color in corners.iter_mut().skip(first_color) {
+            for (index, color) in corners.iter_mut().enumerate().skip(first_color) {
                 match read_color(&mut reader) {
-                    Some(value) => *color = value,
+                    Some((value, tint)) => {
+                        *color = value;
+                        if let Some(tint) = tint {
+                            corners_cmyk[index] = tint;
+                        }
+                    }
                     None => {
                         complete = false;
                         break;
@@ -9669,12 +9760,14 @@ fn parse_mesh_shading(
                         x: point[0],
                         y: point[1],
                         color: corners[0],
+                        cmyk: cmyk.then_some(corners_cmyk[0]),
                     });
                 }
             }
             patches.push(MeshPatch {
                 grid,
                 colors: corners,
+                cmyk: cmyk.then_some(corners_cmyk),
             });
             have_patch = true;
         }
@@ -9812,7 +9905,7 @@ fn parse_mesh_shading(
         .max(128)
         .clamp(1, 512);
     let mut pixels = vec![0u8; width * height * 4];
-    let background = dict
+    let background_components = dict
         .get(b"Background")
         .ok()
         .and_then(|object| doc.dereference(object).ok())
@@ -9826,14 +9919,33 @@ fn parse_mesh_shading(
                         .and_then(|(_, object)| object.as_float().ok())
                 })
                 .collect::<Vec<_>>()
-        })
-        .map(|components| color_space.to_rgba(&components));
+        });
+    let background = background_components
+        .as_ref()
+        .map(|components| color_space.to_rgba(components));
+    let background_cmyk = background_components
+        .as_ref()
+        .filter(|_| cmyk)
+        .and_then(|components| cmyk_tint(components));
+    let mesh_cmyk_ready = cmyk
+        && patches.iter().all(|patch| patch.cmyk.is_some())
+        && triangles
+            .iter()
+            .all(|triangle| triangle.iter().all(|index| vertices[*index].cmyk.is_some()));
+    let mut cmyk_pixels = mesh_cmyk_ready.then(|| vec![0u8; width * height * 4]);
     if let Some(background) = background {
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[0] = (background[0].clamp(0.0, 1.0) * 255.0).round() as u8;
             pixel[1] = (background[1].clamp(0.0, 1.0) * 255.0).round() as u8;
             pixel[2] = (background[2].clamp(0.0, 1.0) * 255.0).round() as u8;
             pixel[3] = 255;
+        }
+    }
+    if let (Some(buffer), Some(background)) = (cmyk_pixels.as_mut(), background_cmyk) {
+        for pixel in buffer.as_chunks_mut::<4>().0 {
+            for channel in 0..4 {
+                pixel[channel] = (background[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
         }
     }
     let to_pixel = |x: f32, y: f32| -> (f32, f32) {
@@ -9848,30 +9960,46 @@ fn parse_mesh_shading(
     // time in device space, subdivided by colour and filled through its cubic
     // boundary, so the silhouette follows the curve instead of a sampling
     // grid (PatchDrawer, cpdf_rendershading.cpp:700-840).
-    for patch in &patches {
-        let mut device = DevicePatch {
-            grid: [[[0.0; 2]; 4]; 4],
-            colors: patch.colors,
+    {
+        let mut sink = MeshSink {
+            rgba: &mut pixels,
+            cmyk: cmyk_pixels.as_deref_mut(),
         };
-        for row in 0..4 {
-            for column in 0..4 {
-                let (x, y) =
-                    to_pixel(patch.grid[row][column][0], patch.grid[row][column][1]);
-                device.grid[row][column] = [x, y];
+        for patch in &patches {
+            let mut device = DevicePatch {
+                grid: [[[0.0; 2]; 4]; 4],
+                colors: patch.colors,
+                cmyk: patch.cmyk,
+            };
+            for row in 0..4 {
+                for column in 0..4 {
+                    let (x, y) =
+                        to_pixel(patch.grid[row][column][0], patch.grid[row][column][1]);
+                    device.grid[row][column] = [x, y];
+                }
             }
+            draw_patch_mesh(&mut sink, width, height, &device, 0);
         }
-        draw_patch_mesh(&mut pixels, width, height, &device, 0);
-    }
-    // Types 4 and 5 feed triangles straight from the stream, and pdfium
-    // rasterises them with DrawGouraud's scanline rule.
-    for [a, b, c] in triangles {
-        let tri = [
-            to_pixel(vertices[a].x, vertices[a].y),
-            to_pixel(vertices[b].x, vertices[b].y),
-            to_pixel(vertices[c].x, vertices[c].y),
-        ];
-        let colors = [vertices[a].color, vertices[b].color, vertices[c].color];
-        draw_mesh_triangle(&mut pixels, width, height, tri, colors);
+        // Types 4 and 5 feed triangles straight from the stream, and pdfium
+        // rasterises them with DrawGouraud's scanline rule.
+        for [a, b, c] in triangles {
+            let tri = [
+                to_pixel(vertices[a].x, vertices[a].y),
+                to_pixel(vertices[b].x, vertices[b].y),
+                to_pixel(vertices[c].x, vertices[c].y),
+            ];
+            let colors = [vertices[a].color, vertices[b].color, vertices[c].color];
+            let cmyk_colors = if mesh_cmyk_ready {
+                Some([
+                    vertices[a].cmyk.expect("checked above"),
+                    vertices[b].cmyk.expect("checked above"),
+                    vertices[c].cmyk.expect("checked above"),
+                ])
+            } else {
+                None
+            };
+            draw_mesh_triangle(&mut sink, width, height, tri, colors, cmyk_colors);
+        }
     }
     Some(ShadingData {
         matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
@@ -9889,8 +10017,8 @@ fn parse_mesh_shading(
         background: None,
         bbox: None,
         cmyk_stops: None,
-        cmyk_background: None,
-        cmyk_pixels: None,
+        cmyk_background: background_cmyk,
+        cmyk_pixels: cmyk_pixels.map(Arc::new),
     })
 }
 
@@ -17362,6 +17490,189 @@ mod page_group_tests {
         };
         assert_eq!(pixels(InkPass::Cmy), vec![255, 0, 255, 255]);
         assert_eq!(pixels(InkPass::K), vec![255, 255, 255, 255]);
+    }
+
+    /// Types 4-7 write a CMYK component buffer in the same rasterisation
+    /// pass as the RGBA texture, so a mesh inside a CMYK group blends in
+    /// CMYK like a solid mark.  A magenta triangle multiplied over yellow is
+    /// (0,1,1,0) -> (238,29,35); the RGB fallback would yield (237,2,0).
+    #[test]
+    fn a_cmyk_page_group_tints_a_cmyk_mesh() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        // Three flag-0 vertices, then x, y and four 8-bit components each.
+        // Two triangles make the full square, so the sample point is inside
+        // whichever way the mesh row order flips.
+        let mesh = vec![
+            0, 0, 0, 0, 255, 0, 0, // (0,0) magenta
+            0, 255, 0, 0, 255, 0, 0, // (100,0)
+            0, 255, 255, 0, 255, 0, 0, // (100,100)
+            0, 0, 0, 0, 255, 0, 0, // (0,0)
+            0, 255, 255, 0, 255, 0, 0, // (100,100)
+            0, 0, 255, 0, 255, 0, 0, // (0,100)
+        ];
+        let shading_id = doc.add_object(Stream::new(
+            dictionary! {
+                "ShadingType" => 4,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerCoordinate" => 8,
+                "BitsPerComponent" => 8,
+                "BitsPerFlag" => 8,
+                "Decode" => vec![
+                    0.into(), 100.into(),
+                    0.into(), 100.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                ],
+            },
+            mesh,
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! { "Sh1" => Object::Reference(shading_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs /Sh1 sh".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            matches!(display_list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "expected two ink passes, got {:?}",
+            display_list.ops
+        );
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
+    }
+
+    /// The type 6/7 path subdivides patches and fills their cubic boundary;
+    /// the CMYK corners must be split with the same weights as the RGB ones
+    /// so the component buffer follows that geometry.  A magenta square patch
+    /// multiplied over yellow is the same red as the triangle test.
+    #[test]
+    fn a_cmyk_page_group_tints_a_cmyk_patch_mesh() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        // One Coons patch: flag, 12 boundary points (a unit square), then the
+        // four corner colours, all as 8-bit samples.
+        let mut mesh = vec![0u8];
+        let points = [
+            (0u8, 0u8),
+            (0, 84),
+            (0, 168),
+            (0, 255),
+            (84, 255),
+            (168, 255),
+            (255, 255),
+            (255, 168),
+            (255, 84),
+            (255, 0),
+            (168, 0),
+            (84, 0),
+        ];
+        for (x, y) in points {
+            mesh.push(x);
+            mesh.push(y);
+        }
+        for _ in 0..4 {
+            mesh.extend_from_slice(&[0, 255, 0, 0]);
+        }
+        let shading_id = doc.add_object(Stream::new(
+            dictionary! {
+                "ShadingType" => 6,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerCoordinate" => 8,
+                "BitsPerComponent" => 8,
+                "BitsPerFlag" => 8,
+                "Decode" => vec![
+                    0.into(), 100.into(),
+                    0.into(), 100.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                ],
+            },
+            mesh,
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! { "Sh1" => Object::Reference(shading_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs /Sh1 sh".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            matches!(display_list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "expected two ink passes, got {:?}",
+            display_list.ops
+        );
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
     }
 
     #[test]
