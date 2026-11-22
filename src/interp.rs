@@ -6992,6 +6992,63 @@ fn cjk_opening(character: char) -> bool {
     )
 }
 
+/// UAX#9 character reordering for one visual line, keeping each character's
+/// style.  The levels come from unicode_bidi; L2 reverses contiguous runs at
+/// each level from the highest down.  Shaping is still the font pipeline's
+/// job (this only fixes the visual order of the characters).
+fn reorder_rich_line(line: &mut Vec<RichRun>) {
+    let mut chars: Vec<(char, RichStyle)> = Vec::new();
+    for run in line.iter() {
+        for character in run.text.chars() {
+            chars.push((character, run.style.clone()));
+        }
+    }
+    let text: String = chars.iter().map(|(character, _)| *character).collect();
+    if text.is_ascii() {
+        return;
+    }
+    let info = unicode_bidi::BidiInfo::new(&text, None);
+    if info.levels.iter().all(unicode_bidi::Level::is_ltr) {
+        return;
+    }
+    let mut levels = Vec::with_capacity(chars.len());
+    let mut byte = 0usize;
+    for (character, _) in &chars {
+        levels.push(info.levels[byte].number());
+        byte += character.len_utf8();
+    }
+    let highest = levels.iter().copied().max().unwrap_or(0);
+    for level in (1..=highest).rev() {
+        let mut index = 0usize;
+        while index < chars.len() {
+            if levels[index] >= level {
+                let start = index;
+                while index < chars.len() && levels[index] >= level {
+                    index += 1;
+                }
+                chars[start..index].reverse();
+                levels[start..index].reverse();
+            } else {
+                index += 1;
+            }
+        }
+    }
+    let mut out: Vec<RichRun> = Vec::new();
+    for (character, style) in chars {
+        if let Some(last) = out.last_mut() {
+            if last.style == style {
+                last.text.push(character);
+                continue;
+            }
+        }
+        out.push(RichRun {
+            text: character.to_string(),
+            style,
+        });
+    }
+    *line = out;
+}
+
 fn wrap_rich_paragraph(
     runs: &[RichRun],
     width: f64,
@@ -7144,6 +7201,9 @@ fn emit_styled_free_text(
     let mut wrapped: Vec<Vec<RichRun>> = Vec::new();
     for paragraph in lines {
         wrapped.extend(wrap_rich_paragraph(paragraph, plate_width, body_size, font));
+    }
+    for line in &mut wrapped {
+        reorder_rich_line(line);
     }
     let lines = &wrapped;
     // Resolve one face per (family, bold, italic), adding a resource alias for
@@ -14026,6 +14086,24 @@ end
                 .any(|font| font.base_name.contains("Times")),
             "the Times face must be a resource"
         );
+    }
+
+    #[test]
+    fn rich_lines_reorder_rtl_runs_visually() {
+        let style = RichStyle::default();
+        let mut line = vec![
+            RichRun {
+                text: "abc ".to_string(),
+                style: style.clone(),
+            },
+            RichRun {
+                text: "אבג".to_string(),
+                style,
+            },
+        ];
+        reorder_rich_line(&mut line);
+        let text: String = line.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(text, "abc גבא");
     }
 
     #[test]
