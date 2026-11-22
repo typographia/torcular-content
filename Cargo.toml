@@ -18,6 +18,9 @@ freetype-text = []
 # pipeline: 64px face, transform-matrix scaling, TT bytecode hinting).
 # Native builds only; the wasm target stays pure Rust.
 freetype-hinting = []
+# Link the system HarfBuzz for RTL/complex shaping.  Off by default: the
+# default build stays pure Rust, and the wasm target has no libharfbuzz.
+harfbuzz = []
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
