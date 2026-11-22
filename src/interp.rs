@@ -6427,6 +6427,242 @@ fn rich_text_plain(xml: &str) -> String {
     lines.join("\n")
 }
 
+
+/// One styled run of an /RC paragraph (stage 2: size, colour and underline;
+/// font family/weight/italic and script are still the /DA face).
+#[derive(Clone, PartialEq, Debug)]
+struct RichStyle {
+    size: Option<f64>,
+    colour: Option<Vec<f64>>,
+    underline: bool,
+}
+
+impl Default for RichStyle {
+    fn default() -> Self {
+        Self {
+            size: None,
+            colour: None,
+            underline: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RichRun {
+    text: String,
+    style: RichStyle,
+}
+
+/// The /RC body as styled lines when it carries inline styles.  Returns None
+/// when every run is plain, so the stage-1 one-line-per-paragraph path stays
+/// in charge of unstyled bodies (and of /Contents).
+fn free_text_styled_document(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<Vec<Vec<RichRun>>> {
+    let rc = annotation
+        .get_deref(b"RC", doc)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(crate::metadata::decode_pdf_string)?;
+    let lines = rich_text_styled(&rc);
+    let styled = lines
+        .iter()
+        .any(|line| line.iter().any(|run| run.style != RichStyle::default()));
+    styled.then_some(lines)
+}
+
+fn rich_text_styled(xml: &str) -> Vec<Vec<RichRun>> {
+    let mut lines: Vec<Vec<RichRun>> = Vec::new();
+    let mut line: Vec<RichRun> = Vec::new();
+    let mut stack: Vec<RichStyle> = Vec::new();
+    let mut style = RichStyle::default();
+    let mut finish = |line: &mut Vec<RichRun>, lines: &mut Vec<Vec<RichRun>>, force: bool| {
+        if !line.is_empty() || force {
+            lines.push(std::mem::take(line));
+        }
+    };
+    let mut index = 0;
+    while index < xml.len() {
+        if xml.as_bytes()[index] == b'<' {
+            if let Some(offset) = xml[index..].find('>') {
+                let raw = &xml[index + 1..index + offset];
+                let closing = raw.starts_with('/');
+                let name = raw
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                match name.as_str() {
+                    "p" | "div" | "li" => finish(&mut line, &mut lines, false),
+                    "br" => finish(&mut line, &mut lines, true),
+                    "span" | "font" => {
+                        if closing {
+                            style = stack.pop().unwrap_or_default();
+                        } else {
+                            stack.push(style.clone());
+                            if let Some(value) = attribute(raw, "style") {
+                                apply_rich_style(&value, &mut style);
+                            }
+                            for (key, target) in [("size", "font-size"), ("color", "color")] {
+                                if let Some(value) = attribute(raw, key) {
+                                    let mut delta = RichStyle::default();
+                                    apply_rich_style(
+                                        &format!("{target}:{value}"),
+                                        &mut delta,
+                                    );
+                                    if delta.size.is_some() {
+                                        style.size = delta.size;
+                                    }
+                                    if delta.colour.is_some() {
+                                        style.colour = delta.colour;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "u" => {
+                        if closing {
+                            style = stack.pop().unwrap_or_default();
+                        } else {
+                            stack.push(style.clone());
+                            style.underline = true;
+                        }
+                    }
+                    _ => {}
+                }
+                index += offset + 1;
+                continue;
+            }
+        }
+        let end = xml[index..]
+            .find('<')
+            .map(|offset| index + offset)
+            .unwrap_or(xml.len());
+        let mut text = String::new();
+        push_rich_text(&mut text, &xml[index..end]);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            if let Some(last) = line.last_mut() {
+                if last.style == style {
+                    if !last.text.ends_with(' ') && !text.starts_with(' ') {
+                        last.text.push(' ');
+                    }
+                    last.text.push_str(&text);
+                    index = end;
+                    continue;
+                }
+            }
+            line.push(RichRun {
+                text,
+                style: style.clone(),
+            });
+        }
+        index = end;
+    }
+    finish(&mut line, &mut lines, false);
+    lines
+}
+
+/// Reads one XML attribute value from a raw tag body, ignoring case.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let mut offset = 0;
+    while let Some(position) = lower[offset..].find(&needle) {
+        let start = offset + position;
+        let before = lower[..start].chars().next_back();
+        if before.is_none_or(|character| !character.is_ascii_alphanumeric()) {
+            let rest = &tag[start + needle.len()..];
+            let quote = rest.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let value = &rest[1..];
+                let end = value.find(quote)?;
+                return Some(value[..end].to_string());
+            }
+        }
+        offset = start + needle.len();
+    }
+    None
+}
+
+fn apply_rich_style(css: &str, style: &mut RichStyle) {
+    for declaration in css.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "font-size" => {
+                if let Some(size) = parse_css_length(value.trim()) {
+                    style.size = Some(size);
+                }
+            }
+            "color" => {
+                if let Some(colour) = parse_css_colour(value.trim()) {
+                    style.colour = Some(colour);
+                }
+            }
+            "text-decoration" => {
+                if value.to_ascii_lowercase().contains("underline") {
+                    style.underline = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_css_length(value: &str) -> Option<f64> {
+    let lower = value.to_ascii_lowercase();
+    let (number, scale) = if let Some(number) = lower.strip_suffix("pt") {
+        (number, 1.0)
+    } else if let Some(number) = lower.strip_suffix("px") {
+        (number, 0.75)
+    } else if let Some(number) = lower.strip_suffix("em") {
+        (number, 12.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    let value = number.trim().parse::<f64>().ok()?;
+    (value > 0.0 && value.is_finite()).then_some(value * scale)
+}
+
+fn parse_css_colour(value: &str) -> Option<Vec<f64>> {
+    let lower = value.trim().to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix('#') {
+        let nibble = |index: usize| -> Option<u8> {
+            hex.chars()
+                .nth(index)
+                .and_then(|character| character.to_digit(16))
+                .map(|value| value as u8)
+        };
+        let (red, green, blue) = match hex.len() {
+            3 => (nibble(0)? * 17, nibble(1)? * 17, nibble(2)? * 17),
+            6 => (
+                nibble(0)? * 16 + nibble(1)?,
+                nibble(2)? * 16 + nibble(3)?,
+                nibble(4)? * 16 + nibble(5)?,
+            ),
+            _ => return None,
+        };
+        return Some(vec![
+            f64::from(red) / 255.0,
+            f64::from(green) / 255.0,
+            f64::from(blue) / 255.0,
+        ]);
+    }
+    let inner = lower.strip_prefix("rgb(")?.strip_suffix(')')?;
+    let mut channels = inner.split([',', ' ']).filter(|part| !part.is_empty());
+    let mut channel = || -> Option<f64> {
+        let part = channels.next()?.trim_end_matches('%');
+        let value = part.parse::<f64>().ok()?;
+        Some((value / 255.0).clamp(0.0, 1.0))
+    };
+    Some(vec![channel()?, channel()?, channel()?])
+}
+
 fn push_rich_text(out: &mut String, chunk: &str) {
     let mut rest = chunk;
     while let Some(offset) = rest.find('&') {
@@ -6677,6 +6913,111 @@ fn emit_callout_ending(
     content.push_str("Q\n");
 }
 
+/// Draws styled /RC lines: one Tf/Tm/Tj group per run, with underline
+/// decorations stroked after ET (cpdf_appearancegenerator_freetext.cpp:550-800).
+fn emit_styled_free_text(
+    content: &mut String,
+    lines: &[Vec<RichRun>],
+    da: &DefaultAppearance,
+    font: &Font,
+    plate_left: f64,
+    plate_bottom: f64,
+    plate_right: f64,
+    plate_top: f64,
+    align: i64,
+) {
+    let body_size = if da.size > 0.0 { da.size } else { 12.0 };
+    let metrics = |size: f64| {
+        let ascent = font.ascent * size;
+        let descent = -font.descent * size;
+        (ascent, descent, ascent + descent + 0.2 * size)
+    };
+    let line_metrics = |line: &Vec<RichRun>| {
+        let mut max_size = body_size;
+        for run in line {
+            max_size = max_size.max(run.style.size.unwrap_or(body_size));
+        }
+        metrics(max_size)
+    };
+    let block_height: f64 = lines.iter().map(|line| line_metrics(line).2).sum();
+    let plate_width = (plate_right - plate_left).max(0.0);
+    let plate_height = (plate_top - plate_bottom).max(0.0);
+    let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
+    content.push_str("/Tx BMC\nq\n");
+    write_point(content, (plate_left, plate_bottom));
+    content.push_str(&format!(
+        " {} {} re W n\nBT\n",
+        appearance_number(plate_width),
+        appearance_number(plate_height)
+    ));
+    let mut decorations: Vec<(f64, f64, f64, f64, Vec<f64>)> = Vec::new();
+    let mut cursor = 0.0;
+    let fallback_colour = da
+        .colour
+        .clone()
+        .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    for line in lines {
+        let (ascent, _descent, line_height) = line_metrics(line);
+        let widths = line
+            .iter()
+            .map(|run| {
+                free_text_line_width(&run.text, font, run.style.size.unwrap_or(body_size))
+            })
+            .collect::<Vec<_>>();
+        let width: f64 = widths.iter().sum();
+        let slack = (plate_width - width).max(0.0);
+        let mut x = plate_left
+            + match align {
+                1 => slack / 2.0,
+                2 => slack,
+                _ => 0.0,
+            };
+        let baseline = plate_top - top_offset - cursor - ascent;
+        for (run, run_width) in line.iter().zip(widths.iter()) {
+            let size = run.style.size.unwrap_or(body_size);
+            content.push_str("/");
+            content.push_str(&String::from_utf8_lossy(&da.font));
+            content.push(' ');
+            content.push_str(&appearance_number(size));
+            content.push_str(" Tf\n");
+            let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
+            content.push_str(&appearance_colour_string(&colour, true));
+            content.push_str("1 0 0 1 ");
+            write_point(content, (x, baseline));
+            content.push_str(" Tm (");
+            escape_pdf_string(&run.text, content);
+            content.push_str(") Tj\n");
+            if run.style.underline {
+                let descent = -font.descent * size;
+                decorations.push((
+                    x,
+                    x + run_width,
+                    baseline - 0.44 * descent,
+                    0.16 * descent,
+                    colour,
+                ));
+            }
+            x += run_width;
+        }
+        cursor += line_height;
+    }
+    content.push_str("ET\n");
+    for (x0, x1, y, thickness, colour) in decorations {
+        if x1 <= x0 || thickness <= 0.0 {
+            continue;
+        }
+        content.push_str("q\n");
+        content.push_str(&appearance_colour_string(&colour, false));
+        content.push_str(&appearance_number(thickness));
+        content.push_str(" w\n");
+        write_point(content, (x0, y));
+        content.push_str(" m\n");
+        write_point(content, (x1, y));
+        content.push_str(" l S\nQ\n");
+    }
+    content.push_str("Q\nEMC\n");
+}
+
 /// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
 /// the /C background, the solid border ring, and /Contents wrapped into the
 /// text plate (the /Rect deflated by twice the border width, FreeTextPlate
@@ -6804,6 +7145,20 @@ fn generated_free_text_appearance(
         }
     }
 
+    let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
+    if let Some(styled) = free_text_styled_document(doc, annotation) {
+        emit_styled_free_text(
+            &mut content,
+            &styled,
+            &da,
+            &font,
+            plate_left,
+            plate_bottom,
+            plate_right,
+            plate_top,
+            align,
+        );
+    } else {
     let plate_width = (plate_right - plate_left).max(0.0);
     let plate_height = (plate_top - plate_bottom).max(0.0);
     let text = free_text_rich_text(doc, annotation).unwrap_or_else(|| collapse_free_text(&contents));
@@ -6842,7 +7197,6 @@ fn generated_free_text_appearance(
     // what the reference build paints).
     let block_height = line_box * lines.len() as f64;
     let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
-    let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
     content.push_str("/Tx BMC\nq\n");
     write_point(&mut content, (plate_left, plate_bottom));
     content.push_str(&format!(
@@ -6873,6 +7227,7 @@ fn generated_free_text_appearance(
         content.push_str(") Tj\n");
     }
     content.push_str("ET\nQ\nEMC\n");
+    }
     Some((
         FormData {
             object_id: None,
@@ -13279,6 +13634,47 @@ end
         assert!(content.contains("Tm (First & Co) Tj"), "{content}");
         assert!(content.contains("Tm (Second) Tj"), "{content}");
         assert_eq!(content.matches(" Tj\n").count(), 2, "{content}");
+    }
+
+    #[test]
+    fn free_text_rich_runs_use_their_size_colour_and_underline() {
+        // Stage 2 of /RC: span style font-size/color and text-decoration.
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RC" => Object::string_literal(
+                "<body><p><span style=\"font-size:18pt;color:#ff0000\">Red</span>                 <span style=\"text-decoration:underline\">A</span></p></body>"
+            ),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated styled free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("/F1 18 Tf"), "{content}");
+        assert!(content.contains("1 0 0 rg"), "{content}");
+        assert!(content.contains("/F1 10 Tf"), "{content}");
+        assert!(content.contains("Tm (Red) Tj"), "{content}");
+        assert!(content.contains("Tm (A) Tj"), "{content}");
+        // The underline decoration is stroked after ET.
+        assert!(content.contains(" l S"), "{content}");
     }
 
     #[test]
