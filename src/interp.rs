@@ -6623,18 +6623,85 @@ fn free_text_styled_document(
         .ok()
         .and_then(|object| object.as_str().ok())
         .map(crate::metadata::decode_pdf_string)?;
-    let lines = rich_text_styled(&rc);
-    let styled = lines
-        .iter()
-        .any(|line| line.iter().any(|run| run.style != RichStyle::default()));
+    // /DS is the annotation's default style: Acrobat writes the same
+    // declarations as an inline style, plus the font shorthand
+    // (cpdf_richtextparser.cpp:1163-1170 ParseDefaultStyle).  /RC body and
+    // span styles cascade on top of it.
+    let ds = annotation
+        .get_deref(b"DS", doc)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(crate::metadata::decode_pdf_string)
+        .unwrap_or_default();
+    let base = rich_default_style(&ds);
+    let lines = rich_text_styled(&rc, &base);
+    let styled = base != RichStyle::default()
+        || lines
+            .iter()
+            .any(|line| line.iter().any(|run| run.style != base));
     styled.then_some(lines)
 }
 
-fn rich_text_styled(xml: &str) -> Vec<Vec<RichRun>> {
+/// The /DS declaration list as a base style.  The font shorthand is not an
+/// inline declaration: "[bold] [italic] family[,family] size".
+fn rich_default_style(ds: &str) -> RichStyle {
+    let mut style = RichStyle::default();
+    for declaration in ds.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("font") {
+            apply_font_shorthand(value, &mut style);
+        } else {
+            apply_rich_style(declaration, &mut style);
+        }
+    }
+    style
+}
+
+fn apply_font_shorthand(value: &str, style: &mut RichStyle) {
+    let mut tokens: Vec<&str> = value.split_whitespace().collect();
+    // The size is the trailing token (cpdf_richtextparser.cpp:531-546).
+    if let Some(last) = tokens.last() {
+        if let Some(size) = parse_css_length(last) {
+            style.size = Some(size);
+            tokens.pop();
+        }
+    }
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].to_ascii_lowercase();
+        let weight = token.parse::<u32>().unwrap_or(0);
+        match token.as_str() {
+            "bold" | "bolder" => style.bold = true,
+            "lighter" => style.bold = false,
+            "italic" | "oblique" => style.italic = true,
+            "normal" | "small-caps" => {}
+            _ if (100..=900).contains(&weight) && weight % 100 == 0 => {
+                style.bold = weight >= 600;
+            }
+            _ => break,
+        }
+        index += 1;
+    }
+    // Everything left is the family list; the first family wins.
+    let family = tokens[index..].join(" ");
+    let family = family
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(|character| character == '"' || character == '\'');
+    if !family.is_empty() {
+        style.family = Some(family.to_string());
+    }
+}
+
+fn rich_text_styled(xml: &str, base: &RichStyle) -> Vec<Vec<RichRun>> {
     let mut lines: Vec<Vec<RichRun>> = Vec::new();
     let mut line: Vec<RichRun> = Vec::new();
     let mut stack: Vec<RichStyle> = Vec::new();
-    let mut style = RichStyle::default();
+    let mut style = base.clone();
     let mut finish = |line: &mut Vec<RichRun>, lines: &mut Vec<Vec<RichRun>>, force: bool| {
         if !line.is_empty() || force {
             lines.push(std::mem::take(line));
@@ -6656,9 +6723,9 @@ fn rich_text_styled(xml: &str) -> Vec<Vec<RichRun>> {
                 match name.as_str() {
                     "p" | "div" | "li" => finish(&mut line, &mut lines, false),
                     "br" => finish(&mut line, &mut lines, true),
-                    "span" | "font" => {
+                    "span" | "font" | "body" => {
                         if closing {
-                            style = stack.pop().unwrap_or_default();
+                            style = stack.pop().unwrap_or_else(|| base.clone());
                         } else {
                             stack.push(style.clone());
                             if let Some(value) = attribute(raw, "style") {
@@ -6683,7 +6750,7 @@ fn rich_text_styled(xml: &str) -> Vec<Vec<RichRun>> {
                     }
                     "b" | "i" | "u" => {
                         if closing {
-                            style = stack.pop().unwrap_or_default();
+                            style = stack.pop().unwrap_or_else(|| base.clone());
                         } else {
                             stack.push(style.clone());
                             match name.as_str() {
@@ -14556,6 +14623,49 @@ end
         .expect("generated rich faces");
         let content = String::from_utf8(form.content.to_vec()).unwrap();
         assert!(content.contains("/FR0 "), "{content}");
+        assert!(
+            form.resources
+                .fonts
+                .values()
+                .any(|font| font.base_name.contains("Times")),
+            "the Times face must be a resource"
+        );
+    }
+
+    #[test]
+    fn free_text_ds_sets_the_default_rich_style() {
+        // /DS carries the annotation's default style; Acrobat writes it with
+        // the font shorthand, which the inline parser does not accept.
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RC" => Object::string_literal("<body><p>Hi</p></body>"),
+            "DS" => Object::string_literal("font: bold Times 20pt"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated /DS free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("/FR0 20 Tf"), "{content}");
+        assert!(content.contains("Tm (Hi) Tj"), "{content}");
         assert!(
             form.resources
                 .fonts
