@@ -5995,31 +5995,33 @@ fn escape_pdf_string(text: &str, out: &mut String) {
 /// as one-byte character codes and paint the wrong glyphs.  When the face
 /// maps none of the text, the caller's original string is kept (the old
 /// behaviour for fonts with no usable encoding table).
-fn push_show_text(content: &mut String, text: &str, font: &Font) {
-    let encoded = font.encode_text(text);
-    let hex = encoded.as_ref().is_some_and(|bytes| {
-        font.composite || bytes.iter().any(|&byte| !(0x20..=0x7e).contains(&byte))
-    });
-    match encoded {
-        Some(bytes) if hex => {
-            content.push('<');
-            for byte in bytes {
-                content.push_str(&format!("{byte:02X}"));
-            }
-            content.push_str("> Tj\n");
+fn push_encoded_string(content: &mut String, bytes: &[u8], font: &Font) {
+    if font.composite || bytes.iter().any(|&byte| !(0x20..=0x7e).contains(&byte)) {
+        content.push('<');
+        for byte in bytes {
+            content.push_str(&format!("{byte:02X}"));
         }
-        Some(bytes) => {
-            content.push('(');
-            for byte in bytes {
-                match byte {
-                    b'(' | b')' | b'\\' => {
-                        content.push('\\');
-                        content.push(byte as char);
-                    }
-                    _ => content.push(byte as char),
+        content.push('>');
+    } else {
+        content.push('(');
+        for &byte in bytes {
+            match byte {
+                b'(' | b')' | b'\\' => {
+                    content.push('\\');
+                    content.push(byte as char);
                 }
+                _ => content.push(byte as char),
             }
-            content.push_str(") Tj\n");
+        }
+        content.push(')');
+    }
+}
+
+fn push_show_text(content: &mut String, text: &str, font: &Font) {
+    match font.encode_text(text) {
+        Some(bytes) => {
+            push_encoded_string(content, &bytes, font);
+            content.push_str(" Tj\n");
         }
         None => {
             content.push('(');
@@ -6027,6 +6029,58 @@ fn push_show_text(content: &mut String, text: &str, font: &Font) {
             content.push_str(") Tj\n");
         }
     }
+}
+
+/// Justified variant of push_show_text: one TJ array whose negative numbers
+/// after each space add the line's extra advance.  Keeping the spaces inside
+/// the strings preserves text extraction; a face that cannot encode a piece
+/// falls back to the plain form.
+fn push_show_text_justified(
+    content: &mut String,
+    text: &str,
+    font: &Font,
+    size: f64,
+    extra: f64,
+) {
+    let is_space = |character: char| matches!(character, ' ' | '\u{00A0}' | '\u{3000}');
+    let spaces = text.chars().filter(|character| is_space(*character)).count();
+    if extra <= 0.0 || spaces == 0 || size <= 0.0 {
+        push_show_text(content, text, font);
+        return;
+    }
+    let mut pieces: Vec<String> = Vec::new();
+    let mut piece = String::new();
+    for character in text.chars() {
+        piece.push(character);
+        if is_space(character) {
+            pieces.push(std::mem::take(&mut piece));
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(pieces.len());
+    for piece in &pieces {
+        match font.encode_text(piece) {
+            Some(bytes) => encoded.push(bytes),
+            None => {
+                push_show_text(content, text, font);
+                return;
+            }
+        }
+    }
+    let adjustment = -extra * 1000.0 / size;
+    content.push('[');
+    for (piece, bytes) in pieces.iter().zip(encoded.iter()) {
+        push_encoded_string(content, bytes, font);
+        // Every space gets the extra, including one at the end of the line
+        // (the reference widens the break space too).
+        if piece.chars().next_back().is_some_and(is_space) {
+            content.push(' ');
+            content.push_str(&appearance_number(adjustment));
+        }
+    }
+    content.push_str("] TJ\n");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6631,6 +6685,15 @@ struct RichParagraph {
     props: RichParagraphProps,
     /// Text split at hard breaks (<br>); each segment wraps on its own.
     segments: Vec<Vec<RichRun>>,
+}
+
+/// One wrapped line inside a hard-break segment.
+#[derive(Clone, Debug)]
+struct RichLine {
+    runs: Vec<RichRun>,
+    /// True when the line stopped because the next character did not fit,
+    /// rather than at the end of its segment; only such a line is justified.
+    broke: bool,
 }
 
 /// The /RC body as styled paragraphs when it carries inline styles or
@@ -7468,7 +7531,7 @@ fn wrap_rich_paragraph(
     indent: f64,
     body_size: f64,
     font: &Font,
-) -> Vec<Vec<RichRun>> {
+) -> Vec<RichLine> {
     let mut chars: Vec<(char, RichStyle)> = Vec::new();
     for run in runs {
         for character in run.text.chars() {
@@ -7482,8 +7545,8 @@ fn wrap_rich_paragraph(
             style.size.unwrap_or(body_size),
         )
     };
-    let mut lines: Vec<Vec<RichRun>> = Vec::new();
-    let mut emit = |slice: &[(char, RichStyle)], lines: &mut Vec<Vec<RichRun>>| {
+    let mut lines: Vec<RichLine> = Vec::new();
+    let emit = |slice: &[(char, RichStyle)], lines: &mut Vec<RichLine>, broke: bool| {
         let mut line: Vec<RichRun> = Vec::new();
         for (character, style) in slice {
             if let Some(last) = line.last_mut() {
@@ -7497,18 +7560,8 @@ fn wrap_rich_paragraph(
                 style: style.clone(),
             });
         }
-        while let Some(last) = line.last_mut() {
-            while last.text.ends_with(' ') {
-                last.text.pop();
-            }
-            if last.text.is_empty() {
-                line.pop();
-            } else {
-                break;
-            }
-        }
         if !line.is_empty() {
-            lines.push(line);
+            lines.push(RichLine { runs: line, broke });
         }
     };
     let characters: Vec<char> = chars.iter().map(|&(character, _)| character).collect();
@@ -7551,7 +7604,7 @@ fn wrap_rich_paragraph(
             end += 1;
         }
         if end == chars.len() {
-            emit(&chars[start..], &mut lines);
+            emit(&chars[start..], &mut lines, false);
             break;
         }
         // The furthest opportunity at or before the offending character:
@@ -7573,11 +7626,18 @@ fn wrap_rich_paragraph(
                 .or_else(|| (start + 1..chars.len()).find(|&index| graphemes[index]))
                 .unwrap_or(chars.len())
         });
-        emit(&chars[start..break_at], &mut lines);
+        emit(
+            &chars[start..break_at],
+            &mut lines,
+            break_at < chars.len(),
+        );
         start = break_at;
     }
     if lines.is_empty() {
-        lines.push(Vec::new());
+        lines.push(RichLine {
+            runs: Vec::new(),
+            broke: false,
+        });
     }
     lines
 }
@@ -7753,6 +7813,7 @@ fn emit_hb_run(
     start_x: f64,
     baseline: f64,
     spacing: f64,
+    space_extra: f64,
     rtl: bool,
     colour: &[f64],
     search: &crate::substitute::FontSearch,
@@ -7803,6 +7864,14 @@ fn emit_hb_run(
         );
         content.push_str(&format!(" Tm <{:04X}> Tj\n", glyph.glyph_id));
         x += advance + spacing;
+        if run
+            .text
+            .get(glyph.cluster as usize..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|character| matches!(character, ' ' | '\u{00A0}' | '\u{3000}'))
+        {
+            x += space_extra;
+        }
     }
     Some(x)
 }
@@ -7828,12 +7897,12 @@ fn emit_styled_free_text(
 
     // Wrap each paragraph's hard-break segments.  text-indent belongs to the
     // paragraph's first line only (cpdf_richtextlayout.cpp:829-838).
-    let mut wrapped: Vec<(RichParagraphProps, Vec<Vec<RichRun>>)> = Vec::new();
+    let mut wrapped: Vec<(RichParagraphProps, Vec<RichLine>)> = Vec::new();
     for paragraph in paragraphs {
         let margin_left = paragraph.props.margin_left.max(0.0);
         let margin_right = paragraph.props.margin_right.max(0.0);
         let inner = (plate_width - margin_left - margin_right).max(0.0);
-        let mut lines: Vec<Vec<RichRun>> = Vec::new();
+        let mut lines: Vec<RichLine> = Vec::new();
         let mut first_line = true;
         for segment in &paragraph.segments {
             let indent = if first_line {
@@ -7847,17 +7916,20 @@ fn emit_styled_free_text(
             }
         }
         if lines.is_empty() {
-            lines.push(Vec::new());
+            lines.push(RichLine {
+                runs: Vec::new(),
+                broke: false,
+            });
         }
         for line in &mut lines {
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            if reorder_rich_runs(line) {
+            if reorder_rich_runs(&mut line.runs) {
                 // HarfBuzz shapes each logical run in its own direction; the
                 // run order is already visual, so the character reorder would
                 // reverse RTL runs twice.
                 continue;
             }
-            reorder_rich_line(line);
+            reorder_rich_line(&mut line.runs);
         }
         wrapped.push((paragraph.props.clone(), lines));
     }
@@ -7869,7 +7941,7 @@ fn emit_styled_free_text(
     let mut next_alias = 0usize;
     for (_, lines) in &wrapped {
         for line in lines {
-            for run in line {
+            for run in &line.runs {
                 let key = (
                     run.style.family.clone(),
                     run.style.bold,
@@ -7962,7 +8034,7 @@ fn emit_styled_free_text(
             wrapped[index - 1].0.margin_bottom.max(props.margin_top)
         };
         for line in lines {
-            content_height += line_box(props, line_metrics(line).2);
+            content_height += line_box(props, line_metrics(&line.runs).2);
         }
     }
     if let Some((props, _)) = wrapped.last() {
@@ -7996,17 +8068,18 @@ fn emit_styled_free_text(
         let inner = (plate_width - margin_left - margin_right).max(0.0);
         for (line_index, line) in lines.iter().enumerate() {
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            let line_rtl = line_is_uniform_rtl(line);
+            let line_rtl = line_is_uniform_rtl(&line.runs);
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            let line_hb = line_rtl || line_is_complex_ltr(line);
+            let line_hb = line_rtl || line_is_complex_ltr(&line.runs);
             let indent = if line_index == 0 {
                 props.text_indent
             } else {
                 0.0
             };
             let avail = (inner - indent).max(0.0);
-            let (ascent, _descent, line_height) = line_metrics(line);
+            let (ascent, _descent, line_height) = line_metrics(&line.runs);
             let widths = line
+                .runs
                 .iter()
                 .map(|run| {
                     let size = scaled_size(&run.style);
@@ -8035,9 +8108,33 @@ fn emit_styled_free_text(
                 })
                 .collect::<Vec<_>>();
             let width: f64 = widths.iter().sum();
-            let slack = (avail - width).max(0.0);
-            // 3 is justify, which stays left-aligned for now; an RTL
-            // paragraph swaps the left and right ends.
+            // Ink width: trailing spaces do not count for wrapping, centring
+            // or right alignment, but they stay in the run so a justified
+            // line can widen them (InkWidth and RunsFor keep them).
+            let mut ink = width;
+            'trim: for run in line.runs.iter().rev() {
+                let size = scaled_size(&run.style);
+                let key = (
+                    run.style.family.clone(),
+                    run.style.bold,
+                    run.style.italic,
+                );
+                let face = faces
+                    .get(&key)
+                    .map(|(_, face)| face)
+                    .unwrap_or(font);
+                let spacing = run.style.letter_spacing.unwrap_or(0.0);
+                for character in run.text.chars().rev() {
+                    if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
+                        ink -= free_text_line_width(&character.to_string(), face, size) + spacing;
+                    } else {
+                        break 'trim;
+                    }
+                }
+            }
+            let ink = ink.max(0.0);
+            let slack = (avail - ink).max(0.0);
+            // 3 is justify; an RTL paragraph swaps the left and right ends.
             let mut line_align = props.align.unwrap_or(align);
             if props.rtl {
                 line_align = match line_align {
@@ -8046,6 +8143,25 @@ fn emit_styled_free_text(
                     other => other,
                 };
             }
+            // Only a line that broke by width is justified (a segment's last
+            // line keeps its natural spaces), and the slack goes into every
+            // space (cpdf_richtextlayout.cpp:928-972).
+            let spaces: usize = line
+                .runs
+                .iter()
+                .map(|run| {
+                    run.text
+                        .chars()
+                        .filter(|character| matches!(character, ' ' | '\u{00A0}' | '\u{3000}'))
+                        .count()
+                })
+                .sum();
+            let justify = line_align == 3 && line.broke && spaces > 0;
+            let extra = if justify {
+                slack / spaces as f64
+            } else {
+                0.0
+            };
             let mut x = plate_left
                 + margin_left
                 + indent
@@ -8055,7 +8171,7 @@ fn emit_styled_free_text(
                     _ => 0.0,
                 };
             let baseline = plate_top - top_offset - cursor - ascent;
-        for (run, run_width) in line.iter().zip(widths.iter()) {
+        for (run, run_width) in line.runs.iter().zip(widths.iter()) {
             let size = scaled_size(&run.style);
             let rise = run_rise(&run.style);
             let key = (
@@ -8065,6 +8181,11 @@ fn emit_styled_free_text(
             );
             let (alias, face) = faces.get(&key).expect("resolved above");
             let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
+            let run_spaces = run
+                .text
+                .chars()
+                .filter(|character| matches!(character, ' ' | '\u{00A0}' | '\u{3000}'))
+                .count();
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
             let run_rtl = run_is_rtl(run);
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
@@ -8080,6 +8201,7 @@ fn emit_styled_free_text(
                     x,
                     baseline + rise,
                     spacing,
+                    extra,
                     run_rtl,
                     &colour,
                     search,
@@ -8114,12 +8236,12 @@ fn emit_styled_free_text(
             content.push_str("1 0 0 1 ");
             write_point(content, (x, baseline + rise));
             content.push_str(" Tm ");
-            push_show_text(content, &run.text, face);
+            push_show_text_justified(content, &run.text, face, size, extra);
             if run.style.underline {
                 let descent = -face.descent * size;
                 decorations.push((
                     x,
-                    x + run_width,
+                    x + run_width + extra * run_spaces as f64,
                     baseline + rise - 0.44 * descent,
                     0.16 * descent,
                     colour.clone(),
@@ -8133,7 +8255,7 @@ fn emit_styled_free_text(
                     let mut word_start: Option<f64> = None;
                     for character in run.text.chars() {
                         let width = free_text_line_width(&character.to_string(), face, size);
-                        if character == ' ' || character == '\u{00A0}' {
+                        if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
                             if let Some(start) = word_start.take() {
                                 decorations.push((
                                     start,
@@ -8147,6 +8269,9 @@ fn emit_styled_free_text(
                             word_start.get_or_insert(cursor);
                         }
                         cursor += width;
+                        if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
+                            cursor += extra;
+                        }
                     }
                     if let Some(start) = word_start {
                         decorations.push((
@@ -8161,14 +8286,14 @@ fn emit_styled_free_text(
                 if run.style.line_through {
                     decorations.push((
                         x,
-                        x + run_width,
+                        x + run_width + extra * run_spaces as f64,
                         baseline + rise + 0.39 * ascent,
                         0.04 * ascent,
                         colour,
                     ));
                 }
             }
-            x += run_width;
+            x += run_width + extra * run_spaces as f64;
         }
             cursor += line_box(props, line_height);
         }
@@ -15146,7 +15271,7 @@ end
         let lines = wrap_rich_paragraph(&runs, 25.0, 0.0, 10.0, &font);
         let texts: Vec<String> = lines
             .iter()
-            .map(|line| line.iter().map(|run| run.text.as_str()).collect())
+            .map(|line| line.runs.iter().map(|run| run.text.as_str()).collect())
             .collect();
         // The hyphen is a direct break opportunity, so it wins over filling
         // the line into the next word; the tail is then wider than the plate
@@ -15183,14 +15308,28 @@ end
             annotation.set("DS", Object::string_literal(ds));
         }
         let annot_id = doc.add_object(annotation);
-        let fonts = page_resource_maps(
+        // F1's /Widths in page_with_text covers only 'A'; use the standard
+        // Helvetica metrics so wrapping, alignment and justification have
+        // real advances to work with.
+        let search = crate::substitute::FontSearch::default();
+        let mut fonts = page_resource_maps(
             &doc,
             page_id,
-            &crate::substitute::FontSearch::default(),
+            &search,
             false,
             &mut FontCache::new(),
         )
         .fonts;
+        let metrics = Font::from_dict_with_search(
+            &doc,
+            &dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            },
+            &search,
+        );
+        fonts.insert(b"F1".to_vec(), Arc::new(metrics));
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
         let (form, _bbox) = generated_free_text_appearance(
             &doc,
@@ -15224,6 +15363,38 @@ end
             "{left_x} {center_x} {right_x}"
         );
         assert!((center_x - left_x - (right_x - center_x)).abs() < 0.01);
+    }
+
+    #[test]
+    fn rich_text_justifies_broken_lines() {
+        let body = "AAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAA";
+        let left = rich_content(&format!("<body><p>{body}</p></body>"), None);
+        let justified = rich_content(
+            &format!("<body><p style=\"text-align:justify\">{body}</p></body>"),
+            None,
+        );
+        println!("LEFT<<{left}>>
+JUST<<{justified}>>");
+        assert!(!left.contains("] TJ"), "{left}");
+        // Only the first line broke by width; the last line keeps its
+        // natural spaces, so exactly one TJ array is emitted.
+        assert_eq!(justified.matches("] TJ").count(), 1, "{justified}");
+        let array = justified
+            .split('[')
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("TJ array");
+        let adjustment = array
+            .split_whitespace()
+            .find(|token| token.starts_with('-'))
+            .unwrap_or_else(|| panic!("{array}"));
+        assert!(
+            adjustment.parse::<f64>().is_ok_and(|value| value < 0.0),
+            "{array} token {adjustment}"
+        );
+        // A justified line still starts at the left edge.
+        let x = tm_positions(&justified)[0].0;
+        assert!((x - tm_positions(&left)[0].0).abs() < 0.01);
     }
 
     #[test]
