@@ -7329,6 +7329,42 @@ fn rich_base_font(family: &str, bold: bool, italic: bool) -> String {
     }
 }
 
+/// Scripts that need complex shaping even in LTR order (Indic, Thai, Khmer,
+/// Myanmar, Tai).  Latin/CJK do not need HarfBuzz here.
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn complex_ltr_script(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x0900..=0x0DFF
+            | 0x0E00..=0x0E7F
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
+            | 0x1A00..=0x1AAF
+            | 0x1B00..=0x1B7F
+            | 0xA800..=0xA8FF
+            | 0x11000..=0x11FFF
+    )
+}
+
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn line_is_complex_ltr(line: &[RichRun]) -> bool {
+    let mut complex = false;
+    for run in line {
+        for character in run.text.chars() {
+            if matches!(
+                unicode_bidi::bidi_class(character),
+                unicode_bidi::BidiClass::R
+                    | unicode_bidi::BidiClass::AL
+                    | unicode_bidi::BidiClass::AN
+            ) {
+                return false;
+            }
+            complex |= complex_ltr_script(character);
+        }
+    }
+    complex
+}
+
 /// Whether every strong character on the line is right-to-left, so HarfBuzz
 /// can shape the logical text directly instead of the bidi-reordered copy.
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
@@ -7547,6 +7583,8 @@ fn emit_styled_free_text(
     for line in lines {
         #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
         let line_rtl = line_is_uniform_rtl(line);
+        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+        let line_hb = line_rtl || line_is_complex_ltr(line);
         let (ascent, _descent, line_height) = line_metrics(line);
         let widths = line
             .iter()
@@ -7596,7 +7634,7 @@ fn emit_styled_free_text(
             let (alias, face) = faces.get(&key).expect("resolved above");
             let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            if line_rtl {
+            if line_hb {
                 let spacing = run.style.letter_spacing.unwrap_or(0.0);
                 if let Some(end) = emit_hb_run(
                     content,
