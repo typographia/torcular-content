@@ -6686,10 +6686,18 @@ struct RichParagraphProps {
 }
 
 #[derive(Clone, Debug)]
+struct RichSegment {
+    runs: Vec<RichRun>,
+    /// The style in force at the hard break, which sizes an empty line's box
+    /// (the reference keeps the segment's break style for exactly that).
+    break_style: RichStyle,
+}
+
+#[derive(Clone, Debug)]
 struct RichParagraph {
     props: RichParagraphProps,
     /// Text split at hard breaks (<br>); each segment wraps on its own.
-    segments: Vec<Vec<RichRun>>,
+    segments: Vec<RichSegment>,
 }
 
 /// One wrapped line inside a hard-break segment.
@@ -6699,6 +6707,7 @@ struct RichLine {
     /// True when the line stopped because the next character did not fit,
     /// rather than at the end of its segment; only such a line is justified.
     broke: bool,
+    break_style: RichStyle,
 }
 
 /// The /RC body as styled paragraphs when it carries inline styles or
@@ -6734,7 +6743,7 @@ fn free_text_styled_document(
                 || paragraph
                     .segments
                     .iter()
-                    .flatten()
+                    .flat_map(|segment| segment.runs.iter())
                     .any(|run| run.style != base)
         });
     styled.then_some(paragraphs)
@@ -6869,7 +6878,7 @@ fn rich_text_styled(
     body_size: f64,
 ) -> Vec<RichParagraph> {
     let mut paragraphs: Vec<RichParagraph> = Vec::new();
-    let mut segments: Vec<Vec<RichRun>> = Vec::new();
+    let mut segments: Vec<RichSegment> = Vec::new();
     let mut line: Vec<RichRun> = Vec::new();
     let mut stack: Vec<RichStyle> = Vec::new();
     let mut style = base.clone();
@@ -6894,7 +6903,10 @@ fn rich_text_styled(
                     // from the body defaults plus this tag's declarations.
                     "p" | "div" | "li" => {
                         if !line.is_empty() {
-                            segments.push(std::mem::take(&mut line));
+                            segments.push(RichSegment {
+                                runs: std::mem::take(&mut line),
+                                break_style: style.clone(),
+                            });
                         }
                         if closing {
                             if !segments.is_empty() {
@@ -6925,7 +6937,10 @@ fn rich_text_styled(
                     }
                     // <br> is a hard break: the current line becomes a
                     // segment of the same paragraph, even when empty.
-                    "br" => segments.push(std::mem::take(&mut line)),
+                    "br" => segments.push(RichSegment {
+                        runs: std::mem::take(&mut line),
+                        break_style: style.clone(),
+                    }),
                     "span" | "font" | "body" => {
                         if closing {
                             style = stack.pop().unwrap_or_else(|| base.clone());
@@ -7009,7 +7024,10 @@ fn rich_text_styled(
         index = end;
     }
     if !line.is_empty() {
-        segments.push(std::mem::take(&mut line));
+        segments.push(RichSegment {
+                                runs: std::mem::take(&mut line),
+                                break_style: style.clone(),
+                            });
     }
     if !segments.is_empty() {
         paragraphs.push(RichParagraph { props, segments });
@@ -7448,7 +7466,7 @@ fn emit_callout_ending(
 /// style.  The levels come from unicode_bidi; L2 reverses contiguous runs at
 /// each level from the highest down.  Shaping is still the font pipeline's
 /// job (this only fixes the visual order of the characters).
-fn reorder_rich_line(line: &mut Vec<RichRun>) {
+fn reorder_rich_line(line: &mut Vec<RichRun>, rtl: bool) {
     let mut chars: Vec<(char, RichStyle)> = Vec::new();
     for run in line.iter() {
         for character in run.text.chars() {
@@ -7456,10 +7474,11 @@ fn reorder_rich_line(line: &mut Vec<RichRun>) {
         }
     }
     let text: String = chars.iter().map(|(character, _)| *character).collect();
-    if text.is_ascii() {
+    if !rtl && text.is_ascii() {
         return;
     }
-    let info = unicode_bidi::BidiInfo::new(&text, None);
+    let base = rtl.then_some(unicode_bidi::Level::rtl());
+    let info = unicode_bidi::BidiInfo::new(&text, base);
     if info.levels.iter().all(unicode_bidi::Level::is_ltr) {
         return;
     }
@@ -7575,7 +7594,11 @@ fn wrap_rich_paragraph(
             });
         }
         if !line.is_empty() {
-            lines.push(RichLine { runs: line, broke });
+            lines.push(RichLine {
+                runs: line,
+                broke,
+                break_style: RichStyle::default(),
+            });
         }
     };
     let characters: Vec<char> = chars.iter().map(|&(character, _)| character).collect();
@@ -7651,6 +7674,7 @@ fn wrap_rich_paragraph(
         lines.push(RichLine {
             runs: Vec::new(),
             broke: false,
+            break_style: RichStyle::default(),
         });
     }
     lines
@@ -7756,9 +7780,10 @@ fn run_has_complex_ltr(run: &RichRun) -> bool {
 /// paragraph -> RTL runs at level 1; RTL paragraph -> LTR runs at level 2.
 /// The characters inside a run stay logical so HarfBuzz can shape them.
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-fn reorder_rich_runs(line: &mut Vec<RichRun>) -> bool {
+fn reorder_rich_runs(line: &mut Vec<RichRun>, rtl: bool) -> bool {
     let text: String = line.iter().map(|run| run.text.as_str()).collect();
-    let info = unicode_bidi::BidiInfo::new(&text, None);
+    let base = rtl.then_some(unicode_bidi::Level::rtl());
+    let info = unicode_bidi::BidiInfo::new(&text, base);
     let base = info
         .paragraphs
         .first()
@@ -7894,11 +7919,157 @@ fn emit_hb_run(
 }
 
 /// Draws styled /RC lines: one Tf/Tm/Tj group per run, with underline
+/// Auto-size for a rich document whose /DA (and /DS) size is 0: try the
+/// CPVT ladder from largest to smallest and keep the first size whose block
+/// fits the plate (cpdf_richtextlayout.cpp:683-718).  The reference only
+/// searches when every run is single-style; colour-only differences do not
+/// disturb that, so compare the metrics-relevant part of the style.
+fn auto_rich_size(
+    paragraphs: &[RichParagraph],
+    plate_width: f64,
+    plate_height: f64,
+    align: i64,
+    font: &Arc<Font>,
+    doc: &Document,
+    search: &crate::substitute::FontSearch,
+) -> f64 {
+    const STEPS: [f64; 25] = [
+        144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
+        35.0, 30.0, 25.0, 20.0, 18.0, 14.0, 12.0, 10.0, 9.0, 8.0, 6.0, 4.0,
+    ];
+    let metric_style = |style: &RichStyle| {
+        let mut style = style.clone();
+        style.colour = None;
+        style.underline = false;
+        style.word_underline = false;
+        style.line_through = false;
+        style
+    };
+    let mut style: Option<RichStyle> = None;
+    for paragraph in paragraphs {
+        for segment in &paragraph.segments {
+            for run in &segment.runs {
+                if run.style.size.is_some() || run.style.script.is_some() {
+                    return 12.0;
+                }
+                let current = metric_style(&run.style);
+                match &style {
+                    None => style = Some(current),
+                    Some(first) if *first != current => return 12.0,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let Some(style) = style else {
+        return 12.0;
+    };
+    let face = if style.family.is_some() || style.bold || style.italic {
+        let base = style
+            .family
+            .clone()
+            .unwrap_or_else(|| font.base_name.to_string());
+        let name = rich_base_font(&base, style.bold, style.italic);
+        Arc::new(Font::from_dict_with_search(
+            doc,
+            &dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => Object::Name(name.into()),
+            },
+            search,
+        ))
+    } else {
+        Arc::clone(font)
+    };
+    let spacing = style.letter_spacing.unwrap_or(0.0);
+    let scale = style.horz_scale;
+    let line_width = |text: &str, size: f64| {
+        (free_text_line_width(text, &face, size) + spacing * text.chars().count() as f64) * scale
+    };
+    for size in STEPS {
+        let mut height = 0.0f64;
+        let mut widest = 0.0f64;
+        for (index, paragraph) in paragraphs.iter().enumerate() {
+            let margin_left = paragraph.props.margin_left.max(0.0);
+            let margin_right = paragraph.props.margin_right.max(0.0);
+            let inner = (plate_width - margin_left - margin_right).max(0.0);
+            height += if index == 0 {
+                paragraph.props.margin_top
+            } else {
+                paragraphs[index - 1]
+                    .props
+                    .margin_bottom
+                    .max(paragraph.props.margin_top)
+            };
+            let mut first_line = true;
+            for segment in &paragraph.segments {
+                let indent = if first_line {
+                    paragraph.props.text_indent
+                } else {
+                    0.0
+                };
+                for line in wrap_rich_paragraph(&segment.runs, inner, indent, size, &face) {
+                    let line_indent = if first_line { indent } else { 0.0 };
+                    first_line = false;
+                    let avail = (inner - line_indent).max(0.0);
+                    let mut ink: f64 = line
+                        .runs
+                        .iter()
+                        .map(|run| line_width(&run.text, size))
+                        .sum();
+                    'trim: for run in line.runs.iter().rev() {
+                        for character in run.text.chars().rev() {
+                            if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
+                                ink -= line_width(&character.to_string(), size);
+                            } else {
+                                break 'trim;
+                            }
+                        }
+                    }
+                    let ink = ink.max(0.0);
+                    let slack = (avail - ink).max(0.0);
+                    let mut line_align = paragraph.props.align.unwrap_or(align);
+                    if paragraph.props.rtl {
+                        line_align = match line_align {
+                            0 => 2,
+                            2 => 0,
+                            other => other,
+                        };
+                    }
+                    let start = margin_left
+                        + line_indent
+                        + match line_align {
+                            1 => slack / 2.0,
+                            2 => slack,
+                            _ => 0.0,
+                        };
+                    widest = widest.max(start + ink);
+                    height += paragraph
+                        .props
+                        .line_height
+                        .filter(|height| *height > 0.0)
+                        .unwrap_or((face.ascent - face.descent + 0.2) * size);
+                }
+            }
+        }
+        if let Some(last) = paragraphs.last() {
+            height += last.props.margin_bottom;
+        }
+        if height <= plate_height + 0.01 && widest <= plate_width + 0.01 {
+            return size;
+        }
+    }
+    4.0
+}
+
 fn emit_styled_free_text(
     content: &mut String,
     paragraphs: &[RichParagraph],
     da: &DefaultAppearance,
     font: &Arc<Font>,
+    body_size: f64,
+    vertical_alignment: i64,
     plate_left: f64,
     plate_bottom: f64,
     plate_right: f64,
@@ -7908,7 +8079,6 @@ fn emit_styled_free_text(
     search: &crate::substitute::FontSearch,
     fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
 ) {
-    let body_size = if da.size > 0.0 { da.size } else { 12.0 };
     let plate_width = (plate_right - plate_left).max(0.0);
     let plate_height = (plate_top - plate_bottom).max(0.0);
 
@@ -7927,8 +8097,9 @@ fn emit_styled_free_text(
             } else {
                 0.0
             };
-            for line in wrap_rich_paragraph(segment, inner, indent, body_size, font) {
+            for mut line in wrap_rich_paragraph(&segment.runs, inner, indent, body_size, font) {
                 first_line = false;
+                line.break_style = segment.break_style.clone();
                 lines.push(line);
             }
         }
@@ -7936,17 +8107,18 @@ fn emit_styled_free_text(
             lines.push(RichLine {
                 runs: Vec::new(),
                 broke: false,
+                break_style: RichStyle::default(),
             });
         }
         for line in &mut lines {
             #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            if reorder_rich_runs(&mut line.runs) {
+            if reorder_rich_runs(&mut line.runs, paragraph.props.rtl) {
                 // HarfBuzz shapes each logical run in its own direction; the
                 // run order is already visual, so the character reorder would
                 // reverse RTL runs twice.
                 continue;
             }
-            reorder_rich_line(&mut line.runs);
+            reorder_rich_line(&mut line.runs, paragraph.props.rtl);
         }
         wrapped.push((paragraph.props.clone(), lines));
     }
@@ -8008,11 +8180,31 @@ fn emit_styled_free_text(
     let mut hb_cache: HashMap<(usize, usize, u32), (Vec<u8>, f64)> = HashMap::new();
     #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
     let mut hb_next_alias = 0usize;
-    let line_metrics = |line: &Vec<RichRun>| {
+    let line_metrics = |line: &RichLine| {
+        if line.runs.is_empty() {
+            // An empty line keeps the box of the style in force at the hard
+            // break (the reference's segment.break_style), not the body face.
+            let style = &line.break_style;
+            let size = style.size.unwrap_or(body_size);
+            let key = (
+                style.family.clone(),
+                style.bold,
+                style.italic,
+            );
+            let face = faces
+                .get(&key)
+                .map(|(_, face)| face)
+                .unwrap_or(font);
+            return (
+                face.ascent * size,
+                -face.descent * size,
+                (face.ascent - face.descent + 0.2) * size,
+            );
+        }
         let mut max_size = body_size;
         let mut ascent: f64 = 0.0;
         let mut descent: f64 = 0.0;
-        for run in line {
+        for run in &line.runs {
             let size = scaled_size(&run.style);
             let rise = run_rise(&run.style);
             max_size = max_size.max(run.style.size.unwrap_or(body_size));
@@ -8027,10 +8219,6 @@ fn emit_styled_free_text(
                 .unwrap_or(font);
             ascent = ascent.max(face.ascent * size + rise.max(0.0));
             descent = descent.max(-face.descent * size - rise.min(0.0));
-        }
-        if line.is_empty() {
-            ascent = font.ascent * body_size;
-            descent = -font.descent * body_size;
         }
         (ascent, descent, ascent + descent + 0.2 * max_size)
     };
@@ -8051,13 +8239,19 @@ fn emit_styled_free_text(
             wrapped[index - 1].0.margin_bottom.max(props.margin_top)
         };
         for line in lines {
-            content_height += line_box(props, line_metrics(&line.runs).2);
+            content_height += line_box(props, line_metrics(line).2);
         }
     }
     if let Some((props, _)) = wrapped.last() {
         content_height += props.margin_bottom;
     }
-    let top_offset = ((plate_height - content_height) / 2.0).max(0.0);
+    // GetVerticalAlign: 0 top, 1 middle, 2 bottom; the reference metadata
+    // default is top.
+    let top_offset = match vertical_alignment {
+        1 => ((plate_height - content_height) / 2.0).max(0.0),
+        2 => (plate_height - content_height).max(0.0),
+        _ => 0.0,
+    };
     content.push_str("/Tx BMC\nq\n");
     write_point(content, (plate_left, plate_bottom));
     content.push_str(&format!(
@@ -8094,7 +8288,7 @@ fn emit_styled_free_text(
                 0.0
             };
             let avail = (inner - indent).max(0.0);
-            let (ascent, _descent, line_height) = line_metrics(&line.runs);
+            let (ascent, _descent, line_height) = line_metrics(line);
             let widths = line
                 .runs
                 .iter()
@@ -8352,6 +8546,87 @@ fn emit_styled_free_text(
 /// the /C background, the solid border ring, and /Contents wrapped into the
 /// text plate (the /Rect deflated by twice the border width, FreeTextPlate
 /// :251-272) at the /DA size, /Q alignment and top vertical alignment.
+/// EmbedPDF's own annotation metadata (/EMBD_Metadata); other readers ignore
+/// it, but the reference build stores its recorded rotation and vertical
+/// alignment there.
+fn embed_metadata<'a>(
+    doc: &'a Document,
+    annotation: &'a torcular_syntax::Dictionary,
+) -> Option<&'a torcular_syntax::Dictionary> {
+    annotation
+        .get_deref(b"EMBD_Metadata", doc)
+        .ok()?
+        .as_dict()
+        .ok()
+}
+
+/// GetRecordedAnnotRotation: /Rotation in (0.01, 359.99) degrees about the
+/// centre of /UnrotatedRect (cpdf_annot_rotation.cpp:53-70).
+fn recorded_rotation(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<(f64, [f64; 4])> {
+    let metadata = embed_metadata(doc, annotation)?;
+    let degrees = metadata.get(b"Rotation").ok()?.as_float().ok()? as f64;
+    let degrees = degrees.rem_euclid(360.0);
+    if !(0.01..=359.99).contains(&degrees) {
+        return None;
+    }
+    let array = metadata.get(b"UnrotatedRect").ok()?.as_array().ok()?;
+    let values = array
+        .iter()
+        .filter_map(|value| {
+            doc.dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .collect::<Vec<_>>();
+    if values.len() != 4 {
+        return None;
+    }
+    let (left, right) = (f64::from(values[0].min(values[2])), f64::from(values[0].max(values[2])));
+    let (bottom, top) = (f64::from(values[1].min(values[3])), f64::from(values[1].max(values[3])));
+    if right - left <= 0.0 || top - bottom <= 0.0 {
+        return None;
+    }
+    Some((degrees, [left, bottom, right, top]))
+}
+
+fn recorded_vertical_alignment(doc: &Document, annotation: &torcular_syntax::Dictionary) -> i64 {
+    embed_metadata(doc, annotation)
+        .and_then(|metadata| metadata.get(b"VerticalAlignment").ok())
+        .and_then(|object| object.as_i64().ok())
+        .filter(|value| (0..=2).contains(value))
+        .unwrap_or(0)
+}
+
+/// TurnAbout: T(centre) * R(degrees) * T(-centre), with near-quarter turns
+/// snapped so the written numbers carry no noise (cpdf_annot_rotation.cpp:29-46).
+fn turn_about(center: (f64, f64), degrees: f64) -> Matrix {
+    let theta = degrees.to_radians();
+    let snap = |value: f64| {
+        if value.abs() < 1e-6 {
+            0.0
+        } else if (value - 1.0).abs() < 1e-6 {
+            1.0
+        } else if (value + 1.0).abs() < 1e-6 {
+            -1.0
+        } else {
+            value
+        }
+    };
+    let cos = snap(theta.cos());
+    let sin = snap(theta.sin());
+    Matrix::new(
+        cos,
+        sin,
+        -sin,
+        cos,
+        center.0 * (1.0 - cos) + center.1 * sin,
+        center.1 * (1.0 - cos) - center.0 * sin,
+    )
+}
+
 fn generated_free_text_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
@@ -8382,10 +8657,38 @@ fn generated_free_text_appearance(
     // is not consulted, and Beveled/Inset double the width.
     let style = free_text_border_style(doc, annotation);
     let width = style.width;
-    let box_left = rect.left as f64 / 1_000_000.0;
-    let box_bottom = rect.bottom as f64 / 1_000_000.0;
-    let box_right = rect.right as f64 / 1_000_000.0;
-    let box_top = rect.top as f64 / 1_000_000.0;
+    let callout = free_text_callout(doc, annotation);
+    // A recorded turn replaces /Rect with the unrotated box and turns the
+    // appearance about its centre (GetShapeRotationInfo).  Callouts keep
+    // their envelope in page space.
+    let rotation = if callout.is_none() {
+        recorded_rotation(doc, annotation)
+    } else {
+        None
+    };
+    let shape_rect = rotation
+        .map(|(_, [left, bottom, right, top])| {
+            Rect::new(
+                to_micro(left),
+                to_micro(bottom),
+                to_micro(right),
+                to_micro(top),
+            )
+        })
+        .unwrap_or(rect);
+    let (box_left, box_bottom, box_right, box_top) = rotation
+        .map(|(_, [left, bottom, right, top])| (left, bottom, right, top))
+        .unwrap_or((
+            rect.left as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+            rect.right as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ));
+    let form_matrix = rotation
+        .map(|(degrees, [left, bottom, right, top])| {
+            turn_about(((left + right) / 2.0, (bottom + top) / 2.0), degrees)
+        })
+        .unwrap_or(Matrix::IDENTITY);
     let inset = 2.0 * width.max(0.0);
     let (plate_left, plate_bottom, plate_right, plate_top) =
         if box_right - box_left > 2.0 * inset && box_top - box_bottom > 2.0 * inset {
@@ -8448,7 +8751,7 @@ fn generated_free_text_appearance(
     let mut content = String::from("/GS gs\n");
 
     let annotation_colour_value = annotation_colour(doc, annotation, b"C");
-    if let Some(points) = free_text_callout(doc, annotation) {
+    if let Some(points) = callout {
         // A callout draws its leader first, then the text box as one
         // fill/stroke rectangle (AppendCalloutEnvelope); the border styles
         // in /BS do not apply to that box.
@@ -8515,13 +8818,28 @@ fn generated_free_text_appearance(
         }
     }
 
-    let body_size = if da.size > 0.0 { da.size } else { 12.0 };
-    if let Some(styled) = free_text_styled_document(doc, annotation, body_size) {
+    let vertical_alignment = recorded_vertical_alignment(doc, annotation);
+    let mut body_size = ds_style.size.unwrap_or(da.size);
+    let parse_size = if body_size > 0.0 { body_size } else { 12.0 };
+    if let Some(styled) = free_text_styled_document(doc, annotation, parse_size) {
+        if body_size <= 0.0 {
+            body_size = auto_rich_size(
+                &styled,
+                (plate_right - plate_left).max(0.0),
+                (plate_top - plate_bottom).max(0.0),
+                align,
+                &font,
+                doc,
+                search,
+            );
+        }
         emit_styled_free_text(
             &mut content,
             &styled,
             &da,
             &font,
+            body_size,
+            vertical_alignment,
             plate_left,
             plate_bottom,
             plate_right,
@@ -8540,6 +8858,14 @@ fn generated_free_text_appearance(
     } else {
         text.lines().collect::<Vec<_>>()
     };
+    // /DS paragraph properties apply to the plain text too.  FromPlainText
+    // makes one paragraph per line, so text-indent applies to every line and
+    // adjacent margins collapse to the larger one.
+    let margin_left = ds_props.margin_left.max(0.0);
+    let margin_right = ds_props.margin_right.max(0.0);
+    let indent = ds_props.text_indent;
+    let inner_width = (plate_width - margin_left - margin_right).max(0.0);
+    let paragraph_gap = ds_props.margin_bottom.max(ds_props.margin_top);
     // /DA size 0 searches CPVT's ladder, largest first, for the size whose
     // block fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
     let mut size = plain_size;
@@ -8550,13 +8876,22 @@ fn generated_free_text_appearance(
         ];
         for candidate in AUTO_SIZE_STEPS {
             size = candidate;
-            let line_height = (plain_font.ascent - plain_font.descent + 0.2) * candidate;
+            let natural = (plain_font.ascent - plain_font.descent + 0.2) * candidate;
+            let line_height = ds_props
+                .line_height
+                .filter(|height| *height > 0.0)
+                .unwrap_or(natural);
             let widest = lines
                 .iter()
                 .map(|line| free_text_line_width(line, &plain_font, candidate))
                 .fold(0.0, f64::max);
-            if lines.len() as f64 * line_height <= plate_height + 0.01
-                && widest <= plate_width + 0.01
+            let count = lines.len() as f64;
+            let height = ds_props.margin_top
+                + count * line_height
+                + (count - 1.0).max(0.0) * paragraph_gap
+                + ds_props.margin_bottom;
+            if height <= plate_height + 0.01
+                && widest <= (inner_width - indent).max(0.0) + 0.01
             {
                 break;
             }
@@ -8564,11 +8899,19 @@ fn generated_free_text_appearance(
     }
     let ascent = plain_font.ascent * size;
     let descent = -plain_font.descent * size;
-    let line_box = ascent + descent + 0.2 * size;
+    let natural_box = ascent + descent + 0.2 * size;
+    let line_box = ds_props
+        .line_height
+        .filter(|height| *height > 0.0)
+        .unwrap_or(natural_box);
     // A plain box centres its block on the plate (measured on 100- and
     // 300-point boxes; the source's GetVerticalAlign default of kTop is not
     // what the reference build paints).
-    let block_height = line_box * lines.len() as f64;
+    let count = lines.len() as f64;
+    let block_height = ds_props.margin_top
+        + count * line_box
+        + (count - 1.0).max(0.0) * paragraph_gap
+        + ds_props.margin_bottom;
     let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
     content.push_str("/Tx BMC\nq\n");
     write_point(&mut content, (plate_left, plate_bottom));
@@ -8584,14 +8927,21 @@ fn generated_free_text_appearance(
     content.push_str(&appearance_colour_string(&plain_colour, true));
     for (index, line) in lines.iter().enumerate() {
         let line_width = free_text_line_width(line, &plain_font, size);
-        let slack = (plate_width - line_width).max(0.0);
+        let avail = (inner_width - indent).max(0.0);
+        let slack = (avail - line_width).max(0.0);
         let x = plate_left
+            + margin_left
+            + indent
             + match plain_align {
                 1 => slack / 2.0,
                 2 => slack,
                 _ => 0.0,
             };
-        let baseline = plate_top - top_offset - ascent - index as f64 * line_box;
+        let baseline = plate_top
+            - top_offset
+            - ds_props.margin_top
+            - index as f64 * (line_box + paragraph_gap)
+            - ascent;
         // Absolute placement: Td accumulates, so a second line would drift.
         content.push_str("1 0 0 1 ");
         write_point(&mut content, (x, baseline));
@@ -8604,14 +8954,14 @@ fn generated_free_text_appearance(
         FormData {
             object_id: None,
             content: Arc::new(content.into_bytes()),
-            matrix: Matrix::IDENTITY,
-            bbox: Some(rect),
+            matrix: form_matrix,
+            bbox: Some(shape_rect),
             group: None,
             resources: Arc::new(maps),
             own_resources: true,
             page_fallback: false,
         },
-        rect,
+        shape_rect,
     ))
 }
 
@@ -15130,6 +15480,26 @@ end
     }
 
     #[test]
+    fn rtl_paragraph_forces_the_bidi_base_level() {
+        let style = RichStyle::default();
+        let mut line = vec![RichRun {
+            text: "abc!".to_string(),
+            style,
+        }];
+        reorder_rich_line(&mut line, true);
+        let text: String = line.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(text, "!abc");
+
+        let mut line = vec![RichRun {
+            text: "abc!".to_string(),
+            style: RichStyle::default(),
+        }];
+        reorder_rich_line(&mut line, false);
+        let text: String = line.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(text, "abc!");
+    }
+
+    #[test]
     fn rich_lines_reorder_rtl_runs_visually() {
         let style = RichStyle::default();
         let mut line = vec![
@@ -15142,7 +15512,7 @@ end
                 style,
             },
         ];
-        reorder_rich_line(&mut line);
+        reorder_rich_line(&mut line, false);
         let text: String = line.iter().map(|run| run.text.as_str()).collect();
         assert_eq!(text, "abc גבא");
     }
@@ -15367,17 +15737,39 @@ end
     }
 
     fn rich_content(rc: &str, ds: Option<&str>) -> String {
+        rich_content_with_da(rc, ds, "/F1 10 Tf 0 0 0 rg")
+    }
+
+    fn rich_content_with_da(rc: &str, ds: Option<&str>, da: &str) -> String {
+        rich_content_with_rect(rc, ds, da, [100, 600, 300, 640])
+    }
+
+    fn rich_content_with_rect(rc: &str, ds: Option<&str>, da: &str, rect: [i64; 4]) -> String {
+        let (form, _bbox) = rich_form_with_rect(rc, ds, da, rect, None);
+        String::from_utf8(form.content.to_vec()).unwrap()
+    }
+
+    fn rich_form_with_rect(
+        rc: &str,
+        ds: Option<&str>,
+        da: &str,
+        rect: [i64; 4],
+        metadata: Option<torcular_syntax::lopdf::Dictionary>,
+    ) -> (FormData, Rect) {
         let (mut doc, page_id) = page_with_text("");
         let mut annotation = dictionary! {
             "Type" => "Annot",
             "Subtype" => "FreeText",
-            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "Rect" => vec![rect[0].into(), rect[1].into(), rect[2].into(), rect[3].into()],
             "RC" => Object::string_literal(rc),
-            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "DA" => Object::string_literal(da),
             "Q" => 0,
         };
         if let Some(ds) = ds {
             annotation.set("DS", Object::string_literal(ds));
+        }
+        if let Some(metadata) = metadata {
+            annotation.set("EMBD_Metadata", Object::Dictionary(metadata));
         }
         let annot_id = doc.add_object(annotation);
         // F1's /Widths in page_with_text covers only 'A'; use the standard
@@ -15402,6 +15794,41 @@ end
             &search,
         );
         fonts.insert(b"F1".to_vec(), Arc::new(metrics));
+        let rect = Rect::new(
+            rect[0] * 1_000_000,
+            rect[1] * 1_000_000,
+            rect[2] * 1_000_000,
+            rect[3] * 1_000_000,
+        );
+        generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated rich text")
+    }
+
+    fn plain_content(ds: &str, contents: &str) -> String {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "Contents" => Object::string_literal(contents),
+            "DS" => Object::string_literal(ds),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
         let (form, _bbox) = generated_free_text_appearance(
             &doc,
@@ -15410,8 +15837,26 @@ end
             &fonts,
             &crate::substitute::FontSearch::default(),
         )
-        .expect("generated rich text");
+        .expect("generated plain /Contents");
         String::from_utf8(form.content.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn plain_contents_takes_ds_paragraph_props() {
+        // margin-left + text-indent shift the line (plate left is 102 after
+        // the default 1pt border).
+        let content = plain_content("margin-left:40pt;text-indent:30pt", "A");
+        assert!(
+            (tm_positions(&content)[0].0 - 172.0).abs() < 0.01,
+            "{content}"
+        );
+        // A 60pt top margin pushes the single line below the centred slot;
+        // a 60pt line box makes the block taller and lifts the baseline.
+        let baseline = tm_positions(&plain_content("", "A"))[0].1;
+        let margined = tm_positions(&plain_content("margin-top:60pt", "A"))[0].1;
+        let tall = tm_positions(&plain_content("line-height:60pt", "A"))[0].1;
+        assert!(margined < baseline - 20.0, "{baseline} {margined}");
+        assert!(tall > baseline, "{baseline} {tall}");
     }
 
     #[test]
@@ -15453,6 +15898,89 @@ end
             "the /DS face must be a resource"
         );
         assert!(tm_positions(&content)[0].0 > 102.0, "{content}");
+    }
+
+    #[test]
+    fn rich_text_auto_sizes_from_the_ladder() {
+        // /DA size 0: the largest ladder size whose line box fits the 40pt
+        // plate (1.2 x size <= 40) is 30pt.
+        let content = rich_content_with_rect(
+            "<body><p>AAAA</p></body>",
+            None,
+            "/F1 0 Tf 0 0 0 rg",
+            [100, 100, 300, 500],
+        );
+        // In a tall box the width decides: 4 x 667/1000 x 70 = 186.8 fits
+        // 196, the next ladder step at 80 needs 213.4.
+        assert!(content.contains("/F1 70 Tf"), "{content}");
+    }
+
+    #[test]
+    fn rich_text_uses_recorded_vertical_alignment() {
+        let content = |value: i64| {
+            let (form, _bbox) = rich_form_with_rect(
+                "<body><p><span style=\"color:#000000\">A</span><br/>A</p></body>",
+                None,
+                "/F1 10 Tf 0 0 0 rg",
+                [100, 600, 300, 640],
+                Some(dictionary! { "VerticalAlignment" => value }),
+            );
+            String::from_utf8(form.content.to_vec()).unwrap()
+        };
+        let top = tm_positions(&content(0))[0].1;
+        let middle = tm_positions(&content(1))[0].1;
+        let bottom = tm_positions(&content(2))[0].1;
+        assert!(top > middle && middle > bottom, "{top} {middle} {bottom}");
+    }
+
+    #[test]
+    fn empty_rich_line_keeps_the_break_style_box() {
+        let content = |rc: &str| {
+            let (form, _bbox) =
+                rich_form_with_rect(rc, None, "/F1 10 Tf 0 0 0 rg", [100, 600, 300, 640], None);
+            String::from_utf8(form.content.to_vec()).unwrap()
+        };
+        let plain = content("<body><p><span style=\"font-size:30pt\">A<br/>B</span></p></body>");
+        let empty = content(
+            "<body><p><span style=\"font-size:30pt\">A<br/><br/>B</span></p></body>",
+        );
+        let plain_delta = (tm_positions(&plain)[0].1 - tm_positions(&plain)[1].1).abs();
+        let empty_delta = (tm_positions(&empty)[0].1 - tm_positions(&empty)[1].1).abs();
+        // The empty line keeps the 30pt break style's box: two boxes instead
+        // of one, whatever the face's exact ascent/descent.
+        assert!(
+            (empty_delta - 2.0 * plain_delta).abs() < 0.5,
+            "{plain_delta} {empty_delta}"
+        );
+    }
+
+    #[test]
+    fn free_text_applies_recorded_rotation() {
+        let (form, bbox) = rich_form_with_rect(
+            "<body><p>A</p></body>",
+            None,
+            "/F1 10 Tf 0 0 0 rg",
+            [100, 600, 300, 640],
+            Some(dictionary! {
+                "Rotation" => Object::Real(90.0),
+                "UnrotatedRect" => vec![
+                    Object::Real(100.0),
+                    Object::Real(600.0),
+                    Object::Real(300.0),
+                    Object::Real(640.0),
+                ],
+            }),
+        );
+        // A quarter turn about (200, 620): x' = 820 - y, y' = x + 420.
+        assert!(form.matrix.a.abs() < 1e-6);
+        assert!((form.matrix.b - 1.0).abs() < 1e-6);
+        assert!((form.matrix.c + 1.0).abs() < 1e-6);
+        assert!(form.matrix.d.abs() < 1e-6);
+        assert!((form.matrix.e - 820.0).abs() < 1e-6);
+        assert!((form.matrix.f - 420.0).abs() < 1e-6);
+        assert_eq!(bbox.left, 100_000_000);
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("100 600 200 40 re"), "{content}");
     }
 
     #[test]
