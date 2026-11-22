@@ -9426,6 +9426,114 @@ fn fill_patch_polygon(
             }
         }
     }
+    // full_cover paints a cell whose centre is outside but which the path
+    // crosses; the centre scanline above cannot see such a sliver, so walk
+    // every cell each outline segment passes through.
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        paint_edge_cells(sink, width, height, a, b, color, cmyk);
+    }
+}
+
+/// Paints every pixel cell a line segment passes through (voxel traversal).
+fn paint_edge_cells(
+    sink: &mut MeshSink<'_>,
+    width: usize,
+    height: usize,
+    a: [f32; 2],
+    b: [f32; 2],
+    color: [f32; 4],
+    cmyk: Option<[f32; 4]>,
+) {
+    let mut x = a[0].floor() as i64;
+    let mut y = a[1].floor() as i64;
+    let end_x = b[0].floor() as i64;
+    let end_y = b[1].floor() as i64;
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
+    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+    let delta_x = if dx != 0.0 { 1.0 / dx.abs() } else { f32::INFINITY };
+    let delta_y = if dy != 0.0 { 1.0 / dy.abs() } else { f32::INFINITY };
+    let next_x = |x: i64| if step_x > 0 { x as f32 + 1.0 } else { x as f32 };
+    let next_y = |y: i64| if step_y > 0 { y as f32 + 1.0 } else { y as f32 };
+    let mut max_x = if step_x != 0 {
+        (next_x(x) - a[0]) / dx
+    } else {
+        f32::INFINITY
+    };
+    let mut max_y = if step_y != 0 {
+        (next_y(y) - a[1]) / dy
+    } else {
+        f32::INFINITY
+    };
+    let mut paint = |x: i64, y: i64| {
+        if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+            return;
+        }
+        // A segment that only touches a cell corner has zero area there; AGG
+        // leaves it unpainted, so do not turn a corner touch into a pixel.
+        if !segment_hits_cell(a, b, x, y) {
+            return;
+        }
+        let offset = (y as usize * width + x as usize) * 4;
+        write_mesh_pixel(sink.rgba, offset, color);
+        if let (Some(buffer), Some(cmyk)) = (sink.cmyk.as_deref_mut(), cmyk) {
+            write_mesh_pixel(buffer, offset, cmyk);
+        }
+    };
+    paint(x, y);
+    let steps = (end_x - x).abs() + (end_y - y).abs() + 2;
+    for _ in 0..steps {
+        if x == end_x && y == end_y {
+            break;
+        }
+        if max_x < max_y {
+            x += step_x;
+            max_x += delta_x;
+        } else {
+            y += step_y;
+            max_y += delta_y;
+        }
+        paint(x, y);
+    }
+}
+
+/// Liang-Barsky clip: whether the segment covers any length of the cell.
+fn segment_hits_cell(a: [f32; 2], b: [f32; 2], x: i64, y: i64) -> bool {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut enter = 0.0f32;
+    let mut leave = 1.0f32;
+    let mut clip = |p: f32, q: f32| -> bool {
+        if p == 0.0 {
+            return q >= 0.0;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            if r > leave {
+                return false;
+            }
+            enter = enter.max(r);
+        } else {
+            if r < enter {
+                return false;
+            }
+            leave = leave.min(r);
+        }
+        true
+    };
+    let left = x as f32;
+    let top = y as f32;
+    if !clip(-dx, a[0] - left)
+        || !clip(dx, left + 1.0 - a[0])
+        || !clip(-dy, a[1] - top)
+        || !clip(dy, top + 1.0 - a[1])
+    {
+        return false;
+    }
+    leave - enter > 1e-4
 }
 
 /// pdfium's mesh rasteriser (`DrawGouraud`, cpdf_rendershading.cpp:357-456):
