@@ -276,7 +276,10 @@ fn image_ink_supported(image: &ImageData) -> bool {
         && image.icc.is_none()
         && image.palette.is_none()
         && image.mask_ranges.is_none()
-        && matches!(image.filter, ImageFilter::Raw | ImageFilter::Dct)
+        && matches!(
+            image.filter,
+            ImageFilter::Raw | ImageFilter::Dct | ImageFilter::Jpx
+        )
 }
 
 fn ink_pass_supported(ops: &[DrawOp]) -> bool {
