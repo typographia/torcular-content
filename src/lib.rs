@@ -22,6 +22,7 @@ pub mod links;
 pub mod metadata;
 pub mod outline;
 pub mod page;
+mod rich_break;
 pub mod standard_font_cid;
 pub mod spans;
 pub mod structure;

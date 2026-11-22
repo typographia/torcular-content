@@ -34,6 +34,8 @@ indexmap = "2"
 rustc-hash = "2.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"
+# General categories (Mn/Mc/Me) for the UAX #14 grapheme rule in rich_break.
+unicode-properties = "0.1"
 stet-fonts = "0.8"
 torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
 

@@ -7084,29 +7084,6 @@ fn emit_callout_ending(
     content.push_str("Q\n");
 }
 
-/// Greedy word wrap for one styled paragraph: break at the last space before
-/// the plate edge, or hard-break a word wider than the plate.  This is the
-/// Latin subset of CPDF_RichTextLayout's break iterator (no bidi, no CJK
-/// line-break classes); every run keeps its own style across the split.
-fn cjk_closing(character: char) -> bool {
-    matches!(
-        character,
-        '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}' | '\u{FF1A}'
-            | '\u{FF1B}' | '\u{FF1F}' | '\u{FF01}' | '\u{FF09}' | '\u{3011}'
-            | '\u{300D}' | '\u{300F}' | '\u{3009}' | '\u{300B}' | '\u{3015}'
-            | '\u{FF3D}' | '\u{FF3B}' | '\u{201D}' | '\u{2019}'
-    )
-}
-
-fn cjk_opening(character: char) -> bool {
-    matches!(
-        character,
-        '\u{FF08}' | '\u{3010}' | '\u{300C}' | '\u{300E}' | '\u{3008}'
-            | '\u{300A}' | '\u{3014}' | '\u{FF5B}' | '\u{FF3B}' | '\u{201C}'
-            | '\u{2018}'
-    )
-}
-
 /// UAX#9 character reordering for one visual line, keeping each character's
 /// style.  The levels come from unicode_bidi; L2 reverses contiguous runs at
 /// each level from the highest down.  Shaping is still the font pipeline's
@@ -7198,6 +7175,10 @@ fn mirror_pair(character: char) -> char {
 }
 
 
+/// Greedy UAX #14 wrap for one styled paragraph: break at the furthest break
+/// opportunity whose ink fits, or hard-break a word wider than the plate at a
+/// grapheme boundary.  The class and pair tables and the LB7/LB8/LB9/LB18
+/// rules live in `rich_break`; every run keeps its own style across the split.
 fn wrap_rich_paragraph(
     runs: &[RichRun],
     width: f64,
@@ -7246,42 +7227,64 @@ fn wrap_rich_paragraph(
             lines.push(line);
         }
     };
+    let characters: Vec<char> = chars.iter().map(|&(character, _)| character).collect();
+    // UAX #14 break opportunities, from the same class and pair tables the
+    // reference rich-text layout uses.
+    let opportunities = crate::rich_break::break_opportunities(&characters);
+    let graphemes = crate::rich_break::grapheme_starts(&characters);
     let mut start = 0usize;
-    let mut space: Option<usize> = None;
-    let mut current = 0.0f64;
-    let mut index = 0usize;
-    while index < chars.len() {
-        let step = char_width(chars[index].0, &chars[index].1);
-        if current + step > width + 1e-6 && index > start {
-            let mut break_at = space.filter(|&at| at > start).unwrap_or(index);
-            if space.is_none() {
-                // Kinsoku: never start a line with closing punctuation and
-                // never end one with an opening bracket.
-                if break_at > start + 1 && cjk_closing(chars[break_at].0) {
-                    break_at -= 1;
-                }
-                if break_at > start + 1 && cjk_opening(chars[break_at - 1].0) {
-                    break_at -= 1;
-                }
-            }
-            emit(&chars[start..break_at], &mut lines);
-            start = if break_at < index { break_at + 1 } else { index };
-            while start < chars.len() && chars[start].0 == ' ' {
-                start += 1;
-            }
-            index = start;
-            space = None;
-            current = 0.0;
-            continue;
+    while start < chars.len() {
+        // A line never starts with a space: the reference breaks after the
+        // spaces (LB18), and this skip only matters for the hard fallback.
+        while start < chars.len() && crate::rich_break::is_space(chars[start].0) {
+            start += 1;
         }
-        if chars[index].0 == ' ' {
-            space = Some(index);
+        if start >= chars.len() {
+            break;
         }
-        current += step;
-        index += 1;
-    }
-    if start < chars.len() {
-        emit(&chars[start..], &mut lines);
+        // Ink width from *start*: trailing spaces do not count, which is how
+        // Acrobat measures a line before centring or wrapping it.
+        let mut ink = 0.0f64;
+        let mut trailing = 0.0f64;
+        let mut end = start;
+        while end < chars.len() {
+            let step = char_width(chars[end].0, &chars[end].1);
+            ink += step;
+            if crate::rich_break::is_space(chars[end].0) {
+                trailing += step;
+            } else {
+                trailing = 0.0;
+            }
+            if ink - trailing > width + 1e-6 {
+                break;
+            }
+            end += 1;
+        }
+        if end == chars.len() {
+            emit(&chars[start..], &mut lines);
+            break;
+        }
+        // The furthest opportunity at or before the offending character:
+        // the reference scans forward from the line start and keeps the
+        // last one whose ink fits.
+        let mut break_at = None;
+        for index in (start + 1..=end).rev() {
+            if opportunities[index] {
+                break_at = Some(index);
+                break;
+            }
+        }
+        let break_at = break_at.unwrap_or_else(|| {
+            // A word wider than the plate: break inside it at the last
+            // grapheme boundary that fits, else at the first one.
+            (start + 1..=end)
+                .rev()
+                .find(|&index| graphemes[index])
+                .or_else(|| (start + 1..chars.len()).find(|&index| graphemes[index]))
+                .unwrap_or(chars.len())
+        });
+        emit(&chars[start..break_at], &mut lines);
+        start = break_at;
     }
     if lines.is_empty() {
         lines.push(Vec::new());
@@ -14544,17 +14547,6 @@ end
         assert_eq!(text, "abc גבא");
     }
 
-    #[test]
-    fn cjk_kinsoku_classes_cover_the_common_punctuation() {
-        assert!(cjk_closing('。'));
-        assert!(cjk_closing('）'));
-        assert!(cjk_closing('、'));
-        assert!(cjk_opening('「'));
-        assert!(cjk_opening('（'));
-        assert!(!cjk_closing('一'));
-        assert!(!cjk_opening('一'));
-    }
-
     #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
     #[test]
     fn free_text_rtl_emits_identity_h_glyphs() {
@@ -14694,6 +14686,32 @@ end
             "expected wrapped lines: {content}"
         );
         assert!(content.contains("1 0 0 rg"), "{content}");
+    }
+
+    #[test]
+    fn rich_wrap_breaks_at_uax14_opportunities() {
+        let doc = Document::new();
+        let metrics_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        };
+        let search = crate::substitute::FontSearch::default();
+        let font = Font::from_dict_with_search(&doc, &metrics_dict, &search);
+        let style = RichStyle::default();
+        let runs = vec![RichRun {
+            text: "aa-bbbbbbbb".to_string(),
+            style,
+        }];
+        let lines = wrap_rich_paragraph(&runs, 25.0, 10.0, &font);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| line.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        // The hyphen is a direct break opportunity, so it wins over filling
+        // the line into the next word; the tail is then wider than the plate
+        // and falls back to grapheme boundaries.
+        assert_eq!(texts, ["aa-", "bbbb", "bbbb"]);
     }
 
     #[test]
