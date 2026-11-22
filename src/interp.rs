@@ -6474,6 +6474,209 @@ fn push_rich_plain(out: &mut String, chunk: &str) {
     }
 }
 
+/// The three leader points of a FreeText callout (/IT /FreeTextCallout with a
+/// 4- or 6-number /CL, cpdf_appearancegenerator_freetext.cpp:108-135).
+#[derive(Clone, Copy)]
+struct CalloutPoints {
+    tip: (f64, f64),
+    knee: (f64, f64),
+    conn: (f64, f64),
+}
+
+fn free_text_callout(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<CalloutPoints> {
+    if annotation.get_deref(b"IT", doc).ok()?.as_name().ok()? != b"FreeTextCallout" {
+        return None;
+    }
+    let values = annotation.get_deref(b"CL", doc).ok()?.as_array().ok()?;
+    if values.len() != 4 && values.len() != 6 {
+        return None;
+    }
+    let number = |index: usize| -> Option<f64> {
+        let object = values.get(index)?;
+        doc.dereference(object)
+            .ok()
+            .and_then(|(_, object)| object.as_float().ok())
+            .map(f64::from)
+    };
+    let tip = (number(0)?, number(1)?);
+    let knee = (number(2)?, number(3)?);
+    let conn = if values.len() == 6 {
+        (number(4)?, number(5)?)
+    } else {
+        knee
+    };
+    Some(CalloutPoints { tip, knee, conn })
+}
+
+fn callout_unit(from: (f64, f64), to: (f64, f64)) -> (f64, f64) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let length = dx.hypot(dy);
+    if length <= 0.0 {
+        (1.0, 0.0)
+    } else {
+        (dx / length, dy / length)
+    }
+}
+
+/// The leader polyline and its line ending, drawn before the text box
+/// (AppendCalloutEnvelope, cpdf_appearancegenerator_freetext.cpp:114-218).
+fn emit_free_text_callout(
+    content: &mut String,
+    points: CalloutPoints,
+    width: f64,
+    colour: &[f64],
+    ending: Option<&[u8]>,
+) {
+    let border = width.max(0.0);
+    let half = border / 2.0;
+    let has_knee = (points.knee.0, points.knee.1) != (points.tip.0, points.tip.1);
+    let last_start = if has_knee { points.knee } else { points.tip };
+    let direction = callout_unit(last_start, points.conn);
+    let adjusted = (
+        points.conn.0 + direction.0 * half,
+        points.conn.1 + direction.1 * half,
+    );
+    content.push_str("q\n");
+    content.push_str(&appearance_colour_string(colour, false));
+    if border > 0.0 {
+        content.push_str(&appearance_number(border));
+        content.push_str(" w\n");
+    }
+    write_point(content, points.tip);
+    content.push_str(" m\n");
+    if has_knee {
+        write_point(content, points.knee);
+        content.push_str(" l\n");
+    }
+    write_point(content, adjusted);
+    content.push_str(" l S\n");
+    if let Some(ending) = ending {
+        emit_callout_ending(content, points.tip, points.knee, border, ending);
+    }
+    content.push_str("Q\n");
+}
+
+/// EmitEndingWithAngle + the six ending paths (cpdf_appearancegenerator_shapes.cpp:435-500).
+fn emit_callout_ending(
+    content: &mut String,
+    tip: (f64, f64),
+    knee: (f64, f64),
+    stroke: f64,
+    ending: &[u8],
+) {
+    let (reverse_closed, reverse_open) = (ending == b"RClosedArrow", ending == b"ROpenArrow");
+    let known = matches!(
+        ending,
+        b"OpenArrow"
+            | b"ClosedArrow"
+            | b"ROpenArrow"
+            | b"RClosedArrow"
+            | b"Circle"
+            | b"Square"
+            | b"Diamond"
+            | b"Butt"
+            | b"Slash"
+    );
+    if !known {
+        return;
+    }
+    let mut angle = (tip.1 - knee.1).atan2(tip.0 - knee.0);
+    if reverse_closed || reverse_open {
+        angle += std::f64::consts::PI;
+    } else if ending == b"Butt" {
+        angle += std::f64::consts::FRAC_PI_2;
+    } else if ending == b"Slash" {
+        angle -= std::f64::consts::PI / 1.5;
+    }
+    let (cos, sin) = (angle.cos(), angle.sin());
+    content.push_str("q ");
+    content.push_str(&appearance_number(cos));
+    content.push(' ');
+    content.push_str(&appearance_number(sin));
+    content.push(' ');
+    content.push_str(&appearance_number(-sin));
+    content.push(' ');
+    content.push_str(&appearance_number(cos));
+    content.push(' ');
+    write_point(content, tip);
+    content.push_str(" cm\n");
+    let num = |value: f64| appearance_number(value);
+    match ending {
+        b"OpenArrow" | b"ROpenArrow" => {
+            let length = 9.0 * stroke;
+            let (x, y) = (
+                -length * (std::f64::consts::PI / 6.0).cos(),
+                length * (std::f64::consts::PI / 6.0).sin(),
+            );
+            content.push_str(&format!(
+                "{} {} m 0 0 l {} {} l S\n",
+                num(x),
+                num(y),
+                num(x),
+                num(-y)
+            ));
+        }
+        b"ClosedArrow" | b"RClosedArrow" => {
+            let length = 9.0 * stroke;
+            let (x, y) = (
+                -length * (std::f64::consts::PI / 6.0).cos(),
+                length * (std::f64::consts::PI / 6.0).sin(),
+            );
+            content.push_str(&format!(
+                "0 0 m {} {} l {} {} l h S\n",
+                num(x),
+                num(y),
+                num(x),
+                num(-y)
+            ));
+        }
+        b"Circle" => {
+            let radius = 2.5 * stroke;
+            let d = 0.5523 * radius;
+            content.push_str(&format!(
+                "{} 0 m {} {} {} {} 0 {} c {} {} {} {} {} 0 c {} {} {} {} 0 {} c {} {} {} {} {} 0 c S\n",
+                num(radius), num(radius), num(d), num(d), num(radius), num(radius),
+                num(-d), num(radius), num(-radius), num(d), num(-radius),
+                num(-radius), num(-d), num(-d), num(-radius), num(-radius),
+                num(d), num(-radius), num(radius), num(-d), num(radius)
+            ));
+        }
+        b"Square" => {
+            let half = 3.0 * stroke;
+            content.push_str(&format!(
+                "{} {} m {} {} l {} {} l {} {} l h S\n",
+                num(-half), num(-half), num(half), num(-half),
+                num(half), num(half), num(-half), num(half)
+            ));
+        }
+        b"Diamond" => {
+            let half = 3.0 * stroke;
+            content.push_str(&format!(
+                "0 {} m {} 0 l 0 {} l {} 0 l h S\n",
+                num(-half),
+                num(half),
+                num(half),
+                num(-half)
+            ));
+        }
+        b"Butt" | b"Slash" => {
+            let factor = if ending == b"Butt" { 6.0 } else { 18.0 };
+            let half = factor * stroke / 2.0;
+            content.push_str(&format!(
+                "{} 0 m {} 0 l S\n",
+                num(-half),
+                num(half)
+            ));
+        }
+        _ => {}
+    }
+    content.push_str("Q\n");
+}
+
 /// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
 /// the /C background, the solid border ring, and /Contents wrapped into the
 /// text plate (the /Rect deflated by twice the border width, FreeTextPlate
@@ -6534,25 +6737,71 @@ fn generated_free_text_appearance(
     let mut content = String::from("/GS gs\n");
 
     let annotation_colour_value = annotation_colour(doc, annotation, b"C");
-    if let Some(background) = &annotation_colour_value {
-        content.push_str("q\n");
-        content.push_str(&appearance_colour_string(background, true));
-        let half = width / 2.0;
-        write_point(&mut content, (box_left + half, box_bottom + half));
-        content.push_str(&format!(
-            " {} {} re f\nQ\n",
-            appearance_number((box_right - box_left) - width),
-            appearance_number((box_top - box_bottom) - width)
-        ));
-    }
-    // The border takes the /DA text colour, and only when /DA names one: a
-    // /DA without colour operators is transparent, so its box has no ring
-    // (measured: /DA "/Helv 9 Tf" boxes are borderless while "0 0 0 rg" ones
-    // carry a black ring).
-    if let Some(border) = &da.colour {
-        emit_free_text_border(
-            &mut content, &style, border, box_left, box_bottom, box_right, box_top,
+    if let Some(points) = free_text_callout(doc, annotation) {
+        // A callout draws its leader first, then the text box as one
+        // fill/stroke rectangle (AppendCalloutEnvelope); the border styles
+        // in /BS do not apply to that box.
+        let stroke = da
+            .colour
+            .clone()
+            .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+        let ending = annotation
+            .get_deref(b"LE", doc)
+            .ok()
+            .and_then(|object| object.as_name().ok())
+            .map(<[u8]>::to_vec);
+        emit_free_text_callout(
+            &mut content,
+            points,
+            width,
+            &stroke,
+            ending.as_deref(),
         );
+        let half = width / 2.0;
+        let stroked = da.colour.is_some() && width > 0.0;
+        if let Some(background) = &annotation_colour_value {
+            content.push_str(&appearance_colour_string(background, true));
+        }
+        if stroked {
+            content.push_str(&appearance_colour_string(&stroke, false));
+            content.push_str(&appearance_number(width));
+            content.push_str(" w\n");
+        }
+        let operator = match (annotation_colour_value.is_some(), stroked) {
+            (true, true) => Some("B"),
+            (true, false) => Some("f"),
+            (false, true) => Some("S"),
+            (false, false) => None,
+        };
+        if let Some(operator) = operator {
+            write_point(&mut content, (box_left + half, box_bottom + half));
+            content.push_str(&format!(
+                " {} {} re {operator}\n",
+                appearance_number((box_right - box_left) - width),
+                appearance_number((box_top - box_bottom) - width)
+            ));
+        }
+    } else {
+        if let Some(background) = &annotation_colour_value {
+            content.push_str("q\n");
+            content.push_str(&appearance_colour_string(background, true));
+            let half = width / 2.0;
+            write_point(&mut content, (box_left + half, box_bottom + half));
+            content.push_str(&format!(
+                " {} {} re f\nQ\n",
+                appearance_number((box_right - box_left) - width),
+                appearance_number((box_top - box_bottom) - width)
+            ));
+        }
+        // The border takes the /DA text colour, and only when /DA names one: a
+        // /DA without colour operators is transparent, so its box has no ring
+        // (measured: /DA "/Helv 9 Tf" boxes are borderless while "0 0 0 rg" ones
+        // carry a black ring).
+        if let Some(border) = &da.colour {
+            emit_free_text_border(
+                &mut content, &style, border, box_left, box_bottom, box_right, box_top,
+            );
+        }
     }
 
     let plate_width = (plate_right - plate_left).max(0.0);
@@ -13030,6 +13279,54 @@ end
         assert!(content.contains("Tm (First & Co) Tj"), "{content}");
         assert!(content.contains("Tm (Second) Tj"), "{content}");
         assert_eq!(content.matches(" Tj\n").count(), 2, "{content}");
+    }
+
+    #[test]
+    fn free_text_callout_draws_the_leader_and_closed_arrow() {
+        // AppendCalloutEnvelope: the /CL polyline is stroked in the /DA
+        // colour, extended by half the border to meet the box, with the /LE
+        // ending rotated at the tip; the box itself is one fill/stroke rect.
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "IT" => "FreeTextCallout",
+            "Rect" => vec![100.into(), 500.into(), 220.into(), 560.into()],
+            "CL" => vec![50.into(), 550.into(), 70.into(), 570.into(), 90.into(), 550.into()],
+            "LE" => "ClosedArrow",
+            "Contents" => Object::string_literal("Call"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "C" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(0.0)],
+            "BS" => dictionary! { "W" => 2 },
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated callout");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("50 550 m"), "{content}");
+        assert!(content.contains("70 570 l"), "{content}");
+        assert!(content.contains(" l S"), "{content}");
+        // The closed arrow: base at the tip, two wings behind it, stroked.
+        assert!(content.contains("h S"), "{content}");
+        // Box filled from /C and stroked with /DA (the callout path does not
+        // paint the /BS ring), and the text still lands in the plate.
+        assert!(content.contains("2 w"), "{content}");
+        assert!(content.contains("re B"), "{content}");
+        assert!(content.contains("Tm (Call) Tj"), "{content}");
     }
 
     #[test]
