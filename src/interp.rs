@@ -13208,6 +13208,7 @@ fn image_data_depth(
     // converted below and stay RGB).
     let is_lab = color_name.as_deref() == Some(b"Lab");
     let mut palette = None;
+    let mut cmyk_palette = None;
     let color_space = if image_mask {
         ImageColorSpace::Gray
     } else if color_name.as_deref() == Some(b"Indexed") {
@@ -13271,6 +13272,24 @@ fn image_data_depth(
                 colors.push(color);
             }
             palette = Some(Arc::new(colors));
+            if base_components == 4 {
+                if let Some(base) = base_space.as_ref() {
+                    let mut cmyk = Vec::with_capacity(entries);
+                    for index in 0..entries {
+                        let offset = index * base_components;
+                        let mut tint = [0u8; 4];
+                        for (channel, value) in tint.iter_mut().enumerate() {
+                            let (low, high) = base.decode_range(channel);
+                            let sample = f32::from(lookup[offset + channel]) / 255.0;
+                            *value = ((low + (high - low) * sample) * 255.0)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                        cmyk.push(tint);
+                    }
+                    cmyk_palette = Some(Arc::new(cmyk));
+                }
+            }
         }
         ImageColorSpace::Indexed
     } else if matches!(color_name.as_deref(), Some(b"Separation"))
@@ -13409,7 +13428,7 @@ fn image_data_depth(
         .filter(|values: &Arc<Vec<f32>>| !values.is_empty());
 
     Some(ImageData { lab: is_lab,
-        cmyk_palette: None,
+        cmyk_palette,
         width: width as u32,
         height: height as u32,
         bits_per_component,
