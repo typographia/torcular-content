@@ -273,7 +273,6 @@ fn image_ink_supported(image: &ImageData) -> bool {
         && image.bits_per_component == 8
         && image.matte.is_none()
         && image.icc.is_none()
-        && image.smask.is_none()
         && image.mask_image.is_none()
         && image.palette.is_none()
         && image.mask_ranges.is_none()
@@ -17251,6 +17250,87 @@ mod page_group_tests {
         assert_eq!(stops_of(cmy), Some([1.0, 0.0, 1.0, 1.0]));
         assert_eq!(stops_of(k), Some([1.0, 1.0, 1.0, 1.0]));
         assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
+    }
+
+    /// A /SMask is an alpha plane; it does not change the colour samples, so a
+    /// CMYK image with a soft mask still joins the passes.  Magenta multiplied
+    /// onto yellow at the mask's 128/255 is (0,0.5,1,0), which the pdfium
+    /// table renders as (247,147,29); without the mask the same mark is
+    /// (238,29,35), and the RGB fallback halves already-converted colours.
+    #[test]
+    fn a_cmyk_page_group_tints_a_cmyk_image_with_an_smask() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let smask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            vec![128],
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerComponent" => 8,
+                "SMask" => Object::Reference(smask_id),
+            },
+            vec![0, 255, 0, 0],
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs q 100 0 0 100 0 0 cm /Im1 Do Q"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            matches!(display_list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "expected two ink passes, got {:?}",
+            display_list.ops
+        );
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [247, 147, 29, 255]);
     }
 
     /// The type 1 path stores CMYK bytes per sample; each pass must complement
