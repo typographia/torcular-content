@@ -14361,6 +14361,53 @@ end
         assert!(!cjk_opening('一'));
     }
 
+    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+    #[test]
+    fn free_text_rtl_emits_identity_h_glyphs() {
+        let Ok(face) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") else {
+            return;
+        };
+        let mut doc = Document::new();
+        let metrics_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        };
+        let search = crate::substitute::FontSearch::default();
+        let metrics = Font::from_dict_with_search(&doc, &metrics_dict, &search);
+        let hb_font = identity_h_font(&face, 0, "DejaVu", &[], &metrics, &search)
+            .expect("identity font");
+        let mut fonts = BTreeMap::new();
+        fonts.insert(b"F1".to_vec(), hb_font);
+        let mut rc = vec![0xFEu8, 0xFF];
+        for unit in "<body><p><span style=\"color:#000000\">אבג</span></p></body>"
+            .encode_utf16()
+        {
+            rc.extend_from_slice(&unit.to_be_bytes());
+        }
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RC" => Object::string_literal(rc),
+            "DA" => Object::string_literal("/F1 12 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &search,
+        )
+        .expect("generated RTL free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("/HB0 12 Tf"), "{content}");
+        assert!(content.contains(" Tj\n") && content.contains('<'), "{content}");
+        assert!(form.resources.fonts.contains_key(b"HB0".as_slice()));
+    }
+
     #[test]
     fn identity_h_font_embeds_a_face_and_widths() {
         let Ok(face) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") else {
