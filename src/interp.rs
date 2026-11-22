@@ -13183,6 +13183,13 @@ fn ccitt_params(
     )
 }
 
+/// The `/N` component count of an `/ICCBased` colour-space array's profile
+/// stream (ISO 32000-1 Table 67: 1 grey, 3 RGB, 4 CMYK).
+fn icc_based_components(doc: &Document, array: &[Object]) -> Option<i64> {
+    let stream = dereference_stream(doc, array.get(1)?)?;
+    stream.dict.get(b"N").and_then(Object::as_i64).ok()
+}
+
 fn image_data_depth(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
@@ -13333,6 +13340,17 @@ fn image_data_depth(
             }
             _ => ImageColorSpace::Rgb,
         }
+    } else if color_name.as_deref() == Some(b"ICCBased") {
+        // The profile's /N selects the device space, so a four-channel
+        // profile decodes through the CMYK path rather than as RGB.
+        match color_object
+            .and_then(|object| object.as_array().ok())
+            .and_then(|array| icc_based_components(doc, array))
+        {
+            Some(1) => ImageColorSpace::Gray,
+            Some(4) => ImageColorSpace::Cmyk,
+            _ => ImageColorSpace::Rgb,
+        }
     } else {
         color_name
             .map(|name| {
@@ -13398,14 +13416,16 @@ fn image_data_depth(
         .and_then(|object| object.as_array().ok())
         .filter(|array| array.first().and_then(|object| object.as_name().ok()) == Some(b"ICCBased"))
         .and_then(|array| {
-            let (_, object) = doc.dereference(array.get(1)?).ok()?;
-            let stream = object.as_stream().ok()?;
+            let stream = dereference_stream(doc, array.get(1)?)?;
             let components = stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
-            if components != 3 {
-                return None;
-            }
             let data = stream.get_plain_content().ok()?;
-            torcular_render::icc::IccTransform::parse(&data).map(Arc::new)
+            match components {
+                3 => torcular_render::icc::IccTransform::parse(&data)
+                    .map(|transform| Arc::new(torcular_render::IccProfile::Rgb(transform))),
+                4 => torcular_render::cmyk_icc::CmykIccTransform::parse(&data)
+                    .map(|transform| Arc::new(torcular_render::IccProfile::Cmyk(transform))),
+                _ => None,
+            }
         });
 
     let interpolate = stream
@@ -14719,6 +14739,81 @@ end
         assert_eq!(images.len(), 2, "{display_list:?}");
         assert!(images[0].interpolate);
         assert!(!images[1].interpolate);
+    }
+
+    #[test]
+    fn an_icc_based_cmyk_image_keeps_its_profile() {
+        // /ICCBased declares its channel count in the profile stream's /N, so
+        // a four-channel profile makes the samples CMYK rather than RGB.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! {
+                "N" => 4,
+                "Alternate" => "DeviceCMYK",
+            },
+            profile,
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+            vec![0, 0, 0, 255],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Cmyk);
+        assert!(
+            matches!(
+                image.icc.as_deref(),
+                Some(torcular_render::IccProfile::Cmyk(_))
+            ),
+            "expected a CMYK ICC profile, got {:?}",
+            image.icc
+        );
     }
 
     #[test]
