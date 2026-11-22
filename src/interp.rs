@@ -14,7 +14,8 @@ use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
     BlendMode, ClipStroke, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, ImageData, ImageFilter,
-    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
+    InkPass, PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
+    TilingPatternData,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -133,24 +134,6 @@ struct FormGroup {
     cmyk: bool,
 }
 
-/// One of the two recordings an isolated DeviceCMYK group is drawn through.
-///
-/// ISO 32000-1 11.3.4: a group's elements blend in the group's colour
-/// space, and a subtractive space's components are complemented before the
-/// blend function and complemented back after it.  Painting the complement
-/// of C, M and Y as R, G and B makes the ordinary RGB blend functions
-/// compute that subtractive blend; the black pass paints the complement of
-/// K as grey, which also gives 11.3.5.3's K rule for the nonseparable
-/// modes (Hue, Saturation and Color keep the backdrop's grey, Luminosity
-/// takes the source's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InkPass {
-    /// Complemented C, M and Y painted as R, G and B.
-    Cmy,
-    /// Complemented K painted as grey.
-    K,
-}
-
 /// The colour space of the page's own transparency group, when it names a
 /// one- or four-component space.
 ///
@@ -215,11 +198,30 @@ fn ink_pass_color(pass: InkPass, components: &[f32]) -> [f32; 4] {
 /// Whether every mark in `ops` has a CMYK tint: solid fills and strokes do,
 /// images, shadings, patterns and soft masks do not, and a nested grey group
 /// blends in a different space.
+/// Whether an image's samples are CMYK tints that can be complemented per ink
+/// pass.  Only an 8-bit DeviceCMYK image from a raw or JPEG stream qualifies;
+/// an /SMask or /Matte is composited in RGB elsewhere, an ICC profile would
+/// convert the samples, and an indexed palette is RGB by construction.
+fn image_ink_supported(image: &ImageData) -> bool {
+    image.color_space == ImageColorSpace::Cmyk
+        && !image.image_mask
+        && !image.lab
+        && image.bits_per_component == 8
+        && image.matte.is_none()
+        && image.icc.is_none()
+        && image.smask.is_none()
+        && image.mask_image.is_none()
+        && image.palette.is_none()
+        && image.mask_ranges.is_none()
+        && matches!(image.filter, ImageFilter::Raw | ImageFilter::Dct)
+}
+
 fn ink_pass_supported(ops: &[DrawOp]) -> bool {
     ops.iter().all(|op| match op {
         DrawOp::Path { .. } | DrawOp::Glyph { .. } => true,
         DrawOp::Clip { ops, .. } => ink_pass_supported(ops),
         DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops),
+        DrawOp::Image { image, ink, .. } => ink.is_some() && image_ink_supported(image),
         // A tiling cell is content like any other: it was recorded under this
         // pass, so its CMYK marks already carry the pass's tint.  An RGB
         // colour, image or shading inside the cell still rejects the pass.
@@ -1662,9 +1664,13 @@ impl Interpreter {
                 &op,
                 DrawOp::TilingPattern { pattern, .. } if ink_pass_supported(&pattern.cell.ops)
             );
+        let tintable_image = self.ink.is_none()
+            && self.page_group == Some(PageGroup::Cmyk)
+            && matches!(&op, DrawOp::Image { image, .. } if image_ink_supported(image));
         if self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
             && !tintable_pattern
+            && !tintable_image
             && !matches!(
                 op,
                 DrawOp::Path { .. }
@@ -2546,11 +2552,17 @@ impl Interpreter {
                             let tint = image
                                 .image_mask
                                 .then(|| with_alpha(self.fill, self.fill_alpha));
+                            let ink = if image.color_space == ImageColorSpace::Cmyk {
+                                self.ink
+                            } else {
+                                None
+                            };
                             self.push_op(DrawOp::Image {
                                 bbox,
                                 matrix,
                                 image,
                                 tint,
+                                ink,
                                 alpha: self.fill_alpha,
                                 blend: self.blend,
                             });
@@ -2598,6 +2610,11 @@ impl Interpreter {
                         let tint = image
                             .image_mask
                             .then(|| with_alpha(self.fill, self.fill_alpha));
+                        let ink = if image.color_space == ImageColorSpace::Cmyk {
+                            self.ink
+                        } else {
+                            None
+                        };
                         self.push_op(DrawOp::Image {
                             bbox,
                             matrix: [
@@ -2610,6 +2627,7 @@ impl Interpreter {
                             ],
                             image,
                             tint,
+                            ink,
                             alpha: self.fill_alpha,
                             blend: self.blend,
                         });
@@ -16953,6 +16971,84 @@ mod page_group_tests {
         // pdfium table renders as (238,29,35).  The RGB fallback blends the
         // already-converted magenta (237,2,140) with yellow and lands on
         // (237,2,0), so the pixel tells the two paths apart.
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
+    }
+
+    /// A DeviceCMYK image's samples are CMYK tints, so the group can record
+    /// them per pass exactly like a `k` colour.  Magenta multiplied onto
+    /// yellow is (0,1,1,0) -> (238,29,35) through pdfium's table; the RGB
+    /// fallback would convert the magenta image first and land on (237,2,0).
+    #[test]
+    fn a_cmyk_page_group_tints_a_cmyk_image() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerComponent" => 8,
+            },
+            vec![0, 255, 0, 0],
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs q 100 0 0 100 0 0 cm /Im1 Do Q"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, k, .. }] = display_list.ops.as_slice() else {
+            panic!("expected two ink passes, got {:?}", display_list.ops);
+        };
+        let ink_of = |ops: &[DrawOp]| -> Option<InkPass> {
+            ops.iter().find_map(|op| match op {
+                DrawOp::Image { ink, .. } => *ink,
+                DrawOp::Clip { ops, .. } => ops.iter().find_map(|op| match op {
+                    DrawOp::Image { ink, .. } => *ink,
+                    _ => None,
+                }),
+                _ => None,
+            })
+        };
+        assert_eq!(ink_of(cmy), Some(InkPass::Cmy));
+        assert_eq!(ink_of(k), Some(InkPass::K));
         assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
     }
 
