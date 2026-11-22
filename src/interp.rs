@@ -6438,6 +6438,9 @@ struct RichStyle {
     family: Option<String>,
     bold: bool,
     italic: bool,
+    letter_spacing: Option<f64>,
+    /// 1 = superscript, -1 = subscript (vertical-align).
+    script: Option<i8>,
 }
 
 impl Default for RichStyle {
@@ -6449,6 +6452,8 @@ impl Default for RichStyle {
             family: None,
             bold: false,
             italic: false,
+            letter_spacing: None,
+            script: None,
         }
     }
 }
@@ -6643,6 +6648,22 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
                 if lower.contains("italic") || lower.contains("oblique") {
                     style.italic = true;
                 }
+            }
+            "letter-spacing" => {
+                let lower = value.trim().to_ascii_lowercase();
+                if lower == "normal" {
+                    style.letter_spacing = Some(0.0);
+                } else if let Some(spacing) = parse_css_length(&lower) {
+                    style.letter_spacing = Some(spacing);
+                }
+            }
+            "vertical-align" => {
+                let lower = value.trim().to_ascii_lowercase();
+                style.script = match lower.as_str() {
+                    "super" => Some(1),
+                    "sub" => Some(-1),
+                    _ => None,
+                };
             }
             _ => {}
         }
@@ -7132,13 +7153,30 @@ fn emit_styled_free_text(
             faces.insert(key, (alias, face));
         }
     }
+    let scaled_size = |style: &RichStyle| {
+        let base = style.size.unwrap_or(body_size);
+        if style.script.is_some() {
+            (base * 0.66 * 100.0).round() / 100.0
+        } else {
+            base
+        }
+    };
+    let run_rise = |style: &RichStyle| {
+        let base = style.size.unwrap_or(body_size);
+        match style.script {
+            Some(1) => base * 0.31,
+            Some(-1) => base * -0.15,
+            _ => 0.0,
+        }
+    };
     let line_metrics = |line: &Vec<RichRun>| {
         let mut max_size = body_size;
         let mut ascent: f64 = 0.0;
         let mut descent: f64 = 0.0;
         for run in line {
-            let size = run.style.size.unwrap_or(body_size);
-            max_size = max_size.max(size);
+            let size = scaled_size(&run.style);
+            let rise = run_rise(&run.style);
+            max_size = max_size.max(run.style.size.unwrap_or(body_size));
             let key = (
                 run.style.family.clone(),
                 run.style.bold,
@@ -7148,8 +7186,8 @@ fn emit_styled_free_text(
                 .get(&key)
                 .map(|(_, face)| face)
                 .unwrap_or(font);
-            ascent = ascent.max(face.ascent * size);
-            descent = descent.max(-face.descent * size);
+            ascent = ascent.max(face.ascent * size + rise.max(0.0));
+            descent = descent.max(-face.descent * size - rise.min(0.0));
         }
         if line.is_empty() {
             ascent = font.ascent * body_size;
@@ -7177,7 +7215,7 @@ fn emit_styled_free_text(
         let widths = line
             .iter()
             .map(|run| {
-                let size = run.style.size.unwrap_or(body_size);
+                let size = scaled_size(&run.style);
                 let key = (
                     run.style.family.clone(),
                     run.style.bold,
@@ -7187,7 +7225,9 @@ fn emit_styled_free_text(
                     .get(&key)
                     .map(|(_, face)| face)
                     .unwrap_or(font);
+                let spacing = run.style.letter_spacing.unwrap_or(0.0);
                 free_text_line_width(&run.text, face, size)
+                    + spacing * run.text.chars().count() as f64
             })
             .collect::<Vec<_>>();
         let width: f64 = widths.iter().sum();
@@ -7200,7 +7240,8 @@ fn emit_styled_free_text(
             };
         let baseline = plate_top - top_offset - cursor - ascent;
         for (run, run_width) in line.iter().zip(widths.iter()) {
-            let size = run.style.size.unwrap_or(body_size);
+            let size = scaled_size(&run.style);
+            let rise = run_rise(&run.style);
             let key = (
                 run.style.family.clone(),
                 run.style.bold,
@@ -7212,10 +7253,14 @@ fn emit_styled_free_text(
             content.push(' ');
             content.push_str(&appearance_number(size));
             content.push_str(" Tf\n");
+            content.push_str(&appearance_number(
+                run.style.letter_spacing.unwrap_or(0.0),
+            ));
+            content.push_str(" Tc\n");
             let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
             content.push_str(&appearance_colour_string(&colour, true));
             content.push_str("1 0 0 1 ");
-            write_point(content, (x, baseline));
+            write_point(content, (x, baseline + rise));
             content.push_str(" Tm (");
             escape_pdf_string(&run.text, content);
             content.push_str(") Tj\n");
@@ -7224,7 +7269,7 @@ fn emit_styled_free_text(
                 decorations.push((
                     x,
                     x + run_width,
-                    baseline - 0.44 * descent,
+                    baseline + rise - 0.44 * descent,
                     0.16 * descent,
                     colour,
                 ));
@@ -13952,6 +13997,42 @@ end
                 .any(|font| font.base_name.contains("Times")),
             "the Times face must be a resource"
         );
+    }
+
+    #[test]
+    fn free_text_rich_runs_apply_letter_spacing_and_script() {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RC" => Object::string_literal(
+                "<body><p><span style=\"letter-spacing:2pt\">A</span><span style=\"vertical-align:super\">A</span></p></body>"
+            ),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated spacing and script");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("2 Tc"), "{content}");
+        // 10 pt superscript scales to 0.66 * 10.
+        assert!(content.contains("6.6 Tf"), "{content}");
     }
 
     #[test]
