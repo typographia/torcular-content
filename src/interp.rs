@@ -19325,6 +19325,83 @@ mod page_group_tests {
         assert_eq!(painted_pixel_at(&display_list, 55, 155), [247, 147, 29, 255]);
     }
 
+    #[test]
+    fn a_cmyk_page_group_unmattes_a_cmyk_image() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let smask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Matte" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+            },
+            vec![128],
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerComponent" => 8,
+                "SMask" => Object::Reference(smask_id),
+            },
+            vec![0, 128, 0, 0],
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs q 100 0 0 100 0 0 cm /Im1 Do Q"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert!(
+            matches!(display_list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "expected two ink passes, got {:?}",
+            display_list.ops
+        );
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [247, 147, 29, 255]);
+    }
+
     /// A /Mask stencil is an alpha plane like /SMask; a CMYK image with one
     /// still joins the passes.  The stencil's 0 sample paints, 1 is
     /// transparent, stretched over the image box.
