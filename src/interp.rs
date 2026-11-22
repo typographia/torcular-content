@@ -13409,6 +13409,7 @@ fn image_data_depth(
         .filter(|values: &Arc<Vec<f32>>| !values.is_empty());
 
     Some(ImageData { lab: is_lab,
+        cmyk_palette: None,
         width: width as u32,
         height: height as u32,
         bits_per_component,
@@ -14891,6 +14892,7 @@ end
         let space = PdfColorSpace::Indexed {
             base: Box::new(PdfColorSpace::Rgb),
             palette: Arc::new(vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.5, 0.0]]),
+            cmyk_palette: None,
         };
         assert_eq!(space.to_rgba(&[0.0]), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(space.to_rgba(&[1.0]), [0.0, 0.5, 0.0, 1.0]);
