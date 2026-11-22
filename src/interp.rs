@@ -7313,6 +7313,25 @@ fn rich_base_font(family: &str, bold: bool, italic: bool) -> String {
     }
 }
 
+/// Whether every strong character on the line is right-to-left, so HarfBuzz
+/// can shape the logical text directly instead of the bidi-reordered copy.
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+fn line_is_uniform_rtl(line: &[RichRun]) -> bool {
+    let mut strong = false;
+    for run in line {
+        for character in run.text.chars() {
+            match unicode_bidi::bidi_class(character) {
+                unicode_bidi::BidiClass::R
+                | unicode_bidi::BidiClass::AL
+                | unicode_bidi::BidiClass::AN => strong = true,
+                unicode_bidi::BidiClass::L => return false,
+                _ => {}
+            }
+        }
+    }
+    strong
+}
+
 /// Feature-gated HarfBuzz glyph emission.  Positions every glyph with its own
 /// Tm and a 2-byte Identity-H code, so the Identity font's W array can stay
 /// empty (DW only).  Returns the x after the run.
@@ -7326,6 +7345,7 @@ fn emit_hb_run(
     start_x: f64,
     baseline: f64,
     spacing: f64,
+    rtl: bool,
     colour: &[f64],
     search: &crate::substitute::FontSearch,
     fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
@@ -7335,7 +7355,7 @@ fn emit_hb_run(
     let first = run.text.chars().next()? as u32;
     let (face, index, _, _) = face_font.render_face(first, face_font.code_len)?;
     let upem = f64::from(torcular_harfbuzz::units_per_em(&face, index)?);
-    let glyphs = torcular_harfbuzz::shape(&run.text, &face, index, false)?;
+    let glyphs = torcular_harfbuzz::shape(&run.text, &face, index, rtl)?;
     if glyphs.iter().any(|glyph| glyph.glyph_id > 0xFFFF) {
         return None;
     }
@@ -7402,6 +7422,12 @@ fn emit_styled_free_text(
         wrapped.extend(wrap_rich_paragraph(paragraph, plate_width, body_size, font));
     }
     for line in &mut wrapped {
+        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+        if line_is_uniform_rtl(line) {
+            // HarfBuzz shapes the logical text in RTL; reordering first
+            // would reverse it twice and lose joining forms.
+            continue;
+        }
         reorder_rich_line(line);
     }
     let lines = &wrapped;
@@ -7503,6 +7529,8 @@ fn emit_styled_free_text(
         .clone()
         .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
     for line in lines {
+        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+        let line_rtl = line_is_uniform_rtl(line);
         let (ascent, _descent, line_height) = line_metrics(line);
         let widths = line
             .iter()
@@ -7562,6 +7590,7 @@ fn emit_styled_free_text(
                     x,
                     baseline + rise,
                     spacing,
+                    line_rtl,
                     &colour,
                     search,
                     fonts,
