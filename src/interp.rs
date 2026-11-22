@@ -8654,6 +8654,44 @@ fn recorded_vertical_alignment(doc: &Document, annotation: &torcular_syntax::Dic
         .unwrap_or(0)
 }
 
+/// Turn a page-space box about its centre into the footprint a form /Matrix
+/// would place (points in, micro out).
+fn transform_rect(rect: Rect, matrix: Matrix) -> Rect {
+    // Matrix::apply works in the same units as its translation: scale e/f to
+    // micro points and keep the corners in micro points too.
+    let micro = Matrix::new(
+        matrix.a,
+        matrix.b,
+        matrix.c,
+        matrix.d,
+        matrix.e * 1_000_000.0,
+        matrix.f * 1_000_000.0,
+    );
+    let corners = [
+        Point::new(rect.left, rect.bottom),
+        Point::new(rect.left, rect.top),
+        Point::new(rect.right, rect.bottom),
+        Point::new(rect.right, rect.top),
+    ];
+    let mut left = f64::INFINITY;
+    let mut bottom = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut top = f64::NEG_INFINITY;
+    for point in corners {
+        let (x, y) = micro.apply(point);
+        left = left.min(x);
+        bottom = bottom.min(y);
+        right = right.max(x);
+        top = top.max(y);
+    }
+    Rect::new(
+        left.round() as i64,
+        bottom.round() as i64,
+        right.round() as i64,
+        top.round() as i64,
+    )
+}
+
 /// TurnAbout: T(centre) * R(degrees) * T(-centre), with near-quarter turns
 /// snapped so the written numbers carry no noise (cpdf_annot_rotation.cpp:29-46).
 fn turn_about(center: (f64, f64), degrees: f64) -> Matrix {
@@ -8715,15 +8753,11 @@ fn generated_free_text_appearance(
     // A recorded turn replaces /Rect with the unrotated box and turns the
     // appearance about its centre (GetShapeRotationInfo).  Callouts keep
     // their envelope in page space.
-    let rotation = if callout.is_none() {
-        recorded_rotation(doc, annotation)
-    } else {
-        None
-    };
+    let rotation = recorded_rotation(doc, annotation);
     // A rich /RC body uses /Rect minus /RD for its shape (the reference's
     // GetShapeRotationInfo even when the annotation is upright).  The legacy
     // /Contents path was measured against /Rect and keeps it.
-    let base_rect = if callout.is_none() && annotation.get(b"RC").is_ok() {
+    let base_rect = if callout.is_some() || annotation.get(b"RC").is_ok() {
         free_text_rd_rect(doc, annotation, rect)
     } else {
         rect
@@ -8746,11 +8780,24 @@ fn generated_free_text_appearance(
             base_rect.right as f64 / 1_000_000.0,
             base_rect.top as f64 / 1_000_000.0,
         ));
-    let form_matrix = rotation
-        .map(|(degrees, [left, bottom, right, top])| {
+    // A callout bakes the turn inline (a q cm around the box and text) and
+    // keeps the form upright; every other shape uses it as the form matrix.
+    let callout_matrix = if callout.is_some() {
+        rotation.map(|(degrees, [left, bottom, right, top])| {
             turn_about(((left + right) / 2.0, (bottom + top) / 2.0), degrees)
         })
-        .unwrap_or(Matrix::IDENTITY);
+    } else {
+        None
+    };
+    let form_matrix = if callout.is_some() {
+        Matrix::IDENTITY
+    } else {
+        callout_matrix.unwrap_or(Matrix::IDENTITY)
+    };
+    let footprint = match callout_matrix {
+        Some(matrix) => transform_rect(shape_rect, matrix),
+        None => shape_rect,
+    };
     let inset = 2.0 * width.max(0.0);
     let (plate_left, plate_bottom, plate_right, plate_top) =
         if box_right - box_left > 2.0 * inset && box_top - box_bottom > 2.0 * inset {
@@ -8833,6 +8880,20 @@ fn generated_free_text_appearance(
             &stroke,
             ending.as_deref(),
         );
+        if let Some(matrix) = callout_matrix {
+            content.push_str("q
+");
+            content.push_str(&format!(
+                "{} {} {} {} {} {} cm
+",
+                appearance_number(matrix.a),
+                appearance_number(matrix.b),
+                appearance_number(matrix.c),
+                appearance_number(matrix.d),
+                appearance_number(matrix.e),
+                appearance_number(matrix.f)
+            ));
+        }
         let half = width / 2.0;
         let stroked = da.colour.is_some() && width > 0.0;
         if let Some(background) = &annotation_colour_value {
@@ -9012,6 +9073,9 @@ fn generated_free_text_appearance(
     }
     content.push_str("ET\nQ\nEMC\n");
     }
+    if callout_matrix.is_some() {
+        content.push_str("Q\n");
+    }
     Some((
         FormData {
             object_id: None,
@@ -9023,7 +9087,7 @@ fn generated_free_text_appearance(
             own_resources: true,
             page_fallback: false,
         },
-        shape_rect,
+        footprint,
     ))
 }
 
@@ -16228,6 +16292,57 @@ JUST<<{justified}>>");
         let plain_dy = (tm_positions(&plain)[1].1 - tm_positions(&plain)[0].1).abs();
         let spaced_dy = (tm_positions(&spaced)[1].1 - tm_positions(&spaced)[0].1).abs();
         assert!((spaced_dy - plain_dy - 20.0).abs() < 0.01, "{plain_dy} {spaced_dy}");
+    }
+
+    #[test]
+    fn callout_rotation_is_baked_inline() {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "IT" => "FreeTextCallout",
+            "Rect" => vec![100.into(), 500.into(), 220.into(), 560.into()],
+            "CL" => vec![50.into(), 550.into(), 70.into(), 570.into(), 90.into(), 550.into()],
+            "LE" => "ClosedArrow",
+            "EMBD_Metadata" => dictionary! {
+                "Rotation" => Object::Real(90.0),
+                "UnrotatedRect" => vec![
+                    Object::Real(100.0),
+                    Object::Real(500.0),
+                    Object::Real(220.0),
+                    Object::Real(560.0),
+                ],
+            },
+            "Contents" => Object::string_literal("Call"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "C" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(0.0)],
+            "BS" => dictionary! { "W" => 2 },
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
+        let (form, bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated rotated callout");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        // Quarter turn about (160, 530): x' = 690 - y, y' = x + 370.
+        assert!(content.contains("0 1 -1 0 690 370 cm"), "{content}");
+        assert!(content.contains("Q\nEMC\nQ\n"), "{content}");
+        assert_eq!(bbox.left, 130_000_000);
+        assert_eq!(bbox.bottom, 470_000_000);
+        assert_eq!(bbox.right, 190_000_000);
+        assert_eq!(bbox.top, 590_000_000);
     }
 
     #[test]
