@@ -8553,6 +8553,45 @@ fn embed_metadata<'a>(
         .ok()
 }
 
+/// GetRectDifferences: /RD insets the shape from /Rect, and an inverted
+/// result falls back to /Rect (cpdf_appearancegenerator_common.cpp:85-100).
+fn free_text_rd_rect(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Rect {
+    let Some(array) = annotation
+        .get_deref(b"RD", doc)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    else {
+        return rect;
+    };
+    let values = array
+        .iter()
+        .filter_map(|value| {
+            doc.dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .map(|value| to_micro(f64::from(value)))
+        .collect::<Vec<_>>();
+    if values.len() != 4 {
+        return rect;
+    }
+    let shaped = Rect::new(
+        rect.left + values[0],
+        rect.bottom + values[1],
+        rect.right - values[2],
+        rect.top - values[3],
+    );
+    if shaped.left <= shaped.right && shaped.bottom <= shaped.top {
+        shaped
+    } else {
+        rect
+    }
+}
+
 /// GetRecordedAnnotRotation: /Rotation in (0.01, 359.99) degrees about the
 /// centre of /UnrotatedRect (cpdf_annot_rotation.cpp:53-70).
 fn recorded_rotation(
@@ -8659,6 +8698,14 @@ fn generated_free_text_appearance(
     } else {
         None
     };
+    // A rich /RC body uses /Rect minus /RD for its shape (the reference's
+    // GetShapeRotationInfo even when the annotation is upright).  The legacy
+    // /Contents path was measured against /Rect and keeps it.
+    let base_rect = if callout.is_none() && annotation.get(b"RC").is_ok() {
+        free_text_rd_rect(doc, annotation, rect)
+    } else {
+        rect
+    };
     let shape_rect = rotation
         .map(|(_, [left, bottom, right, top])| {
             Rect::new(
@@ -8668,14 +8715,14 @@ fn generated_free_text_appearance(
                 to_micro(top),
             )
         })
-        .unwrap_or(rect);
+        .unwrap_or(base_rect);
     let (box_left, box_bottom, box_right, box_top) = rotation
         .map(|(_, [left, bottom, right, top])| (left, bottom, right, top))
         .unwrap_or((
-            rect.left as f64 / 1_000_000.0,
-            rect.bottom as f64 / 1_000_000.0,
-            rect.right as f64 / 1_000_000.0,
-            rect.top as f64 / 1_000_000.0,
+            base_rect.left as f64 / 1_000_000.0,
+            base_rect.bottom as f64 / 1_000_000.0,
+            base_rect.right as f64 / 1_000_000.0,
+            base_rect.top as f64 / 1_000_000.0,
         ));
     let form_matrix = rotation
         .map(|(degrees, [left, bottom, right, top])| {
@@ -15993,6 +16040,42 @@ end
         let rich_y = tm_positions(&rich_content("<body><p>A</p></body>", None))[0].1;
         let plain_y = tm_positions(&plain_content("", "A"))[0].1;
         assert!(rich_y > plain_y + 5.0, "{rich_y} {plain_y}");
+    }
+
+    #[test]
+    fn rich_free_text_honours_rect_differences() {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RD" => vec![5.into(), 5.into(), 5.into(), 5.into()],
+            "RC" => Object::string_literal("<body><p>A</p></body>"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated /RC with /RD");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        // /Rect 100..300 x 600..640 inset by 5 on every side.
+        assert!(content.contains("105 605 190 30 re"), "{content}");
+        assert_eq!(bbox.left, 105_000_000);
+        assert_eq!(bbox.right, 295_000_000);
     }
 
     #[test]
