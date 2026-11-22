@@ -2258,12 +2258,12 @@ impl Interpreter {
                 ];
                 if operator == "rg" {
                     self.fill = color;
-                    self.fill_space = PdfColorSpace::Rgb;
+                    self.fill_space = PdfColorSpace::Rgb { icc: None };
                     self.fill_pattern = None;
                     self.fill_shading_pattern = None;
                 } else {
                     self.stroke = color;
-                    self.stroke_space = PdfColorSpace::Rgb;
+                    self.stroke_space = PdfColorSpace::Rgb { icc: None };
                     self.stroke_pattern = None;
                     self.stroke_shading_pattern = None;
                 }
@@ -2287,12 +2287,12 @@ impl Interpreter {
                 };
                 if operator == "k" {
                     self.fill = color;
-                    self.fill_space = PdfColorSpace::Cmyk;
+                    self.fill_space = PdfColorSpace::Cmyk { icc: None };
                     self.fill_pattern = None;
                     self.fill_shading_pattern = None;
                 } else {
                     self.stroke = color;
-                    self.stroke_space = PdfColorSpace::Cmyk;
+                    self.stroke_space = PdfColorSpace::Cmyk { icc: None };
                     self.stroke_pattern = None;
                     self.stroke_shading_pattern = None;
                 }
@@ -2301,8 +2301,8 @@ impl Interpreter {
                 if let Some(Object::Name(name)) = operands.first() {
                     let space = match name.as_slice() {
                         b"DeviceGray" => Some(PdfColorSpace::Gray),
-                        b"DeviceRGB" => Some(PdfColorSpace::Rgb),
-                        b"DeviceCMYK" => Some(PdfColorSpace::Cmyk),
+                        b"DeviceRGB" => Some(PdfColorSpace::Rgb { icc: None }),
+                        b"DeviceCMYK" => Some(PdfColorSpace::Cmyk { icc: None }),
                         _ => self.res().color_spaces.get(name.as_slice()).cloned(),
                     };
                     if let Some(space) = space {
@@ -2332,7 +2332,7 @@ impl Interpreter {
                         &self.stroke_space
                     };
                     let color = match self.ink {
-                        Some(pass) if matches!(space, PdfColorSpace::Cmyk) => {
+                        Some(pass) if matches!(space, PdfColorSpace::Cmyk { .. }) => {
                             ink_pass_color(pass, &components)
                         }
                         Some(_) => {
@@ -2342,7 +2342,7 @@ impl Interpreter {
                             space.to_rgba(&components)
                         }
                         None => {
-                            if !matches!(space, PdfColorSpace::Cmyk)
+                            if !matches!(space, PdfColorSpace::Cmyk { .. })
                                 && self.page_group == Some(PageGroup::Cmyk)
                             {
                                 self.page_ink_possible = false;
@@ -10909,8 +10909,12 @@ impl ShadingFunction {
 #[derive(Clone, Debug)]
 enum PdfColorSpace {
     Gray,
-    Rgb,
-    Cmyk,
+    /// `/DeviceRGB`, or an `/ICCBased` three-channel profile that converts
+    /// the components to sRGB.
+    Rgb { icc: Option<Arc<IccProfile>> },
+    /// `/DeviceCMYK`, or an `/ICCBased` four-channel profile that converts
+    /// the tints to sRGB.
+    Cmyk { icc: Option<Arc<IccProfile>> },
     Lab,
     /// CalRGB: the parametric CIE pipeline (Bradford to the D50 PCS), not
     /// plain sRGB components.
@@ -10932,6 +10936,11 @@ enum PdfColorSpace {
     },
 }
 
+/// Quantises a 0..1 component to the 8-bit domain the ICC transforms take.
+fn to_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 impl PdfColorSpace {
     /// Default /Decode range for one component of this space (ISO 32000-1
     /// Table 89).  Everything is 0..1 except Lab.
@@ -10951,8 +10960,8 @@ impl PdfColorSpace {
     fn components(&self) -> usize {
         match self {
             Self::Gray => 1,
-            Self::Rgb | Self::Lab | Self::CalRgb { .. } => 3,
-            Self::Cmyk => 4,
+            Self::Rgb { .. } | Self::Lab | Self::CalRgb { .. } => 3,
+            Self::Cmyk { .. } => 4,
             Self::Indexed { .. } | Self::Separation { .. } => 1,
             Self::DeviceN { count, .. } => *count,
         }
@@ -10972,18 +10981,34 @@ impl PdfColorSpace {
                 let gray = values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 [gray, gray, gray, 1.0]
             }
-            Self::Rgb => [
-                values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0),
-                values.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0),
-                values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0),
-                1.0,
-            ],
-            Self::Cmyk => {
+            Self::Rgb { icc } => {
+                let red = values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let green = values.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let blue = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                match icc.as_deref() {
+                    Some(IccProfile::Rgb(profile)) => {
+                        let rgb = profile.apply([to_byte(red), to_byte(green), to_byte(blue)]);
+                        [
+                            f32::from(rgb[0]) / 255.0,
+                            f32::from(rgb[1]) / 255.0,
+                            f32::from(rgb[2]) / 255.0,
+                            1.0,
+                        ]
+                    }
+                    _ => [red, green, blue, 1.0],
+                }
+            }
+            Self::Cmyk { icc } => {
                 let c = values.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let m = values.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let y = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let k = values.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
+                let rgb = match icc.as_deref() {
+                    Some(IccProfile::Cmyk(profile)) => {
+                        profile.apply([to_byte(c), to_byte(m), to_byte(y), to_byte(k)])
+                    }
+                    _ => torcular_render::cmyk::to_rgb_f32(c, m, y, k),
+                };
                 [
                     f32::from(rgb[0]) / 255.0,
                     f32::from(rgb[1]) / 255.0,
@@ -11041,9 +11066,9 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
     let (_, object) = doc.dereference(object).ok()?;
     match object {
         Object::Name(name) => match name.as_slice() {
-            b"DeviceGray" => Some(PdfColorSpace::Gray),
-            b"DeviceRGB" => Some(PdfColorSpace::Rgb),
-            b"DeviceCMYK" => Some(PdfColorSpace::Cmyk),
+                b"DeviceGray" => Some(PdfColorSpace::Gray),
+                b"DeviceRGB" => Some(PdfColorSpace::Rgb { icc: None }),
+                b"DeviceCMYK" => Some(PdfColorSpace::Cmyk { icc: None }),
             _ => None,
         },
         Object::Array(array) => {
@@ -11095,13 +11120,13 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                     })
                 }
                 b"ICCBased" => {
-                    let (_, stream) = doc.dereference(array.get(1)?).ok()?;
-                    let stream = stream.as_stream().ok()?;
+                    let stream = dereference_stream(doc, array.get(1)?)?;
                     let components = stream.dict.get(b"N").and_then(Object::as_i64).unwrap_or(3);
+                    let icc = icc_profile(doc, object);
                     Some(match components {
                         1 => PdfColorSpace::Gray,
-                        4 => PdfColorSpace::Cmyk,
-                        _ => PdfColorSpace::Rgb,
+                        4 => PdfColorSpace::Cmyk { icc },
+                        _ => PdfColorSpace::Rgb { icc },
                     })
                 }
                 b"CalRGB" => {
@@ -11155,7 +11180,7 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                         .map(|transform| PdfColorSpace::CalRgb {
                             transform: Arc::new(transform),
                         })
-                        .or(Some(PdfColorSpace::Rgb))
+                        .or(Some(PdfColorSpace::Rgb { icc: None }))
                 }
                 b"CalGray" => {
                     // pdfium's CPDF_CalGray::GetRGB is the identity — the
@@ -11523,7 +11548,7 @@ fn parse_shading(
         .get(b"ColorSpace")
         .ok()
         .and_then(|object| parse_color_space(doc, object))
-        .unwrap_or(PdfColorSpace::Rgb);
+        .unwrap_or(PdfColorSpace::Rgb { icc: None });
     let extend = dict
         .get_deref(b"Extend", doc)
         .and_then(Object::as_array)
@@ -11541,7 +11566,7 @@ fn parse_shading(
     // pdfium samples axial/radial functions at 256 positions; a coarser
     // raster aliases stitching functions whose segments are narrower than
     // the sample step.
-    let cmyk = matches!(color_space, PdfColorSpace::Cmyk);
+    let cmyk = matches!(color_space, PdfColorSpace::Cmyk { .. });
     let mut stops = Vec::with_capacity(2048);
     let mut cmyk_stops = cmyk.then(|| Vec::with_capacity(2048));
     for index in 0..=2047 {
@@ -12277,8 +12302,8 @@ fn parse_mesh_shading(
         .get(b"ColorSpace")
         .ok()
         .and_then(|object| parse_color_space(doc, object))
-        .unwrap_or(PdfColorSpace::Rgb);
-    let cmyk = matches!(color_space, PdfColorSpace::Cmyk);
+        .unwrap_or(PdfColorSpace::Rgb { icc: None });
+    let cmyk = matches!(color_space, PdfColorSpace::Cmyk { .. });
     let function = dict
         .get(b"Function")
         .ok()
@@ -12841,7 +12866,7 @@ fn parse_sampled_shading(
         .get(b"ColorSpace")
         .ok()
         .and_then(|object| parse_color_space(doc, object))
-        .unwrap_or(PdfColorSpace::Rgb);
+        .unwrap_or(PdfColorSpace::Rgb { icc: None });
     let steps_x = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize)
         .max(128)
         .clamp(1, 512);
@@ -12850,7 +12875,7 @@ fn parse_sampled_shading(
         .clamp(1, 512);
     let width = steps_x + 1;
     let height = steps_y + 1;
-    let cmyk = matches!(color_space, PdfColorSpace::Cmyk);
+    let cmyk = matches!(color_space, PdfColorSpace::Cmyk { .. });
     let mut pixels = Vec::with_capacity(width * height * 4);
     let mut cmyk_pixels = cmyk.then(|| Vec::with_capacity(width * height * 4));
     // Row 0 is the domain's y minimum; DrawOp::Shading::flip_y places it at
@@ -14833,6 +14858,107 @@ end
         );
     }
 
+    /// A one-page document whose /CS1 is the given /ICCBased profile.
+    fn page_with_icc_space(profile: Vec<u8>, n: i64, content: &str) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => n }, profile));
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    /// The fill and stroke colours of every path op, in order.
+    fn page_fills_and_strokes(doc: &Document, page_id: ObjectId) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let mut interpreter = Interpreter::for_page(doc, page_id, 1, PageBox::default());
+        interpreter.run_page(doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let mut fills = Vec::new();
+        let mut strokes = Vec::new();
+        for op in &list.ops {
+            if let DrawOp::Path { fill, stroke, .. } = op {
+                if let Some(fill) = fill {
+                    fills.push(*fill);
+                }
+                if let Some(stroke) = stroke {
+                    strokes.push(*stroke);
+                }
+            }
+        }
+        (fills, strokes)
+    }
+
+    fn rgb_channels(rgb: [u8; 3]) -> [f32; 3] {
+        [
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+        ]
+    }
+
+    #[test]
+    fn an_iccbased_cmyk_fill_and_stroke_use_the_profile() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let transform = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile)
+            .expect("parse default_cmyk");
+        let (doc, page_id) = page_with_icc_space(
+            profile,
+            4,
+            "/CS1 cs 0 1 0 0 scn 0 0 100 100 re f /CS1 CS 0 0 0 1 SCN 0 0 100 100 m 100 0 l S",
+        );
+        let (fills, strokes) = page_fills_and_strokes(&doc, page_id);
+        let fill = *fills.last().expect("a filled path");
+        assert_eq!(&fill[..3], &rgb_channels(transform.apply([0, 255, 0, 0])));
+        let stroke = *strokes.last().expect("a stroked path");
+        assert_eq!(&stroke[..3], &rgb_channels(transform.apply([0, 0, 0, 255])));
+    }
+
+    #[test]
+    fn an_iccbased_rgb_fill_uses_the_profile() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_rgb.icc")
+        else {
+            return;
+        };
+        let transform =
+            torcular_render::icc::IccTransform::parse(&profile).expect("parse default_rgb");
+        let (doc, page_id) = page_with_icc_space(profile, 3, "/CS1 cs 1 0 0 scn 0 0 100 100 re f");
+        let (fills, _strokes) = page_fills_and_strokes(&doc, page_id);
+        let fill = *fills.last().expect("a filled path");
+        assert_eq!(&fill[..3], &rgb_channels(transform.apply([255, 0, 0])));
+    }
+
     #[test]
     fn a_transparency_group_resets_alpha_but_honours_inner_gs() {
         // The caller's 50% alpha belongs to the group buffer, so the group
@@ -15038,7 +15164,7 @@ end
     #[test]
     fn indexed_color_space_maps_palette_entries() {
         let space = PdfColorSpace::Indexed {
-            base: Box::new(PdfColorSpace::Rgb),
+            base: Box::new(PdfColorSpace::Rgb { icc: None }),
             palette: Arc::new(vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.5, 0.0]]),
         };
         assert_eq!(space.to_rgba(&[0.0]), [1.0, 0.0, 0.0, 1.0]);
@@ -15049,7 +15175,7 @@ end
     #[test]
     fn separation_uses_its_tint_transform() {
         let space = PdfColorSpace::Separation {
-            alternate: Box::new(PdfColorSpace::Cmyk),
+            alternate: Box::new(PdfColorSpace::Cmyk { icc: None }),
             tint: Some(ShadingFunction::Type4 {
                 program: parse_postscript("0 0 3 -1 roll"),
                 outputs: 4,
@@ -20181,7 +20307,7 @@ mod cal_rgb_tests {
                 }),
             ]),
         );
-        assert!(matches!(space, Some(PdfColorSpace::Rgb)));
+        assert!(matches!(space, Some(PdfColorSpace::Rgb { .. })));
     }
 }
 
