@@ -6710,10 +6710,9 @@ struct RichLine {
     break_style: RichStyle,
 }
 
-/// The /RC body as styled paragraphs when it carries inline styles or
-/// paragraph properties.  Returns None when everything is plain, so the
-/// stage-1 one-line-per-paragraph path stays in charge of unstyled bodies
-/// (and of /Contents).
+/// The /RC body as styled paragraphs.  Returns None only when the annotation
+/// has no /RC at all, in which case the legacy one-line path lays out
+/// /Contents.
 fn free_text_styled_document(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
@@ -6735,18 +6734,12 @@ fn free_text_styled_document(
         .map(crate::metadata::decode_pdf_string)
         .unwrap_or_default();
     let (base, ds_props) = rich_default_style(&ds, body_size);
-    let paragraphs = rich_text_styled(&rc, &base, &ds_props, body_size);
-    let styled = base != RichStyle::default()
-        || ds_props != RichParagraphProps::default()
-        || paragraphs.iter().any(|paragraph| {
-            paragraph.props != ds_props
-                || paragraph
-                    .segments
-                    .iter()
-                    .flat_map(|segment| segment.runs.iter())
-                    .any(|run| run.style != base)
-        });
-    styled.then_some(paragraphs)
+    // The reference parses every /RC body through the rich layout, even when
+    // it carries no style deltas (FromAnnotation -> ParseRichContent).  The
+    // legacy one-line path is only for annotations without /RC (their
+    // /Contents, measured separately), so returning None here would put a
+    // plain /RC document in the wrong layout.
+    Some(rich_text_styled(&rc, &base, &ds_props, body_size))
 }
 
 /// The /DS declaration list: the character style and the paragraph
@@ -15910,9 +15903,10 @@ end
             "/F1 0 Tf 0 0 0 rg",
             [100, 100, 300, 500],
         );
-        // In a tall box the width decides: 4 x 667/1000 x 70 = 186.8 fits
-        // 196, the next ladder step at 80 needs 213.4.
-        assert!(content.contains("/F1 70 Tf"), "{content}");
+        // The rich layout wraps, so even the largest ladder step fits: at
+        // 144pt "AAAA" breaks into two 192pt lines inside the 196pt plate.
+        assert!(content.contains("/F1 144 Tf"), "{content}");
+        assert_eq!(content.matches(" Tj\n").count(), 2, "{content}");
     }
 
     #[test]
