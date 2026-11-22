@@ -2637,7 +2637,10 @@ impl Interpreter {
                             let tint = image
                                 .image_mask
                                 .then(|| with_alpha(self.fill, self.fill_alpha));
-                            let ink = if image.color_space == ImageColorSpace::Cmyk {
+                            let ink = if image.color_space == ImageColorSpace::Cmyk
+                            || (image.color_space == ImageColorSpace::Indexed
+                                && image.cmyk_palette.is_some())
+                        {
                                 self.ink
                             } else {
                                 None
@@ -2695,7 +2698,10 @@ impl Interpreter {
                         let tint = image
                             .image_mask
                             .then(|| with_alpha(self.fill, self.fill_alpha));
-                        let ink = if image.color_space == ImageColorSpace::Cmyk {
+                        let ink = if image.color_space == ImageColorSpace::Cmyk
+                            || (image.color_space == ImageColorSpace::Indexed
+                                && image.cmyk_palette.is_some())
+                        {
                             self.ink
                         } else {
                             None
@@ -14922,7 +14928,6 @@ end
         let space = PdfColorSpace::Indexed {
             base: Box::new(PdfColorSpace::Rgb),
             palette: Arc::new(vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.5, 0.0]]),
-            cmyk_palette: None,
         };
         assert_eq!(space.to_rgba(&[0.0]), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(space.to_rgba(&[1.0]), [0.0, 0.5, 0.0, 1.0]);
@@ -20893,6 +20898,89 @@ mod page_group_tests {
                 "BitsPerComponent" => 8,
             },
             vec![0, 255, 0, 0],
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs q 100 0 0 100 0 0 cm /Im1 Do Q"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, k, .. }] = display_list.ops.as_slice() else {
+            panic!("expected two ink passes, got {:?}", display_list.ops);
+        };
+        let ink_of = |ops: &[DrawOp]| -> Option<InkPass> {
+            ops.iter().find_map(|op| match op {
+                DrawOp::Image { ink, .. } => *ink,
+                DrawOp::Clip { ops, .. } => ops.iter().find_map(|op| match op {
+                    DrawOp::Image { ink, .. } => *ink,
+                    _ => None,
+                }),
+                _ => None,
+            })
+        };
+        assert_eq!(ink_of(cmy), Some(InkPass::Cmy));
+        assert_eq!(ink_of(k), Some(InkPass::K));
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
+    }
+
+    #[test]
+    fn a_cmyk_page_group_tints_an_indexed_cmyk_image() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let lookup_id = doc.add_object(Stream::new(
+            dictionary! {},
+            vec![0, 255, 0, 0, 0, 0, 0, 0],
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => vec![
+                    Object::Name("Indexed".into()),
+                    Object::Name("DeviceCMYK".into()),
+                    Object::Integer(1),
+                    Object::Reference(lookup_id),
+                ],
+                "BitsPerComponent" => 8,
+            },
+            vec![0],
         ));
         let state_id = doc.add_object(dictionary! {
             "Type" => "ExtGState",
