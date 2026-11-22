@@ -20,7 +20,7 @@ freetype-text = []
 freetype-hinting = []
 # Link the system HarfBuzz for RTL/complex shaping.  Off by default: the
 # default build stays pure Rust, and the wasm target has no libharfbuzz.
-harfbuzz = []
+harfbuzz = ["dep:torcular-harfbuzz"]
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
@@ -35,6 +35,7 @@ rustc-hash = "2.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"
 stet-fonts = "0.8"
+torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
 # so the face is needed even when outline hinting is off.  FreeType is a C

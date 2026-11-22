@@ -14,6 +14,8 @@ pub mod cmap;
 pub mod font;
 mod glyphnames_agl;
 pub mod forms;
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
 pub mod labels;
 pub mod links;
