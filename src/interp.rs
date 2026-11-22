@@ -272,7 +272,7 @@ fn image_ink_supported(image: &ImageData) -> bool {
         && !image.image_mask
         && !image.lab
         && image.bits_per_component == 8
-        && image.matte.is_none()
+        && (image.matte.is_none() || image.smask.is_some())
         && image.icc.is_none()
         && image.palette.is_none()
         && image.mask_ranges.is_none()
