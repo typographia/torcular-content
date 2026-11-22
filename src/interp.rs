@@ -6973,6 +6973,25 @@ fn emit_callout_ending(
 /// the plate edge, or hard-break a word wider than the plate.  This is the
 /// Latin subset of CPDF_RichTextLayout's break iterator (no bidi, no CJK
 /// line-break classes); every run keeps its own style across the split.
+fn cjk_closing(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}' | '\u{FF1A}'
+            | '\u{FF1B}' | '\u{FF1F}' | '\u{FF01}' | '\u{FF09}' | '\u{3011}'
+            | '\u{300D}' | '\u{300F}' | '\u{3009}' | '\u{300B}' | '\u{3015}'
+            | '\u{FF3D}' | '\u{FF3B}' | '\u{201D}' | '\u{2019}'
+    )
+}
+
+fn cjk_opening(character: char) -> bool {
+    matches!(
+        character,
+        '\u{FF08}' | '\u{3010}' | '\u{300C}' | '\u{300E}' | '\u{3008}'
+            | '\u{300A}' | '\u{3014}' | '\u{FF5B}' | '\u{FF3B}' | '\u{201C}'
+            | '\u{2018}'
+    )
+}
+
 fn wrap_rich_paragraph(
     runs: &[RichRun],
     width: f64,
@@ -7028,7 +7047,17 @@ fn wrap_rich_paragraph(
     while index < chars.len() {
         let step = char_width(chars[index].0, &chars[index].1);
         if current + step > width + 1e-6 && index > start {
-            let break_at = space.filter(|&at| at > start).unwrap_or(index);
+            let mut break_at = space.filter(|&at| at > start).unwrap_or(index);
+            if space.is_none() {
+                // Kinsoku: never start a line with closing punctuation and
+                // never end one with an opening bracket.
+                if break_at > start + 1 && cjk_closing(chars[break_at].0) {
+                    break_at -= 1;
+                }
+                if break_at > start + 1 && cjk_opening(chars[break_at - 1].0) {
+                    break_at -= 1;
+                }
+            }
             emit(&chars[start..break_at], &mut lines);
             start = if break_at < index { break_at + 1 } else { index };
             while start < chars.len() && chars[start].0 == ' ' {
@@ -13997,6 +14026,17 @@ end
                 .any(|font| font.base_name.contains("Times")),
             "the Times face must be a resource"
         );
+    }
+
+    #[test]
+    fn cjk_kinsoku_classes_cover_the_common_punctuation() {
+        assert!(cjk_closing('。'));
+        assert!(cjk_closing('）'));
+        assert!(cjk_closing('、'));
+        assert!(cjk_opening('「'));
+        assert!(cjk_opening('（'));
+        assert!(!cjk_closing('一'));
+        assert!(!cjk_opening('一'));
     }
 
     #[test]
