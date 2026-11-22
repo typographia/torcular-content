@@ -7557,6 +7557,7 @@ fn wrap_rich_paragraph(
     indent: f64,
     body_size: f64,
     font: &Font,
+    faces: &HashMap<(Option<String>, bool, bool), Arc<Font>>,
 ) -> Vec<RichLine> {
     let mut chars: Vec<(char, RichStyle)> = Vec::new();
     for run in runs {
@@ -7565,9 +7566,13 @@ fn wrap_rich_paragraph(
         }
     }
     let char_width = |character: char, style: &RichStyle| {
+        let face = faces
+            .get(&(style.family.clone(), style.bold, style.italic))
+            .map(|face| face.as_ref())
+            .unwrap_or(font);
         free_text_line_width(
             &character.to_string(),
-            font,
+            face,
             style.size.unwrap_or(body_size),
         )
     };
@@ -7930,55 +7935,56 @@ fn auto_rich_size(
         144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
         35.0, 30.0, 25.0, 20.0, 18.0, 14.0, 12.0, 10.0, 9.0, 8.0, 6.0, 4.0,
     ];
-    let metric_style = |style: &RichStyle| {
-        let mut style = style.clone();
-        style.colour = None;
-        style.underline = false;
-        style.word_underline = false;
-        style.line_through = false;
-        style
-    };
-    let mut style: Option<RichStyle> = None;
+    // The reference refuses the ladder only when a run overrides its size or
+    // script; different families are laid out and measured with their own
+    // faces.
+    let mut faces: HashMap<(Option<String>, bool, bool), Arc<Font>> = HashMap::new();
+    faces.insert((None, false, false), Arc::clone(font));
     for paragraph in paragraphs {
         for segment in &paragraph.segments {
             for run in &segment.runs {
                 if run.style.size.is_some() || run.style.script.is_some() {
                     return 12.0;
                 }
-                let current = metric_style(&run.style);
-                match &style {
-                    None => style = Some(current),
-                    Some(first) if *first != current => return 12.0,
-                    _ => {}
+                let key = (
+                    run.style.family.clone(),
+                    run.style.bold,
+                    run.style.italic,
+                );
+                if faces.contains_key(&key) {
+                    continue;
                 }
+                let base = key
+                    .0
+                    .clone()
+                    .unwrap_or_else(|| font.base_name.to_string());
+                let name = rich_base_font(&base, key.1, key.2);
+                faces.insert(
+                    key,
+                    Arc::new(Font::from_dict_with_search(
+                        doc,
+                        &dictionary! {
+                            "Type" => "Font",
+                            "Subtype" => "Type1",
+                            "BaseFont" => Object::Name(name.into()),
+                        },
+                        search,
+                    )),
+                );
             }
         }
     }
-    let Some(style) = style else {
-        return 12.0;
+    let face_of = |style: &RichStyle| {
+        faces
+            .get(&(style.family.clone(), style.bold, style.italic))
+            .unwrap_or(font)
     };
-    let face = if style.family.is_some() || style.bold || style.italic {
-        let base = style
-            .family
-            .clone()
-            .unwrap_or_else(|| font.base_name.to_string());
-        let name = rich_base_font(&base, style.bold, style.italic);
-        Arc::new(Font::from_dict_with_search(
-            doc,
-            &dictionary! {
-                "Type" => "Font",
-                "Subtype" => "Type1",
-                "BaseFont" => Object::Name(name.into()),
-            },
-            search,
-        ))
-    } else {
-        Arc::clone(font)
-    };
-    let spacing = style.letter_spacing.unwrap_or(0.0);
-    let scale = style.horz_scale;
-    let line_width = |text: &str, size: f64| {
-        (free_text_line_width(text, &face, size) + spacing * text.chars().count() as f64) * scale
+    let run_width = |run: &RichRun, size: f64| {
+        let face = face_of(&run.style);
+        let spacing = run.style.letter_spacing.unwrap_or(0.0);
+        (free_text_line_width(&run.text, face, size)
+            + spacing * run.text.chars().count() as f64)
+            * run.style.horz_scale
     };
     for size in STEPS {
         let mut height = 0.0f64;
@@ -8002,19 +8008,22 @@ fn auto_rich_size(
                 } else {
                     0.0
                 };
-                for line in wrap_rich_paragraph(&segment.runs, inner, indent, size, &face) {
+                for line in wrap_rich_paragraph(&segment.runs, inner, indent, size, font, &faces) {
                     let line_indent = if first_line { indent } else { 0.0 };
                     first_line = false;
                     let avail = (inner - line_indent).max(0.0);
                     let mut ink: f64 = line
                         .runs
                         .iter()
-                        .map(|run| line_width(&run.text, size))
+                        .map(|run| run_width(run, size))
                         .sum();
                     'trim: for run in line.runs.iter().rev() {
                         for character in run.text.chars().rev() {
                             if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
-                                ink -= line_width(&character.to_string(), size);
+                                let face = face_of(&run.style);
+                                ink -= (free_text_line_width(&character.to_string(), face, size)
+                                    + run.style.letter_spacing.unwrap_or(0.0))
+                                    * run.style.horz_scale;
                             } else {
                                 break 'trim;
                             }
@@ -8038,11 +8047,22 @@ fn auto_rich_size(
                             _ => 0.0,
                         };
                     widest = widest.max(start + ink);
+                    let mut ascent = 0.0f64;
+                    let mut descent = 0.0f64;
+                    for run in &line.runs {
+                        let face = face_of(&run.style);
+                        ascent = ascent.max(face.ascent * size);
+                        descent = descent.max(-face.descent * size);
+                    }
+                    if line.runs.is_empty() {
+                        ascent = font.ascent * size;
+                        descent = -font.descent * size;
+                    }
                     height += paragraph
                         .props
                         .line_height
                         .filter(|height| *height > 0.0)
-                        .unwrap_or((face.ascent - face.descent + 0.2) * size);
+                        .unwrap_or(ascent + descent + 0.2 * size);
                 }
             }
         }
@@ -8090,7 +8110,9 @@ fn emit_styled_free_text(
             } else {
                 0.0
             };
-            for mut line in wrap_rich_paragraph(&segment.runs, inner, indent, body_size, font) {
+            for mut line in
+                wrap_rich_paragraph(&segment.runs, inner, indent, body_size, font, &HashMap::new())
+            {
                 first_line = false;
                 line.break_style = segment.break_style.clone();
                 lines.push(line);
@@ -15750,7 +15772,7 @@ end
             text: "aa-bbbbbbbb".to_string(),
             style,
         }];
-        let lines = wrap_rich_paragraph(&runs, 25.0, 0.0, 10.0, &font);
+        let lines = wrap_rich_paragraph(&runs, 25.0, 0.0, 10.0, &font, &HashMap::new());
         let texts: Vec<String> = lines
             .iter()
             .map(|line| line.runs.iter().map(|run| run.text.as_str()).collect())
@@ -16076,6 +16098,22 @@ end
         assert!(content.contains("105 605 190 30 re"), "{content}");
         assert_eq!(bbox.left, 105_000_000);
         assert_eq!(bbox.right, 295_000_000);
+    }
+
+    #[test]
+    fn rich_auto_size_measures_mixed_families() {
+        // Different families do not disable the ladder (the reference only
+        // refuses when a run overrides its size or script); each run is
+        // measured with its own face.
+        let content = rich_content_with_rect(
+            "<body><p><span style=\"font-family:Times\">A</span><span>B</span></p></body>",
+            None,
+            "/F1 0 Tf 0 0 0 rg",
+            [100, 100, 300, 500],
+        );
+        assert!(content.contains("/FR0 144 Tf"), "{content}");
+        assert!(content.contains("/F1 144 Tf"), "{content}");
+        assert!(!content.contains("12 Tf"), "{content}");
     }
 
     #[test]
