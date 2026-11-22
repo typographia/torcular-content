@@ -195,6 +195,70 @@ fn ink_pass_color(pass: InkPass, components: &[f32]) -> [f32; 4] {
     }
 }
 
+/// Reads the four DeviceCMYK components of a shading sample, clamped.
+fn cmyk_tint(components: &[f32]) -> Option<[f32; 4]> {
+    (components.len() >= 4).then(|| {
+        [
+            components[0].clamp(0.0, 1.0),
+            components[1].clamp(0.0, 1.0),
+            components[2].clamp(0.0, 1.0),
+            components[3].clamp(0.0, 1.0),
+        ]
+    })
+}
+
+/// Rewrites a shading's RGB samples into one ink pass's complements.
+///
+/// A DeviceCMYK shading keeps its source samples (`cmyk_stops` for an
+/// axial/radial gradient, `cmyk_pixels` for a type 1 function) because
+/// `to_rgba` is many-to-one.  The pass is applied when the op is emitted,
+/// so the display list carries the same pixels the renderer would have
+/// composited in the group buffer.
+fn shading_for_ink(shading: &ShadingData, ink: Option<InkPass>) -> ShadingData {
+    let mut out = shading.clone();
+    let Some(pass) = ink else {
+        return out;
+    };
+    if let Some(cmyk_stops) = &shading.cmyk_stops {
+        for (stop, components) in out.stops.iter_mut().zip(cmyk_stops.iter()) {
+            stop.1 = ink_pass_color(pass, components);
+        }
+    }
+    if let Some(background) = shading.cmyk_background {
+        let color = ink_pass_color(pass, &background);
+        out.background = Some(color);
+        if let ShadingKind::Sampled { background, .. } = &mut out.kind {
+            *background = Some(color);
+        }
+    }
+    if let Some(pixels) = &shading.cmyk_pixels {
+        let ShadingKind::Sampled {
+            pixels: rgba, ..
+        } = &mut out.kind
+        else {
+            return out;
+        };
+        let mut tinted = Vec::with_capacity(pixels.len());
+        for pixel in pixels.chunks_exact(4) {
+            let components = [
+                f32::from(pixel[0]) / 255.0,
+                f32::from(pixel[1]) / 255.0,
+                f32::from(pixel[2]) / 255.0,
+                f32::from(pixel[3]) / 255.0,
+            ];
+            let color = ink_pass_color(pass, &components);
+            tinted.extend_from_slice(&[
+                (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                255,
+            ]);
+        }
+        *rgba = Arc::new(tinted);
+    }
+    out
+}
+
 /// Whether every mark in `ops` has a CMYK tint: solid fills and strokes do,
 /// images, shadings, patterns and soft masks do not, and a nested grey group
 /// blends in a different space.
@@ -222,6 +286,9 @@ fn ink_pass_supported(ops: &[DrawOp]) -> bool {
         DrawOp::Clip { ops, .. } => ink_pass_supported(ops),
         DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops),
         DrawOp::Image { image, ink, .. } => ink.is_some() && image_ink_supported(image),
+        // A DeviceCMYK shading carries the samples it was converted from, so
+        // the emitted op can be repainted per pass.
+        DrawOp::Shading { shading, .. } => shading.ink_supported(),
         // A tiling cell is content like any other: it was recorded under this
         // pass, so its CMYK marks already carry the pass's tint.  An RGB
         // colour, image or shading inside the cell still rejects the pass.
@@ -1667,10 +1734,14 @@ impl Interpreter {
         let tintable_image = self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
             && matches!(&op, DrawOp::Image { image, .. } if image_ink_supported(image));
+        let tintable_shading = self.ink.is_none()
+            && self.page_group == Some(PageGroup::Cmyk)
+            && matches!(&op, DrawOp::Shading { shading, .. } if shading.ink_supported());
         if self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
             && !tintable_pattern
             && !tintable_image
+            && !tintable_shading
             && !matches!(
                 op,
                 DrawOp::Path { .. }
@@ -2520,6 +2591,7 @@ impl Interpreter {
                             }
                         }
                         let flip_y = shading_flip_y(&shading, &ctm);
+                        let shading = Arc::new(shading_for_ink(&shading, self.ink));
                         self.push_op(DrawOp::Shading {
                             bbox,
                             shading,
@@ -3181,6 +3253,7 @@ impl Interpreter {
         // flip (cfx_renderdevice/skia), so the two cancel and only the
         // pattern matrix decides which way the rows run.
         let flip_y = shading_flip_y(&shading, &pattern.matrix);
+        let shading = Arc::new(shading_for_ink(&shading, self.ink));
         self.push_op(DrawOp::Shading {
             bbox: gradient_bbox,
             shading,
@@ -8878,11 +8951,24 @@ fn parse_shading(
     // pdfium samples axial/radial functions at 256 positions; a coarser
     // raster aliases stitching functions whose segments are narrower than
     // the sample step.
+    let cmyk = matches!(color_space, PdfColorSpace::Cmyk);
     let mut stops = Vec::with_capacity(2048);
+    let mut cmyk_stops = cmyk.then(|| Vec::with_capacity(2048));
     for index in 0..=2047 {
         let t = index as f32 / 2047.0;
         let components = function.eval(t);
         stops.push((t, color_space.to_rgba(&components)));
+        if let Some(cmyk_stops) = cmyk_stops.as_mut() {
+            if let Some(tint) = cmyk_tint(&components) {
+                cmyk_stops.push(tint);
+            }
+        }
+    }
+    if cmyk_stops
+        .as_ref()
+        .is_some_and(|cmyk_stops| cmyk_stops.len() != stops.len())
+    {
+        cmyk_stops = None;
     }
 
     let kind = if shading_type == 3 {
@@ -8898,22 +8984,28 @@ fn parse_shading(
             end: [values[2], values[3]],
         }
     };
-    let background = dict
+    let background_components = dict
         .get(b"Background")
         .ok()
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .map(|array| {
-            let components = array
+            array
                 .iter()
                 .filter_map(|object| {
                     doc.dereference(object)
                         .ok()
                         .and_then(|(_, object)| object.as_float().ok())
                 })
-                .collect::<Vec<_>>();
-            color_space.to_rgba(&components)
+                .collect::<Vec<_>>()
         });
+    let background = background_components
+        .as_ref()
+        .map(|components| color_space.to_rgba(components));
+    let cmyk_background = background_components
+        .as_ref()
+        .filter(|_| cmyk)
+        .and_then(|components| cmyk_tint(components));
     let bbox = dict
         .get(b"BBox")
         .ok()
@@ -8944,6 +9036,9 @@ fn parse_shading(
         extend,
         background,
         bbox,
+        cmyk_stops: cmyk_stops.map(Arc::new),
+        cmyk_background,
+        cmyk_pixels: None,
     })
 }
 
@@ -9794,6 +9889,9 @@ fn parse_mesh_shading(
         extend: [false, false],
         background: None,
         bbox: None,
+        cmyk_stops: None,
+        cmyk_background: None,
+        cmyk_pixels: None,
     })
 }
 
@@ -9926,7 +10024,9 @@ fn parse_sampled_shading(
         .clamp(1, 512);
     let width = steps_x + 1;
     let height = steps_y + 1;
+    let cmyk = matches!(color_space, PdfColorSpace::Cmyk);
     let mut pixels = Vec::with_capacity(width * height * 4);
+    let mut cmyk_pixels = cmyk.then(|| Vec::with_capacity(width * height * 4));
     // Row 0 is the domain's y minimum; DrawOp::Shading::flip_y places it at
     // the page bottom exactly when the final domain -> page y scale is
     // positive (see sampled_flip_y).
@@ -9952,9 +10052,22 @@ fn parse_sampled_shading(
                 (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
                 255,
             ]);
+            if let Some(cmyk_pixels) = cmyk_pixels.as_mut() {
+                if let Some(tint) = cmyk_tint(&components) {
+                    for value in tint {
+                        cmyk_pixels.push((value * 255.0).round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
         }
     }
-    let background = dict
+    if cmyk_pixels
+        .as_ref()
+        .is_some_and(|pixels| pixels.len() != width * height * 4)
+    {
+        cmyk_pixels = None;
+    }
+    let background_components = dict
         .get(b"Background")
         .ok()
         .and_then(|object| doc.dereference(object).ok())
@@ -9968,8 +10081,14 @@ fn parse_sampled_shading(
                         .and_then(|(_, object)| object.as_float().ok())
                 })
                 .collect::<Vec<_>>()
-        })
-        .map(|components| color_space.to_rgba(&components));
+        });
+    let background = background_components
+        .as_ref()
+        .map(|components| color_space.to_rgba(components));
+    let cmyk_background = background_components
+        .as_ref()
+        .filter(|_| cmyk)
+        .and_then(|components| cmyk_tint(components));
     Some(ShadingData {
         // The domain -> shading-space /Matrix stays on the op so the caller can
         // order the pixmap rows by the sign of the final y scale.
@@ -9994,6 +10113,9 @@ fn parse_sampled_shading(
         extend: [false, false],
         background: None,
         bbox: None,
+        cmyk_stops: None,
+        cmyk_background,
+        cmyk_pixels: cmyk_pixels.map(Arc::new),
     })
 }
 
@@ -17050,6 +17172,116 @@ mod page_group_tests {
         assert_eq!(ink_of(cmy), Some(InkPass::Cmy));
         assert_eq!(ink_of(k), Some(InkPass::K));
         assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
+    }
+
+    /// A DeviceCMYK axial shading keeps its source components, so each ink
+    /// pass can rebuild the stops as complements.  Magenta multiplied over
+    /// yellow is the same (0,1,1,0) -> (238,29,35) as the image and cell
+    /// tests; the RGB fallback would land on (237,2,0).
+    #[test]
+    fn a_cmyk_page_group_tints_a_cmyk_shading() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceCMYK",
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Function" => dictionary! {
+                "FunctionType" => 2,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+                "C1" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+                "N" => 1,
+            },
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! { "Sh1" => Object::Reference(shading_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs /Sh1 sh".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, k, .. }] = display_list.ops.as_slice() else {
+            panic!("expected two ink passes, got {:?}", display_list.ops);
+        };
+        let stops_of = |ops: &[DrawOp]| -> Option<[f32; 4]> {
+            ops.iter().find_map(|op| match op {
+                DrawOp::Shading { shading, .. } => shading.stops.first().map(|stop| stop.1),
+                DrawOp::Clip { ops, .. } => ops.iter().find_map(|op| match op {
+                    DrawOp::Shading { shading, .. } => shading.stops.first().map(|stop| stop.1),
+                    _ => None,
+                }),
+                _ => None,
+            })
+        };
+        assert_eq!(stops_of(cmy), Some([1.0, 0.0, 1.0, 1.0]));
+        assert_eq!(stops_of(k), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
+    }
+
+    /// The type 1 path stores CMYK bytes per sample; each pass must complement
+    /// them before the texture reaches the rasteriser.
+    #[test]
+    fn sampled_shading_pixels_are_complemented_per_pass() {
+        let shading = ShadingData {
+            kind: ShadingKind::Sampled {
+                bounds: Rect::new(0, 0, 1_000_000, 1_000_000),
+                clip: None,
+                background: None,
+                width: 1,
+                height: 1,
+                bottom_up: true,
+                pixels: Arc::new(vec![237, 2, 140, 255]),
+            },
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            stops: Vec::new(),
+            extend: [false, false],
+            background: None,
+            bbox: None,
+            cmyk_stops: None,
+            cmyk_background: None,
+            cmyk_pixels: Some(Arc::new(vec![0, 255, 0, 0])),
+        };
+        let pixels = |pass| match shading_for_ink(&shading, Some(pass)).kind {
+            ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
+            _ => panic!("expected a sampled shading"),
+        };
+        assert_eq!(pixels(InkPass::Cmy), vec![255, 0, 255, 255]);
+        assert_eq!(pixels(InkPass::K), vec![255, 255, 255, 255]);
     }
 
     #[test]
