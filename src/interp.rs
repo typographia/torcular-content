@@ -6533,6 +6533,8 @@ struct RichStyle {
     size: Option<f64>,
     colour: Option<Vec<f64>>,
     underline: bool,
+    word_underline: bool,
+    line_through: bool,
     family: Option<String>,
     bold: bool,
     italic: bool,
@@ -6547,6 +6549,8 @@ impl Default for RichStyle {
             size: None,
             colour: None,
             underline: false,
+            word_underline: false,
+            line_through: false,
             family: None,
             bold: false,
             italic: false,
@@ -6718,8 +6722,18 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
                 }
             }
             "text-decoration" => {
-                if value.to_ascii_lowercase().contains("underline") {
-                    style.underline = true;
+                for token in value.split_whitespace() {
+                    match token.to_ascii_lowercase().as_str() {
+                        "none" => {
+                            style.underline = false;
+                            style.word_underline = false;
+                            style.line_through = false;
+                        }
+                        "underline" => style.underline = true,
+                        "line-through" => style.line_through = true,
+                        "word" => style.word_underline = true,
+                        _ => {}
+                    }
                 }
             }
             "font-family" => {
@@ -7632,8 +7646,51 @@ fn emit_styled_free_text(
                     x + run_width,
                     baseline + rise - 0.44 * descent,
                     0.16 * descent,
-                    colour,
+                    colour.clone(),
                 ));
+            }
+            if run.style.word_underline || run.style.line_through {
+                let ascent = face.ascent * size;
+                let descent = -face.descent * size;
+                if run.style.word_underline {
+                    let mut cursor = x;
+                    let mut word_start: Option<f64> = None;
+                    for character in run.text.chars() {
+                        let width = free_text_line_width(&character.to_string(), face, size);
+                        if character == ' ' || character == '\u{00A0}' {
+                            if let Some(start) = word_start.take() {
+                                decorations.push((
+                                    start,
+                                    cursor,
+                                    baseline + rise - 0.44 * descent,
+                                    0.16 * descent,
+                                    colour.clone(),
+                                ));
+                            }
+                        } else {
+                            word_start.get_or_insert(cursor);
+                        }
+                        cursor += width;
+                    }
+                    if let Some(start) = word_start {
+                        decorations.push((
+                            start,
+                            cursor,
+                            baseline + rise - 0.44 * descent,
+                            0.16 * descent,
+                            colour.clone(),
+                        ));
+                    }
+                }
+                if run.style.line_through {
+                    decorations.push((
+                        x,
+                        x + run_width,
+                        baseline + rise + 0.39 * ascent,
+                        0.04 * ascent,
+                        colour,
+                    ));
+                }
             }
             x += run_width;
         }
@@ -14287,7 +14344,7 @@ end
             "Subtype" => "FreeText",
             "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
             "RC" => Object::string_literal(
-                "<body><p><span style=\"font-size:18pt;color:#ff0000\">Red</span>                 <span style=\"text-decoration:underline\">A</span></p></body>"
+                "<body><p><span style=\"font-size:18pt;color:#ff0000\">Red</span>                 <span style=\"text-decoration:underline line-through\">A</span></p></body>"
             ),
             "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
             "Q" => 0,
@@ -14315,8 +14372,8 @@ end
         assert!(content.contains("/F1 10 Tf"), "{content}");
         assert!(content.contains("Tm (Red) Tj"), "{content}");
         assert!(content.contains("Tm (A) Tj"), "{content}");
-        // The underline decoration is stroked after ET.
-        assert!(content.contains(" l S"), "{content}");
+        // Underline and line-through are stroked after ET.
+        assert!(content.matches(" l S").count() >= 2, "{content}");
     }
 
     #[test]
