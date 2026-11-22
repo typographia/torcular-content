@@ -6041,10 +6041,11 @@ fn push_show_text_justified(
     font: &Font,
     size: f64,
     extra: f64,
+    horz_scale: f64,
 ) {
     let is_space = |character: char| matches!(character, ' ' | '\u{00A0}' | '\u{3000}');
     let spaces = text.chars().filter(|character| is_space(*character)).count();
-    if extra <= 0.0 || spaces == 0 || size <= 0.0 {
+    if extra <= 0.0 || spaces == 0 || size <= 0.0 || horz_scale <= 0.0 {
         push_show_text(content, text, font);
         return;
     }
@@ -6069,7 +6070,8 @@ fn push_show_text_justified(
             }
         }
     }
-    let adjustment = -extra * 1000.0 / size;
+    // Tz multiplies text space, so divide the desired point advance by it.
+    let adjustment = -extra * 1000.0 / (size * horz_scale);
     content.push('[');
     for (piece, bytes) in pieces.iter().zip(encoded.iter()) {
         push_encoded_string(content, bytes, font);
@@ -6640,6 +6642,8 @@ struct RichStyle {
     letter_spacing: Option<f64>,
     /// 1 = superscript, -1 = subscript (vertical-align).
     script: Option<i8>,
+    /// xfa-font-horizontal-scale, 1.0 = 100%.
+    horz_scale: f64,
 }
 
 impl Default for RichStyle {
@@ -6655,6 +6659,7 @@ impl Default for RichStyle {
             italic: false,
             letter_spacing: None,
             script: None,
+            horz_scale: 1.0,
         }
     }
 }
@@ -7110,6 +7115,15 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
                     "sub" => Some(-1),
                     _ => None,
                 };
+            }
+            "xfa-font-horizontal-scale" => {
+                let lower = value.trim().to_ascii_lowercase();
+                let percent = lower.strip_suffix('%').unwrap_or(&lower);
+                if let Ok(percent) = percent.parse::<f64>() {
+                    if percent > 0.0 {
+                        style.horz_scale = percent / 100.0;
+                    }
+                }
             }
             _ => {}
         }
@@ -7814,6 +7828,7 @@ fn emit_hb_run(
     baseline: f64,
     spacing: f64,
     space_extra: f64,
+    horz_scale: f64,
     rtl: bool,
     colour: &[f64],
     search: &crate::substitute::FontSearch,
@@ -7853,6 +7868,8 @@ fn emit_hb_run(
         content.push(' ');
         content.push_str(&appearance_number(size));
         content.push_str(" Tf\n");
+        content.push_str(&appearance_number(horz_scale * 100.0));
+        content.push_str(" Tz\n");
         content.push_str(&appearance_colour_string(colour, true));
         content.push_str("1 0 0 1 ");
         write_point(
@@ -7863,7 +7880,7 @@ fn emit_hb_run(
             ),
         );
         content.push_str(&format!(" Tm <{:04X}> Tj\n", glyph.glyph_id));
-        x += advance + spacing;
+        x += (advance + spacing) * horz_scale;
         if run
             .text
             .get(glyph.cluster as usize..)
@@ -8104,7 +8121,8 @@ fn emit_styled_free_text(
                             free_text_line_width(&run.text, face, size)
                         }
                     };
-                    base + spacing * run.text.chars().count() as f64
+                    (base + spacing * run.text.chars().count() as f64)
+                        * run.style.horz_scale
                 })
                 .collect::<Vec<_>>();
             let width: f64 = widths.iter().sum();
@@ -8126,7 +8144,9 @@ fn emit_styled_free_text(
                 let spacing = run.style.letter_spacing.unwrap_or(0.0);
                 for character in run.text.chars().rev() {
                     if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
-                        ink -= free_text_line_width(&character.to_string(), face, size) + spacing;
+                        ink -= (free_text_line_width(&character.to_string(), face, size)
+                            + spacing)
+                            * run.style.horz_scale;
                     } else {
                         break 'trim;
                     }
@@ -8202,6 +8222,7 @@ fn emit_styled_free_text(
                     baseline + rise,
                     spacing,
                     extra,
+                    run.style.horz_scale,
                     run_rtl,
                     &colour,
                     search,
@@ -8232,11 +8253,20 @@ fn emit_styled_free_text(
                 run.style.letter_spacing.unwrap_or(0.0),
             ));
             content.push_str(" Tc\n");
+            content.push_str(&appearance_number(run.style.horz_scale * 100.0));
+            content.push_str(" Tz\n");
             content.push_str(&appearance_colour_string(&colour, true));
             content.push_str("1 0 0 1 ");
             write_point(content, (x, baseline + rise));
             content.push_str(" Tm ");
-            push_show_text_justified(content, &run.text, face, size, extra);
+            push_show_text_justified(
+                content,
+                &run.text,
+                face,
+                size,
+                extra,
+                run.style.horz_scale,
+            );
             if run.style.underline {
                 let descent = -face.descent * size;
                 decorations.push((
@@ -8254,7 +8284,9 @@ fn emit_styled_free_text(
                     let mut cursor = x;
                     let mut word_start: Option<f64> = None;
                     for character in run.text.chars() {
-                        let width = free_text_line_width(&character.to_string(), face, size);
+                        let width =
+                            free_text_line_width(&character.to_string(), face, size)
+                                * run.style.horz_scale;
                         if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
                             if let Some(start) = word_start.take() {
                                 decorations.push((
@@ -15134,7 +15166,7 @@ end
         let mut fonts = BTreeMap::new();
         fonts.insert(b"F1".to_vec(), hb_font);
         let mut rc = vec![0xFEu8, 0xFF];
-        for unit in "<body><p><span style=\"color:#000000\">אבג</span></p></body>"
+        for unit in "<body><p><span style=\"color:#000000;xfa-font-horizontal-scale:50%\">אבג</span></p></body>"
             .encode_utf16()
         {
             rc.extend_from_slice(&unit.to_be_bytes());
@@ -15158,6 +15190,7 @@ end
         .expect("generated RTL free text");
         let content = String::from_utf8(form.content.to_vec()).unwrap();
         assert!(content.contains("/HB0 12 Tf"), "{content}");
+        assert!(content.contains("50 Tz"), "{content}");
         assert!(content.contains(" Tj\n") && content.contains('<'), "{content}");
         assert!(form.resources.fonts.contains_key(b"HB0".as_slice()));
     }
@@ -15475,6 +15508,22 @@ JUST<<{justified}>>");
         // A justified line still starts at the left edge.
         let x = tm_positions(&justified)[0].0;
         assert!((x - tm_positions(&left)[0].0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rich_text_applies_horizontal_scale() {
+        let normal = rich_content(
+            "<body><p style=\"text-align:right\">AAAA</p></body>",
+            None,
+        );
+        let scaled = rich_content(
+            "<body><p style=\"text-align:right\"><span style=\"xfa-font-horizontal-scale:50%\">AAAA</span></p></body>",
+            None,
+        );
+        assert!(normal.contains("100 Tz"), "{normal}");
+        assert!(scaled.contains("50 Tz"), "{scaled}");
+        // Half the advance means the right-aligned line starts further right.
+        assert!(tm_positions(&scaled)[0].0 > tm_positions(&normal)[0].0);
     }
 
     #[test]
