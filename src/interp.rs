@@ -13,9 +13,9 @@ use std::sync::Arc;
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
-    BlendMode, ClipStroke, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, ImageData, ImageFilter,
-    InkPass, PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
-    TilingPatternData,
+    BlendMode, ClipStroke, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace, ImageData,
+    ImageFilter, InkPass, PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin,
+    StrokeStyle, TilingPatternData,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -119,7 +119,7 @@ struct ExtGState {
 
 type ExtGStateMap = FxHashMap<Vec<u8>, ExtGState>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FormGroup {
     /// `/Group /I`: the group starts from an empty backdrop.
     isolated: bool,
@@ -133,6 +133,9 @@ struct FormGroup {
     /// `/Group /CS` is DeviceCMYK and the group is isolated: its elements
     /// blend in CMYK, which the interpreter records as two ink passes.
     cmyk: bool,
+    /// The `/ICCBased` profile behind `cmyk`, when the group's /CS is one.
+    /// The combined tints convert through it instead of the device table.
+    icc: Option<Arc<IccProfile>>,
 }
 
 /// The colour space of the page's own transparency group, when it names a
@@ -151,19 +154,19 @@ enum PageGroup {
 }
 
 /// Reads the page dictionary's `/Group` (ISO 32000-1 Table 145).
-fn page_group(doc: &Document, page: &torcular_syntax::Dictionary) -> Option<PageGroup> {
+fn page_group(
+    doc: &Document,
+    page: &torcular_syntax::Dictionary,
+) -> Option<(PageGroup, Option<Arc<IccProfile>>)> {
     let group = page.get_deref(b"Group", doc).ok()?.as_dict().ok()?;
     if group.get_deref(b"S", doc).ok()?.as_name().ok()? != b"Transparency" {
         return None;
     }
-    let components = group
-        .get_deref(b"CS", doc)
-        .ok()
-        .and_then(|space| parse_color_space(doc, &space))
-        .map(|space| space.components())?;
+    let space = group.get_deref(b"CS", doc).ok()?;
+    let components = parse_color_space(doc, &space).map(|space| space.components())?;
     match components {
-        1 => Some(PageGroup::Gray),
-        4 => Some(PageGroup::Cmyk),
+        1 => Some((PageGroup::Gray, None)),
+        4 => Some((PageGroup::Cmyk, icc_profile(doc, &space))),
         _ => None,
     }
 }
@@ -499,6 +502,8 @@ pub struct Interpreter {
     /// The page's own transparency group, when it is isolated and names a
     /// non-RGB space (ISO 32000-1 11.4.7; Table 145).
     page_group: Option<PageGroup>,
+    /// The `/ICCBased` profile behind a CMYK page group, if it has one.
+    page_group_icc: Option<Arc<IccProfile>>,
     /// The page content's two ink recordings, when the page group is CMYK.
     page_ink: Option<(Vec<DrawOp>, Vec<DrawOp>)>,
     /// How many ops the page content contributed before the annotation
@@ -733,6 +738,7 @@ impl Interpreter {
             ink: None,
             ink_unsupported: false,
             page_group: None,
+            page_group_icc: None,
             page_ink: None,
             page_ink_possible: false,
             page_content_ops: 0,
@@ -1007,10 +1013,12 @@ impl Interpreter {
     }
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
-        self.page_group = doc
+        let page_group = doc
             .get_dictionary(page_id)
             .ok()
             .and_then(|page| page_group(doc, page));
+        self.page_group = page_group.as_ref().map(|(group, _)| *group);
+        self.page_group_icc = page_group.and_then(|(_, icc)| icc);
         self.page_ink_possible = self.page_group == Some(PageGroup::Cmyk);
         let content = doc.get_page_content(page_id);
         self.run_streaming(&content)?;
@@ -1099,6 +1107,7 @@ impl Interpreter {
                 blend: BlendMode::Normal,
                 cmy,
                 k,
+                icc: self.page_group_icc.clone(),
             });
             ops.extend(list.ops.split_off(split));
             list.ops = ops;
@@ -1454,7 +1463,7 @@ impl Interpreter {
                 gray: false,
             });
         }
-        if let Some(group) = form.group {
+        if let Some(group) = form.group.clone() {
             // A transparency group's content starts with alpha 1, blend
             // Normal and no soft mask (cpdf_contentparser.cpp:128-133 clears
             // them for a group), and the group as a whole is what the mask
@@ -1495,6 +1504,7 @@ impl Interpreter {
                         blend: saved_blend,
                         cmy,
                         k,
+                        icc: group.icc.clone(),
                     }),
                     None => self.push_frame_to_parent(normal),
                 }
@@ -5340,15 +5350,10 @@ fn form_data(
             // blend in, and Table 145 makes it an isolated-group
             // property - a non-isolated group blends in its parent's
             // space, so its /CS is ignored.
-            let components = isolated
-                .then(|| {
-                    group
-                        .get_deref(b"CS", doc)
-                        .ok()
-                        .and_then(|space| parse_color_space(doc, &space))
-                        .map(|space| space.components())
-                })
-                .flatten();
+            let space = isolated.then(|| group.get_deref(b"CS", doc).ok()).flatten();
+            let components = space
+                .and_then(|space| parse_color_space(doc, space))
+                .map(|space| space.components());
             FormGroup {
                 isolated,
                 knockout: group
@@ -5357,6 +5362,13 @@ fn form_data(
                     .unwrap_or(false),
                 gray: components == Some(1),
                 cmyk: components == Some(4),
+                // An ICCBased /CS keeps its profile so the combined inks
+                // convert through it rather than the device table.
+                icc: if components == Some(4) {
+                    space.and_then(|space| icc_profile(doc, space))
+                } else {
+                    None
+                },
             }
         });
     let bbox = stream
@@ -13190,6 +13202,25 @@ fn icc_based_components(doc: &Document, array: &[Object]) -> Option<i64> {
     stream.dict.get(b"N").and_then(Object::as_i64).ok()
 }
 
+/// Parses an `/ICCBased` colour-space array into its profile.  `None` for a
+/// different space, an unreadable stream or an unsupported channel count.
+fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
+    let array = space.as_array().ok()?;
+    if array.first().and_then(|object| object.as_name().ok()) != Some(b"ICCBased") {
+        return None;
+    }
+    let stream = dereference_stream(doc, array.get(1)?)?;
+    let components = stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
+    let data = stream.get_plain_content().ok()?;
+    match components {
+        3 => torcular_render::icc::IccTransform::parse(&data)
+            .map(|transform| Arc::new(IccProfile::Rgb(transform))),
+        4 => torcular_render::cmyk_icc::CmykIccTransform::parse(&data)
+            .map(|transform| Arc::new(IccProfile::Cmyk(transform))),
+        _ => None,
+    }
+}
+
 fn image_data_depth(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
@@ -13412,21 +13443,7 @@ fn image_data_depth(
             .unwrap_or_else(|_| stream.content.clone())
     };
 
-    let icc = color_object
-        .and_then(|object| object.as_array().ok())
-        .filter(|array| array.first().and_then(|object| object.as_name().ok()) == Some(b"ICCBased"))
-        .and_then(|array| {
-            let stream = dereference_stream(doc, array.get(1)?)?;
-            let components = stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
-            let data = stream.get_plain_content().ok()?;
-            match components {
-                3 => torcular_render::icc::IccTransform::parse(&data)
-                    .map(|transform| Arc::new(torcular_render::IccProfile::Rgb(transform))),
-                4 => torcular_render::cmyk_icc::CmykIccTransform::parse(&data)
-                    .map(|transform| Arc::new(torcular_render::IccProfile::Cmyk(transform))),
-                _ => None,
-            }
-        });
+    let icc = color_object.and_then(|object| icc_profile(doc, object));
 
     let interpolate = stream
         .dict
@@ -20867,6 +20884,68 @@ mod page_group_tests {
                 assert_eq!(k.len(), 2);
             }
             other => panic!("expected two ink passes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cmyk_page_group_icc_reaches_the_display_list() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! {
+                "N" => 4,
+                "Alternate" => "DeviceCMYK",
+            },
+            profile,
+        ));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 1 0 0 k 0 0 100 100 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        match list.ops.as_slice() {
+            [DrawOp::CmykGroup { icc: Some(icc), .. }] => {
+                assert!(
+                    matches!(icc.as_ref(), IccProfile::Cmyk(_)),
+                    "expected a CMYK profile, got {icc:?}"
+                );
+            }
+            other => panic!("expected an ICC CMYK group, got {other:?}"),
         }
     }
 
