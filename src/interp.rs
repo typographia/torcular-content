@@ -8782,17 +8782,18 @@ fn generated_free_text_appearance(
         ));
     // A callout bakes the turn inline (a q cm around the box and text) and
     // keeps the form upright; every other shape uses it as the form matrix.
+    let rotation_matrix = rotation.map(|(degrees, [left, bottom, right, top])| {
+        turn_about(((left + right) / 2.0, (bottom + top) / 2.0), degrees)
+    });
     let callout_matrix = if callout.is_some() {
-        rotation.map(|(degrees, [left, bottom, right, top])| {
-            turn_about(((left + right) / 2.0, (bottom + top) / 2.0), degrees)
-        })
+        rotation_matrix
     } else {
         None
     };
     let form_matrix = if callout.is_some() {
         Matrix::IDENTITY
     } else {
-        callout_matrix.unwrap_or(Matrix::IDENTITY)
+        rotation_matrix.unwrap_or(Matrix::IDENTITY)
     };
     let footprint = match callout_matrix {
         Some(matrix) => transform_rect(shape_rect, matrix),
