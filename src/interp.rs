@@ -8371,8 +8371,48 @@ fn generated_free_text_appearance(
             (cx - half_width, cy - half_height, cx + half_width, cy + half_height)
         };
 
+    let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
     let mut maps = generated_appearance_maps(annotation, BlendMode::Normal);
     maps.fonts.insert(da.font.clone(), Arc::clone(&font));
+
+    // /DS refines the /DA defaults: size and colour first, then the face
+    // request (family, weight, italic).  This is the same cascade the rich
+    // path uses; the plain /Contents path takes the character properties and
+    // text-align, but not margins/indent/line-height (those need a paragraph
+    // and the rich path has one).
+    let ds_text = annotation
+        .get_deref(b"DS", doc)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(crate::metadata::decode_pdf_string)
+        .unwrap_or_default();
+    let (ds_style, ds_props) =
+        rich_default_style(&ds_text, if da.size > 0.0 { da.size } else { 12.0 });
+    let plain_face = ds_style.family.is_some() || ds_style.bold || ds_style.italic;
+    let (plain_font, plain_alias) = if plain_face {
+        let base = ds_style
+            .family
+            .clone()
+            .unwrap_or_else(|| font.base_name.to_string());
+        let name = rich_base_font(&base, ds_style.bold, ds_style.italic);
+        let dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => Object::Name(name.into()),
+        };
+        let face = Arc::new(Font::from_dict_with_search(doc, &dict, search));
+        let alias = b"DS0".to_vec();
+        maps.fonts.insert(alias.clone(), Arc::clone(&face));
+        (face, alias)
+    } else {
+        (Arc::clone(&font), da.font.clone())
+    };
+    let plain_size = ds_style.size.unwrap_or(da.size);
+    let plain_colour = ds_style
+        .colour
+        .clone()
+        .unwrap_or_else(|| colour.clone());
+    let plain_align = ds_props.align.unwrap_or(align);
     let mut content = String::from("/GS gs\n");
 
     let annotation_colour_value = annotation_colour(doc, annotation, b"C");
@@ -8443,7 +8483,6 @@ fn generated_free_text_appearance(
         }
     }
 
-    let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
     let body_size = if da.size > 0.0 { da.size } else { 12.0 };
     if let Some(styled) = free_text_styled_document(doc, annotation, body_size) {
         emit_styled_free_text(
@@ -8471,7 +8510,7 @@ fn generated_free_text_appearance(
     };
     // /DA size 0 searches CPVT's ladder, largest first, for the size whose
     // block fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
-    let mut size = da.size;
+    let mut size = plain_size;
     if size <= 0.0 {
         const AUTO_SIZE_STEPS: [f64; 25] = [
             144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
@@ -8479,10 +8518,10 @@ fn generated_free_text_appearance(
         ];
         for candidate in AUTO_SIZE_STEPS {
             size = candidate;
-            let line_height = (font.ascent - font.descent + 0.2) * candidate;
+            let line_height = (plain_font.ascent - plain_font.descent + 0.2) * candidate;
             let widest = lines
                 .iter()
-                .map(|line| free_text_line_width(line, &font, candidate))
+                .map(|line| free_text_line_width(line, &plain_font, candidate))
                 .fold(0.0, f64::max);
             if lines.len() as f64 * line_height <= plate_height + 0.01
                 && widest <= plate_width + 0.01
@@ -8491,8 +8530,8 @@ fn generated_free_text_appearance(
             }
         }
     }
-    let ascent = font.ascent * size;
-    let descent = -font.descent * size;
+    let ascent = plain_font.ascent * size;
+    let descent = -plain_font.descent * size;
     let line_box = ascent + descent + 0.2 * size;
     // A plain box centres its block on the plate (measured on 100- and
     // 300-point boxes; the source's GetVerticalAlign default of kTop is not
@@ -8506,16 +8545,16 @@ fn generated_free_text_appearance(
         appearance_number(plate_width),
         appearance_number(plate_top - plate_bottom)
     ));
-    content.push_str(&String::from_utf8_lossy(&da.font));
+    content.push_str(&String::from_utf8_lossy(&plain_alias));
     content.push(' ');
     content.push_str(&appearance_number(size));
     content.push_str(" Tf\n");
-    content.push_str(&appearance_colour_string(&colour, true));
+    content.push_str(&appearance_colour_string(&plain_colour, true));
     for (index, line) in lines.iter().enumerate() {
-        let line_width = free_text_line_width(line, &font, size);
+        let line_width = free_text_line_width(line, &plain_font, size);
         let slack = (plate_width - line_width).max(0.0);
         let x = plate_left
-            + match align {
+            + match plain_align {
                 1 => slack / 2.0,
                 2 => slack,
                 _ => 0.0,
@@ -8525,7 +8564,7 @@ fn generated_free_text_appearance(
         content.push_str("1 0 0 1 ");
         write_point(&mut content, (x, baseline));
         content.push_str(" Tm ");
-        push_show_text(&mut content, line, &font);
+        push_show_text(&mut content, line, &plain_font);
     }
     content.push_str("ET\nQ\nEMC\n");
     }
@@ -15340,6 +15379,47 @@ end
         )
         .expect("generated rich text");
         String::from_utf8(form.content.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn plain_contents_takes_the_ds_style() {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "Contents" => Object::string_literal("Hi"),
+            "DS" => Object::string_literal("font: bold Times 20pt;text-align:center"),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated plain /Contents with /DS");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("/DS0 20 Tf"), "{content}");
+        assert!(
+            form.resources
+                .fonts
+                .values()
+                .any(|font| font.base_name.contains("Times")),
+            "the /DS face must be a resource"
+        );
+        assert!(tm_positions(&content)[0].0 > 102.0, "{content}");
     }
 
     #[test]
