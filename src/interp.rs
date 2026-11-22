@@ -6435,6 +6435,9 @@ struct RichStyle {
     size: Option<f64>,
     colour: Option<Vec<f64>>,
     underline: bool,
+    family: Option<String>,
+    bold: bool,
+    italic: bool,
 }
 
 impl Default for RichStyle {
@@ -6443,6 +6446,9 @@ impl Default for RichStyle {
             size: None,
             colour: None,
             underline: false,
+            family: None,
+            bold: false,
+            italic: false,
         }
     }
 }
@@ -6523,12 +6529,16 @@ fn rich_text_styled(xml: &str) -> Vec<Vec<RichRun>> {
                             }
                         }
                     }
-                    "u" => {
+                    "b" | "i" | "u" => {
                         if closing {
                             style = stack.pop().unwrap_or_default();
                         } else {
                             stack.push(style.clone());
-                            style.underline = true;
+                            match name.as_str() {
+                                "b" => style.bold = true,
+                                "i" => style.italic = true,
+                                _ => style.underline = true,
+                            }
                         }
                     }
                     _ => {}
@@ -6607,6 +6617,31 @@ fn apply_rich_style(css: &str, style: &mut RichStyle) {
             "text-decoration" => {
                 if value.to_ascii_lowercase().contains("underline") {
                     style.underline = true;
+                }
+            }
+            "font-family" => {
+                let family = value
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|character| character == '"' || character == '\'')
+                    .to_string();
+                if !family.is_empty() {
+                    style.family = Some(family);
+                }
+            }
+            "font-weight" => {
+                let lower = value.to_ascii_lowercase();
+                let numeric = lower.parse::<u32>().unwrap_or(0);
+                if lower.contains("bold") || numeric >= 600 {
+                    style.bold = true;
+                }
+            }
+            "font-style" => {
+                let lower = value.to_ascii_lowercase();
+                if lower.contains("italic") || lower.contains("oblique") {
+                    style.italic = true;
                 }
             }
             _ => {}
@@ -6998,43 +7033,129 @@ fn wrap_rich_paragraph(
     lines
 }
 
+fn rich_family_name(family: &str) -> String {
+    let lower = family.to_ascii_lowercase();
+    if lower.contains("helvetica")
+        || lower.contains("arial")
+        || lower.contains("sans")
+    {
+        "Helvetica".to_string()
+    } else if lower.contains("times") || lower.contains("serif") {
+        "Times".to_string()
+    } else if lower.contains("courier") || lower.contains("mono") {
+        "Courier".to_string()
+    } else {
+        family.to_string()
+    }
+}
+
+fn rich_base_font(family: &str, bold: bool, italic: bool) -> String {
+    let family = rich_family_name(family);
+    match (family.as_str(), bold, italic) {
+        ("Helvetica", false, false) => "Helvetica".to_string(),
+        ("Helvetica", true, false) => "Helvetica-Bold".to_string(),
+        ("Helvetica", false, true) => "Helvetica-Oblique".to_string(),
+        ("Helvetica", true, true) => "Helvetica-BoldOblique".to_string(),
+        ("Times", false, false) => "Times-Roman".to_string(),
+        ("Times", true, false) => "Times-Bold".to_string(),
+        ("Times", false, true) => "Times-Italic".to_string(),
+        ("Times", true, true) => "Times-BoldItalic".to_string(),
+        ("Courier", false, false) => "Courier".to_string(),
+        ("Courier", true, false) => "Courier-Bold".to_string(),
+        ("Courier", false, true) => "Courier-Oblique".to_string(),
+        ("Courier", true, true) => "Courier-BoldOblique".to_string(),
+        _ => match (bold, italic) {
+            (true, true) => format!("{family}-BoldItalic"),
+            (true, false) => format!("{family}-Bold"),
+            (false, true) => format!("{family}-Italic"),
+            (false, false) => family,
+        },
+    }
+}
+
 /// Draws styled /RC lines: one Tf/Tm/Tj group per run, with underline
-/// decorations stroked after ET (cpdf_appearancegenerator_freetext.cpp:550-800).
 fn emit_styled_free_text(
     content: &mut String,
     lines: &[Vec<RichRun>],
     da: &DefaultAppearance,
-    font: &Font,
+    font: &Arc<Font>,
     plate_left: f64,
     plate_bottom: f64,
     plate_right: f64,
     plate_top: f64,
     align: i64,
+    doc: &Document,
+    search: &crate::substitute::FontSearch,
+    fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
 ) {
     let body_size = if da.size > 0.0 { da.size } else { 12.0 };
     let plate_width = (plate_right - plate_left).max(0.0);
     let plate_height = (plate_top - plate_bottom).max(0.0);
     let mut wrapped: Vec<Vec<RichRun>> = Vec::new();
     for paragraph in lines {
-        wrapped.extend(wrap_rich_paragraph(
-            paragraph,
-            plate_width,
-            body_size,
-            font,
-        ));
+        wrapped.extend(wrap_rich_paragraph(paragraph, plate_width, body_size, font));
     }
     let lines = &wrapped;
-    let metrics = |size: f64| {
-        let ascent = font.ascent * size;
-        let descent = -font.descent * size;
-        (ascent, descent, ascent + descent + 0.2 * size)
-    };
+    // Resolve one face per (family, bold, italic), adding a resource alias for
+    // each non-body face.  Family names go through the same substitution
+    // search as /DA, and bold/italic become the standard base-font suffixes.
+    let mut faces: HashMap<(Option<String>, bool, bool), (Vec<u8>, Arc<Font>)> = HashMap::new();
+    faces.insert((None, false, false), (da.font.clone(), Arc::clone(font)));
+    let mut next_alias = 0usize;
+    for line in lines {
+        for run in line {
+            let key = (
+                run.style.family.clone(),
+                run.style.bold,
+                run.style.italic,
+            );
+            if faces.contains_key(&key) {
+                continue;
+            }
+            let base = key.0.clone().unwrap_or_else(|| {
+                font.base_name
+                    .split('+')
+                    .next_back()
+                    .unwrap_or("Helvetica")
+                    .to_string()
+            });
+            let name = rich_base_font(&base, key.1, key.2);
+            let dict = dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => Object::Name(name.into()),
+            };
+            let face = Arc::new(Font::from_dict_with_search(doc, &dict, search));
+            let alias = format!("FR{next_alias}").into_bytes();
+            next_alias += 1;
+            fonts.insert(alias.clone(), Arc::clone(&face));
+            faces.insert(key, (alias, face));
+        }
+    }
     let line_metrics = |line: &Vec<RichRun>| {
         let mut max_size = body_size;
+        let mut ascent: f64 = 0.0;
+        let mut descent: f64 = 0.0;
         for run in line {
-            max_size = max_size.max(run.style.size.unwrap_or(body_size));
+            let size = run.style.size.unwrap_or(body_size);
+            max_size = max_size.max(size);
+            let key = (
+                run.style.family.clone(),
+                run.style.bold,
+                run.style.italic,
+            );
+            let face = faces
+                .get(&key)
+                .map(|(_, face)| face)
+                .unwrap_or(font);
+            ascent = ascent.max(face.ascent * size);
+            descent = descent.max(-face.descent * size);
         }
-        metrics(max_size)
+        if line.is_empty() {
+            ascent = font.ascent * body_size;
+            descent = -font.descent * body_size;
+        }
+        (ascent, descent, ascent + descent + 0.2 * max_size)
     };
     let block_height: f64 = lines.iter().map(|line| line_metrics(line).2).sum();
     let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
@@ -7056,7 +7177,17 @@ fn emit_styled_free_text(
         let widths = line
             .iter()
             .map(|run| {
-                free_text_line_width(&run.text, font, run.style.size.unwrap_or(body_size))
+                let size = run.style.size.unwrap_or(body_size);
+                let key = (
+                    run.style.family.clone(),
+                    run.style.bold,
+                    run.style.italic,
+                );
+                let face = faces
+                    .get(&key)
+                    .map(|(_, face)| face)
+                    .unwrap_or(font);
+                free_text_line_width(&run.text, face, size)
             })
             .collect::<Vec<_>>();
         let width: f64 = widths.iter().sum();
@@ -7070,8 +7201,14 @@ fn emit_styled_free_text(
         let baseline = plate_top - top_offset - cursor - ascent;
         for (run, run_width) in line.iter().zip(widths.iter()) {
             let size = run.style.size.unwrap_or(body_size);
+            let key = (
+                run.style.family.clone(),
+                run.style.bold,
+                run.style.italic,
+            );
+            let (alias, face) = faces.get(&key).expect("resolved above");
             content.push_str("/");
-            content.push_str(&String::from_utf8_lossy(&da.font));
+            content.push_str(&String::from_utf8_lossy(alias));
             content.push(' ');
             content.push_str(&appearance_number(size));
             content.push_str(" Tf\n");
@@ -7083,7 +7220,7 @@ fn emit_styled_free_text(
             escape_pdf_string(&run.text, content);
             content.push_str(") Tj\n");
             if run.style.underline {
-                let descent = -font.descent * size;
+                let descent = -face.descent * size;
                 decorations.push((
                     x,
                     x + run_width,
@@ -7112,6 +7249,7 @@ fn emit_styled_free_text(
     }
     content.push_str("Q\nEMC\n");
 }
+
 
 /// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
 /// the /C background, the solid border ring, and /Contents wrapped into the
@@ -7252,6 +7390,9 @@ fn generated_free_text_appearance(
             plate_right,
             plate_top,
             align,
+            doc,
+            search,
+            &mut maps.fonts,
         );
     } else {
     let plate_width = (plate_right - plate_left).max(0.0);
@@ -13770,6 +13911,47 @@ end
         assert!(content.contains("Tm (A) Tj"), "{content}");
         // The underline decoration is stroked after ET.
         assert!(content.contains(" l S"), "{content}");
+    }
+
+    #[test]
+    fn free_text_rich_runs_resolve_their_family_weight_and_italic() {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 300.into(), 640.into()],
+            "RC" => Object::string_literal(
+                "<body><p><span style=\"font-family:Times;font-weight:bold;font-style:italic\">T</span></p></body>"
+            ),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated rich faces");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(content.contains("/FR0 "), "{content}");
+        assert!(
+            form.resources
+                .fonts
+                .values()
+                .any(|font| font.base_name.contains("Times")),
+            "the Times face must be a resource"
+        );
     }
 
     #[test]
