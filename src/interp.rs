@@ -7313,6 +7313,72 @@ fn rich_base_font(family: &str, bold: bool, italic: bool) -> String {
     }
 }
 
+/// Feature-gated HarfBuzz glyph emission.  Positions every glyph with its own
+/// Tm and a 2-byte Identity-H code, so the Identity font's W array can stay
+/// empty (DW only).  Returns the x after the run.
+#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+fn emit_hb_run(
+    content: &mut String,
+    run: &RichRun,
+    face_font: &Arc<Font>,
+    size: f64,
+    start_x: f64,
+    baseline: f64,
+    spacing: f64,
+    colour: &[f64],
+    search: &crate::substitute::FontSearch,
+    fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
+    cache: &mut HashMap<(usize, usize, u32), (Vec<u8>, f64)>,
+    next_alias: &mut usize,
+) -> Option<f64> {
+    let first = run.text.chars().next()? as u32;
+    let (face, index, _, _) = face_font.render_face(first, face_font.code_len)?;
+    let upem = f64::from(torcular_harfbuzz::units_per_em(&face, index)?);
+    let glyphs = torcular_harfbuzz::shape(&run.text, &face, index, false)?;
+    if glyphs.iter().any(|glyph| glyph.glyph_id > 0xFFFF) {
+        return None;
+    }
+    let key = (
+        Arc::as_ptr(&face) as *const u8 as usize,
+        face.len(),
+        index,
+    );
+    let alias = if let Some((alias, _)) = cache.get(&key) {
+        alias.clone()
+    } else {
+        let name = format!("TorcularHB{next_alias}");
+        let font = identity_h_font(&face, index, &name, &[], face_font, search)?;
+        let alias = format!("HB{next_alias}").into_bytes();
+        *next_alias += 1;
+        fonts.insert(alias.clone(), font);
+        cache.insert(key, (alias.clone(), upem));
+        alias
+    };
+    let alias = String::from_utf8_lossy(&alias).into_owned();
+    let mut x = start_x;
+    for glyph in &glyphs {
+        let advance = f64::from(glyph.x_advance) / upem * size;
+        content.push_str("/");
+        content.push_str(&alias);
+        content.push(' ');
+        content.push_str(&appearance_number(size));
+        content.push_str(" Tf\n");
+        content.push_str(&appearance_colour_string(colour, true));
+        content.push_str("1 0 0 1 ");
+        write_point(
+            content,
+            (
+                x + f64::from(glyph.x_offset) / upem * size,
+                baseline + f64::from(glyph.y_offset) / upem * size,
+            ),
+        );
+        content.push_str(&format!(" Tm <{:04X}> Tj\n", glyph.glyph_id));
+        x += advance + spacing;
+    }
+    Some(x)
+}
+
 /// Draws styled /RC lines: one Tf/Tm/Tj group per run, with underline
 fn emit_styled_free_text(
     content: &mut String,
@@ -7391,6 +7457,10 @@ fn emit_styled_free_text(
             _ => 0.0,
         }
     };
+    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+    let mut hb_cache: HashMap<(usize, usize, u32), (Vec<u8>, f64)> = HashMap::new();
+    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+    let mut hb_next_alias = 0usize;
     let line_metrics = |line: &Vec<RichRun>| {
         let mut max_size = body_size;
         let mut ascent: f64 = 0.0;
@@ -7480,6 +7550,38 @@ fn emit_styled_free_text(
                 run.style.italic,
             );
             let (alias, face) = faces.get(&key).expect("resolved above");
+            let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
+            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+            {
+                let spacing = run.style.letter_spacing.unwrap_or(0.0);
+                if let Some(end) = emit_hb_run(
+                    content,
+                    run,
+                    face,
+                    size,
+                    x,
+                    baseline + rise,
+                    spacing,
+                    &colour,
+                    search,
+                    fonts,
+                    &mut hb_cache,
+                    &mut hb_next_alias,
+                ) {
+                    if run.style.underline {
+                        let descent = -face.descent * size;
+                        decorations.push((
+                            x,
+                            end,
+                            baseline + rise - 0.44 * descent,
+                            0.16 * descent,
+                            colour,
+                        ));
+                    }
+                    x = end;
+                    continue;
+                }
+            }
             content.push_str("/");
             content.push_str(&String::from_utf8_lossy(alias));
             content.push(' ');
@@ -7489,7 +7591,6 @@ fn emit_styled_free_text(
                 run.style.letter_spacing.unwrap_or(0.0),
             ));
             content.push_str(" Tc\n");
-            let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
             content.push_str(&appearance_colour_string(&colour, true));
             content.push_str("1 0 0 1 ");
             write_point(content, (x, baseline + rise));
