@@ -220,6 +220,10 @@ fn ink_pass_supported(ops: &[DrawOp]) -> bool {
         DrawOp::Path { .. } | DrawOp::Glyph { .. } => true,
         DrawOp::Clip { ops, .. } => ink_pass_supported(ops),
         DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops),
+        // A tiling cell is content like any other: it was recorded under this
+        // pass, so its CMYK marks already carry the pass's tint.  An RGB
+        // colour, image or shading inside the cell still rejects the pass.
+        DrawOp::TilingPattern { pattern, .. } => ink_pass_supported(&pattern.cell.ops),
         _ => false,
     })
 }
@@ -1646,10 +1650,21 @@ impl Interpreter {
             return;
         }
         // A page blending in CMYK can only be recorded as two ink passes when
-        // every mark has a CMYK tint; an image, a shading or a pattern makes
-        // it fall back, and then the two extra interpretations are skipped.
+        // every mark has a CMYK tint; an image, a shading or an unsupported
+        // pattern makes it fall back, and then the two extra interpretations
+        // are skipped.
+        // A tiling cell is content, so a pattern whose cell has only CMYK
+        // marks is tintable too (checked here so a cell with an image or a
+        // shading still skips the two extra interpretations).
+        let tintable_pattern = self.ink.is_none()
+            && self.page_group == Some(PageGroup::Cmyk)
+            && matches!(
+                &op,
+                DrawOp::TilingPattern { pattern, .. } if ink_pass_supported(&pattern.cell.ops)
+            );
         if self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
+            && !tintable_pattern
             && !matches!(
                 op,
                 DrawOp::Path { .. }
@@ -16834,6 +16849,111 @@ mod page_group_tests {
             }
             other => panic!("expected two ink passes, got {other:?}"),
         }
+    }
+
+    /// A tiling cell is content, not an opaque image: its CMYK marks were
+    /// recorded under each ink pass, so the group can blend it in CMYK.  The
+    /// magenta cell must be complemented per pass (CMY -> [1,0,1], K -> white)
+    /// for the two buffers to combine into the original tint.
+    #[test]
+    fn a_cmyk_page_group_tints_a_tiling_pattern_cell() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+                "Resources" => Dictionary::default(),
+            },
+            b"0 1 0 0 k 0 0 10 10 re f".to_vec(),
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "BM" => "Multiply",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 0 1 0 k 0 0 100 100 re f /GS1 gs /Pattern cs /P1 scn 0 0 100 100 re f"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+
+        fn path_fill(ops: &[DrawOp]) -> Option<[f32; 4]> {
+            for op in ops {
+                match op {
+                    DrawOp::Path { fill: Some(fill), .. } => return Some(*fill),
+                    DrawOp::Clip { ops, .. } => {
+                        if let Some(fill) = path_fill(ops) {
+                            return Some(fill);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        fn cell_fill(ops: &[DrawOp]) -> Option<[f32; 4]> {
+            for op in ops {
+                match op {
+                    DrawOp::TilingPattern { pattern, .. } => return path_fill(&pattern.cell.ops),
+                    DrawOp::Clip { ops, .. } => {
+                        if let Some(fill) = cell_fill(ops) {
+                            return Some(fill);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        match display_list.ops.as_slice() {
+            [DrawOp::CmykGroup { cmy, k, .. }] => {
+                assert_eq!(cell_fill(cmy), Some([1.0, 0.0, 1.0, 1.0]), "cmy={cmy:?}");
+                assert_eq!(cell_fill(k), Some([1.0, 1.0, 1.0, 1.0]), "k={k:?}");
+            }
+            other => panic!("expected two ink passes, got {other:?}"),
+        }
+        // Magenta multiplied onto yellow is red in CMYK (0,1,1,0), which the
+        // pdfium table renders as (238,29,35).  The RGB fallback blends the
+        // already-converted magenta (237,2,140) with yellow and lands on
+        // (237,2,0), so the pixel tells the two paths apart.
+        assert_eq!(painted_pixel_at(&display_list, 55, 155), [238, 29, 35, 255]);
     }
 
     #[test]
