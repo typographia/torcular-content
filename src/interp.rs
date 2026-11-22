@@ -6913,6 +6913,91 @@ fn emit_callout_ending(
     content.push_str("Q\n");
 }
 
+/// Greedy word wrap for one styled paragraph: break at the last space before
+/// the plate edge, or hard-break a word wider than the plate.  This is the
+/// Latin subset of CPDF_RichTextLayout's break iterator (no bidi, no CJK
+/// line-break classes); every run keeps its own style across the split.
+fn wrap_rich_paragraph(
+    runs: &[RichRun],
+    width: f64,
+    body_size: f64,
+    font: &Font,
+) -> Vec<Vec<RichRun>> {
+    let mut chars: Vec<(char, RichStyle)> = Vec::new();
+    for run in runs {
+        for character in run.text.chars() {
+            chars.push((character, run.style.clone()));
+        }
+    }
+    let char_width = |character: char, style: &RichStyle| {
+        free_text_line_width(
+            &character.to_string(),
+            font,
+            style.size.unwrap_or(body_size),
+        )
+    };
+    let mut lines: Vec<Vec<RichRun>> = Vec::new();
+    let mut emit = |slice: &[(char, RichStyle)], lines: &mut Vec<Vec<RichRun>>| {
+        let mut line: Vec<RichRun> = Vec::new();
+        for (character, style) in slice {
+            if let Some(last) = line.last_mut() {
+                if last.style == *style {
+                    last.text.push(*character);
+                    continue;
+                }
+            }
+            line.push(RichRun {
+                text: character.to_string(),
+                style: style.clone(),
+            });
+        }
+        while let Some(last) = line.last_mut() {
+            while last.text.ends_with(' ') {
+                last.text.pop();
+            }
+            if last.text.is_empty() {
+                line.pop();
+            } else {
+                break;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    };
+    let mut start = 0usize;
+    let mut space: Option<usize> = None;
+    let mut current = 0.0f64;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let step = char_width(chars[index].0, &chars[index].1);
+        if current + step > width + 1e-6 && index > start {
+            let break_at = space.filter(|&at| at > start).unwrap_or(index);
+            emit(&chars[start..break_at], &mut lines);
+            start = if break_at < index { break_at + 1 } else { index };
+            while start < chars.len() && chars[start].0 == ' ' {
+                start += 1;
+            }
+            index = start;
+            space = None;
+            current = 0.0;
+            continue;
+        }
+        if chars[index].0 == ' ' {
+            space = Some(index);
+        }
+        current += step;
+        index += 1;
+    }
+    if start < chars.len() {
+        emit(&chars[start..], &mut lines);
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+    lines
+}
+
 /// Draws styled /RC lines: one Tf/Tm/Tj group per run, with underline
 /// decorations stroked after ET (cpdf_appearancegenerator_freetext.cpp:550-800).
 fn emit_styled_free_text(
@@ -6927,6 +7012,18 @@ fn emit_styled_free_text(
     align: i64,
 ) {
     let body_size = if da.size > 0.0 { da.size } else { 12.0 };
+    let plate_width = (plate_right - plate_left).max(0.0);
+    let plate_height = (plate_top - plate_bottom).max(0.0);
+    let mut wrapped: Vec<Vec<RichRun>> = Vec::new();
+    for paragraph in lines {
+        wrapped.extend(wrap_rich_paragraph(
+            paragraph,
+            plate_width,
+            body_size,
+            font,
+        ));
+    }
+    let lines = &wrapped;
     let metrics = |size: f64| {
         let ascent = font.ascent * size;
         let descent = -font.descent * size;
@@ -6940,8 +7037,6 @@ fn emit_styled_free_text(
         metrics(max_size)
     };
     let block_height: f64 = lines.iter().map(|line| line_metrics(line).2).sum();
-    let plate_width = (plate_right - plate_left).max(0.0);
-    let plate_height = (plate_top - plate_bottom).max(0.0);
     let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
     content.push_str("/Tx BMC\nq\n");
     write_point(content, (plate_left, plate_bottom));
@@ -13675,6 +13770,44 @@ end
         assert!(content.contains("Tm (A) Tj"), "{content}");
         // The underline decoration is stroked after ET.
         assert!(content.contains(" l S"), "{content}");
+    }
+
+    #[test]
+    fn free_text_rich_runs_wrap_at_the_plate_width() {
+        let (mut doc, page_id) = page_with_text("");
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![100.into(), 600.into(), 140.into(), 640.into()],
+            "RC" => Object::string_literal(
+                "<body><p><span style=\"color:#ff0000\">A A A A A A A A A A A A</span></p></body>"
+            ),
+            "DA" => Object::string_literal("/F1 10 Tf 0 0 0 rg"),
+            "Q" => 0,
+        });
+        let fonts = page_resource_maps(
+            &doc,
+            page_id,
+            &crate::substitute::FontSearch::default(),
+            false,
+            &mut FontCache::new(),
+        )
+        .fonts;
+        let rect = Rect::new(100_000_000, 600_000_000, 140_000_000, 640_000_000);
+        let (form, _bbox) = generated_free_text_appearance(
+            &doc,
+            doc.get_dictionary(annot_id).unwrap(),
+            rect,
+            &fonts,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("generated wrapped free text");
+        let content = String::from_utf8(form.content.to_vec()).unwrap();
+        assert!(
+            content.matches(" Tj\n").count() >= 2,
+            "expected wrapped lines: {content}"
+        );
+        assert!(content.contains("1 0 0 rg"), "{content}");
     }
 
     #[test]
