@@ -15978,6 +15978,24 @@ end
     }
 
     #[test]
+    fn unstyled_rc_uses_the_rich_layout() {
+        // /RC without any style delta must still take the rich layout: it
+        // wraps and starts at the top of the plate.  The legacy one-line
+        // path is only for /Contents (which collapses to one centred line).
+        let body = "A ".repeat(40);
+        let rich = rich_content(&format!("<body><p>{body}</p></body>"), None);
+        assert!(rich.matches(" Tj\n").count() >= 2, "{rich}");
+        let plain = plain_content("", &body);
+        assert_eq!(plain.matches(" Tj\n").count(), 1, "{plain}");
+
+        // A single line isolates the vertical rule: the rich block is
+        // top-aligned, /Contents stays centred.
+        let rich_y = tm_positions(&rich_content("<body><p>A</p></body>", None))[0].1;
+        let plain_y = tm_positions(&plain_content("", "A"))[0].1;
+        assert!(rich_y > plain_y + 5.0, "{rich_y} {plain_y}");
+    }
+
+    #[test]
     fn rich_text_aligns_paragraphs() {
         // Three routes to a paragraph property: /DS, a span (where Acrobat
         // writes it) and the paragraph tag itself.
