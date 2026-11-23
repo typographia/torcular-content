@@ -15562,9 +15562,15 @@ end
         assert_eq!(fills.len(), 3, "{fills:?}");
         assert_eq!(&fills[0][..3], &rgb_channels(perceptual));
         assert_eq!(&fills[1][..3], &rgb_channels(relative));
-        // Absolute colorimetric uses the relative table until white-point
-        // adaptation is implemented.
-        assert_eq!(&fills[2][..3], &rgb_channels(relative));
+        // Absolute colorimetric uses the relative table plus the lcms white
+        // point scaling (mediaWhite/D50); default_cmyk's wtpt is not D50, so
+        // it differs from relative.
+        let absolute = transform.apply_with_intent([0, 255, 0, 0], 3);
+        assert_ne!(
+            absolute, relative,
+            "absolute intent adapts the media white point"
+        );
+        assert_eq!(&fills[2][..3], &rgb_channels(absolute));
     }
 
     #[test]
