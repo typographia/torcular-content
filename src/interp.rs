@@ -3011,7 +3011,7 @@ impl Interpreter {
                     // them without threading the page document through.
                     let scratch = Document::new();
                     let defaults = self.scoped_default_color_spaces();
-                    if let Some(image) = image_data_depth(&scratch, stream, &defaults, 0).map(Arc::new)
+                    if let Some(image) = image_data_depth(&scratch, stream, &defaults, None, 0).map(Arc::new)
                     {
                         let bbox = unit_square_bbox(self.core.ctm);
                         let tint = image
@@ -5120,7 +5120,37 @@ fn extend_xobjects(
             continue;
         }
         if let Some(images) = images.as_deref_mut() {
-            if let Some(image) = image_data(doc, stream, defaults) {
+            // A /ColorSpace that names a resource entry is resolved here so
+            // the image parser sees the array/name it stands for.  Device
+            // names and the abbreviations are stock spaces, not entries.
+            let color_override = match stream.dict.get(b"ColorSpace") {
+                Ok(Object::Name(cs_name))
+                    if !matches!(
+                        cs_name.as_slice(),
+                        b"DeviceGray"
+                            | b"DeviceRGB"
+                            | b"DeviceCMYK"
+                            | b"G"
+                            | b"RGB"
+                            | b"CMYK"
+                    ) =>
+                {
+                    resource
+                        .get_deref(b"ColorSpace", doc)
+                        .ok()
+                        .and_then(|object| object.as_dict().ok())
+                        .and_then(|spaces| spaces.get(cs_name.as_slice()).ok())
+                        .and_then(|object| {
+                            doc.dereference(object)
+                                .ok()
+                                .map(|(_, object)| object.clone())
+                        })
+                }
+                _ => None,
+            };
+            if let Some(image) =
+                image_data(doc, stream, defaults, color_override.as_ref())
+            {
                 images.insert(name.to_vec(), Arc::new(image));
             }
         }
@@ -13851,8 +13881,9 @@ fn image_data(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
     defaults: &DefaultColorSpaces,
+    color_space_override: Option<&Object>,
 ) -> Option<ImageData> {
-    image_data_depth(doc, stream, defaults, 0)
+    image_data_depth(doc, stream, defaults, color_space_override, 0)
 }
 
 fn jbig2_globals(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<Arc<Vec<u8>>> {
@@ -13921,6 +13952,49 @@ fn icc_based_components(doc: &Document, array: &[Object]) -> Option<i64> {
 
 /// Parses an `/ICCBased` colour-space array into its profile.  `None` for a
 /// different space, an unreadable stream or an unsupported channel count.
+thread_local! {
+    /// A small bounded memo of parsed ICC profiles, keyed by a 128-bit digest
+    /// of the profile bytes and its /N.  A page that repeats one profile (a
+    /// default space on every image, the same /ICCBased entry on fills and
+    /// shadings) otherwise re-parses the LUT for every use.
+    static ICC_MEMO: std::cell::RefCell<Vec<((u64, u64), Arc<IccProfile>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn icc_profile_key(data: &[u8], components: i64) -> (u64, u64) {
+    let mut first = 0xcbf2_9ce4_8422_2325u64;
+    let mut second = 0x9e37_79b9_7f4a_7c15u64;
+    for byte in data {
+        let value = u64::from(*byte);
+        first = (first ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+        second = (second.rotate_left(7) ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (first ^ components as u64, second)
+}
+
+fn icc_memo_lookup(key: (u64, u64)) -> Option<Arc<IccProfile>> {
+    ICC_MEMO.with(|memo| {
+        let memo = memo.borrow();
+        memo.iter()
+            .find(|(cached, _)| *cached == key)
+            .map(|(_, profile)| Arc::clone(profile))
+    })
+}
+
+fn icc_memo_store(key: (u64, u64), profile: Arc<IccProfile>) {
+    const LIMIT: usize = 16;
+    ICC_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.iter().any(|(cached, _)| *cached == key) {
+            return;
+        }
+        if memo.len() >= LIMIT {
+            memo.remove(0);
+        }
+        memo.push((key, profile));
+    });
+}
+
 fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
     let array = space.as_array().ok()?;
     if array.first().and_then(|object| object.as_name().ok()) != Some(b"ICCBased") {
@@ -13929,7 +14003,11 @@ fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
     let stream = dereference_stream(doc, array.get(1)?)?;
     let components = stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
     let data = stream.get_plain_content().ok()?;
-    match components {
+    let key = icc_profile_key(&data, components);
+    if let Some(profile) = icc_memo_lookup(key) {
+        return Some(profile);
+    }
+    let profile = match components {
         1 => torcular_render::icc::GrayTransform::parse(&data)
             .map(|transform| Arc::new(IccProfile::Gray(transform))),
         3 => {
@@ -13950,13 +14028,16 @@ fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
         4 => torcular_render::cmyk_icc::CmykIccTransform::parse(&data)
             .map(|transform| Arc::new(IccProfile::Cmyk(transform))),
         _ => None,
-    }
+    }?;
+    icc_memo_store(key, Arc::clone(&profile));
+    Some(profile)
 }
 
 fn image_data_depth(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
     defaults: &DefaultColorSpaces,
+    color_space_override: Option<&Object>,
     depth: usize,
 ) -> Option<ImageData> {
     if depth > 4 {
@@ -13982,7 +14063,7 @@ fn image_data_depth(
         .ok()
         .and_then(|object| object.as_bool().ok())
         .unwrap_or(false);
-    let color_object = stream.dict.get_deref(b"ColorSpace", doc).ok();
+    let color_object = color_space_override.or_else(|| stream.dict.get_deref(b"ColorSpace", doc).ok());
     let color_name = color_object.and_then(|object| match object {
         Object::Name(name) => Some(name.clone()),
         Object::Array(array) => array
@@ -14190,7 +14271,7 @@ fn image_data_depth(
 
     // A Device* name resolves through this resource scope's default space
     // (ISO 32000-1 8.6.5.6); its ICC profile converts the samples.
-    let icc = color_object
+    let mut icc = color_object
         .and_then(|object| icc_profile(doc, object))
         .or_else(|| match color_name.as_deref() {
             Some(b"DeviceGray") => defaults.gray_profile(),
@@ -14208,11 +14289,31 @@ fn image_data_depth(
                 None
             }
         });
+    if icc.is_none() && !image_mask {
+        // A /CalRGB space is a parametric CIE transform, not an ICC profile;
+        // it rides the same hook so image decoding applies it once.
+        let cal = color_object
+            .and_then(|object| parse_color_space(doc, object))
+            .and_then(|space| match space {
+                PdfColorSpace::CalRgb { transform } => Some(transform),
+                _ => None,
+            })
+            .or_else(|| match color_name.as_deref() {
+                Some(b"DeviceRGB") => match defaults.rgb() {
+                    PdfColorSpace::CalRgb { transform } => Some(transform),
+                    _ => None,
+                },
+                _ => None,
+            });
+        if let Some(transform) = cal {
+            icc = Some(Arc::new(IccProfile::CalRgb((*transform).clone())));
+        }
+    }
     if color_object.is_none() && !image_mask {
         color_space = match icc.as_deref() {
             Some(IccProfile::Gray(_)) => ImageColorSpace::Gray,
             Some(IccProfile::Cmyk(_)) => ImageColorSpace::Cmyk,
-            Some(IccProfile::Rgb(_)) => ImageColorSpace::Rgb,
+            Some(IccProfile::Rgb(_) | IccProfile::CalRgb(_)) => ImageColorSpace::Rgb,
             // A JPX codestream names its own space in the `colr` box; with
             // neither that nor an ICC profile the component count decides
             // (ISO 32000-1 Table 89 leaves /ColorSpace optional for JPX).
@@ -14303,10 +14404,10 @@ fn image_data_depth(
             })
             .filter(|values: &Arc<Vec<f32>>| !values.is_empty()),
         smask: smask_stream
-            .and_then(|smask| image_data_depth(doc, smask, defaults, depth + 1))
+            .and_then(|smask| image_data_depth(doc, smask, defaults, None, depth + 1))
             .map(Arc::new),
         mask_image: mask_stream
-            .and_then(|mask| image_data_depth(doc, mask, defaults, depth + 1))
+            .and_then(|mask| image_data_depth(doc, mask, defaults, None, depth + 1))
             .map(Arc::new),
         matte,
         icc,
@@ -15365,7 +15466,7 @@ end
             b"-Ec0X#V&PH9QUOd8\\bH/5Q~>\n".to_vec(),
         ));
         let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
-        let image = image_data(&doc, stream, &DefaultColorSpaces::default()).expect("builds");
+        let image = image_data(&doc, stream, &DefaultColorSpaces::default(), None).expect("builds");
         assert_eq!(
             image.filter,
             ImageFilter::Ccitt {
@@ -15428,7 +15529,7 @@ end
             "DecodeParms should be inlined: {:?}",
             stream.dict.get(b"DecodeParms")
         );
-        let image = image_data(&doc, stream, &DefaultColorSpaces::default()).expect("builds");
+        let image = image_data(&doc, stream, &DefaultColorSpaces::default(), None).expect("builds");
         let mut expected = Vec::new();
         for _ in 0..40 {
             expected.extend_from_slice(&[255, 0, 0]);
@@ -15459,7 +15560,7 @@ end
             vec![38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64],
         ));
         let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
-        let image = image_data(&doc, stream, &DefaultColorSpaces::default()).expect("builds");
+        let image = image_data(&doc, stream, &DefaultColorSpaces::default(), None).expect("builds");
         assert_eq!(
             image.filter,
             ImageFilter::Ccitt {
@@ -16228,6 +16329,92 @@ end
             &got[1][..3],
             &rgb_channels(transform.apply_with_intent([0, 255, 0, 0], 0))
         );
+    }
+
+    #[test]
+    fn repeated_profiles_are_parsed_once() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+        let space = || {
+            Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(id),
+            ])
+        };
+        let first = icc_profile(&doc, &space()).expect("first");
+        let second = icc_profile(&doc, &space()).expect("second");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn an_image_naming_a_resource_color_space_resolves_it() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => Object::Name(b"CS1".to_vec().into()),
+            },
+            vec![0u8, 0, 0, 255],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 200 0 0 200 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let image = find_image(&list.ops).expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Cmyk);
+        assert!(matches!(
+            image.icc.as_deref(),
+            Some(IccProfile::Cmyk(_))
+        ));
     }
 
     #[test]
@@ -21727,7 +21914,7 @@ mod icc_space_tests {
             data,
         );
         let doc = Document::new();
-        let image = image_data(&doc, &stream, &DefaultColorSpaces::default()).expect("image");
+        let image = image_data(&doc, &stream, &DefaultColorSpaces::default(), None).expect("image");
         assert_eq!(image.color_space, ImageColorSpace::Gray);
         assert!(matches!(image.icc.as_deref(), Some(IccProfile::Gray(_))));
     }
@@ -21753,7 +21940,7 @@ mod icc_space_tests {
             data,
         );
         let doc = Document::new();
-        let image = image_data(&doc, &stream, &DefaultColorSpaces::default()).expect("image");
+        let image = image_data(&doc, &stream, &DefaultColorSpaces::default(), None).expect("image");
         assert_eq!(image.color_space, ImageColorSpace::Gray);
         assert!(matches!(image.icc.as_deref(), Some(IccProfile::Gray(_))));
     }
@@ -21787,7 +21974,7 @@ mod icc_space_tests {
             );
             let doc = Document::new();
             let image =
-                image_data(&doc, &stream, &DefaultColorSpaces::default()).expect("image");
+                image_data(&doc, &stream, &DefaultColorSpaces::default(), None).expect("image");
             assert_eq!(image.color_space, expected, "{name}");
             assert!(image.icc.is_none(), "{name} has no embedded profile");
         }
@@ -21862,6 +22049,31 @@ mod icc_space_tests {
     }
 
     #[test]
+    fn a_calrgb_image_carries_its_parametric_shaper() {
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => vec![
+                    Object::Name(b"CalRGB".to_vec().into()),
+                    Object::Dictionary(dictionary! {}),
+                ],
+            },
+            vec![255u8, 0, 0],
+        );
+        let doc = Document::new();
+        let image = image_data(&doc, &stream, &DefaultColorSpaces::default(), None).expect("image");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert!(matches!(
+            image.icc.as_deref(),
+            Some(IccProfile::CalRgb(_))
+        ));
+    }
+
+    #[test]
     fn a_device_image_uses_the_resource_default_space() {
         // ISO 32000-1 8.6.5.6: a DeviceCMYK image name in a resource scope
         // whose /DefaultCMYK is an /ICCBased space decodes through that
@@ -21899,7 +22111,7 @@ mod icc_space_tests {
             },
             vec![0, 0, 0, 255],
         );
-        let image = image_data(&doc, &stream, &defaults).expect("image");
+        let image = image_data(&doc, &stream, &defaults, None).expect("image");
         assert_eq!(image.color_space, ImageColorSpace::Cmyk);
         assert!(matches!(
             image.icc.as_deref(),
@@ -21956,7 +22168,7 @@ mod icc_space_tests {
             },
             vec![0, 1],
         );
-        let image = image_data(&doc, &stream, &defaults).expect("image");
+        let image = image_data(&doc, &stream, &defaults, None).expect("image");
         assert!(matches!(
             image.cmyk_palette_icc.as_deref(),
             Some(IccProfile::Cmyk(_))
@@ -22021,7 +22233,7 @@ mod icc_space_tests {
             },
             vec![128],
         );
-        let image = image_data(&doc, &stream, &defaults).expect("image");
+        let image = image_data(&doc, &stream, &defaults, None).expect("image");
         let palette = image.palette.as_deref().expect("rgb palette");
         assert_eq!(palette[128], transform.apply([128, 128, 128, 128]));
     }
