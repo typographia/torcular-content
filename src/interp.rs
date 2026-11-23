@@ -653,6 +653,10 @@ pub struct Interpreter {
     current_font: Option<Arc<Font>>,
     stack: Vec<GraphicsState>,
     diagnostics: Vec<String>,
+    /// Image-parse notes already reported from a resource scope; a form's
+    /// resource maps are shared, so without this a repeated `Do` would push
+    /// the same note on every paint.
+    reported_image_notes: std::collections::HashSet<String>,
 
     ocg_states: BTreeMap<ObjectId, bool>,
     hidden_ocg_names: BTreeSet<Vec<u8>>,
@@ -876,6 +880,10 @@ impl Interpreter {
         font_cache: &mut FontCache,
     ) -> Self {
         let resources = page_resource_maps(doc, page_id, search, text_only, font_cache);
+        // Image-parse limits the page scope recorded while its XObjects were
+        // decoded; form scopes add theirs when they are first entered.
+        let image_notes = resources.notes.clone();
+        let reported_image_notes = image_notes.iter().cloned().collect();
         let (ocg_states, hidden_ocg_names) = ocg_visibility(doc);
 
         Self {
@@ -900,7 +908,8 @@ impl Interpreter {
             stroke_space: PdfColorSpace::Gray { icc: None },
             current_font: None,
             stack: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: image_notes,
+            reported_image_notes,
             ocg_states,
             hidden_ocg_names,
             property_ids: collect_property_ids(doc, page_id),
@@ -1677,6 +1686,11 @@ impl Interpreter {
         } else {
             Arc::clone(self.res_arc())
         };
+        for note in &scope.notes {
+            if self.reported_image_notes.insert(note.clone()) {
+                self.diagnostics.push(note.clone());
+            }
+        }
         self.resource_scopes.push(scope);
 
         self.core.ctm = ctm;
@@ -5211,6 +5225,7 @@ fn extend_xobjects(
     mut images: Option<&mut BTreeMap<Vec<u8>, Arc<ImageData>>>,
     names: &mut std::collections::BTreeMap<Vec<u8>, bool>,
     defaults: &DefaultColorSpaces,
+    notes: &mut Vec<String>,
 ) {
     let Ok(xobjects) = resource.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
         return;
@@ -5265,9 +5280,19 @@ fn extend_xobjects(
                 }
                 _ => None,
             };
-            if let Some(image) =
-                image_data(doc, stream, defaults, color_override.as_ref())
-            {
+            if let Some(mut image) = image_data(doc, stream, defaults, color_override.as_ref()) {
+                // A multi-component Separation/DeviceN image's samples are
+                // tints, not RGB components, and the renderer's one-byte
+                // index model cannot shade them per pixel.  Fold the tint
+                // transform into RGB at parse time instead (pdf.js bakes the
+                // same per-pixel conversion in PDFImage.createImageData).
+                if let Some(space) =
+                    multi_component_device_n_space(doc, stream, color_override.as_ref(), defaults)
+                {
+                    if let Err(note) = convert_device_n_image(&mut image, &space) {
+                        notes.push(format!("{name:?}: {note}"));
+                    }
+                }
                 images.insert(name.to_vec(), Arc::new(image));
             }
         }
@@ -5779,6 +5804,7 @@ fn build_resource_maps(
             None,
             &mut xobject_names,
             &maps.default_color_spaces,
+            &mut maps.notes,
         );
     } else {
         extend_xobjects(
@@ -5787,6 +5813,7 @@ fn build_resource_maps(
             Some(&mut maps.images),
             &mut xobject_names,
             &maps.default_color_spaces,
+            &mut maps.notes,
         );
     }
     maps.xobject_names = Arc::new(xobject_names);
@@ -11319,6 +11346,10 @@ pub(crate) struct ResourceMaps {
     shading_patterns: BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
     properties: BTreeMap<Vec<u8>, torcular_syntax::Dictionary>,
     forms: BTreeMap<Vec<u8>, Arc<FormData>>,
+    /// Parse-time conversion limits met while collecting this scope's images
+    /// (for example a multi-component `/DeviceN` whose samples are DCT-coded).
+    /// The interpreter reports them once per scope as diagnostics.
+    notes: Vec<String>,
 }
 
 /// Parsed form-resource interning keyed by a structural fingerprint of the
@@ -11503,7 +11534,7 @@ impl Interpreter {
     /// palette) is replaced here.  A space without its own profile keeps the
     /// default substitution the decoder already applied to a device name
     /// (ISO 32000-1 8.6.5.6).
-    fn apply_inline_color_space(&self, image: &mut ImageData, space: &PdfColorSpace) {
+    fn apply_inline_color_space(&mut self, image: &mut ImageData, space: &PdfColorSpace) {
         let to_rgb = |rgba: [f32; 4]| {
             [
                 (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -11574,6 +11605,17 @@ impl Interpreter {
                 image.cmyk_palette = cmyk.map(Arc::new);
                 image.icc = None;
                 image.lab = false;
+            }
+            PdfColorSpace::Separation { .. } | PdfColorSpace::DeviceN { .. }
+                if space.components() > 1 =>
+            {
+                // N>1 DeviceN: one tint per source component, so a single
+                // 256-entry ramp cannot represent the image.  Convert every
+                // sample through the tint transform now (pdf.js does the same
+                // in PDFImage.createImageData for a non-device space).
+                if let Err(note) = convert_device_n_image(image, space) {
+                    self.diagnostics.push(format!("inline image: {note}"));
+                }
             }
             PdfColorSpace::Separation { .. } | PdfColorSpace::DeviceN { .. } => {
                 let colors = (0..=255u16)
@@ -14344,6 +14386,133 @@ fn inline_device_components(name: &[u8]) -> Option<usize> {
     }
 }
 
+/// The resolved `/Separation` or `/DeviceN` colour space of an image, when
+/// it has more than one tint component.  `color_space_override` carries the
+/// array that a named `/ColorSpace` resource entry stood for.
+fn multi_component_device_n_space(
+    doc: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+    color_space_override: Option<&Object>,
+    defaults: &DefaultColorSpaces,
+) -> Option<PdfColorSpace> {
+    let object = color_space_override.or_else(|| stream.dict.get_deref(b"ColorSpace", doc).ok())?;
+    let kind = match object {
+        Object::Name(name) => Some(name.clone()),
+        Object::Array(array) => array
+            .first()
+            .and_then(|first| first.as_name().ok())
+            .map(PdfName::from),
+        _ => None,
+    };
+    if !matches!(kind.as_deref(), Some(b"Separation" | b"DeviceN")) {
+        return None;
+    }
+    let space = parse_color_space_with_defaults(doc, object, defaults)?;
+    (space.components() > 1).then_some(space)
+}
+
+/// One sample's value after `/Decode`, mirroring the renderer's
+/// `decoded_fraction` (ISO 32000-1 Table 89).
+fn decoded_component(decode: Option<&[f32]>, component: usize, sample: u32, maximum: u32) -> f32 {
+    let (minimum, maximum_value) = decode
+        .and_then(|decode| {
+            (decode.len() >= component * 2 + 2)
+                .then(|| (decode[component * 2], decode[component * 2 + 1]))
+        })
+        .unwrap_or((0.0, 1.0));
+    let raw = if maximum == 0 {
+        0.0
+    } else {
+        sample as f32 / maximum as f32
+    };
+    (minimum + raw * (maximum_value - minimum)).clamp(0.0, 1.0)
+}
+
+/// Folds a raw multi-component `/Separation`/`/DeviceN` image through its
+/// tint transform into an 8-bit RGB image.
+///
+/// DeviceN tints are per-component values, but a parsed [ImageData] stores
+/// one byte per pixel (an index or a single tint) that the renderer expands
+/// with its palette path.  Rewriting the samples here keeps that model: after
+/// this the image is plain `/DeviceRGB`, with `/Decode` already applied so
+/// the renderer must not apply it again.  The tint transform is evaluated
+/// with rendering intent 0 and BPC off, which is what pdf.js does when it
+/// bakes an image's colour into its sample data (PDFImage.createImageData
+/// calls getRgbItem with the parser's default intent).
+fn convert_device_n_image(image: &mut ImageData, space: &PdfColorSpace) -> Result<(), String> {
+    let components = space.components();
+    debug_assert!(components > 1);
+    // 8- and 16-bit samples carry whole bytes; 1/2/4-bit packed tints are
+    // rare enough to leave on the unconverted path.
+    let bytes_per_sample = match image.bits_per_component {
+        8 => 1usize,
+        16 => 2,
+        other => {
+            return Err(format!(
+                "{components}-component DeviceN image at {other} bits per component is not tint-converted"
+            ));
+        }
+    };
+    if !matches!(image.filter, ImageFilter::Raw) {
+        return Err(format!(
+            "{components}-component DeviceN image with {:?} samples is not tint-converted",
+            image.filter
+        ));
+    }
+    if image.mask_ranges.is_some() {
+        return Err(format!(
+            "{components}-component DeviceN image with a colour-key /Mask is not tint-converted"
+        ));
+    }
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let row_bytes = width
+        .checked_mul(components)
+        .and_then(|value| value.checked_mul(bytes_per_sample))
+        .ok_or_else(|| "DeviceN image dimensions overflow".to_string())?;
+    let needed = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| "DeviceN image dimensions overflow".to_string())?;
+    if image.data.len() < needed {
+        return Err(format!(
+            "{components}-component DeviceN image has {} sample bytes, expected {needed}",
+            image.data.len()
+        ));
+    }
+    let maximum = if bytes_per_sample == 1 { 255 } else { 65535 };
+    let decode = image.decode.as_ref().map(|decode| decode.as_slice());
+    let mut rgba = Vec::with_capacity(width * height * 3);
+    let mut samples = Vec::with_capacity(components);
+    for pixel in 0..width * height {
+        samples.clear();
+        for component in 0..components {
+            let offset = (pixel * components + component) * bytes_per_sample;
+            let sample = if bytes_per_sample == 1 {
+                u32::from(image.data[offset])
+            } else {
+                (u32::from(image.data[offset]) << 8) | u32::from(image.data[offset + 1])
+            };
+            samples.push(decoded_component(decode, component, sample, maximum));
+        }
+        let rgb = space.to_rgba(&samples);
+        rgba.extend_from_slice(&[
+            (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]);
+    }
+    image.data = Arc::new(rgba);
+    image.color_space = ImageColorSpace::Rgb;
+    image.bits_per_component = 8;
+    image.palette = None;
+    image.cmyk_palette = None;
+    image.cmyk_palette_icc = None;
+    image.icc = None;
+    image.lab = false;
+    image.decode = None;
+    Ok(())
+}
+
 fn image_data(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
@@ -16227,9 +16396,22 @@ end
     /// A one-page document whose /ColorSpace dictionary holds `spaces` and
     /// whose content stream is `content`.
     fn page_with_color_spaces(spaces: Dictionary, content: Vec<u8>) -> (Document, ObjectId) {
-        let mut doc = Document::new();
+        page_with_resources(
+            Document::new(),
+            dictionary! { "ColorSpace" => spaces },
+            content,
+        )
+    }
+
+    /// A one-page document in `doc` whose /Resources dictionary is the whole
+    /// `resources` dictionary and whose content stream is `content`.
+    fn page_with_resources(
+        mut doc: Document,
+        resources: Dictionary,
+        content: Vec<u8>,
+    ) -> (Document, ObjectId) {
         let pages_id = doc.new_object_id();
-        let resources_id = doc.add_object(dictionary! { "ColorSpace" => spaces });
+        let resources_id = doc.add_object(resources);
         let content_id = doc.add_object(Stream::new(dictionary! {}, content));
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
@@ -16252,6 +16434,29 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    /// A FunctionType 4 stream whose PostScript program is `program`, with
+    /// `inputs` unit-range inputs and `outputs` unit-range outputs.
+    fn type4_function(
+        doc: &mut Document,
+        program: &str,
+        inputs: usize,
+        outputs: usize,
+    ) -> ObjectId {
+        let unit_range = |count: usize| {
+            (0..count)
+                .flat_map(|_| [Object::Integer(0), Object::Integer(1)])
+                .collect::<Vec<_>>()
+        };
+        doc.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 4,
+                "Domain" => unit_range(inputs),
+                "Range" => unit_range(outputs),
+            },
+            program.as_bytes().to_vec(),
+        ))
     }
 
     /// A two-output tint transform from a white CMYK origin to `end`.
@@ -20651,11 +20856,12 @@ end
     }
 
     #[test]
-    fn an_inline_image_sizes_a_two_component_devicen() {
+    fn an_inline_image_converts_a_two_component_devicen_to_rgb() {
         // A two-component /DeviceN has no Device* stand-in with its count,
         // so the reader cannot size the data on its own: the resolver
-        // supplies the count (2 bytes for this 1x1 image) and the decoded
-        // image is shaded through the tint transform like a Separation.
+        // supplies the count (2 bytes for this 1x1 image).  The two tints
+        // then go through the transform per pixel; a single 256-entry ramp
+        // (the N=1 path) would drop the second component.
         let mut spaces = Dictionary::new();
         spaces.set(
             "CS3",
@@ -20677,16 +20883,256 @@ end
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, display_list) = interpreter.finish_page();
         let image = find_image(&display_list.ops).expect("inline image op");
-        assert_eq!(image.data.to_vec(), vec![0xFF, 0x00]);
-        assert_eq!(image.color_space, ImageColorSpace::Indexed);
-        let palette = image.palette.as_deref().expect("palette");
-        assert_eq!(palette.len(), 256);
-        // The ramp runs from white (C=M=0) to the CMYK complement, converted
-        // through the default CMYK profile, so compare its hue instead of
-        // exact bytes.
-        assert_eq!(palette[0], [255, 255, 255]);
-        let cyan = palette[255];
-        assert!(cyan[0] < 128 && cyan[1] > 128 && cyan[2] > 128, "{cyan:?}");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.bits_per_component, 8);
+        assert!(image.palette.is_none());
+        assert!(image.icc.is_none());
+        // The tint transform is the /DeviceCMYK ramp 0 -> C; samples FF 00
+        // give tints (1, 0), so the pixel is pure cyan.
+        let space = PdfColorSpace::DeviceN {
+            count: 2,
+            alternate: Box::new(PdfColorSpace::Cmyk { icc: None }),
+            tint: Some(ShadingFunction::Exponential {
+                c0: vec![0.0; 4],
+                c1: vec![1.0, 0.0, 0.0, 0.0],
+                n: 1.0,
+            }),
+        };
+        let rgba = space.to_rgba(&[1.0, 0.0]);
+        let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
+        assert_eq!(
+            image.data.to_vec(),
+            vec![byte(rgba[0]), byte(rgba[1]), byte(rgba[2])]
+        );
+        assert!(image.data[0] < 128 && image.data[1] > 128 && image.data[2] > 128);
+    }
+
+    /// A DeviceN image XObject with `components` tint names, a tint
+    /// transform object, and the given raw `data`.
+    fn devicen_image_xobject(
+        doc: &mut Document,
+        tint: ObjectId,
+        components: &[&[u8]],
+        width: i64,
+        height: i64,
+        bpc: i64,
+        decode: Option<Vec<Object>>,
+        data: Vec<u8>,
+    ) -> ObjectId {
+        let mut dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => width,
+            "Height" => height,
+            "BitsPerComponent" => bpc,
+            "ColorSpace" => vec![
+                Object::Name(b"DeviceN".to_vec().into()),
+                Object::Array(
+                    components
+                        .iter()
+                        .map(|name| Object::Name(name.to_vec().into()))
+                        .collect(),
+                ),
+                Object::Name(b"DeviceRGB".to_vec().into()),
+                Object::Reference(tint),
+            ],
+        };
+        if let Some(decode) = decode {
+            dict.set("Decode", decode);
+        }
+        doc.add_object(Stream::new(dict, data))
+    }
+
+    #[test]
+    fn an_inline_two_component_devicen_uses_both_tints() {
+        // The tint transform forwards its two inputs as R and G, so a sample
+        // pair (FF 80) proves the second component reaches the colour
+        // conversion instead of being dropped.
+        let mut doc = Document::new();
+        let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+        let spaces = dictionary! {
+            "CS5" => vec![
+                Object::Name(b"DeviceN".to_vec().into()),
+                Object::Array(vec![
+                    Object::Name(b"A".to_vec().into()),
+                    Object::Name(b"B".to_vec().into()),
+                ]),
+                Object::Name(b"DeviceRGB".to_vec().into()),
+                Object::Reference(tint),
+            ],
+        };
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! { "ColorSpace" => spaces },
+            b"q 10 0 0 10 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /CS5 ID \xFF\x80\x00\x40 EI Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("inline image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.bits_per_component, 8);
+        assert!(image.palette.is_none());
+        assert_eq!(image.data.to_vec(), vec![255, 128, 0, 0, 64, 0]);
+    }
+
+    #[test]
+    fn an_image_xobject_two_component_devicen_uses_both_tints() {
+        let mut doc = Document::new();
+        let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+        let image_id = devicen_image_xobject(
+            &mut doc,
+            tint,
+            &[b"A", b"B"],
+            2,
+            1,
+            8,
+            None,
+            vec![0xFF, 0x80, 0x00, 0x40],
+        );
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert!(image.palette.is_none());
+        assert_eq!(image.data.to_vec(), vec![255, 128, 0, 0, 64, 0]);
+    }
+
+    #[test]
+    fn an_image_xobject_four_component_devicen_is_kept_and_converted() {
+        // The transform drops the last tint and forwards the first three, so
+        // the first pixel lands on (16, 32, 48): the image is neither lost
+        // nor shaded from the first component alone.
+        let mut doc = Document::new();
+        let tint = type4_function(&mut doc, "{ pop }", 4, 3);
+        let image_id = devicen_image_xobject(
+            &mut doc,
+            tint,
+            &[b"A", b"B", b"C", b"D"],
+            1,
+            1,
+            8,
+            None,
+            vec![0x10, 0x20, 0x30, 0x40],
+        );
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.data.to_vec(), vec![0x10, 0x20, 0x30]);
+    }
+
+    #[test]
+    fn a_devicen_image_bakes_decode_and_16_bit_samples() {
+        // /Decode [0 1 1 0] inverts the second tint and is applied before the
+        // transform, so the RGB pixel carries the inverted value and the
+        // renderer must not apply /Decode again.
+        let mut doc = Document::new();
+        let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+        let image_id = devicen_image_xobject(
+            &mut doc,
+            tint,
+            &[b"A", b"B"],
+            1,
+            1,
+            8,
+            Some(vec![
+                Object::Integer(0),
+                Object::Integer(1),
+                Object::Integer(1),
+                Object::Integer(0),
+            ]),
+            vec![0xFF, 0x00],
+        );
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("image op");
+        assert_eq!(image.data.to_vec(), vec![255, 255, 0]);
+        assert!(image.decode.is_none());
+
+        // The same conversion reads 16-bit samples big-endian.
+        let mut doc = Document::new();
+        let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+        let image_id = devicen_image_xobject(
+            &mut doc,
+            tint,
+            &[b"A", b"B"],
+            1,
+            1,
+            16,
+            None,
+            vec![0xFF, 0xFF, 0x80, 0x00],
+        );
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.bits_per_component, 8);
+        assert_eq!(image.data.to_vec(), vec![255, 128, 0]);
+    }
+
+    #[test]
+    fn a_coded_two_component_devicen_is_reported_not_converted() {
+        // A DCT-coded image's bytes are a JPEG codestream, not raw tints, so
+        // the parse-time conversion cannot apply; the image is kept and the
+        // limit is recorded as a diagnostic instead of panicking.
+        let mut doc = Document::new();
+        let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+                "ColorSpace" => vec![
+                    Object::Name(b"DeviceN".to_vec().into()),
+                    Object::Array(vec![
+                        Object::Name(b"A".to_vec().into()),
+                        Object::Name(b"B".to_vec().into()),
+                    ]),
+                    Object::Name(b"DeviceRGB".to_vec().into()),
+                    Object::Reference(tint),
+                ],
+            },
+            vec![0u8; 8],
+        ));
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        );
+        let interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        let notes = interpreter.diagnostics().to_vec();
+        assert!(
+            notes.iter().any(|note| note.contains("not tint-converted")),
+            "{notes:?}"
+        );
     }
 
     #[test]
