@@ -331,6 +331,17 @@ fn image_ink_supported(image: &ImageData, group: Option<&Arc<IccProfile>>) -> bo
         )
 }
 
+fn shading_ink_matches(icc: Option<&Arc<IccProfile>>, group: Option<&Arc<IccProfile>>) -> bool {
+    match (icc, group) {
+        // Device CMYK is already the group's space (ISO 32000-1 11.7.2).
+        (None, _) => true,
+        (Some(shading), Some(group)) => shading.as_ref() == group.as_ref(),
+        // An ICC CMYK shading cannot enter a device-CMYK group without the
+        // device-link's reverse (PCS -> device), which the renderer lacks.
+        (Some(_), None) => false,
+    }
+}
+
 fn ink_pass_supported(ops: &[DrawOp], group: Option<&Arc<IccProfile>>) -> bool {
     ops.iter().all(|op| match op {
         DrawOp::Path { .. } | DrawOp::Glyph { .. } => true,
@@ -338,8 +349,11 @@ fn ink_pass_supported(ops: &[DrawOp], group: Option<&Arc<IccProfile>>) -> bool {
         DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops, group),
         DrawOp::Image { image, ink, .. } => ink.is_some() && image_ink_supported(image, group),
         // A DeviceCMYK shading carries the samples it was converted from, so
-        // the emitted op can be repainted per pass.
-        DrawOp::Shading { shading, .. } => shading.ink_supported(),
+        // the emitted op can be repainted per pass.  An ICCBased shading is
+        // only in the group's space when it carries the group's profile.
+        DrawOp::Shading { shading, .. } => {
+            shading.ink_supported() && shading_ink_matches(shading.icc.as_ref(), group)
+        }
         // A tiling cell is content like any other: it was recorded under this
         // pass, so its CMYK marks already carry the pass's tint.  An RGB
         // colour, image or shading inside the cell still rejects the pass.
@@ -1810,7 +1824,12 @@ impl Interpreter {
             );
         let tintable_shading = self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
-            && matches!(&op, DrawOp::Shading { shading, .. } if shading.ink_supported());
+            && matches!(
+                &op,
+                DrawOp::Shading { shading, .. }
+                    if shading.ink_supported()
+                        && shading_ink_matches(shading.icc.as_ref(), self.page_group_icc.as_ref())
+            );
         if self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
             && !tintable_pattern
@@ -11169,6 +11188,14 @@ impl PdfColorSpace {
         }
     }
 
+    /// The ICC profile carried by this space, for spaces that have one.
+    fn profile(&self) -> Option<Arc<IccProfile>> {
+        match self {
+            Self::Gray { icc } | Self::Rgb { icc } | Self::Cmyk { icc } => icc.clone(),
+            _ => None,
+        }
+    }
+
     fn components(&self) -> usize {
         match self {
             Self::Gray { .. } => 1,
@@ -11917,6 +11944,7 @@ fn parse_shading(
         cmyk_stops: cmyk_stops.map(Arc::new),
         cmyk_background,
         cmyk_pixels: None,
+        icc: color_space.profile(),
     })
 }
 
@@ -13006,6 +13034,7 @@ fn parse_mesh_shading(
         cmyk_stops: None,
         cmyk_background: background_cmyk,
         cmyk_pixels: cmyk_pixels.map(Arc::new),
+        icc: color_space.profile(),
     })
 }
 
@@ -13230,6 +13259,7 @@ fn parse_sampled_shading(
         cmyk_stops: None,
         cmyk_background,
         cmyk_pixels: cmyk_pixels.map(Arc::new),
+        icc: color_space.profile(),
     })
 }
 
@@ -15256,6 +15286,64 @@ end
         let fill = *fills.last().expect("a filled path");
         // 0.5 in 0..1 quantises to the 8-bit sample the profile takes.
         assert_eq!(&fill[..3], &rgb_channels(transform.apply(128)));
+    }
+
+    /// Gives A2B1 its own copy of the table with one CLUT entry changed, so
+    /// the relative-colorimetric path diverges from the perceptual one.
+    /// Ghostscript deduplicates the three intent tags onto one offset, so
+    /// editing in place would change all intents at once.
+    fn differing_relative(mut profile: Vec<u8>) -> Vec<u8> {
+        let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+        for index in 0..count {
+            let entry = 132 + index * 12;
+            if &profile[entry..entry + 4] == b"A2B1" {
+                let offset =
+                    u32::from_be_bytes(profile[entry + 4..entry + 8].try_into().unwrap()) as usize;
+                let size =
+                    u32::from_be_bytes(profile[entry + 8..entry + 12].try_into().unwrap()) as usize;
+                let mut copy = profile[offset..offset + size].to_vec();
+                // Flip the first output at the CLUT corner C=0, M=last, Y=0,
+                // K=0: the corner a full magenta sample interpolates toward.
+                let grid = usize::from(copy[10]);
+                let entries = usize::from(u16::from_be_bytes(copy[48..50].try_into().unwrap()));
+                let clut = 52 + entries * 4 * 2;
+                let corner = (grid - 1) * grid * grid;
+                copy[clut + corner * 3 * 2] ^= 0x7F;
+                let new_offset = profile.len() as u32;
+                profile.extend_from_slice(&copy);
+                profile[entry + 4..entry + 8].copy_from_slice(&new_offset.to_be_bytes());
+                let total = profile.len() as u32;
+                profile[0..4].copy_from_slice(&total.to_be_bytes());
+                return profile;
+            }
+        }
+        profile
+    }
+
+    #[test]
+    fn the_rendering_intent_selects_the_icc_table() {
+        let Ok(base) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let profile = differing_relative(base);
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+        let perceptual = transform.apply_with_intent([0, 255, 0, 0], 0);
+        let relative = transform.apply_with_intent([0, 255, 0, 0], 1);
+        assert_ne!(perceptual, relative, "the tampered A2B1 must differ");
+        let (doc, page_id) = page_with_icc_space(
+            profile,
+            4,
+            "/CS1 cs 0 1 0 0 scn 0 0 100 100 re f              /RelativeColorimetric ri 0 1 0 0 scn 0 0 100 100 re f              /AbsoluteColorimetric ri 0 1 0 0 scn 0 0 100 100 re f",
+        );
+        let (fills, _strokes) = page_fills_and_strokes(&doc, page_id);
+        assert_eq!(fills.len(), 3, "{fills:?}");
+        assert_eq!(&fills[0][..3], &rgb_channels(perceptual));
+        assert_eq!(&fills[1][..3], &rgb_channels(relative));
+        // Absolute colorimetric uses the relative table until white-point
+        // adaptation is implemented.
+        assert_eq!(&fills[2][..3], &rgb_channels(relative));
     }
 
     #[test]
@@ -20681,6 +20769,100 @@ mod icc_space_tests {
     }
 
     #[test]
+    fn a_jpx_image_without_a_color_space_uses_the_colr_profile() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-render/tests/fixtures/embedded-icc-gray.jp2"
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4,
+                "Height" => 4,
+                "BitsPerComponent" => 8,
+                "Filter" => "JPXDecode",
+            },
+            data,
+        );
+        let doc = Document::new();
+        let image = image_data(&doc, &stream, &DefaultColorSpaces::default()).expect("image");
+        assert_eq!(image.color_space, ImageColorSpace::Gray);
+        assert!(matches!(image.icc.as_deref(), Some(IccProfile::Gray(_))));
+    }
+
+    #[test]
+    fn output_intents_do_not_change_device_colours() {
+        // Decided behaviour: /OutputIntents describe the intended output
+        // condition (ISO 32000-1 14.11.5); they are not a rendering
+        // instruction for an sRGB target, and pdfium ignores them.  A
+        // DeviceCMYK fill therefore keeps the device conversion even when
+        // the catalog carries a CMYK output profile.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 1 0 0 k 0 0 100 100 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OutputIntents" => vec![Object::Dictionary(dictionary! {
+                "Type" => "OutputIntent",
+                "S" => "GTS_PDFX",
+                "DestOutputProfile" => Object::Reference(profile_id),
+            })],
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let fill = list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Path {
+                    fill: Some(fill), ..
+                } => Some(*fill),
+                _ => None,
+            })
+            .expect("a filled path");
+        let want = torcular_render::cmyk::to_rgb_f32(0.0, 1.0, 0.0, 0.0);
+        assert_eq!(
+            &fill[..3],
+            &[
+                f32::from(want[0]) / 255.0,
+                f32::from(want[1]) / 255.0,
+                f32::from(want[2]) / 255.0,
+            ]
+        );
+    }
+
+    #[test]
     fn a_device_image_uses_the_resource_default_space() {
         // ISO 32000-1 8.6.5.6: a DeviceCMYK image name in a resource scope
         // whose /DefaultCMYK is an /ICCBased space decodes through that
@@ -21536,6 +21718,94 @@ mod page_group_tests {
         profile
     }
 
+    fn run_icc_shading_page(group: Vec<u8>, shading: Vec<u8>) -> DisplayList {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, group));
+        let shading_profile = doc.add_object(Stream::new(dictionary! { "N" => 4 }, shading));
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(shading_profile),
+            ],
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Function" => dictionary! {
+                "FunctionType" => 2,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+                "C1" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+                "N" => 1,
+            },
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! { "Sh1" => Object::Reference(shading_id) },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/Sh1 sh".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(group_id),
+                ],
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter.finish_page().1
+    }
+
+    #[test]
+    fn a_cmyk_group_takes_an_icc_shading_with_its_own_profile() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let list = run_icc_shading_page(profile.clone(), profile);
+        assert!(
+            matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "{:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn a_cmyk_group_declines_an_icc_shading_with_another_profile() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let list = run_icc_shading_page(profile.clone(), tampered_cmyk(profile));
+        assert!(
+            !matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "{:?}",
+            list.ops
+        );
+    }
+
     #[test]
     fn a_cmyk_group_converts_a_mark_with_another_icc_profile() {
         // A mark in one ICC CMYK space painted into a group whose /CS is a
@@ -22373,6 +22643,7 @@ mod page_group_tests {
             cmyk_stops: None,
             cmyk_background: None,
             cmyk_pixels: Some(Arc::new(vec![0, 255, 0, 0])),
+            icc: None,
         };
         let pixels = |pass| match shading_for_ink(&shading, Some(pass)).kind {
             ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
