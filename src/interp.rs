@@ -2236,11 +2236,14 @@ impl Interpreter {
                     if self.ink.is_none() && self.page_group == Some(PageGroup::Cmyk) {
                         self.page_ink_possible = false;
                     }
-                    let color = [value as f32, value as f32, value as f32, 1.0];
+                    let space = self.res().default_color_spaces.gray();
+                    let color = space.to_rgba(&[value as f32]);
                     if operator == "g" {
                         self.fill = color;
+                        self.fill_space = space;
                     } else {
                         self.stroke = color;
+                        self.stroke_space = space;
                     }
                 }
             }
@@ -2250,20 +2253,20 @@ impl Interpreter {
                 if self.ink.is_none() && self.page_group == Some(PageGroup::Cmyk) {
                     self.page_ink_possible = false;
                 }
-                let color = [
+                let space = self.res().default_color_spaces.rgb();
+                let color = space.to_rgba(&[
                     number(&operands, 0).unwrap_or(0.0) as f32,
                     number(&operands, 1).unwrap_or(0.0) as f32,
                     number(&operands, 2).unwrap_or(0.0) as f32,
-                    1.0,
-                ];
+                ]);
                 if operator == "rg" {
                     self.fill = color;
-                    self.fill_space = PdfColorSpace::Rgb { icc: None };
+                    self.fill_space = space;
                     self.fill_pattern = None;
                     self.fill_shading_pattern = None;
                 } else {
                     self.stroke = color;
-                    self.stroke_space = PdfColorSpace::Rgb { icc: None };
+                    self.stroke_space = space;
                     self.stroke_pattern = None;
                     self.stroke_shading_pattern = None;
                 }
@@ -2273,26 +2276,19 @@ impl Interpreter {
                 let m = number(&operands, 1).unwrap_or(0.0) as f32;
                 let y = number(&operands, 2).unwrap_or(0.0) as f32;
                 let k = number(&operands, 3).unwrap_or(0.0) as f32;
+                let space = self.res().default_color_spaces.cmyk();
                 let color = match self.ink {
                     Some(pass) => ink_pass_color(pass, &[c, m, y, k]),
-                    None => {
-                        let rgb = torcular_render::cmyk::to_rgb_f32(c, m, y, k);
-                        [
-                            f32::from(rgb[0]) / 255.0,
-                            f32::from(rgb[1]) / 255.0,
-                            f32::from(rgb[2]) / 255.0,
-                            1.0,
-                        ]
-                    }
+                    None => space.to_rgba(&[c, m, y, k]),
                 };
                 if operator == "k" {
                     self.fill = color;
-                    self.fill_space = PdfColorSpace::Cmyk { icc: None };
+                    self.fill_space = space;
                     self.fill_pattern = None;
                     self.fill_shading_pattern = None;
                 } else {
                     self.stroke = color;
-                    self.stroke_space = PdfColorSpace::Cmyk { icc: None };
+                    self.stroke_space = space;
                     self.stroke_pattern = None;
                     self.stroke_shading_pattern = None;
                 }
@@ -2300,9 +2296,9 @@ impl Interpreter {
             "cs" | "CS" => {
                 if let Some(Object::Name(name)) = operands.first() {
                     let space = match name.as_slice() {
-                        b"DeviceGray" => Some(PdfColorSpace::Gray),
-                        b"DeviceRGB" => Some(PdfColorSpace::Rgb { icc: None }),
-                        b"DeviceCMYK" => Some(PdfColorSpace::Cmyk { icc: None }),
+                        b"DeviceGray" => Some(self.res().default_color_spaces.gray()),
+                        b"DeviceRGB" => Some(self.res().default_color_spaces.rgb()),
+                        b"DeviceCMYK" => Some(self.res().default_color_spaces.cmyk()),
                         _ => self.res().color_spaces.get(name.as_slice()).cloned(),
                     };
                     if let Some(space) = space {
@@ -2703,7 +2699,9 @@ impl Interpreter {
                     // scratch document lets the shared decoder dereference
                     // them without threading the page document through.
                     let scratch = Document::new();
-                    if let Some(image) = image_data_depth(&scratch, stream, 0).map(Arc::new) {
+                    let defaults = self.res().default_color_spaces.clone();
+                    if let Some(image) = image_data_depth(&scratch, stream, &defaults, 0).map(Arc::new)
+                    {
                         let bbox = unit_square_bbox(self.core.ctm);
                         let tint = image
                             .image_mask
@@ -4762,6 +4760,7 @@ fn extend_xobjects(
     resource: &torcular_syntax::Dictionary,
     mut images: Option<&mut BTreeMap<Vec<u8>, Arc<ImageData>>>,
     names: &mut std::collections::BTreeMap<Vec<u8>, bool>,
+    defaults: &DefaultColorSpaces,
 ) {
     let Ok(xobjects) = resource.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
         return;
@@ -4788,7 +4787,7 @@ fn extend_xobjects(
             continue;
         }
         if let Some(images) = images.as_deref_mut() {
-            if let Some(image) = image_data(doc, stream) {
+            if let Some(image) = image_data(doc, stream, defaults) {
                 images.insert(name.to_vec(), Arc::new(image));
             }
         }
@@ -5249,11 +5248,28 @@ fn build_resource_maps(
         text_only,
         build_type3_scopes,
     );
+    if !text_only {
+        // Parse the colour spaces first: an image's DeviceRGB/DeviceCMYK name
+        // resolves through this scope's /DefaultRGB//DefaultCMYK (ISO
+        // 32000-1 8.6.5.6).
+        extend_color_spaces(
+            doc,
+            resource,
+            &mut maps.color_spaces,
+            &mut maps.default_color_spaces,
+        );
+    }
     let mut xobject_names = std::collections::BTreeMap::new();
     if text_only {
-        extend_xobjects(doc, resource, None, &mut xobject_names);
+        extend_xobjects(doc, resource, None, &mut xobject_names, &maps.default_color_spaces);
     } else {
-        extend_xobjects(doc, resource, Some(&mut maps.images), &mut xobject_names);
+        extend_xobjects(
+            doc,
+            resource,
+            Some(&mut maps.images),
+            &mut xobject_names,
+            &maps.default_color_spaces,
+        );
     }
     maps.xobject_names = Arc::new(xobject_names);
     if !text_only {
@@ -5267,7 +5283,6 @@ fn build_resource_maps(
             depth,
             cache,
         );
-        extend_color_spaces(doc, resource, &mut maps.color_spaces);
     }
     let mut extgstates = ExtGStateMap::default();
     extend_extgstates(
@@ -10594,10 +10609,61 @@ fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
     )
 }
 
+/// `/ColorSpace << /DefaultGray .. /DefaultRGB .. /DefaultCMYK .. >>`:
+/// the spaces a resource scope substitutes for the device spaces named in
+/// that scope (ISO 32000-1 8.6.5.6).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DefaultColorSpaces {
+    gray: Option<PdfColorSpace>,
+    rgb: Option<PdfColorSpace>,
+    cmyk: Option<PdfColorSpace>,
+}
+
+impl DefaultColorSpaces {
+    /// The ICC profile behind a default space, when it has one.  A CalRGB or
+    /// Lab default is not an /ICCBased profile and is left to the caller.
+    fn profiled(&self, space: Option<&PdfColorSpace>) -> Option<Arc<IccProfile>> {
+        match space? {
+            PdfColorSpace::Rgb { icc } | PdfColorSpace::Cmyk { icc } => icc.clone(),
+            _ => None,
+        }
+    }
+
+    fn gray_profile(&self) -> Option<Arc<IccProfile>> {
+        self.profiled(self.gray.as_ref())
+    }
+
+    fn rgb_profile(&self) -> Option<Arc<IccProfile>> {
+        self.profiled(self.rgb.as_ref())
+    }
+
+    fn cmyk_profile(&self) -> Option<Arc<IccProfile>> {
+        self.profiled(self.cmyk.as_ref())
+    }
+
+    fn gray(&self) -> PdfColorSpace {
+        self.gray.clone().unwrap_or(PdfColorSpace::Gray)
+    }
+
+    fn rgb(&self) -> PdfColorSpace {
+        self.rgb
+            .clone()
+            .unwrap_or(PdfColorSpace::Rgb { icc: None })
+    }
+
+    fn cmyk(&self) -> PdfColorSpace {
+        self.cmyk
+            .clone()
+            .unwrap_or(PdfColorSpace::Cmyk { icc: None })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResourceMaps {
     fonts: BTreeMap<Vec<u8>, Arc<Font>>,
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
+    /// Device-space substitutions from this scope's `/ColorSpace` dictionary.
+    default_color_spaces: DefaultColorSpaces,
     images: BTreeMap<Vec<u8>, Arc<ImageData>>,
     /// Every XObject entry of this scope with its classification (true =
     /// image), collected even in text-only mode where the image data itself
@@ -11062,6 +11128,22 @@ fn lab_to_rgba(values: &[f32]) -> [f32; 4] {
     [rgb[0], rgb[1], rgb[2], 1.0]
 }
 
+/// The `/Alternate` space of an `/ICCBased` array, unless it is ICCBased
+/// itself (ISO 32000-1 Table 67 forbids that).
+fn icc_alternate_space(doc: &Document, array: &[Object]) -> Option<PdfColorSpace> {
+    let (_, space) = doc.dereference(array.get(2)?).ok()?;
+    let chained = space
+        .as_array()
+        .ok()
+        .and_then(|array| array.first())
+        .and_then(|kind| kind.as_name().ok())
+        == Some(b"ICCBased");
+    if chained {
+        return None;
+    }
+    parse_color_space(doc, space)
+}
+
 fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
     let (_, object) = doc.dereference(object).ok()?;
     match object {
@@ -11123,6 +11205,15 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                     let stream = dereference_stream(doc, array.get(1)?)?;
                     let components = stream.dict.get(b"N").and_then(Object::as_i64).unwrap_or(3);
                     let icc = icc_profile(doc, object);
+                    // A reader that cannot use the profile falls back to the
+                    // /Alternate space (ISO 32000-1 Table 67), which must not
+                    // itself be ICCBased; refusing that chain also keeps the
+                    // recursion finite on a malformed file.
+                    if icc.is_none() {
+                        if let Some(alternate) = icc_alternate_space(doc, array) {
+                            return Some(alternate);
+                        }
+                    }
                     Some(match components {
                         1 => PdfColorSpace::Gray,
                         4 => PdfColorSpace::Cmyk { icc },
@@ -11237,6 +11328,7 @@ fn extend_color_spaces(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
     spaces: &mut BTreeMap<Vec<u8>, PdfColorSpace>,
+    defaults: &mut DefaultColorSpaces,
 ) {
     let Ok(entries) = resource
         .get_deref(b"ColorSpace", doc)
@@ -11249,6 +11341,12 @@ fn extend_color_spaces(
             continue;
         }
         if let Some(space) = parse_color_space(doc, value) {
+            match name.as_slice() {
+                b"DefaultGray" => defaults.gray = Some(space.clone()),
+                b"DefaultRGB" => defaults.rgb = Some(space.clone()),
+                b"DefaultCMYK" => defaults.cmyk = Some(space.clone()),
+                _ => {}
+            }
             spaces.insert(name.to_vec(), space);
         }
     }
@@ -13159,8 +13257,12 @@ fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
     ]
 }
 
-fn image_data(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<ImageData> {
-    image_data_depth(doc, stream, 0)
+fn image_data(
+    doc: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+    defaults: &DefaultColorSpaces,
+) -> Option<ImageData> {
+    image_data_depth(doc, stream, defaults, 0)
 }
 
 fn jbig2_globals(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<Arc<Vec<u8>>> {
@@ -13249,6 +13351,7 @@ fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
 fn image_data_depth(
     doc: &Document,
     stream: &torcular_syntax::lopdf::Stream,
+    defaults: &DefaultColorSpaces,
     depth: usize,
 ) -> Option<ImageData> {
     if depth > 4 {
@@ -13409,6 +13512,7 @@ fn image_data_depth(
         }
     } else {
         color_name
+            .as_deref()
             .map(|name| {
                 if name == b"DeviceGray" {
                     ImageColorSpace::Gray
@@ -13468,7 +13572,16 @@ fn image_data_depth(
             .unwrap_or_else(|_| stream.content.clone())
     };
 
-    let icc = color_object.and_then(|object| icc_profile(doc, object));
+    // A Device* name resolves through this resource scope's default space
+    // (ISO 32000-1 8.6.5.6); its ICC profile converts the samples.
+    let icc = color_object
+        .and_then(|object| icc_profile(doc, object))
+        .or_else(|| match color_name.as_deref() {
+            Some(b"DeviceGray") => defaults.gray_profile(),
+            Some(b"DeviceRGB") => defaults.rgb_profile(),
+            Some(b"DeviceCMYK") => defaults.cmyk_profile(),
+            _ => None,
+        });
 
     let interpolate = stream
         .dict
@@ -13549,10 +13662,10 @@ fn image_data_depth(
             })
             .filter(|values: &Arc<Vec<f32>>| !values.is_empty()),
         smask: smask_stream
-            .and_then(|smask| image_data_depth(doc, smask, depth + 1))
+            .and_then(|smask| image_data_depth(doc, smask, defaults, depth + 1))
             .map(Arc::new),
         mask_image: mask_stream
-            .and_then(|mask| image_data_depth(doc, mask, depth + 1))
+            .and_then(|mask| image_data_depth(doc, mask, defaults, depth + 1))
             .map(Arc::new),
         matte,
         icc,
@@ -14611,7 +14724,7 @@ end
             b"-Ec0X#V&PH9QUOd8\\bH/5Q~>\n".to_vec(),
         ));
         let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
-        let image = image_data(&doc, stream).expect("builds");
+        let image = image_data(&doc, stream, &DefaultColorSpaces::default()).expect("builds");
         assert_eq!(
             image.filter,
             ImageFilter::Ccitt {
@@ -14674,7 +14787,7 @@ end
             "DecodeParms should be inlined: {:?}",
             stream.dict.get(b"DecodeParms")
         );
-        let image = image_data(&doc, stream).expect("builds");
+        let image = image_data(&doc, stream, &DefaultColorSpaces::default()).expect("builds");
         let mut expected = Vec::new();
         for _ in 0..40 {
             expected.extend_from_slice(&[255, 0, 0]);
@@ -14705,7 +14818,7 @@ end
             vec![38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64],
         ));
         let stream = doc.get_object(image_id).unwrap().as_stream().unwrap();
-        let image = image_data(&doc, stream).expect("builds");
+        let image = image_data(&doc, stream, &DefaultColorSpaces::default()).expect("builds");
         assert_eq!(
             image.filter,
             ImageFilter::Ccitt {
@@ -20308,6 +20421,103 @@ mod cal_rgb_tests {
             ]),
         );
         assert!(matches!(space, Some(PdfColorSpace::Rgb { .. })));
+    }
+}
+
+#[cfg(test)]
+mod icc_space_tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Stream};
+
+    fn bad_profile(doc: &mut Document) -> Object {
+        Object::Reference(doc.add_object(Stream::new(
+            dictionary! { "N" => 4 },
+            b"not a profile".to_vec(),
+        )))
+    }
+
+    #[test]
+    fn an_unreadable_profile_uses_the_alternate_space() {
+        // ISO 32000-1 Table 67: /Alternate is what a reader that cannot use
+        // the profile falls back to.
+        let mut doc = Document::new();
+        let profile = bad_profile(&mut doc);
+        let space = parse_color_space(
+            &doc,
+            &Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                profile,
+                Object::Name(b"DeviceCMYK".to_vec().into()),
+            ]),
+        );
+        assert!(matches!(space, Some(PdfColorSpace::Cmyk { icc: None })));
+    }
+
+    #[test]
+    fn a_device_image_uses_the_resource_default_space() {
+        // ISO 32000-1 8.6.5.6: a DeviceCMYK image name in a resource scope
+        // whose /DefaultCMYK is an /ICCBased space decodes through that
+        // profile; pdfium does the same for images (cpdf_dib.cpp:375-378).
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let resource = dictionary! {
+            "ColorSpace" => dictionary! {
+                "DefaultCMYK" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+        };
+        let mut spaces = BTreeMap::new();
+        let mut defaults = DefaultColorSpaces::default();
+        extend_color_spaces(&doc, &resource, &mut spaces, &mut defaults);
+
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceCMYK",
+            },
+            vec![0, 0, 0, 255],
+        );
+        let image = image_data(&doc, &stream, &defaults).expect("image");
+        assert_eq!(image.color_space, ImageColorSpace::Cmyk);
+        assert!(matches!(
+            image.icc.as_deref(),
+            Some(IccProfile::Cmyk(_))
+        ));
+    }
+
+    #[test]
+    fn a_chained_icc_alternate_is_refused() {
+        // /Alternate must not itself be ICCBased.  Refusing it keeps a
+        // malformed chain finite; the outer space then falls back by /N.
+        let mut doc = Document::new();
+        let profile = bad_profile(&mut doc);
+        let inner = Object::Array(vec![
+            Object::Name(b"ICCBased".to_vec().into()),
+            profile.clone(),
+        ]);
+        let space = parse_color_space(
+            &doc,
+            &Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                profile,
+                inner,
+            ]),
+        );
+        assert!(matches!(space, Some(PdfColorSpace::Cmyk { icc: None })));
     }
 }
 
