@@ -5,7 +5,7 @@
 //! flagged rather than guessed at.  The output is a [`LayoutPage`] in PDF user
 //! space, ready for the pdfium/pdf.js diff harness.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -597,6 +597,13 @@ pub struct Interpreter {
     /// cpdf_form.cpp:32-40).  The page is entry 0; a form pushes its own
     /// dictionary, or its caller's when it has none.
     resource_scopes: Vec<Arc<ResourceMaps>>,
+    /// The resolved `/ColorSpace` of each inline image in the content stream
+    /// being interpreted, in `BI` order.  The vendored inline-image reader
+    /// needs the component count before the interpreter can see the resource
+    /// scope, so `rewrite_inline_color_spaces` substitutes a Device* name for
+    /// a resource-named space and records the real one here; the `BI` handler
+    /// applies it to the decoded image.
+    inline_spaces: VecDeque<Option<PdfColorSpace>>,
     fill_pattern: Option<Arc<PatternData>>,
     stroke_pattern: Option<Arc<PatternData>>,
     fill_shading_pattern: Option<Arc<ShadingPatternData>>,
@@ -845,6 +852,7 @@ impl Interpreter {
                     .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
             resource_scopes: vec![Arc::new(resources)],
+            inline_spaces: VecDeque::new(),
             fill_pattern: None,
             stroke_pattern: None,
             fill_shading_pattern: None,
@@ -932,9 +940,19 @@ impl Interpreter {
     }
 
     pub fn run(&mut self, content: &[u8]) -> Result<(), InterpretError> {
-        let content = Content::decode(content).map_err(|err| InterpretError {
+        // Inline images whose /ColorSpace names a resource space need the
+        // enclosing scope before the stream can be decoded, so the bytes are
+        // rewritten first and the resolved spaces ride alongside the
+        // operations.
+        let (content, spaces) = if self.text_only {
+            (std::borrow::Cow::Borrowed(content), Vec::new())
+        } else {
+            self.rewrite_inline_color_spaces(content)
+        };
+        let content = Content::decode(content.as_ref()).map_err(|err| InterpretError {
             message: format!("content stream decode failed: {err}"),
         })?;
+        let saved_inline_spaces = std::mem::replace(&mut self.inline_spaces, spaces.into());
 
         // A pattern's /Matrix is anchored at the CTM the stream began with
         // (pdfium CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix,
@@ -943,6 +961,7 @@ impl Interpreter {
         let saved_stream_ctm = self.stream_ctm;
         self.stream_ctm = self.core.ctm;
         let result = self.run_operations(&content.operations);
+        self.inline_spaces = saved_inline_spaces;
         self.stream_ctm = saved_stream_ctm;
         result
     }
@@ -1199,8 +1218,16 @@ impl Interpreter {
     fn run_streaming(&mut self, content: &[u8]) -> Result<(), InterpretError> {
         let saved_stream_ctm = self.stream_ctm;
         self.stream_ctm = self.core.ctm;
+        // The page path decodes lazily, so the inline-image rewrite happens
+        // before the iterator is built; see Interpreter::run.
+        let (content, spaces) = if self.text_only {
+            (std::borrow::Cow::Borrowed(content), Vec::new())
+        } else {
+            self.rewrite_inline_color_spaces(content)
+        };
+        let saved_inline_spaces = std::mem::replace(&mut self.inline_spaces, spaces.into());
         let mut operands = Vec::new();
-        let mut operations = Content::decode_iter(content);
+        let mut operations = Content::decode_iter(content.as_ref());
         let mut result = Ok(());
         while let Some(item) = operations.next_into(&mut operands) {
             match item {
@@ -1213,6 +1240,7 @@ impl Interpreter {
                 }
             }
         }
+        self.inline_spaces = saved_inline_spaces;
         self.stream_ctm = saved_stream_ctm;
         result
     }
@@ -3008,6 +3036,10 @@ impl Interpreter {
                 }
             }
             "BI" => {
+                // Every BI consumes one queue entry, including an image the
+                // reader skipped: it still emits BI with no operands after its
+                // EI scan.
+                let inline_space = self.inline_spaces.pop_front().flatten();
                 if self.text_only {
                     // Layout extraction does not decode images.
                 } else if let Some(Object::Stream(stream)) = operands.first() {
@@ -3017,8 +3049,8 @@ impl Interpreter {
                     let scratch = Document::new();
                     let defaults = self.scoped_default_color_spaces();
                     let mut image = image_data_depth(&scratch, stream, &defaults, None, 0);
-                    if let Some(image) = image.as_mut() {
-                        self.apply_inline_color_space(image, stream);
+                    if let (Some(image), Some(space)) = (image.as_mut(), inline_space.as_ref()) {
+                        self.apply_inline_color_space(image, space);
                     }
                     if let Some(image) = image.map(Arc::new) {
                         let bbox = unit_square_bbox(self.core.ctm);
@@ -11312,26 +11344,290 @@ impl Interpreter {
     /// missing resource *type*, so a form that ships only an `/XObject` map
     /// still finds the page's `/ColorSpace` entries.  Walking the whole stack
     /// generalises that fallback to nested forms without merging dictionaries.
-    /// Resolves an inline image's named /ColorSpace against the resource
-    /// scopes.  Inline dictionaries cannot be dereferenced from the scratch
-    /// document, so the parsed space is applied to the decoded ImageData
-    /// instead of re-parsing its source object.
-    fn apply_inline_color_space(&self, image: &mut ImageData, stream: &Stream) {
-        if image.icc.is_some() || image.image_mask {
-            return;
+    fn scoped_color_space(&self, name: &[u8]) -> Option<PdfColorSpace> {
+        self.resource_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.color_spaces.get(name).cloned())
+    }
+
+    /// Rewrites inline images whose `/CS` names a resource colour space and
+    /// returns the resolved space per `BI`, in stream order.
+    ///
+    /// The vendored inline-image reader resolves `/CS` to a component count
+    /// while reading the stream, before the interpreter has a resource
+    /// scope, and rejects every non-Device name (`image_data_stream` in
+    /// vendor/lopdf/src/parser/mod.rs).  pdfium and pdf.js resolve the name
+    /// against the resource dictionary and keep the image, so the dictionary
+    /// is rewritten in place to the Device* space with the same component
+    /// count and the real space is applied to the decoded samples afterwards.
+    /// The scan skips strings, comments and the image data itself, so a `BI`
+    /// or `EI` inside a literal string or pixel bytes is not mistaken for an
+    /// operator.
+    fn rewrite_inline_color_spaces<'a>(
+        &self,
+        content: &'a [u8],
+    ) -> (std::borrow::Cow<'a, [u8]>, Vec<Option<PdfColorSpace>>) {
+        let (spaces, patches) = self.scan_inline_color_spaces(content);
+        if patches.is_empty() {
+            return (std::borrow::Cow::Borrowed(content), spaces);
         }
-        let Ok(Object::Name(name)) = stream.dict.get(b"ColorSpace") else {
-            return;
-        };
-        if matches!(
-            name.as_slice(),
-            b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK"
-        ) {
-            return;
+        let mut rewritten = Vec::with_capacity(content.len() + patches.len() * 12);
+        let mut copied = 0;
+        for (range, device) in patches {
+            rewritten.extend_from_slice(&content[copied..range.start]);
+            rewritten.extend_from_slice(device);
+            copied = range.end;
         }
-        let Some(space) = self.scoped_color_space(name.as_slice()) else {
-            return;
+        rewritten.extend_from_slice(&content[copied..]);
+        (std::borrow::Cow::Owned(rewritten), spaces)
+    }
+
+    fn scan_inline_color_spaces(
+        &self,
+        content: &[u8],
+    ) -> (
+        Vec<Option<PdfColorSpace>>,
+        Vec<(std::ops::Range<usize>, &'static [u8])>,
+    ) {
+        let mut spaces = Vec::new();
+        let mut patches = Vec::new();
+        let mut i = 0;
+        while i < content.len() {
+            let byte = content[i];
+            if is_pdf_space(byte) {
+                i += 1;
+                continue;
+            }
+            match byte {
+                b'%' => {
+                    while i < content.len() && !matches!(content[i], b'\n' | b'\r') {
+                        i += 1;
+                    }
+                }
+                b'(' => i = skip_pdf_literal_string(content, i),
+                b'<' => {
+                    if content.get(i + 1) == Some(&b'<') {
+                        i += 2;
+                    } else {
+                        i = skip_pdf_hex_string(content, i);
+                    }
+                }
+                b'/' => i = skip_pdf_regular_token(content, i + 1),
+                b')' | b'>' | b']' | b'}' => i += 1,
+                b'[' | b'{' => i += 1,
+                _ => {
+                    let start = i;
+                    i = skip_pdf_regular_token(content, i);
+                    if &content[start..i] == b"BI" {
+                        match self.scan_inline_color_space(content, i, &mut spaces, &mut patches) {
+                            Some(next) => i = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        (spaces, patches)
+    }
+
+    /// Scans one `BI .. ID .. EI` starting just after `BI`.
+    ///
+    /// Returns the index to resume the content scan at, or `None` when the
+    /// image cannot be delimited (the rest of the stream is then left as is).
+    fn scan_inline_color_space(
+        &self,
+        content: &[u8],
+        mut i: usize,
+        spaces: &mut Vec<Option<PdfColorSpace>>,
+        patches: &mut Vec<(std::ops::Range<usize>, &'static [u8])>,
+    ) -> Option<usize> {
+        let len = content.len();
+        let mut cs_name: Option<(std::ops::Range<usize>, Vec<u8>)> = None;
+        let mut cs_array_components = None;
+        let mut width = None;
+        let mut height = None;
+        let mut bpc = None;
+        let mut filter = false;
+        let mut image_mask = false;
+        let mut pending: Option<Vec<u8>> = None;
+        let mut depth = 0usize;
+        let mut id_at = None;
+        while i < len {
+            loop {
+                while i < len && is_pdf_space(content[i]) {
+                    i += 1;
+                }
+                if i < len && content[i] == b'%' {
+                    while i < len && !matches!(content[i], b'\n' | b'\r') {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if i >= len {
+                return None;
+            }
+            match content[i] {
+                b'(' => {
+                    i = skip_pdf_literal_string(content, i);
+                    pending = None;
+                }
+                b'<' if content.get(i + 1) == Some(&b'<') => {
+                    depth += 1;
+                    pending = None;
+                    i += 2;
+                }
+                b'<' => {
+                    i = skip_pdf_hex_string(content, i);
+                    pending = None;
+                }
+                b'>' if content.get(i + 1) == Some(&b'>') => {
+                    depth = depth.saturating_sub(1);
+                    i += 2;
+                }
+                b'>' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'{' | b'}' => {
+                    pending = None;
+                    i += 1;
+                }
+                b'[' => {
+                    if depth == 0 {
+                        if let Some(key) = pending.take() {
+                            if key == b"CS" || key == b"ColorSpace" {
+                                cs_name = None;
+                                cs_array_components = inline_array_components(content, i + 1);
+                            }
+                        }
+                    }
+                    depth += 1;
+                    i += 1;
+                }
+                b'/' => {
+                    let start = i;
+                    i = skip_pdf_regular_token(content, i + 1);
+                    if depth == 0 {
+                        let name = &content[start + 1..i];
+                        match pending.take() {
+                            Some(key) if key == b"CS" || key == b"ColorSpace" => {
+                                cs_array_components = None;
+                                cs_name = Some((start..i, name.to_vec()));
+                            }
+                            Some(_) => {}
+                            None => pending = Some(name.to_vec()),
+                        }
+                    }
+                }
+                _ => {
+                    let start = i;
+                    i = skip_pdf_regular_token(content, i);
+                    let token = &content[start..i];
+                    if depth == 0 && token == b"ID" {
+                        id_at = Some(start);
+                        break;
+                    }
+                    if depth == 0 {
+                        if let Some(key) = pending.take() {
+                            match key.as_slice() {
+                                b"W" | b"Width" => width = parse_pdf_int(token),
+                                b"H" | b"Height" => height = parse_pdf_int(token),
+                                b"BPC" | b"BitsPerComponent" => bpc = parse_pdf_int(token),
+                                b"F" | b"Filter" => filter = true,
+                                b"IM" | b"ImageMask" => image_mask = token == b"true",
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id_at = id_at?;
+        if id_at + 2 > len {
+            return None;
+        }
+        // The single white-space byte after ID is not image data (ISO 32000-1
+        // 8.9.7); a CR LF pair counts as one end-of-line.
+        let mut data_start = id_at + 2;
+        if content[data_start..].starts_with(b"\r\n") {
+            data_start += 2;
+        } else if data_start < len && matches!(content[data_start], b'\n' | b'\r') {
+            data_start += 1;
+        } else if data_start < len && is_pdf_space(content[data_start]) {
+            data_start += 1;
+        }
+
+        let mut components = None;
+        let mut space = None;
+        if image_mask {
+            components = Some(1);
+        } else if let Some((range, name)) = cs_name {
+            if let Some(count) = inline_device_components(&name) {
+                components = Some(count);
+            } else if let Some(resolved) = self.scoped_color_space(&name) {
+                // A Separation (or single-component DeviceN) tint is expanded
+                // into a 256-entry palette by the apply step.  A DeviceN with
+                // two or more components has no Device* stand-in with its
+                // count, so the reader's EI fallback handles it as before.
+                let palette_tint = matches!(
+                    resolved,
+                    PdfColorSpace::Separation { .. } | PdfColorSpace::DeviceN { count: 1, .. }
+                );
+                let supported = palette_tint || !matches!(resolved, PdfColorSpace::DeviceN { .. });
+                let count = if palette_tint {
+                    1
+                } else {
+                    resolved.components()
+                };
+                if supported {
+                    if let Some(device) = inline_device_name(count) {
+                        patches.push((range, device));
+                        components = Some(count);
+                        space = Some(resolved);
+                    }
+                }
+            }
+        } else if let Some(count) = cs_array_components {
+            components = Some(count);
+        }
+
+        spaces.push(space);
+        if filter {
+            return find_inline_ei(content, data_start);
+        }
+        let Some(length) = components.zip(width).zip(height).zip(bpc).and_then(
+            |(((components, width), height), bpc)| {
+                if components == 0 || width <= 0 || height <= 0 || bpc <= 0 {
+                    return None;
+                }
+                let row_bits = usize::try_from(width)
+                    .ok()?
+                    .checked_mul(usize::try_from(bpc).ok()?)?
+                    .checked_mul(components)?;
+                row_bits
+                    .div_ceil(8)
+                    .checked_mul(usize::try_from(height).ok()?)
+            },
+        ) else {
+            return find_inline_ei(content, data_start);
         };
+        let end = data_start.checked_add(length)?;
+        if end > len {
+            return find_inline_ei(content, data_start);
+        }
+        Some(end)
+    }
+
+    /// Applies an inline image's resolved `/ColorSpace` to its decoded data.
+    ///
+    /// The samples were decoded as the Device* space with the same component
+    /// count, so only the colour metadata is replaced here.  A space without
+    /// its own profile keeps the Device* default substitution the decoder
+    /// already applied (ISO 32000-1 8.6.5.6).
+    fn apply_inline_color_space(&self, image: &mut ImageData, space: &PdfColorSpace) {
         let to_rgb = |rgba: [f32; 4]| {
             [
                 (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -11342,23 +11638,36 @@ impl Interpreter {
         match space {
             PdfColorSpace::Gray { icc } => {
                 image.color_space = ImageColorSpace::Gray;
-                image.icc = icc;
+                image.lab = false;
+                if let Some(icc) = icc {
+                    image.icc = Some(Arc::clone(icc));
+                }
             }
             PdfColorSpace::Rgb { icc } => {
                 image.color_space = ImageColorSpace::Rgb;
-                image.icc = icc;
+                image.lab = false;
+                if let Some(icc) = icc {
+                    image.icc = Some(Arc::clone(icc));
+                }
             }
             PdfColorSpace::Cmyk { icc } => {
                 image.color_space = ImageColorSpace::Cmyk;
-                image.icc = icc;
+                image.lab = false;
+                if let Some(icc) = icc {
+                    image.icc = Some(Arc::clone(icc));
+                }
             }
             PdfColorSpace::CalRgb { transform } => {
                 image.color_space = ImageColorSpace::Rgb;
-                image.icc = Some(Arc::new(IccProfile::CalRgb((*transform).clone())));
+                image.lab = false;
+                image.icc = Some(Arc::new(IccProfile::CalRgb((**transform).clone())));
             }
             PdfColorSpace::Lab => {
+                // Raw Lab samples are not RGB: the flag makes the renderer
+                // apply the Table 89 ranges and the CIE conversion.
                 image.color_space = ImageColorSpace::Rgb;
                 image.lab = true;
+                image.icc = None;
             }
             PdfColorSpace::Indexed { base, palette } => {
                 let colors = palette
@@ -11382,25 +11691,24 @@ impl Interpreter {
                 });
                 image.color_space = ImageColorSpace::Indexed;
                 image.palette = Some(Arc::new(colors));
+                image.cmyk_palette_icc = match base.as_ref() {
+                    PdfColorSpace::Cmyk { icc } => icc.clone(),
+                    _ => None,
+                };
                 image.cmyk_palette = cmyk.map(Arc::new);
+                image.icc = None;
+                image.lab = false;
             }
             PdfColorSpace::Separation { .. } | PdfColorSpace::DeviceN { .. } => {
                 let colors = (0..=255u16)
-                    .map(|sample| {
-                        to_rgb(space.to_rgba(&[f32::from(sample as u8) / 255.0]))
-                    })
+                    .map(|sample| to_rgb(space.to_rgba(&[f32::from(sample as u8) / 255.0])))
                     .collect::<Vec<_>>();
                 image.color_space = ImageColorSpace::Indexed;
                 image.palette = Some(Arc::new(colors));
+                image.icc = None;
+                image.lab = false;
             }
         }
-    }
-
-    fn scoped_color_space(&self, name: &[u8]) -> Option<PdfColorSpace> {
-        self.resource_scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.color_spaces.get(name).cloned())
     }
 
     /// The substitution for a device-space name, innermost scope first.
@@ -14038,6 +14346,121 @@ fn output_intent_profile(doc: &Document) -> Option<Arc<IccProfile>> {
     let profile = dict.get_deref(b"DestOutputProfile", doc).ok()?;
     let data = profile.as_stream().ok()?.get_plain_content().ok()?;
     IccProfile::parse(&data).map(Arc::new)
+}
+
+/// PDF content-stream white space (ISO 32000-1 7.2.2), matching the
+/// vendored parser's tokenizer.
+fn is_pdf_space(byte: u8) -> bool {
+    matches!(byte, 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+fn is_pdf_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+/// The index just past a regular (non-delimiter, non-whitespace) token.
+fn skip_pdf_regular_token(content: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < content.len() && !is_pdf_space(content[i]) && !is_pdf_delimiter(content[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Skips a literal string, honouring backslash escapes and nested parentheses.
+fn skip_pdf_literal_string(content: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < content.len() {
+        match content[i] {
+            b'\\' => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    content.len()
+}
+
+/// Skips a hexadecimal string up to and including its `>`.
+fn skip_pdf_hex_string(content: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < content.len() && content[i] != b'>' {
+        i += 1;
+    }
+    (i + 1).min(content.len())
+}
+
+fn parse_pdf_int(token: &[u8]) -> Option<i64> {
+    std::str::from_utf8(token).ok()?.parse().ok()
+}
+
+/// The component count of a Device* colour space name, including the inline
+/// abbreviations the vendored reader accepts.
+fn inline_device_components(name: &[u8]) -> Option<usize> {
+    match name {
+        b"DeviceGray" | b"G" | b"Gray" => Some(1),
+        b"DeviceRGB" | b"RGB" => Some(3),
+        b"DeviceCMYK" | b"CMYK" => Some(4),
+        b"DeviceRGBA" | b"RGBA" => Some(4),
+        _ => None,
+    }
+}
+
+/// The Device* name with a given component count, spelled with a leading
+/// slash so it can replace an inline `/CS` value in place.
+fn inline_device_name(components: usize) -> Option<&'static [u8]> {
+    match components {
+        1 => Some(b"/DeviceGray"),
+        3 => Some(b"/DeviceRGB"),
+        4 => Some(b"/DeviceCMYK"),
+        _ => None,
+    }
+}
+
+/// The component count of a direct inline `/CS` array.  A direct `/Indexed`
+/// array is the only form the vendored reader sizes; every other array falls
+/// through to its EI scan, exactly like the reader's own error path.
+fn inline_array_components(content: &[u8], mut i: usize) -> Option<usize> {
+    while i < content.len() && is_pdf_space(content[i]) {
+        i += 1;
+    }
+    if content.get(i) != Some(&b'/') {
+        return None;
+    }
+    let end = skip_pdf_regular_token(content, i + 1);
+    match &content[i + 1..end] {
+        b"Indexed" | b"I" => Some(1),
+        _ => None,
+    }
+}
+
+/// The offset of the first white-space-framed `EI` at or after `start`, the
+/// delimiter the vendored reader uses to find the end of inline image data.
+fn find_inline_ei(content: &[u8], start: usize) -> Option<usize> {
+    let bytes = &content[start..];
+    for index in 0..bytes.len().saturating_sub(1) {
+        if bytes[index] == b'E'
+            && bytes[index + 1] == b'I'
+            && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+            && (index + 2 >= bytes.len() || bytes[index + 2].is_ascii_whitespace())
+        {
+            return Some(start + index);
+        }
+    }
+    None
 }
 
 fn image_data(
@@ -20012,6 +20435,261 @@ end
         assert_eq!(image.color_space, ImageColorSpace::Gray);
         assert_eq!(bbox.left, 0);
         assert_eq!(bbox.right, 100_000_000);
+    }
+
+    /// Every image op in paint order, descending into sub-lists.
+    fn collect_images<'a>(ops: &'a [DrawOp], out: &mut Vec<&'a ImageData>) {
+        for op in ops {
+            match op {
+                DrawOp::Image { image, .. } => out.push(image),
+                DrawOp::Group { ops, .. }
+                | DrawOp::Clip { ops, .. }
+                | DrawOp::SoftMask { ops, .. } => collect_images(ops, out),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn an_inline_image_resolves_a_named_icc_space() {
+        // The vendored reader sizes an inline image before the interpreter's
+        // resource scope exists, so /CS /CS1 used to be rejected and the
+        // image dropped.  pdfium (CPDF_StreamParser::ParseInlineImage) and
+        // pdf.js (Parser.makeInlineImage) resolve the name instead.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let (doc, page_id) = page_with_icc_space(
+            profile,
+            4,
+            "q 100 0 0 100 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS1 /F /AHx ID 000000FF> EI Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("inline image op");
+        assert_eq!(image.color_space, ImageColorSpace::Cmyk);
+        assert!(
+            matches!(
+                image.icc.as_deref(),
+                Some(torcular_render::IccProfile::Cmyk(_))
+            ),
+            "expected a CMYK ICC profile, got {:?}",
+            image.icc
+        );
+    }
+
+    #[test]
+    fn an_inline_image_resolves_a_named_indexed_space() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS2" => vec![
+                    Object::Name(b"Indexed".to_vec().into()),
+                    Object::Name(b"DeviceRGB".to_vec().into()),
+                    1.into(),
+                    Object::String(
+                        vec![255, 0, 0, 0, 255, 0].into(),
+                        torcular_syntax::lopdf::StringFormat::Literal,
+                    ),
+                ],
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 200 0 0 100 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /CS2 ID \x00\x01 EI Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("inline image op");
+        assert_eq!(image.color_space, ImageColorSpace::Indexed);
+        let palette = image.palette.as_deref().expect("palette");
+        assert_eq!(palette[0], [255, 0, 0]);
+        assert_eq!(palette[1], [0, 255, 0]);
+    }
+
+    #[test]
+    fn an_inline_image_in_a_form_resolves_its_own_named_space() {
+        // A form's inline dictionary resolves against the form's resources,
+        // not the page's (ISO 32000-1 7.8.3): the page here names no /CS1.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! {
+                        "CS1" => vec![
+                            Object::Name(b"ICCBased".to_vec().into()),
+                            Object::Reference(profile_id),
+                        ],
+                    },
+                },
+            },
+            b"q 100 0 0 100 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS1 /F /AHx ID 000000FF> EI Q".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/Fm1 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("inline image op");
+        assert_eq!(image.color_space, ImageColorSpace::Cmyk);
+        assert!(matches!(
+            image.icc.as_deref(),
+            Some(torcular_render::IccProfile::Cmyk(_))
+        ));
+    }
+
+    #[test]
+    fn an_inline_image_scan_skips_strings_and_comments() {
+        // A BI, ID or EI inside a literal string or a comment is not an
+        // operator; only the real image is rewritten and applied.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let (doc, page_id) = page_with_icc_space(
+            profile,
+            4,
+            "(% BI /W 1 /H 1 /CS /CS1 ID) Tj % BI /W 1 /H 1 /CS /CS1 ID\n              q 10 0 0 10 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS1 /F /AHx ID 000000FF> EI Q",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let mut images = Vec::new();
+        collect_images(&display_list.ops, &mut images);
+        assert_eq!(images.len(), 1, "{:?}", display_list.ops);
+        assert_eq!(images[0].color_space, ImageColorSpace::Cmyk);
+    }
+
+    #[test]
+    fn an_inline_image_queue_survives_a_nested_form() {
+        // The per-stream resolved-space queue is saved and restored around a
+        // form, so the image after /Fm1 Do still gets the page's space.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            b"q 10 0 0 10 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID FF> EI Q".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 10 0 0 10 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS1 /F /AHx ID 000000FF> EI Q               /Fm1 Do q 10 0 0 10 20 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS1 /F /AHx ID 000000FF> EI Q"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let mut images = Vec::new();
+        collect_images(&display_list.ops, &mut images);
+        assert_eq!(images.len(), 3, "{:?}", display_list.ops);
+        assert_eq!(images[0].color_space, ImageColorSpace::Cmyk);
+        assert_eq!(images[1].color_space, ImageColorSpace::Gray);
+        assert_eq!(images[2].color_space, ImageColorSpace::Cmyk);
     }
 
     #[test]
