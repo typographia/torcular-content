@@ -241,9 +241,15 @@ fn cmyk_tint(components: &[f32]) -> Option<[f32; 4]> {
     })
 }
 
-/// Re-converts an axial/radial ICC shading's stops and background for the
-/// current intent/BPC when the parse-time values (intent 0, BPC off) are not
-/// what the state asks for.  The Arc in the resource cache is never mutated.
+/// Above this many texels a sampled/mesh shading keeps only its parse-time
+/// pixels.  Retaining the source components doubles the texture's memory, so
+/// the guard bounds it; the current rasters are capped at 513x513 and this
+/// limit only matters if those caps grow.
+const SHADING_SOURCE_PIXEL_LIMIT: usize = 1 << 20;
+
+/// Re-converts an ICC shading's stops/pixels and background for the current
+/// intent/BPC when the parse-time values (intent 0, BPC off) are not what the
+/// state asks for.  The Arc in the resource cache is never mutated.
 fn shading_with_policy(shading: &ShadingData, intent: u8, bpc: Bpc) -> Option<ShadingData> {
     let Some(source) = shading.source.as_ref() else {
         return Some(shading.clone());
@@ -262,6 +268,48 @@ fn shading_with_policy(shading: &ShadingData, intent: u8, bpc: Bpc) -> Option<Sh
         out.background = Some(color);
         if let ShadingKind::Sampled { background, .. } = &mut out.kind {
             *background = Some(color);
+        }
+    }
+    if let Some(source_pixels) = source.pixels.as_deref() {
+        let ShadingKind::Sampled { pixels: rgba, .. } = &mut out.kind else {
+            return Some(out);
+        };
+        if source_pixels.len() == rgba.len() {
+            // A mesh reuses its component values heavily; memoise the byte
+            // mapping so a large texture does not evaluate the ICC tables
+            // once per pixel.
+            let mut memo: std::collections::HashMap<[u8; 4], [f32; 4]> =
+                std::collections::HashMap::new();
+            let mut converted = Vec::with_capacity(rgba.len());
+            for pixel in source_pixels.chunks_exact(4) {
+                let key = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                let color = match memo.get(&key) {
+                    Some(color) => *color,
+                    None => {
+                        let components = [
+                            f32::from(key[0]) / 255.0,
+                            f32::from(key[1]) / 255.0,
+                            f32::from(key[2]) / 255.0,
+                            f32::from(key[3]) / 255.0,
+                        ];
+                        let color = source
+                            .profile
+                            .convert_components(&components, intent, bpc)?;
+                        if memo.len() >= 65_536 {
+                            memo.clear();
+                        }
+                        memo.insert(key, color);
+                        color
+                    }
+                };
+                converted.extend_from_slice(&[
+                    (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
+                ]);
+            }
+            *rgba = Arc::new(converted);
         }
     }
     Some(out)
@@ -11598,6 +11646,31 @@ impl Interpreter {
                 });
                 image.color_space = ImageColorSpace::Indexed;
                 image.palette = Some(Arc::new(colors));
+                // The palette above is the parse-time (intent 0 / BPC off)
+                // conversion; keep an ICC RGB alternate's source components
+                // so the renderer can re-convert it for the page's intent.
+                let policy_profile = base.policy_profile();
+                let keep = policy_profile
+                    .as_ref()
+                    .is_some_and(|profile| !matches!(profile.as_ref(), IccProfile::Cmyk(_)));
+                image.palette_icc = if keep { policy_profile } else { None };
+                image.palette_src = if keep {
+                    palette
+                        .iter()
+                        .map(|entry| {
+                            base.profile_components(entry).map(|source| {
+                                let mut out = [0u8; 4];
+                                for (slot, value) in out.iter_mut().zip(source.iter()) {
+                                    *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                }
+                                out
+                            })
+                        })
+                        .collect::<Option<Vec<[u8; 4]>>>()
+                        .map(Arc::new)
+                } else {
+                    None
+                };
                 image.cmyk_palette_icc = match base.as_ref() {
                     PdfColorSpace::Cmyk { icc } => icc.clone(),
                     _ => None,
@@ -12803,6 +12876,7 @@ fn parse_shading(
                     profile,
                     stops: Arc::new(stops),
                     background: source_background,
+                    pixels: None,
                 })
             }
         }
@@ -12883,12 +12957,16 @@ struct MeshVertex {
     y: f32,
     color: [f32; 4],
     cmyk: Option<[f32; 4]>,
+    /// Source components behind `color` for a paint-time intent/BPC
+    /// re-conversion; equals `cmyk` for an ICC CMYK space.
+    source: Option<[f32; 4]>,
 }
 
 struct MeshPatch {
     grid: [[[f32; 2]; 4]; 4],
     colors: [[f32; 4]; 4],
     cmyk: Option<[[f32; 4]; 4]>,
+    source: Option<[[f32; 4]; 4]>,
 }
 
 // Coons interior control points (ISO 32000-2 8.7.4.5.8), matching pdfium's
@@ -12928,6 +13006,9 @@ struct DevicePatch {
     /// arrays with the same weights, so the component buffer follows the RGB
     /// geometry exactly.
     cmyk: Option<[[f32; 4]; 4]>,
+    /// The same four corners in the intent/BPC-sensitive source components,
+    /// for a paint-time re-conversion of the texture.
+    source: Option<[[f32; 4]; 4]>,
 }
 
 /// PatchDrawer (cpdf_rendershading.cpp:700-840).  A patch whose corner
@@ -12945,6 +13026,7 @@ struct DevicePatch {
 struct MeshSink<'a> {
     rgba: &'a mut [u8],
     cmyk: Option<&'a mut [u8]>,
+    source: Option<&'a mut [u8]>,
 }
 
 fn write_mesh_pixel(pixels: &mut [u8], offset: usize, color: [f32; 4]) {
@@ -12998,6 +13080,7 @@ fn draw_patch_mesh(
             patch,
             bl,
             patch.cmyk.map(|colors| colors[0]),
+            patch.source.map(|colors| colors[0]),
         );
         return;
     }
@@ -13085,6 +13168,11 @@ fn split_patch_vertical(patch: &DevicePatch) -> (DevicePatch, DevicePatch) {
         top.cmyk = Some(top_cmyk);
         bottom.cmyk = Some(bottom_cmyk);
     }
+    if let Some(source) = patch.source {
+        let (top_source, bottom_source) = split_vertical_colors(&source);
+        top.source = Some(top_source);
+        bottom.source = Some(bottom_source);
+    }
     (top, bottom)
 }
 
@@ -13108,6 +13196,11 @@ fn split_patch_horizontal(patch: &DevicePatch) -> (DevicePatch, DevicePatch) {
         let (left_cmyk, right_cmyk) = split_horizontal_colors(&cmyk);
         left.cmyk = Some(left_cmyk);
         right.cmyk = Some(right_cmyk);
+    }
+    if let Some(source) = patch.source {
+        let (left_source, right_source) = split_horizontal_colors(&source);
+        left.source = Some(left_source);
+        right.source = Some(right_source);
     }
     (left, right)
 }
@@ -13151,6 +13244,7 @@ fn fill_patch_outline(
     patch: &DevicePatch,
     color: [f32; 4],
     cmyk: Option<[f32; 4]>,
+    source: Option<[f32; 4]>,
 ) {
     let grid = &patch.grid;
     let control = [
@@ -13172,7 +13266,7 @@ fn fill_patch_outline(
             &mut polygon,
         );
     }
-    fill_patch_polygon(sink, width, height, &polygon, color, cmyk);
+    fill_patch_polygon(sink, width, height, &polygon, color, cmyk, source);
 }
 
 fn fill_patch_polygon(
@@ -13182,6 +13276,7 @@ fn fill_patch_polygon(
     polygon: &[[f32; 2]],
     color: [f32; 4],
     cmyk: Option<[f32; 4]>,
+    source: Option<[f32; 4]>,
 ) {
     if width == 0 || height == 0 || polygon.len() < 3 {
         return;
@@ -13228,6 +13323,9 @@ fn fill_patch_polygon(
                 if let (Some(buffer), Some(cmyk)) = (sink.cmyk.as_deref_mut(), cmyk) {
                     write_mesh_pixel(buffer, offset, cmyk);
                 }
+                if let (Some(buffer), Some(source)) = (sink.source.as_deref_mut(), source) {
+                    write_mesh_pixel(buffer, offset, source);
+                }
             }
         }
     }
@@ -13237,7 +13335,7 @@ fn fill_patch_polygon(
     for index in 0..polygon.len() {
         let a = polygon[index];
         let b = polygon[(index + 1) % polygon.len()];
-        paint_edge_cells(sink, width, height, a, b, color, cmyk);
+        paint_edge_cells(sink, width, height, a, b, color, cmyk, source);
     }
 }
 
@@ -13250,6 +13348,7 @@ fn paint_edge_cells(
     b: [f32; 2],
     color: [f32; 4],
     cmyk: Option<[f32; 4]>,
+    source: Option<[f32; 4]>,
 ) {
     let mut x = a[0].floor() as i64;
     let mut y = a[1].floor() as i64;
@@ -13286,6 +13385,9 @@ fn paint_edge_cells(
         write_mesh_pixel(sink.rgba, offset, color);
         if let (Some(buffer), Some(cmyk)) = (sink.cmyk.as_deref_mut(), cmyk) {
             write_mesh_pixel(buffer, offset, cmyk);
+        }
+        if let (Some(buffer), Some(source)) = (sink.source.as_deref_mut(), source) {
+            write_mesh_pixel(buffer, offset, source);
         }
     };
     paint(x, y);
@@ -13356,6 +13458,7 @@ fn draw_mesh_triangle(
     tri: [(f32, f32); 3],
     colors: [[f32; 4]; 3],
     cmyk_colors: Option<[[f32; 4]; 3]>,
+    source_colors: Option<[[f32; 4]; 3]>,
 ) {
     let min_y = tri[0].1.min(tri[1].1).min(tri[2].1);
     let max_y = tri[0].1.max(tri[1].1).max(tri[2].1);
@@ -13380,6 +13483,7 @@ fn draw_mesh_triangle(
         let mut xs = [0.0f32; 3];
         let mut rgba = [[0.0f32, 0.0, 0.0, 1.0]; 3];
         let mut cmyk = [[0.0f32; 4]; 3];
+        let mut source = [[0.0f32; 4]; 3];
         let mut count = 0usize;
         for i in 0..3 {
             let first = tri[i];
@@ -13394,6 +13498,11 @@ fn draw_mesh_triangle(
                 if let Some(cmyk_colors) = &cmyk_colors {
                     cmyk[count][channel] = cmyk_colors[i][channel]
                         + (cmyk_colors[(i + 1) % 3][channel] - cmyk_colors[i][channel])
+                            * distance;
+                }
+                if let Some(source_colors) = &source_colors {
+                    source[count][channel] = source_colors[i][channel]
+                        + (source_colors[(i + 1) % 3][channel] - source_colors[i][channel])
                             * distance;
                 }
             }
@@ -13434,7 +13543,21 @@ fn draw_mesh_triangle(
                     + (start_x as i64 - min_x) as f32 * cmyk_unit[channel];
             }
         }
+        let mut source_unit = [0.0f32; 4];
+        let mut source_value = [0.0f32; 4];
+        if source_colors.is_some() {
+            for channel in 0..4 {
+                source_unit[channel] =
+                    (source[end_index][channel] - source[start_index][channel]) / range_x as f32;
+                source_value[channel] = source[start_index][channel]
+                    + (start_x as i64 - min_x) as f32 * source_unit[channel];
+            }
+        }
         let mut cmyk_buffer = match (sink.cmyk.as_deref_mut(), cmyk_colors.is_some()) {
+            (Some(buffer), true) => Some(buffer),
+            _ => None,
+        };
+        let mut source_buffer = match (sink.source.as_deref_mut(), source_colors.is_some()) {
             (Some(buffer), true) => Some(buffer),
             _ => None,
         };
@@ -13452,6 +13575,12 @@ fn draw_mesh_triangle(
                     cmyk_value[channel] += cmyk_unit[channel];
                     buffer[index + channel] =
                         (cmyk_value[channel].clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
+            if let Some(buffer) = source_buffer.as_deref_mut() {
+                for channel in 0..4 {
+                    source_value[channel] += source_unit[channel];
+                    buffer[index + channel] = (source_value[channel].clamp(0.0, 1.0) * 255.0) as u8;
                 }
             }
         }
@@ -13533,28 +13662,31 @@ fn parse_mesh_shading(
         );
         Some((x, y))
     };
-    let read_color = |reader: &mut MeshBits<'_>| -> Option<([f32; 4], Option<[f32; 4]>)> {
-        let mut components = Vec::with_capacity(color_components);
-        for index in 0..color_components {
-            components.push(scaled(
-                reader.read(bits_per_component)?,
-                bits_per_component,
-                decode[4 + index * 2],
-                decode[5 + index * 2],
-            ));
-        }
-        let components = if let Some(function) = &function {
-            function.eval_inputs(&components)
-        } else {
-            components
+    let policy_profile = color_space.policy_profile();
+    let read_color =
+        |reader: &mut MeshBits<'_>| -> Option<([f32; 4], Option<[f32; 4]>, Option<[f32; 4]>)> {
+            let mut components = Vec::with_capacity(color_components);
+            for index in 0..color_components {
+                components.push(scaled(
+                    reader.read(bits_per_component)?,
+                    bits_per_component,
+                    decode[4 + index * 2],
+                    decode[5 + index * 2],
+                ));
+            }
+            let components = if let Some(function) = &function {
+                function.eval_inputs(&components)
+            } else {
+                components
+            };
+            let tint = if cmyk { cmyk_tint(&components) } else { None };
+            let source = if policy_profile.is_some() {
+                color_space.profile_components(&components)
+            } else {
+                None
+            };
+            Some((color_space.to_rgba(&components), tint, source))
         };
-        let tint = if cmyk {
-            cmyk_tint(&components)
-        } else {
-            None
-        };
-        Some((color_space.to_rgba(&components), tint))
-    };
     let read_vertex = |reader: &mut MeshBits<'_>, with_flag: bool| -> Option<(u8, MeshVertex)> {
         let flag = if with_flag {
             reader.read(bits_per_flag)? as u8
@@ -13562,8 +13694,17 @@ fn parse_mesh_shading(
             0
         };
         let (x, y) = read_coordinates(reader)?;
-        let (color, cmyk) = read_color(reader)?;
-        Some((flag, MeshVertex { x, y, color, cmyk }))
+        let (color, cmyk, source) = read_color(reader)?;
+        Some((
+            flag,
+            MeshVertex {
+                x,
+                y,
+                color,
+                cmyk,
+                source,
+            },
+        ))
     };
 
     let mut reader = MeshBits::new(&data);
@@ -13577,6 +13718,10 @@ fn parse_mesh_shading(
         let mut boundary = [[0.0f32; 2]; 16];
         let mut corners = [[0.0f32; 4]; 4];
         let mut corners_cmyk = [[0.0f32; 4]; 4];
+        let mut corners_source = [[0.0f32; 4]; 4];
+        // Whether every corner has source components; a corner the profile
+        // cannot resolve keeps the texture baked.
+        let mut corners_source_ok = policy_profile.is_some();
         let mut have_patch = false;
         while reader.has_data() && patches.len() < 1024 {
             let Some(raw_flag) = reader.read(bits_per_flag) else {
@@ -13590,6 +13735,8 @@ fn parse_mesh_shading(
                 let old_boundary = boundary;
                 let old_corners = corners;
                 let old_corners_cmyk = corners_cmyk;
+                let old_corners_source = corners_source;
+                let old_corners_source_ok = corners_source_ok;
                 for index in 0..4 {
                     boundary[index] = old_boundary[(flag * 3 + index) % 12];
                 }
@@ -13597,6 +13744,11 @@ fn parse_mesh_shading(
                 corners[1] = old_corners[(flag + 1) % 4];
                 corners_cmyk[0] = old_corners_cmyk[flag];
                 corners_cmyk[1] = old_corners_cmyk[(flag + 1) % 4];
+                corners_source[0] = old_corners_source[flag];
+                corners_source[1] = old_corners_source[(flag + 1) % 4];
+                corners_source_ok = old_corners_source_ok;
+            } else {
+                corners_source_ok = policy_profile.is_some();
             }
             let mut complete = true;
             let first_point = if flag == 0 { 0 } else { 4 };
@@ -13615,10 +13767,15 @@ fn parse_mesh_shading(
             let first_color = if flag == 0 { 0 } else { 2 };
             for (index, color) in corners.iter_mut().enumerate().skip(first_color) {
                 match read_color(&mut reader) {
-                    Some((value, tint)) => {
+                    Some((value, tint, source)) => {
                         *color = value;
                         if let Some(tint) = tint {
                             corners_cmyk[index] = tint;
+                        }
+                        if let Some(source) = source {
+                            corners_source[index] = source;
+                        } else {
+                            corners_source_ok = false;
                         }
                     }
                     None => {
@@ -13674,6 +13831,7 @@ fn parse_mesh_shading(
                         y: point[1],
                         color: corners[0],
                         cmyk: cmyk.then_some(corners_cmyk[0]),
+                        source: corners_source_ok.then_some(corners_source[0]),
                     });
                 }
             }
@@ -13681,6 +13839,7 @@ fn parse_mesh_shading(
                 grid,
                 colors: corners,
                 cmyk: cmyk.then_some(corners_cmyk),
+                source: corners_source_ok.then_some(corners_source),
             });
             have_patch = true;
         }
@@ -13845,7 +14004,16 @@ fn parse_mesh_shading(
         && triangles
             .iter()
             .all(|triangle| triangle.iter().all(|index| vertices[*index].cmyk.is_some()));
+    let mesh_source_ready = policy_profile.is_some()
+        && width * height <= SHADING_SOURCE_PIXEL_LIMIT
+        && patches.iter().all(|patch| patch.source.is_some())
+        && triangles.iter().all(|triangle| {
+            triangle
+                .iter()
+                .all(|index| vertices[*index].source.is_some())
+        });
     let mut cmyk_pixels = mesh_cmyk_ready.then(|| vec![0u8; width * height * 4]);
+    let mut source_pixels = mesh_source_ready.then(|| vec![0u8; width * height * 4]);
     if let Some(background) = background {
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[0] = (background[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -13855,6 +14023,16 @@ fn parse_mesh_shading(
         }
     }
     if let (Some(buffer), Some(background)) = (cmyk_pixels.as_mut(), background_cmyk) {
+        for pixel in buffer.as_chunks_mut::<4>().0 {
+            for channel in 0..4 {
+                pixel[channel] = (background[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    let background_source = background_components
+        .as_ref()
+        .and_then(|components| color_space.profile_components(components));
+    if let (Some(buffer), Some(background)) = (source_pixels.as_mut(), background_source) {
         for pixel in buffer.as_chunks_mut::<4>().0 {
             for channel in 0..4 {
                 pixel[channel] = (background[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -13877,12 +14055,14 @@ fn parse_mesh_shading(
         let mut sink = MeshSink {
             rgba: &mut pixels,
             cmyk: cmyk_pixels.as_deref_mut(),
+            source: source_pixels.as_deref_mut(),
         };
         for patch in &patches {
             let mut device = DevicePatch {
                 grid: [[[0.0; 2]; 4]; 4],
                 colors: patch.colors,
                 cmyk: patch.cmyk,
+                source: patch.source,
             };
             for row in 0..4 {
                 for column in 0..4 {
@@ -13911,9 +14091,44 @@ fn parse_mesh_shading(
             } else {
                 None
             };
-            draw_mesh_triangle(&mut sink, width, height, tri, colors, cmyk_colors);
+            let source_colors = if mesh_source_ready {
+                Some([
+                    vertices[a].source.expect("checked above"),
+                    vertices[b].source.expect("checked above"),
+                    vertices[c].source.expect("checked above"),
+                ])
+            } else {
+                None
+            };
+            draw_mesh_triangle(
+                &mut sink,
+                width,
+                height,
+                tri,
+                colors,
+                cmyk_colors,
+                source_colors,
+            );
         }
     }
+    let source = match policy_profile {
+        Some(profile) => {
+            // A background that cannot be resolved into the profile's space
+            // would be lost by a paint-time re-conversion; keep the baked
+            // texture in that case.
+            if background_components.is_some() && background_source.is_none() {
+                None
+            } else {
+                Some(ShadingSource {
+                    profile,
+                    stops: Arc::new(Vec::new()),
+                    background: background_source,
+                    pixels: source_pixels.map(Arc::new),
+                })
+            }
+        }
+        None => None,
+    };
     Some(ShadingData {
         matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         kind: ShadingKind::Sampled {
@@ -13932,7 +14147,7 @@ fn parse_mesh_shading(
         cmyk_stops: None,
         cmyk_background: background_cmyk,
         cmyk_pixels: cmyk_pixels.map(Arc::new),
-        source: None,
+        source,
         icc: color_space.profile(),
     })
 }
@@ -14067,6 +14282,10 @@ fn parse_sampled_shading(
     let width = steps_x + 1;
     let height = steps_y + 1;
     let cmyk = matches!(color_space, PdfColorSpace::Cmyk { .. });
+    let policy_profile = color_space.policy_profile();
+    let keep_source = policy_profile.is_some() && width * height <= SHADING_SOURCE_PIXEL_LIMIT;
+    let mut source_pixels = keep_source.then(|| Vec::with_capacity(width * height * 4));
+    let mut source_ok = keep_source;
     let mut pixels = Vec::with_capacity(width * height * 4);
     let mut cmyk_pixels = cmyk.then(|| Vec::with_capacity(width * height * 4));
     // Row 0 is the domain's y minimum; DrawOp::Shading::flip_y places it at
@@ -14101,7 +14320,22 @@ fn parse_sampled_shading(
                     }
                 }
             }
+            if source_ok {
+                match color_space.profile_components(&components) {
+                    Some(source) => {
+                        if let Some(buffer) = source_pixels.as_mut() {
+                            for value in source {
+                                buffer.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+                            }
+                        }
+                    }
+                    None => source_ok = false,
+                }
+            }
         }
+    }
+    if !source_ok {
+        source_pixels = None;
     }
     if cmyk_pixels
         .as_ref()
@@ -14131,6 +14365,27 @@ fn parse_sampled_shading(
         .as_ref()
         .filter(|_| cmyk)
         .and_then(|components| cmyk_tint(components));
+    let source = match policy_profile {
+        Some(profile) => {
+            let source_background = match background_components.as_ref() {
+                Some(components) => color_space.profile_components(components),
+                None => None,
+            };
+            // A background that cannot be resolved into the same space would
+            // be lost by a paint-time re-conversion; keep the baked samples.
+            if background_components.is_some() && source_background.is_none() {
+                None
+            } else {
+                Some(ShadingSource {
+                    profile,
+                    stops: Arc::new(Vec::new()),
+                    background: source_background,
+                    pixels: source_pixels.map(Arc::new),
+                })
+            }
+        }
+        None => None,
+    };
     Some(ShadingData {
         // The domain -> shading-space /Matrix stays on the op so the caller can
         // order the pixmap rows by the sign of the final y scale.
@@ -14158,7 +14413,7 @@ fn parse_sampled_shading(
         cmyk_stops: None,
         cmyk_background,
         cmyk_pixels: cmyk_pixels.map(Arc::new),
-        source: None,
+        source,
         icc: color_space.profile(),
     })
 }
@@ -14722,6 +14977,8 @@ fn image_data_depth(
     let mut palette = None;
     let mut cmyk_palette = None;
     let mut cmyk_palette_icc: Option<Arc<IccProfile>> = None;
+    let mut palette_icc: Option<Arc<IccProfile>> = None;
+    let mut palette_src: Option<Arc<Vec<[u8; 4]>>> = None;
     let mut color_space = if image_mask {
         ImageColorSpace::Gray
     } else if color_name.as_deref() == Some(b"Indexed") {
@@ -14764,6 +15021,12 @@ fn image_data_depth(
         });
         if let Some(lookup) = lookup.as_deref() {
             let entries = (high + 1).min(lookup.len() / base_components);
+            // An ICC base space (RGB or a Separation/DeviceN/Indexed
+            // alternate) converts the palette differently per intent/BPC, so
+            // keep the source components for a paint-time re-conversion.
+            let policy_profile = base_space.as_ref().and_then(|base| base.policy_profile());
+            let mut source_ok = policy_profile.is_some();
+            let mut source_entries = policy_profile.as_ref().map(|_| Vec::with_capacity(entries));
             let mut colors = Vec::with_capacity(entries);
             for index in 0..entries {
                 let offset = index * base_components;
@@ -14780,6 +15043,20 @@ fn image_data_depth(
                                     * (f32::from(lookup[offset + component]) / 255.0)
                             })
                             .collect::<Vec<_>>();
+                        if source_ok {
+                            match base.profile_components(&components) {
+                                Some(source) => {
+                                    if let Some(entries) = source_entries.as_mut() {
+                                        let mut entry = [0u8; 4];
+                                        for (slot, value) in entry.iter_mut().zip(source.iter()) {
+                                            *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                        }
+                                        entries.push(entry);
+                                    }
+                                }
+                                None => source_ok = false,
+                            }
+                        }
                         let rgba = base.to_rgba(&components);
                         [
                             (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -14792,6 +15069,16 @@ fn image_data_depth(
                 colors.push(color);
             }
             palette = Some(Arc::new(colors));
+            // A CMYK base keeps its existing per-pass treatment
+            // (`cmyk_palette_icc`); the RGB/gray base re-converts here.
+            if let Some(profile) = policy_profile {
+                if !matches!(profile.as_ref(), IccProfile::Cmyk(_)) {
+                    palette_icc = Some(profile);
+                    if source_ok {
+                        palette_src = source_entries.map(Arc::new);
+                    }
+                }
+            }
             if base_components == 4 {
                 if let Some(base) = base_space.as_ref() {
                     let mut cmyk = Vec::with_capacity(entries);
@@ -15013,6 +15300,8 @@ fn image_data_depth(
         filter,
         data: Arc::new(data),
         palette,
+        palette_icc,
+        palette_src,
         mask_ranges: stream
             .dict
             .get_deref(b"Mask", doc)
@@ -20855,6 +21144,51 @@ end
         assert_eq!(palette[1], [0, 255, 0]);
     }
 
+    /// The inline reader fills the same palette source fields as the XObject
+    /// path, so an ICC RGB base re-converts under the page intent.
+    #[test]
+    fn an_inline_indexed_icc_rgb_palette_keeps_its_source_components() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_rgb.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, profile));
+        let resources = dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS2" => vec![
+                    Object::Name(b"Indexed".to_vec().into()),
+                    Object::Array(vec![
+                        Object::Name(b"ICCBased".to_vec().into()),
+                        Object::Reference(profile_id),
+                    ]),
+                    Object::Integer(1),
+                    Object::String(
+                        vec![255u8, 0, 0, 0, 255, 0].into(),
+                        torcular_syntax::lopdf::StringFormat::Literal,
+                    ),
+                ],
+            },
+        };
+        let (doc, page_id) = page_with_resources(
+            doc,
+            resources,
+            b"q 20 0 0 10 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /CS2 ID \x00\x01 EI Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("inline image op");
+        assert!(
+            matches!(image.palette_icc.as_deref(), Some(IccProfile::Rgb(_))),
+            "{:?}",
+            image.palette_icc
+        );
+        let source = image.palette_src.as_deref().expect("palette source");
+        assert_eq!(source.as_slice(), &[[255u8, 0, 0, 0], [0, 255, 0, 0]]);
+    }
+
     #[test]
     fn an_inline_image_converts_a_two_component_devicen_to_rgb() {
         // A two-component /DeviceN has no Device* stand-in with its count,
@@ -23718,6 +24052,58 @@ mod icc_space_tests {
         );
     }
 
+    /// An /Indexed image whose base is an ICC RGB profile keeps the source
+    /// components so the renderer can re-convert the palette per intent/BPC.
+    #[test]
+    fn an_indexed_icc_rgb_palette_keeps_its_source_components() {
+        let Ok(profile) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_rgb.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, profile));
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => Object::Array(vec![
+                    Object::Name(b"Indexed".to_vec().into()),
+                    Object::Array(vec![
+                        Object::Name(b"ICCBased".to_vec().into()),
+                        Object::Reference(profile_id),
+                    ]),
+                    Object::Integer(1),
+                    Object::String(
+                        vec![255u8, 0, 0, 0, 255, 0].into(),
+                        torcular_syntax::lopdf::StringFormat::Literal,
+                    ),
+                ]),
+            },
+            vec![0, 1],
+        );
+        let defaults = DefaultColorSpaces::default();
+        let image = image_data(&doc, &stream, &defaults, None).expect("image");
+        let icc = image.palette_icc.as_deref().expect("palette profile");
+        assert!(matches!(icc, IccProfile::Rgb(_)), "{:?}", image.palette_icc);
+        let source = image.palette_src.as_deref().expect("palette source");
+        assert_eq!(source.as_slice(), &[[255, 0, 0, 0], [0, 255, 0, 0]]);
+        let want = icc
+            .convert_components(&[1.0, 0.0, 0.0, 0.0], 0, Bpc::Off)
+            .expect("convert");
+        let baked = image.palette.as_deref().expect("baked palette")[0];
+        assert_eq!(
+            baked,
+            [
+                (want[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (want[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (want[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        );
+    }
+
     #[test]
     fn a_separation_cmyk_alternate_uses_the_default_profile() {
         // The tint transform feeds the /Alternate space; a DeviceCMYK
@@ -25958,6 +26344,249 @@ mod page_group_tests {
         };
         assert_eq!(pixels(InkPass::Cmy), vec![255, 0, 255, 255]);
         assert_eq!(pixels(InkPass::K), vec![255, 255, 255, 255]);
+    }
+
+    fn differing_cmyk_profile() -> Option<Arc<IccProfile>> {
+        let base =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc").ok()?;
+        Some(Arc::new(IccProfile::parse(
+            &crate::interp::tests::differing_relative(base),
+        )?))
+    }
+
+    fn pixel_channels(color: [f32; 4]) -> [u8; 4] {
+        [
+            (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ]
+    }
+
+    /// A type 1 shading keeps the source components behind its texture, so a
+    /// page intent other than the parse-time intent 0 re-converts the pixels.
+    /// The Arc in the resource cache is never mutated.
+    #[test]
+    fn a_sampled_shading_reconverts_its_pixels_for_the_intent() {
+        let Some(profile) = differing_cmyk_profile() else {
+            return;
+        };
+        let sources = Arc::new(vec![0u8, 255, 0, 0, 40, 60, 80, 100]);
+        let baked = |intent: u8| -> Vec<u8> {
+            let mut out = Vec::new();
+            for pixel in sources.chunks_exact(4) {
+                let color = profile
+                    .convert_components(
+                        &[
+                            f32::from(pixel[0]) / 255.0,
+                            f32::from(pixel[1]) / 255.0,
+                            f32::from(pixel[2]) / 255.0,
+                            f32::from(pixel[3]) / 255.0,
+                        ],
+                        intent,
+                        Bpc::Off,
+                    )
+                    .expect("convert");
+                out.extend_from_slice(&pixel_channels(color));
+            }
+            out
+        };
+        let shading = ShadingData {
+            kind: ShadingKind::Sampled {
+                bounds: Rect::new(0, 0, 1_000_000, 1_000_000),
+                clip: None,
+                background: None,
+                width: 2,
+                height: 1,
+                bottom_up: true,
+                pixels: Arc::new(baked(0)),
+            },
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            stops: Vec::new(),
+            extend: [false, false],
+            background: None,
+            bbox: None,
+            cmyk_stops: None,
+            cmyk_background: None,
+            cmyk_pixels: Some(sources.clone()),
+            source: Some(ShadingSource {
+                profile: Arc::clone(&profile),
+                stops: Arc::new(Vec::new()),
+                background: None,
+                pixels: Some(Arc::clone(&sources)),
+            }),
+            icc: Some(Arc::clone(&profile)),
+        };
+        let sampled = |shading: &ShadingData| match &shading.kind {
+            ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
+            _ => panic!("expected a sampled shading"),
+        };
+        let default = shading_with_policy(&shading, 0, Bpc::Off).expect("identity");
+        assert_eq!(sampled(&default), baked(0), "intent 0 must stay baked");
+        let relative = shading_with_policy(&shading, 1, Bpc::Off).expect("relative");
+        assert_ne!(sampled(&relative), baked(0), "the relative table differs");
+        assert_eq!(
+            sampled(&relative),
+            baked(1),
+            "re-conversion matches the profile"
+        );
+        // Without source pixels (the over-limit fallback) the parse-time
+        // texture is kept as is.
+        let mut fallback = shading.clone();
+        fallback.source.as_mut().expect("source").pixels = None;
+        assert_eq!(
+            sampled(&shading_with_policy(&fallback, 1, Bpc::Off).expect("fallback")),
+            baked(0)
+        );
+    }
+
+    /// The parser fills the source texture for a type 1 shading whose space
+    /// is an ICC CMYK profile, in the same row order as the RGBA pixels.
+    #[test]
+    fn a_type1_icc_shading_keeps_its_source_pixels() {
+        let Some(profile) = differing_cmyk_profile() else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_bytes =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+                .map(crate::interp::tests::differing_relative)
+                .expect("profile");
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile_bytes));
+        let shading = dictionary! {
+            "ShadingType" => 1,
+            "ColorSpace" => vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(profile_id),
+            ],
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Function" => dictionary! {
+                "FunctionType" => 2,
+                "C0" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+                "C1" => vec![1.into(), 0.into(), 0.into(), 0.into()],
+                "N" => 1,
+            },
+        };
+        let parsed = parse_shading(&doc, &shading, None).expect("parsed shading");
+        let (width, height) = match &parsed.kind {
+            ShadingKind::Sampled { width, height, .. } => (*width as usize, *height as usize),
+            _ => panic!("expected a sampled shading"),
+        };
+        let source = parsed.source.as_ref().expect("source components");
+        let source_pixels = source.pixels.as_ref().expect("source texture");
+        assert_eq!(source_pixels.len(), width * height * 4);
+        assert_eq!(source.stops.len(), 0);
+        let relative = shading_with_policy(&parsed, 1, Bpc::Off).expect("relative");
+        let converted = match &relative.kind {
+            ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
+            _ => unreachable!(),
+        };
+        for (source_pixel, pixel) in source_pixels.chunks_exact(4).zip(converted.chunks_exact(4)) {
+            let color = profile
+                .convert_components(
+                    &[
+                        f32::from(source_pixel[0]) / 255.0,
+                        f32::from(source_pixel[1]) / 255.0,
+                        f32::from(source_pixel[2]) / 255.0,
+                        f32::from(source_pixel[3]) / 255.0,
+                    ],
+                    1,
+                    Bpc::Off,
+                )
+                .expect("convert");
+            assert_eq!(pixel, pixel_channels(color));
+        }
+    }
+
+    /// A mesh fills its source texture during the same rasterisation pass as
+    /// the RGBA one, so a paint-time re-conversion follows the same
+    /// subdivision and coverage.
+    #[test]
+    fn a_mesh_shading_reconverts_its_pixels_for_the_intent() {
+        let Some(profile) = differing_cmyk_profile() else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_bytes =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+                .map(crate::interp::tests::differing_relative)
+                .expect("profile");
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile_bytes));
+        let mesh = vec![
+            0, 0, 0, 0, 255, 0, 0, // (0,0) magenta
+            0, 255, 0, 0, 255, 0, 0, // (100,0)
+            0, 255, 255, 0, 255, 0, 0, // (100,100)
+            0, 0, 0, 0, 255, 0, 0, // (0,0)
+            0, 255, 255, 0, 255, 0, 0, // (100,100)
+            0, 0, 255, 0, 255, 0, 0, // (0,100)
+        ];
+        let stream = Stream::new(
+            dictionary! {
+                "ShadingType" => 4,
+                "ColorSpace" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+                "BitsPerCoordinate" => 8,
+                "BitsPerComponent" => 8,
+                "BitsPerFlag" => 8,
+                "Decode" => vec![
+                    0.into(), 100.into(),
+                    0.into(), 100.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                    0.into(), 1.into(),
+                ],
+            },
+            mesh,
+        );
+        let parsed = parse_mesh_shading(&doc, &stream.dict, &stream, 4).expect("parsed mesh");
+        let (width, height) = match &parsed.kind {
+            ShadingKind::Sampled { width, height, .. } => (*width as usize, *height as usize),
+            _ => panic!("expected a mesh texture"),
+        };
+        let source = parsed.source.as_ref().expect("source components");
+        let source_pixels = source.pixels.as_ref().expect("source texture");
+        assert_eq!(source_pixels.len(), width * height * 4);
+        let baked = match &parsed.kind {
+            ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
+            _ => unreachable!(),
+        };
+        let relative = shading_with_policy(&parsed, 1, Bpc::Off).expect("relative");
+        let converted = match &relative.kind {
+            ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
+            _ => unreachable!(),
+        };
+        assert_ne!(converted, baked, "the relative table changes the mesh");
+        let mut changed = 0usize;
+        for ((source_pixel, before), after) in source_pixels
+            .chunks_exact(4)
+            .zip(baked.chunks_exact(4))
+            .zip(converted.chunks_exact(4))
+        {
+            // Uncovered texels keep the zero default; only judge painted ones.
+            if source_pixel == [0, 0, 0, 0] {
+                continue;
+            }
+            let color = profile
+                .convert_components(
+                    &[
+                        f32::from(source_pixel[0]) / 255.0,
+                        f32::from(source_pixel[1]) / 255.0,
+                        f32::from(source_pixel[2]) / 255.0,
+                        f32::from(source_pixel[3]) / 255.0,
+                    ],
+                    1,
+                    Bpc::Off,
+                )
+                .expect("convert");
+            assert_eq!(after, pixel_channels(color));
+            if before != after {
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "no painted texel re-converted");
     }
 
     /// Types 4-7 write a CMYK component buffer in the same rasterisation
