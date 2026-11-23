@@ -16430,8 +16430,12 @@ end
         let (fills, _strokes) = page_fills_and_strokes(&doc, page_id);
         assert_eq!(fills.len(), 2, "{fills:?}");
         assert_eq!(&fills[0][..3], &rgb_channels(compensated));
-        // Q restored the graphics state, so the second fill has BPC off.
-        assert_eq!(&fills[1][..3], &rgb_channels(plain));
+        // Q restored the graphics state, whose BPC is the default policy: the
+        // v4 sRGB target forces compensation for the perceptual intent even
+        // though the source profile is v2.
+        let default = transform.apply_with_policy([0, 0, 0, 0], 0, Bpc::Default);
+        assert_eq!(&fills[1][..3], &rgb_channels(default));
+        assert_eq!(default, compensated);
     }
 
     #[test]
@@ -16794,7 +16798,12 @@ end
         let plain = transform.apply_with_options([0, 0, 0, 0], 0, false);
         assert_ne!(compensated, plain, "the detected black point must matter");
         assert_eq!(&left[..3], &compensated[..], "{left:?}");
-        assert_eq!(&right[..3], &plain[..], "{right:?}");
+        // The second group carries bpc = None, i.e. the default policy.  The
+        // v4 sRGB target forces compensation for the perceptual intent even
+        // though the source profile is v2, so it matches the explicit On.
+        let default = transform.apply_with_policy([0, 0, 0, 0], 0, Bpc::Default);
+        assert_eq!(default, compensated);
+        assert_eq!(&right[..3], &default[..], "{right:?}");
     }
 
     #[test]
@@ -23254,8 +23263,13 @@ mod icc_space_tests {
             Some(IccProfile::Cmyk(_))
         ));
         let palette = image.palette.as_deref().expect("rgb palette");
-        assert_eq!(palette[0], transform.apply([0, 0, 0, 0]));
-        assert_eq!(palette[1], transform.apply([128, 128, 128, 0]));
+        // Parse-time conversion is intent 0 with BPC explicitly off; the
+        // paint-time palette re-applies the profile under the state policy.
+        assert_eq!(palette[0], transform.apply_with_options([0, 0, 0, 0], 0, false));
+        assert_eq!(
+            palette[1],
+            transform.apply_with_options([128, 128, 128, 0], 0, false)
+        );
     }
 
     #[test]
@@ -23315,7 +23329,10 @@ mod icc_space_tests {
         );
         let image = image_data(&doc, &stream, &defaults, None).expect("image");
         let palette = image.palette.as_deref().expect("rgb palette");
-        assert_eq!(palette[128], transform.apply([128, 128, 128, 128]));
+        assert_eq!(
+            palette[128],
+            transform.apply_with_options([128, 128, 128, 128], 0, false)
+        );
     }
 
     #[test]
