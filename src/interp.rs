@@ -270,16 +270,27 @@ fn shading_for_ink(shading: &ShadingData, ink: Option<InkPass>) -> ShadingData {
 /// pass.  Only an 8-bit DeviceCMYK image from a raw or JPEG stream qualifies;
 /// an /SMask or /Matte is composited in RGB elsewhere, an ICC profile would
 /// convert the samples, and an indexed palette is RGB by construction.
-fn image_ink_supported(image: &ImageData) -> bool {
+fn image_ink_supported(image: &ImageData, group: Option<&Arc<IccProfile>>) -> bool {
     let direct = image.color_space == ImageColorSpace::Cmyk && image.palette.is_none();
     let indexed = image.color_space == ImageColorSpace::Indexed
         && image.palette.is_some()
         && image.cmyk_palette.is_some();
+    // An /ICCBased CMYK image joins the passes only when its samples are
+    // already in the group's space, i.e. both carry the same profile (a
+    // reorder, not a conversion).  A different profile needs the device-link
+    // through the PCS, which the renderer applies.
+    let icc_ok = match (image.icc.as_ref(), group) {
+        (None, _) => true,
+        (Some(source), Some(destination)) => {
+            Arc::ptr_eq(source, destination) || source.as_ref() == destination.as_ref()
+        }
+        _ => false,
+    };
     if !(direct || indexed)
         || image.image_mask
         || image.lab
         || image.bits_per_component != 8
-        || image.icc.is_some()
+        || !icc_ok
         || image.mask_ranges.is_some()
     {
         return false;
@@ -296,19 +307,19 @@ fn image_ink_supported(image: &ImageData) -> bool {
         )
 }
 
-fn ink_pass_supported(ops: &[DrawOp]) -> bool {
+fn ink_pass_supported(ops: &[DrawOp], group: Option<&Arc<IccProfile>>) -> bool {
     ops.iter().all(|op| match op {
         DrawOp::Path { .. } | DrawOp::Glyph { .. } => true,
-        DrawOp::Clip { ops, .. } => ink_pass_supported(ops),
-        DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops),
-        DrawOp::Image { image, ink, .. } => ink.is_some() && image_ink_supported(image),
+        DrawOp::Clip { ops, .. } => ink_pass_supported(ops, group),
+        DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops, group),
+        DrawOp::Image { image, ink, .. } => ink.is_some() && image_ink_supported(image, group),
         // A DeviceCMYK shading carries the samples it was converted from, so
         // the emitted op can be repainted per pass.
         DrawOp::Shading { shading, .. } => shading.ink_supported(),
         // A tiling cell is content like any other: it was recorded under this
         // pass, so its CMYK marks already carry the pass's tint.  An RGB
         // colour, image or shading inside the cell still rejects the pass.
-        DrawOp::TilingPattern { pattern, .. } => ink_pass_supported(&pattern.cell.ops),
+        DrawOp::TilingPattern { pattern, .. } => ink_pass_supported(&pattern.cell.ops, group),
         _ => false,
     })
 }
@@ -517,6 +528,9 @@ pub struct Interpreter {
     /// recorded (`DrawOp::CmykGroup`); colours are then painted as that
     /// pass's tints instead of their RGB values.
     ink: Option<InkPass>,
+    /// The `/ICCBased` profile of the CMYK group being recorded, if any.
+    /// Marks whose own space differs are converted into it through the PCS.
+    ink_group: Option<Arc<IccProfile>>,
     /// A colour in this pass has no CMYK tint (a DeviceRGB or DeviceGray
     /// colour, an image, a shading): the group is drawn as before.
     ink_unsupported: bool,
@@ -736,6 +750,7 @@ impl Interpreter {
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
             ink: None,
+            ink_group: None,
             ink_unsupported: false,
             page_group: None,
             page_group_icc: None,
@@ -1036,7 +1051,8 @@ impl Interpreter {
             // image or a DeviceGray colour costs nothing extra.  The
             // annotation appearances are appended to these passes by
             // run_annotations.
-            self.page_ink = self.record_ink_passes(&content);
+            let group = self.page_group_icc.clone();
+            self.page_ink = self.record_ink_passes(&content, group);
         }
         Ok(())
     }
@@ -1498,7 +1514,8 @@ impl Interpreter {
                     invocation_alpha,
                     saved_blend,
                 );
-                match self.record_ink_passes(&form.content) {
+                let ink_group = group.icc.clone();
+                match self.record_ink_passes(&form.content, ink_group) {
                     Some((cmy, k)) => self.push_op(DrawOp::CmykGroup {
                         alpha: invocation_alpha,
                         blend: saved_blend,
@@ -1752,11 +1769,16 @@ impl Interpreter {
             && self.page_group == Some(PageGroup::Cmyk)
             && matches!(
                 &op,
-                DrawOp::TilingPattern { pattern, .. } if ink_pass_supported(&pattern.cell.ops)
+                DrawOp::TilingPattern { pattern, .. }
+                    if ink_pass_supported(&pattern.cell.ops, self.page_group_icc.as_ref())
             );
         let tintable_image = self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
-            && matches!(&op, DrawOp::Image { image, .. } if image_ink_supported(image));
+            && matches!(
+                &op,
+                DrawOp::Image { image, .. }
+                    if image_ink_supported(image, self.page_group_icc.as_ref())
+            );
         let tintable_shading = self.ink.is_none()
             && self.page_group == Some(PageGroup::Cmyk)
             && matches!(&op, DrawOp::Shading { shading, .. } if shading.ink_supported());
@@ -1821,9 +1843,15 @@ impl Interpreter {
     /// Each pass re-runs the content with its colours replaced by that
     /// pass's tints; the glyphs are not collected a second time (the normal
     /// frame already took them).  `None` when a mark has no CMYK tint.
-    fn record_ink_passes(&mut self, content: &[u8]) -> Option<(Vec<DrawOp>, Vec<DrawOp>)> {
+    fn record_ink_passes(
+        &mut self,
+        content: &[u8],
+        group: Option<Arc<IccProfile>>,
+    ) -> Option<(Vec<DrawOp>, Vec<DrawOp>)> {
         let saved_ink = self.ink;
         let saved_unsupported = self.ink_unsupported;
+        let saved_group = self.ink_group.take();
+        self.ink_group = group.clone();
         let mut passes = Vec::with_capacity(2);
         for pass in [InkPass::Cmy, InkPass::K] {
             let saved_glyphs = self.core.page.glyphs.len();
@@ -1831,14 +1859,17 @@ impl Interpreter {
             self.ink_unsupported = false;
             let frame = self.run_group_frame(content, 1.0, BlendMode::Normal);
             self.core.page.glyphs.truncate(saved_glyphs);
-            let unsupported = self.ink_unsupported || !ink_pass_supported(&frame.ops);
+            let unsupported =
+                self.ink_unsupported || !ink_pass_supported(&frame.ops, group.as_ref());
             self.ink = saved_ink;
             self.ink_unsupported = saved_unsupported;
             if unsupported {
+                self.ink_group = saved_group.clone();
                 return None;
             }
             passes.push(frame.ops);
         }
+        self.ink_group = saved_group;
         let k = passes.pop()?;
         let cmy = passes.pop()?;
         Some((cmy, k))
@@ -5261,7 +5292,13 @@ fn build_resource_maps(
     }
     let mut xobject_names = std::collections::BTreeMap::new();
     if text_only {
-        extend_xobjects(doc, resource, None, &mut xobject_names, &maps.default_color_spaces);
+        extend_xobjects(
+            doc,
+            resource,
+            None,
+            &mut xobject_names,
+            &maps.default_color_spaces,
+        );
     } else {
         extend_xobjects(
             doc,
@@ -21205,6 +21242,123 @@ mod page_group_tests {
         assert!(
             pixel[..3].iter().all(|channel| (17..=19).contains(channel)),
             "{pixel:?}"
+        );
+    }
+
+    /// A 200x200 page whose own group /CS and whose image /ColorSpace are
+    /// both /ICCBased CMYK profiles (possibly different streams).
+    fn page_with_icc_image(group: Vec<u8>, image: Vec<u8>) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, group));
+        let image_profile = doc.add_object(Stream::new(dictionary! { "N" => 4 }, image));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(image_profile),
+                ],
+            },
+            vec![0u8, 0, 0, 255],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 200 0 0 200 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(group_id),
+                ],
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn run_icc_image_page(group: Vec<u8>, image: Vec<u8>) -> DisplayList {
+        let (doc, page_id) = page_with_icc_image(group, image);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter.finish_page().1
+    }
+
+    #[test]
+    fn a_cmyk_group_accepts_an_image_with_the_same_icc_profile() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        // The two streams parse into distinct Arcs, so the gate compares the
+        // parsed profiles, not their addresses.
+        let list = run_icc_image_page(profile.clone(), profile);
+        assert!(
+            matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "{:?}",
+            list.ops
+        );
+    }
+
+    /// Flips one byte at the end of the A2B0 tag's data, leaving the profile
+    /// parseable but different from the original.
+    fn tampered_cmyk(mut profile: Vec<u8>) -> Vec<u8> {
+        let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+        for index in 0..count {
+            let entry = 132 + index * 12;
+            if &profile[entry..entry + 4] == b"A2B0" {
+                let offset =
+                    u32::from_be_bytes(profile[entry + 4..entry + 8].try_into().unwrap()) as usize;
+                let size =
+                    u32::from_be_bytes(profile[entry + 8..entry + 12].try_into().unwrap()) as usize;
+                profile[offset + size - 1] ^= 0x01;
+                return profile;
+            }
+        }
+        profile
+    }
+
+    #[test]
+    fn a_cmyk_group_falls_back_for_an_image_with_another_profile() {
+        let Ok(group) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let image = tampered_cmyk(group.clone());
+        let list = run_icc_image_page(group, image);
+        assert!(
+            !matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "{:?}",
+            list.ops
         );
     }
 
