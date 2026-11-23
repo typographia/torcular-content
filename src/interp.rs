@@ -90,6 +90,19 @@ struct GraphicsState {
     /// the pattern).
     fill_pattern_ctm: Matrix,
     stroke_pattern_ctm: Matrix,
+    /// Rendering intent in force (from `ri` or `/RI`); 0 = perceptual.
+    render_intent: u8,
+}
+
+/// The ICC rendering intent index for a PDF intent name (`/RI`, `ri`).
+fn render_intent_index(name: &[u8]) -> Option<u8> {
+    match name {
+        b"Perceptual" => Some(0),
+        b"RelativeColorimetric" => Some(1),
+        b"Saturation" => Some(2),
+        b"AbsoluteColorimetric" => Some(3),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +128,8 @@ struct ExtGState {
     miter_limit: Option<f32>,
     dash: Option<(Vec<f32>, f32)>,
     font: Option<(Vec<u8>, f32)>,
+    /// `/RI`: the rendering intent for this state (ISO 32000-1 Table 58).
+    render_intent: Option<u8>,
 }
 
 type ExtGStateMap = FxHashMap<Vec<u8>, ExtGState>;
@@ -510,6 +525,10 @@ pub struct Interpreter {
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
     blend: BlendMode,
+    /// Rendering intent for colour conversions (`ri`, ExtGState `/RI`);
+    /// 0 = perceptual.  pdfium ignores it (cpdf_streamcontentparser.cpp:1238)
+    /// but ISO 32000-1 Table 58 makes it a graphics-state parameter.
+    render_intent: u8,
     /// The page's own transparency group, when it is isolated and names a
     /// non-RGB space (ISO 32000-1 11.4.7; Table 145).
     page_group: Option<PageGroup>,
@@ -749,6 +768,7 @@ impl Interpreter {
             }],
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
+            render_intent: 0,
             ink: None,
             ink_group: None,
             ink_unsupported: false,
@@ -2070,6 +2090,7 @@ impl Interpreter {
                 dash_offset: self.dash_offset,
                 frame_depth: self.frames.len(),
                 blend: self.blend,
+                render_intent: self.render_intent,
                 soft_mask: self.soft_mask.clone(),
                 fill_space: self.fill_space.clone(),
                 stroke_space: self.stroke_space.clone(),
@@ -2098,6 +2119,7 @@ impl Interpreter {
                     self.dash = state.dash;
                     self.dash_offset = state.dash_offset;
                     self.blend = state.blend;
+                    self.render_intent = state.render_intent;
                     self.soft_mask = state.soft_mask;
                     self.fill_space = state.fill_space;
                     self.stroke_space = state.stroke_space;
@@ -2181,6 +2203,15 @@ impl Interpreter {
                     }
                 }
             }
+            "ri" => {
+                // A rendering intent is a graphics-state parameter (ISO
+                // 32000-1 8.6.5.8); the next colour conversion uses it.
+                if let Some(Object::Name(name)) = operands.first() {
+                    if let Some(intent) = render_intent_index(name.as_slice()) {
+                        self.render_intent = intent;
+                    }
+                }
+            }
             "gs" => {
                 if let Some(Object::Name(name)) = operands.first() {
                     if let Some(state) = self.extgstate_lookup(name) {
@@ -2206,6 +2237,9 @@ impl Interpreter {
                         // content into an isolated group.
                         if let Some(blend) = state.blend {
                             self.blend = blend;
+                        }
+                        if let Some(intent) = state.render_intent {
+                            self.render_intent = intent;
                         }
                         if let Some(width) = state.line_width {
                             self.line_width = width;
@@ -4871,6 +4905,11 @@ fn extend_extgstates(
             .and_then(Object::as_name)
             .ok()
             .map(BlendMode::from_pdf_name);
+        let render_intent = dict
+            .get_deref(b"RI", doc)
+            .and_then(Object::as_name)
+            .ok()
+            .and_then(render_intent_index);
         let soft_mask_specified = dict.has(b"SMask");
         let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only {
             // A soft mask only affects pixels; skipping it also avoids
@@ -4991,6 +5030,7 @@ fn extend_extgstates(
                 miter_limit,
                 dash,
                 font,
+                render_intent,
             },
         );
     }
@@ -9630,6 +9670,7 @@ fn generated_appearance_maps(
             miter_limit: None,
             dash: None,
             font: None,
+            render_intent: None,
         },
     );
     ResourceMaps {
