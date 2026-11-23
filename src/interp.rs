@@ -3011,8 +3011,11 @@ impl Interpreter {
                     // them without threading the page document through.
                     let scratch = Document::new();
                     let defaults = self.scoped_default_color_spaces();
-                    if let Some(image) = image_data_depth(&scratch, stream, &defaults, None, 0).map(Arc::new)
-                    {
+                    let mut image = image_data_depth(&scratch, stream, &defaults, None, 0);
+                    if let Some(image) = image.as_mut() {
+                        self.apply_inline_color_space(image, stream);
+                    }
+                    if let Some(image) = image.map(Arc::new) {
                         let bbox = unit_square_bbox(self.core.ctm);
                         let tint = image
                             .image_mask
@@ -11277,6 +11280,90 @@ impl Interpreter {
     /// missing resource *type*, so a form that ships only an `/XObject` map
     /// still finds the page's `/ColorSpace` entries.  Walking the whole stack
     /// generalises that fallback to nested forms without merging dictionaries.
+    /// Resolves an inline image's named /ColorSpace against the resource
+    /// scopes.  Inline dictionaries cannot be dereferenced from the scratch
+    /// document, so the parsed space is applied to the decoded ImageData
+    /// instead of re-parsing its source object.
+    fn apply_inline_color_space(&self, image: &mut ImageData, stream: &Stream) {
+        if image.icc.is_some() || image.image_mask {
+            return;
+        }
+        let Ok(Object::Name(name)) = stream.dict.get(b"ColorSpace") else {
+            return;
+        };
+        if matches!(
+            name.as_slice(),
+            b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK"
+        ) {
+            return;
+        }
+        let Some(space) = self.scoped_color_space(name.as_slice()) else {
+            return;
+        };
+        let to_rgb = |rgba: [f32; 4]| {
+            [
+                (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]
+        };
+        match space {
+            PdfColorSpace::Gray { icc } => {
+                image.color_space = ImageColorSpace::Gray;
+                image.icc = icc;
+            }
+            PdfColorSpace::Rgb { icc } => {
+                image.color_space = ImageColorSpace::Rgb;
+                image.icc = icc;
+            }
+            PdfColorSpace::Cmyk { icc } => {
+                image.color_space = ImageColorSpace::Cmyk;
+                image.icc = icc;
+            }
+            PdfColorSpace::CalRgb { transform } => {
+                image.color_space = ImageColorSpace::Rgb;
+                image.icc = Some(Arc::new(IccProfile::CalRgb((*transform).clone())));
+            }
+            PdfColorSpace::Lab => {
+                image.color_space = ImageColorSpace::Rgb;
+                image.lab = true;
+            }
+            PdfColorSpace::Indexed { base, palette } => {
+                let colors = palette
+                    .iter()
+                    .map(|entry| to_rgb(base.to_rgba(entry)))
+                    .collect::<Vec<_>>();
+                let cmyk = matches!(base.as_ref(), PdfColorSpace::Cmyk { .. }).then(|| {
+                    palette
+                        .iter()
+                        .map(|entry| {
+                            let mut tint = [0u8; 4];
+                            for (channel, slot) in tint.iter_mut().enumerate() {
+                                *slot = (entry.get(channel).copied().unwrap_or(0.0) * 255.0)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                            }
+                            tint
+                        })
+                        .collect::<Vec<_>>()
+                });
+                image.color_space = ImageColorSpace::Indexed;
+                image.palette = Some(Arc::new(colors));
+                image.cmyk_palette = cmyk.map(Arc::new);
+            }
+            PdfColorSpace::Separation { .. } | PdfColorSpace::DeviceN { .. } => {
+                let colors = (0..=255u16)
+                    .map(|sample| {
+                        to_rgb(space.to_rgba(&[f32::from(sample as u8) / 255.0]))
+                    })
+                    .collect::<Vec<_>>();
+                image.color_space = ImageColorSpace::Indexed;
+                image.palette = Some(Arc::new(colors));
+            }
+        }
+    }
+
     fn scoped_color_space(&self, name: &[u8]) -> Option<PdfColorSpace> {
         self.resource_scopes
             .iter()
