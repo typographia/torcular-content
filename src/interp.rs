@@ -11691,11 +11691,42 @@ impl Interpreter {
                 }
             }
             PdfColorSpace::Separation { .. } | PdfColorSpace::DeviceN { .. } => {
-                let colors = (0..=255u16)
-                    .map(|sample| to_rgb(space.to_rgba(&[f32::from(sample as u8) / 255.0])))
-                    .collect::<Vec<_>>();
+                // The same 256-entry ramp the XObject path builds; an ICC RGB
+                // alternate also keeps the transformed device components so
+                // the renderer re-converts under the page intent.
+                let policy_profile = space.policy_profile();
+                let mut source_ok = policy_profile.is_some();
+                let mut colors = Vec::with_capacity(256);
+                let mut source_entries = Vec::with_capacity(256);
+                for index in 0..=255u16 {
+                    let tint = f32::from(index as u8) / 255.0;
+                    colors.push(to_rgb(space.to_rgba(&[tint])));
+                    if source_ok {
+                        match space.profile_components(&[tint]) {
+                            Some(source) => {
+                                let mut entry = [0u8; 4];
+                                for (slot, value) in entry.iter_mut().zip(source.iter()) {
+                                    *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                }
+                                source_entries.push(entry);
+                            }
+                            None => source_ok = false,
+                        }
+                    }
+                }
                 image.color_space = ImageColorSpace::Indexed;
                 image.palette = Some(Arc::new(colors));
+                image.palette_icc = match policy_profile {
+                    Some(profile) if !matches!(profile.as_ref(), IccProfile::Cmyk(_)) => {
+                        Some(profile)
+                    }
+                    _ => None,
+                };
+                image.palette_src = if image.palette_icc.is_some() && source_ok {
+                    Some(Arc::new(source_entries))
+                } else {
+                    None
+                };
                 image.icc = None;
                 image.lab = false;
             }
@@ -15111,7 +15142,14 @@ fn image_data_depth(
         // palette so the renderer's Indexed path applies it unchanged.
         match color_object.and_then(|object| parse_color_space_with_defaults(doc, object, defaults)) {
             Some(space) if space.components() == 1 => {
+                // The baked entries use intent 0 with BPC off; an ICC RGB
+                // alternate keeps the transformed device components so the
+                // renderer can re-convert the ramp under the paint-time
+                // intent (the same hook an /Indexed ICC palette uses).
+                let policy_profile = space.policy_profile();
+                let mut source_ok = policy_profile.is_some();
                 let mut colors = Vec::with_capacity(256);
+                let mut source_entries = Vec::with_capacity(256);
                 for index in 0..256usize {
                     let tint = index as f32 / 255.0;
                     let rgba = space.to_rgba(&[tint]);
@@ -15120,8 +15158,28 @@ fn image_data_depth(
                         (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
                         (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
                     ]);
+                    if source_ok {
+                        match space.profile_components(&[tint]) {
+                            Some(source) => {
+                                let mut entry = [0u8; 4];
+                                for (slot, value) in entry.iter_mut().zip(source.iter()) {
+                                    *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                }
+                                source_entries.push(entry);
+                            }
+                            None => source_ok = false,
+                        }
+                    }
                 }
                 palette = Some(Arc::new(colors));
+                if let Some(profile) = policy_profile {
+                    if !matches!(profile.as_ref(), IccProfile::Cmyk(_)) {
+                        palette_icc = Some(profile);
+                        if source_ok {
+                            palette_src = Some(Arc::new(source_entries));
+                        }
+                    }
+                }
                 ImageColorSpace::Indexed
             }
             _ => ImageColorSpace::Rgb,
@@ -16028,7 +16086,7 @@ end
         None
     }
 
-    fn find_image(ops: &[DrawOp]) -> Option<&ImageData> {
+    pub(crate) fn find_image(ops: &[DrawOp]) -> Option<&ImageData> {
         for op in ops {
             match op {
                 DrawOp::Image { image, .. } => return Some(image),
@@ -16111,11 +16169,21 @@ end
     }
 
     fn pixel_at(display_list: &DisplayList, x: usize, y: usize) -> [u8; 4] {
+        rendered_pixel_at(display_list, 100.0, 100.0, x, y)
+    }
+
+    pub(crate) fn rendered_pixel_at(
+        display_list: &DisplayList,
+        width: f32,
+        height: f32,
+        x: usize,
+        y: usize,
+    ) -> [u8; 4] {
         let viewport = torcular_render::Viewport {
             x: 0.0,
             y: 0.0,
-            width: 100.0,
-            height: 100.0,
+            width,
+            height,
             scale: 1.0,
             rotate: 0,
         };
@@ -16684,7 +16752,10 @@ end
 
     /// A one-page document whose /ColorSpace dictionary holds `spaces` and
     /// whose content stream is `content`.
-    fn page_with_color_spaces(spaces: Dictionary, content: Vec<u8>) -> (Document, ObjectId) {
+    pub(crate) fn page_with_color_spaces(
+        spaces: Dictionary,
+        content: Vec<u8>,
+    ) -> (Document, ObjectId) {
         page_with_resources(
             Document::new(),
             dictionary! { "ColorSpace" => spaces },
@@ -16694,7 +16765,7 @@ end
 
     /// A one-page document in `doc` whose /Resources dictionary is the whole
     /// `resources` dictionary and whose content stream is `content`.
-    fn page_with_resources(
+    pub(crate) fn page_with_resources(
         mut doc: Document,
         resources: Dictionary,
         content: Vec<u8>,
@@ -23705,6 +23776,7 @@ mod cal_rgb_tests {
 
 #[cfg(test)]
 mod icc_space_tests {
+    use super::tests::{find_image, page_with_resources, rendered_pixel_at};
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
 
@@ -24104,6 +24176,273 @@ mod icc_space_tests {
         );
     }
 
+    /// A v2 RGB LUT profile whose A2B0 ramps the PCS L* with the first
+    /// channel and whose A2B1 is its inverse, so perceptual and relative
+    /// disagree.  The ghostscript profiles on disk are matrix/TRC (the
+    /// intent does not change them), so this mirrors the render crate's
+    /// fixture.
+    fn rgb_lut_profile() -> Vec<u8> {
+        fn fixed(value: f32) -> [u8; 4] {
+            ((value * 65536.0).round() as i32).to_be_bytes()
+        }
+        fn mft1(clut: &[u8]) -> Vec<u8> {
+            let mut tag = Vec::new();
+            tag.extend_from_slice(b"mft1");
+            tag.extend_from_slice(&[0u8; 4]);
+            tag.extend_from_slice(&[3, 3, 2, 0]);
+            for index in 0..9 {
+                tag.extend_from_slice(&fixed(if index % 4 == 0 { 1.0 } else { 0.0 }));
+            }
+            for _ in 0..3 {
+                for value in 0..=255u8 {
+                    tag.push(value);
+                }
+            }
+            tag.extend_from_slice(clut);
+            for _ in 0..3 {
+                for value in 0..=255u8 {
+                    tag.push(value);
+                }
+            }
+            tag
+        }
+        let mut clut = Vec::new();
+        let mut relative = Vec::new();
+        for cell in 0..8usize {
+            let level = ((cell / 4) * 255) as u8;
+            clut.extend_from_slice(&[level, 128, 128]);
+            relative.extend_from_slice(&[255 - level, 128, 128]);
+        }
+        let mut white = Vec::new();
+        white.extend_from_slice(b"XYZ ");
+        white.extend_from_slice(&[0u8; 4]);
+        for value in [0.9505f32, 1.0, 1.089] {
+            white.extend_from_slice(&fixed(value));
+        }
+        let tags: [(&[u8; 4], Vec<u8>); 3] = [
+            (b"wtpt", white),
+            (b"A2B0", mft1(&clut)),
+            (b"A2B1", mft1(&relative)),
+        ];
+        let mut data = vec![0u8; 132];
+        data[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+        data[12..16].copy_from_slice(b"mntr");
+        data[16..20].copy_from_slice(b"RGB ");
+        data[20..24].copy_from_slice(b"Lab ");
+        data[36..40].copy_from_slice(b"acsp");
+        data[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+        let base = 132 + tags.len() * 12;
+        data.resize(base, 0);
+        let mut blob = Vec::new();
+        for (index, (signature, tag)) in tags.iter().enumerate() {
+            let entry = 132 + index * 12;
+            let offset = base + blob.len();
+            data[entry..entry + 4].copy_from_slice(*signature);
+            data[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_be_bytes());
+            data[entry + 8..entry + 12].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+            blob.extend_from_slice(tag);
+            while blob.len() % 4 != 0 {
+                blob.push(0);
+            }
+        }
+        data.extend_from_slice(&blob);
+        let size = (data.len() as u32).to_be_bytes();
+        data[0..4].copy_from_slice(&size);
+        data
+    }
+
+    /// A one-component /Separation array with the given /Alternate space and
+    /// a tint transform that ramps its first channel from 0 to 1.
+    fn separation_space(alternate: Object) -> Object {
+        let tint = Object::Dictionary(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![0.into(), 0.into(), 0.into()],
+            "C1" => vec![1.into(), 0.into(), 0.into()],
+            "N" => Object::Integer(1),
+        });
+        Object::Array(vec![
+            Object::Name(b"Separation".to_vec().into()),
+            Object::Name(b"Spot".to_vec().into()),
+            alternate,
+            tint,
+        ])
+    }
+
+    fn rgb_bytes(rgba: [f32; 4]) -> [u8; 3] {
+        [
+            (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    }
+
+    fn icc_based_space(profile_id: ObjectId) -> Object {
+        Object::Array(vec![
+            Object::Name(b"ICCBased".to_vec().into()),
+            Object::Reference(profile_id),
+        ])
+    }
+
+    /// A /Separation image over an ICC RGB alternate bakes its 256-tint ramp
+    /// at parse time (intent 0, BPC off) but keeps the transformed device
+    /// components, so the renderer re-converts the selected entry under the
+    /// paint-time intent.  The two halves of the page therefore differ.
+    #[test]
+    fn a_separation_icc_rgb_alternate_reconverts_the_ramp_per_intent() {
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, rgb_lut_profile()));
+        let space = separation_space(icc_based_space(profile_id));
+        let image_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => space.clone(),
+        };
+        let parsed = image_data(
+            &doc,
+            &Stream::new(image_dict.clone(), vec![128]),
+            &DefaultColorSpaces::default(),
+            None,
+        )
+        .expect("image");
+        let icc = parsed.palette_icc.as_deref().expect("palette profile");
+        assert!(
+            matches!(icc, IccProfile::Rgb(_)),
+            "{:?}",
+            parsed.palette_icc
+        );
+        let source = parsed.palette_src.as_deref().expect("palette source");
+        assert_eq!(source.len(), 256);
+        // The tint transform feeds the alternate; the source is the tint's
+        // device components, not the baked RGB.
+        assert_eq!(source[128], [128, 0, 0, 0]);
+        let baked = parsed.palette.as_deref().expect("baked palette")[128];
+        let want = icc
+            .convert_components(&[128.0 / 255.0, 0.0, 0.0, 0.0], 0, Bpc::Off)
+            .expect("convert");
+        assert_eq!(baked, rgb_bytes(want));
+
+        let image_id = doc.add_object(Stream::new(image_dict, vec![128]));
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q /RelativeColorimetric ri q 100 0 0 100 100 0 cm /Im1 Do Q"
+                .to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let mut images = list.ops.iter().filter_map(|op| match op {
+            DrawOp::Image {
+                image, intent, bpc, ..
+            } => Some((image, *intent, *bpc)),
+            _ => None,
+        });
+        let (left_image, left_intent, left_bpc) = images.next().expect("left image");
+        let (right_image, right_intent, right_bpc) = images.next().expect("right image");
+        assert_eq!((left_intent, right_intent), (0, 1));
+        let expected = |image: &ImageData, intent: u8, bpc: Option<bool>| {
+            let entry = image.palette_src.as_deref().expect("palette source")[128];
+            let components = [
+                f32::from(entry[0]) / 255.0,
+                f32::from(entry[1]) / 255.0,
+                f32::from(entry[2]) / 255.0,
+                f32::from(entry[3]) / 255.0,
+            ];
+            let icc = image.palette_icc.as_deref().expect("palette profile");
+            rgb_bytes(
+                icc.convert_components(&components, intent, Bpc::from(bpc))
+                    .expect("convert"),
+            )
+        };
+        let left_want = expected(left_image, left_intent, left_bpc);
+        let right_want = expected(right_image, right_intent, right_bpc);
+        assert_ne!(left_want, right_want, "the inverse A2B1 ramp must differ");
+        let left = rendered_pixel_at(&list, 200.0, 200.0, 50, 150);
+        let right = rendered_pixel_at(&list, 200.0, 200.0, 150, 150);
+        assert_eq!(&left[..3], &left_want[..], "{left:?}");
+        assert_eq!(&right[..3], &right_want[..], "{right:?}");
+    }
+
+    /// The inline reader fills the same palette source fields as the XObject
+    /// path for a named /Separation with an ICC RGB alternate.
+    #[test]
+    fn an_inline_separation_icc_rgb_alternate_keeps_its_source_components() {
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, rgb_lut_profile()));
+        let resource = dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS2" => separation_space(icc_based_space(profile_id)),
+            },
+        };
+        let (doc, page_id) = page_with_resources(
+            doc,
+            resource,
+            b"q 20 0 0 10 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS2 ID \x80 EI Q".to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let image = find_image(&display_list.ops).expect("inline image op");
+        assert!(
+            matches!(image.palette_icc.as_deref(), Some(IccProfile::Rgb(_))),
+            "{:?}",
+            image.palette_icc
+        );
+        let source = image.palette_src.as_deref().expect("palette source");
+        assert_eq!(source.len(), 256);
+        assert_eq!(source[128], [128, 0, 0, 0]);
+        let baked = image.palette.as_deref().expect("baked palette")[128];
+        let want = image
+            .palette_icc
+            .as_deref()
+            .and_then(|icc| icc.convert_components(&[128.0 / 255.0, 0.0, 0.0, 0.0], 0, Bpc::Off))
+            .expect("convert");
+        assert_eq!(baked, rgb_bytes(want));
+    }
+
+    /// A /Separation over a device alternate has no profile behind the ramp,
+    /// so the baked entries stay final and the page intent changes nothing.
+    #[test]
+    fn a_separation_with_a_device_alternate_keeps_the_baked_ramp() {
+        let mut doc = Document::new();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => separation_space(Object::Name(b"DeviceRGB".to_vec().into())),
+            },
+            vec![128],
+        ));
+        let (doc, page_id) = page_with_resources(
+            doc,
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q /RelativeColorimetric ri q 100 0 0 100 100 0 cm /Im1 Do Q"
+                .to_vec(),
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let image = find_image(&list.ops).expect("image op");
+        assert!(image.palette_icc.is_none(), "{:?}", image.palette_icc);
+        assert!(image.palette_src.is_none());
+        let baked = image.palette.as_deref().expect("palette")[128];
+        let left = rendered_pixel_at(&list, 200.0, 200.0, 50, 150);
+        let right = rendered_pixel_at(&list, 200.0, 200.0, 150, 150);
+        assert_eq!(&left[..3], &baked[..], "{left:?}");
+        assert_eq!(&right[..3], &baked[..], "{right:?}");
+    }
+
     #[test]
     fn a_separation_cmyk_alternate_uses_the_default_profile() {
         // The tint transform feeds the /Alternate space; a DeviceCMYK
@@ -24160,6 +24499,11 @@ mod icc_space_tests {
             vec![128],
         );
         let image = image_data(&doc, &stream, &defaults, None).expect("image");
+        // A CMYK alternate stays on the baked ramp: the per-intent hook
+        // would need cmyk_palette/cmyk_palette_icc (the ink-pass route),
+        // which this path deliberately does not build.
+        assert!(image.palette_icc.is_none(), "{:?}", image.palette_icc);
+        assert!(image.palette_src.is_none());
         let palette = image.palette.as_deref().expect("rgb palette");
         assert_eq!(
             palette[128],
