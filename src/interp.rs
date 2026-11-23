@@ -1239,6 +1239,7 @@ impl Interpreter {
         let saved_dash = self.dash.clone();
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
+        let saved_render_intent = self.render_intent;
         let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -1274,6 +1275,7 @@ impl Interpreter {
         self.dash = saved_dash;
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
+        self.render_intent = saved_render_intent;
         self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -1352,6 +1354,7 @@ impl Interpreter {
         let saved_dash = self.dash.clone();
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
+        let saved_render_intent = self.render_intent;
         let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -1413,6 +1416,7 @@ impl Interpreter {
         self.dash = saved_dash;
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
+        self.render_intent = saved_render_intent;
         self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -1456,6 +1460,7 @@ impl Interpreter {
         let saved_dash = self.dash.clone();
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
+        let saved_render_intent = self.render_intent;
         let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -1650,6 +1655,7 @@ impl Interpreter {
         self.dash = saved_dash;
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
+        self.render_intent = saved_render_intent;
         self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -1938,12 +1944,14 @@ impl Interpreter {
         let saved_ink = self.ink;
         let saved_unsupported = self.ink_unsupported;
         let saved_group = self.ink_group.take();
+        let saved_intent = self.render_intent;
         self.ink_group = group.clone();
         let mut passes = Vec::with_capacity(2);
         for pass in [InkPass::Cmy, InkPass::K] {
             let saved_glyphs = self.core.page.glyphs.len();
             self.ink = Some(pass);
             self.ink_unsupported = false;
+            self.render_intent = saved_intent;
             let frame = self.run_group_frame(content, 1.0, BlendMode::Normal);
             self.core.page.glyphs.truncate(saved_glyphs);
             let unsupported =
@@ -1952,11 +1960,13 @@ impl Interpreter {
             self.ink_unsupported = saved_unsupported;
             if unsupported {
                 self.ink_group = saved_group.clone();
+                self.render_intent = saved_intent;
                 return None;
             }
             passes.push(frame.ops);
         }
         self.ink_group = saved_group;
+        self.render_intent = saved_intent;
         let k = passes.pop()?;
         let cmy = passes.pop()?;
         Some((cmy, k))
@@ -3460,6 +3470,7 @@ impl Interpreter {
         let segments = unit_square_segments(self.core.ctm);
         let saved_fill_alpha = self.fill_alpha;
         let saved_blend = self.blend;
+        let saved_render_intent = self.render_intent;
         self.frames.push(Frame {
             clip: None,
             clip_segments: None,
@@ -3499,6 +3510,7 @@ impl Interpreter {
         }
         self.fill_alpha = saved_fill_alpha;
         self.blend = saved_blend;
+        self.render_intent = saved_render_intent;
         let frame = self.frames.pop().expect("pushed above");
         if !drawn {
             return false;
@@ -3552,6 +3564,7 @@ impl Interpreter {
         let saved_fill_alpha = self.fill_alpha;
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_blend = self.blend;
+        let saved_render_intent = self.render_intent;
         self.fill_alpha = 1.0;
         self.stroke_alpha = 1.0;
         self.blend = BlendMode::Normal;
@@ -3570,6 +3583,7 @@ impl Interpreter {
         self.fill_alpha = saved_fill_alpha;
         self.stroke_alpha = saved_stroke_alpha;
         self.blend = saved_blend;
+        self.render_intent = saved_render_intent;
         self.core.page.glyphs.truncate(saved_glyphs);
         self.fill_pattern = saved_fill_pattern;
         self.stroke_pattern = saved_stroke_pattern;
@@ -15270,6 +15284,91 @@ end
         assert_eq!(&fill[..3], &rgb_channels(transform.apply([0, 255, 0, 0])));
         let stroke = *strokes.last().expect("a stroked path");
         assert_eq!(&stroke[..3], &rgb_channels(transform.apply([0, 0, 0, 255])));
+    }
+
+    #[test]
+    fn a_form_intent_does_not_leak_to_its_caller() {
+        // Do saves and restores the graphics state (ISO 32000-1 8.10.2), so
+        // an ri inside a form applies to the form's marks only.
+        let Ok(base) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let profile = differing_relative(base);
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"/RelativeColorimetric ri /CS1 cs 0 1 0 0 scn 0 0 50 50 re f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /Fm1 Do Q /CS1 cs 0 1 0 0 scn 0 0 100 100 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        fn fills(ops: &[DrawOp], out: &mut Vec<[f32; 4]>) {
+            for op in ops {
+                match op {
+                    DrawOp::Path {
+                        fill: Some(fill), ..
+                    } => out.push(*fill),
+                    DrawOp::Clip { ops, .. }
+                    | DrawOp::Group { ops, .. }
+                    | DrawOp::SoftMask { ops, .. } => fills(ops, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut got = Vec::new();
+        fills(&list.ops, &mut got);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            &got[0][..3],
+            &rgb_channels(transform.apply_with_intent([0, 255, 0, 0], 1))
+        );
+        assert_eq!(
+            &got[1][..3],
+            &rgb_channels(transform.apply_with_intent([0, 255, 0, 0], 0))
+        );
     }
 
     #[test]
