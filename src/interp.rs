@@ -640,6 +640,9 @@ pub struct Interpreter {
     /// The page's own transparency group, when it is isolated and names a
     /// non-RGB space (ISO 32000-1 11.4.7; Table 145).
     page_group: Option<PageGroup>,
+    /// The catalog output intent, used as the DeviceCMYK/Gray definition
+    /// when no scope names a /Default* of that kind.
+    output_intent: Option<Arc<IccProfile>>,
     /// The `/ICCBased` profile behind a CMYK page group, if it has one.
     page_group_icc: Option<Arc<IccProfile>>,
     /// The page content's two ink recordings, when the page group is CMYK.
@@ -882,6 +885,7 @@ impl Interpreter {
             ink_group: None,
             ink_unsupported: false,
             page_group: None,
+            output_intent: None,
             page_group_icc: None,
             page_ink: None,
             page_ink_possible: false,
@@ -1157,6 +1161,7 @@ impl Interpreter {
     }
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
+        self.output_intent = output_intent_profile(doc);
         let page_defaults = self.res().default_color_spaces.clone();
         let page_group = doc
             .get_dictionary(page_id)
@@ -5635,6 +5640,11 @@ fn build_resource_maps(
             &mut maps.color_spaces,
             &mut maps.default_color_spaces,
         );
+        if depth == 0 {
+            if let Some(profile) = output_intent_profile(doc) {
+                maps.default_color_spaces.seed_output(&profile);
+            }
+        }
     }
     let mut xobject_names = std::collections::BTreeMap::new();
     if text_only {
@@ -11035,6 +11045,28 @@ impl DefaultColorSpaces {
         self.profiled(self.cmyk.as_ref())
     }
 
+    /// Uses an output intent as the device CMYK/Gray definition when the
+    /// scope names no explicit default of that kind.
+    fn seed_output(&mut self, profile: &Arc<IccProfile>) {
+        match profile.as_ref() {
+            IccProfile::Cmyk(_) => {
+                if self.cmyk.is_none() {
+                    self.cmyk = Some(PdfColorSpace::Cmyk {
+                        icc: Some(Arc::clone(profile)),
+                    });
+                }
+            }
+            IccProfile::Gray(_) => {
+                if self.gray.is_none() {
+                    self.gray = Some(PdfColorSpace::Gray {
+                        icc: Some(Arc::clone(profile)),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn gray(&self) -> PdfColorSpace {
         self.gray
             .clone()
@@ -11373,11 +11405,30 @@ impl Interpreter {
 
     /// The substitution for a device-space name, innermost scope first.
     fn scoped_default(&self, kind: DefaultSpaceKind) -> PdfColorSpace {
-        self.resource_scopes
+        if let Some(space) = self
+            .resource_scopes
             .iter()
             .rev()
             .find_map(|scope| scope.default_color_spaces.space(kind).cloned())
-            .unwrap_or_else(|| kind.device())
+        {
+            return space;
+        }
+        if let Some(profile) = self.output_intent.as_ref() {
+            match (kind, profile.as_ref()) {
+                (DefaultSpaceKind::Cmyk, IccProfile::Cmyk(_)) => {
+                    return PdfColorSpace::Cmyk {
+                        icc: Some(Arc::clone(profile)),
+                    };
+                }
+                (DefaultSpaceKind::Gray, IccProfile::Gray(_)) => {
+                    return PdfColorSpace::Gray {
+                        icc: Some(Arc::clone(profile)),
+                    };
+                }
+                _ => {}
+            }
+        }
+        kind.device()
     }
 
     /// The stack's effective `/Default*` substitutions, merged by category.
@@ -11396,6 +11447,9 @@ impl Interpreter {
                     *slot = scope.default_color_spaces.space(kind).cloned();
                 }
             }
+        }
+        if let Some(profile) = self.output_intent.as_ref() {
+            merged.seed_output(profile);
         }
         merged
     }
@@ -13962,6 +14016,28 @@ fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
         color[2],
         color[3] * alpha.clamp(0.0, 1.0),
     ]
+}
+
+/// The first catalog output intent's ICC profile, when it has one.
+///
+/// Acrobat uses an output intent as the definition of DeviceCMYK/Gray values
+/// that have no other default; ISO 32000-1 14.11.5 describes the intended
+/// output condition, which is exactly that definition (unlike pdfium, which
+/// ignores the entry).
+fn output_intent_profile(doc: &Document) -> Option<Arc<IccProfile>> {
+    let root = doc.trailer.get_opt(b"Root")?;
+    let (_, catalog) = doc.dereference(root).ok()?;
+    let catalog = catalog.as_dict().ok()?;
+    let intents = catalog
+        .get_deref(b"OutputIntents", doc)
+        .ok()?
+        .as_array()
+        .ok()?;
+    let (_, intent) = doc.dereference(intents.first()?).ok()?;
+    let dict = intent.as_dict().ok()?;
+    let profile = dict.get_deref(b"DestOutputProfile", doc).ok()?;
+    let data = profile.as_stream().ok()?.get_plain_content().ok()?;
+    IccProfile::parse(&data).map(Arc::new)
 }
 
 fn image_data(
@@ -22068,17 +22144,17 @@ mod icc_space_tests {
     }
 
     #[test]
-    fn output_intents_do_not_change_device_colours() {
-        // Decided behaviour: /OutputIntents describe the intended output
-        // condition (ISO 32000-1 14.11.5); they are not a rendering
-        // instruction for an sRGB target, and pdfium ignores them.  A
-        // DeviceCMYK fill therefore keeps the device conversion even when
-        // the catalog carries a CMYK output profile.
+    fn output_intents_define_device_colours() {
+        // Acrobat uses the output intent as the definition of DeviceCMYK when
+        // no /DefaultCMYK does (ISO 32000-1 14.11.5 describes the intended
+        // output condition).  pdfium ignores it; we follow Acrobat.
         let Ok(profile) =
             std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
         else {
             return;
         };
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
@@ -22124,7 +22200,7 @@ mod icc_space_tests {
                 _ => None,
             })
             .expect("a filled path");
-        let want = torcular_render::cmyk::to_rgb_f32(0.0, 1.0, 0.0, 0.0);
+        let want = transform.apply([0, 255, 0, 0]);
         assert_eq!(
             &fill[..3],
             &[
