@@ -11364,7 +11364,10 @@ impl PdfColorSpace {
                 let blue = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 match icc.as_deref() {
                     Some(IccProfile::Rgb(profile)) => {
-                        let rgb = profile.apply([to_byte(red), to_byte(green), to_byte(blue)]);
+                        let rgb = profile.apply_with_intent(
+                            [to_byte(red), to_byte(green), to_byte(blue)],
+                            intent,
+                        );
                         [
                             f32::from(rgb[0]) / 255.0,
                             f32::from(rgb[1]) / 255.0,
@@ -13657,8 +13660,21 @@ fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
     match components {
         1 => torcular_render::icc::GrayTransform::parse(&data)
             .map(|transform| Arc::new(IccProfile::Gray(transform))),
-        3 => torcular_render::icc::IccTransform::parse(&data)
-            .map(|transform| Arc::new(IccProfile::Rgb(transform))),
+        3 => {
+            // lcms prefers a LUT over the matrix/TRC shaper when both exist.
+            if let Some(lut) = torcular_render::cmyk_icc::RgbLutTransform::parse(&data) {
+                if lut.has_forward() {
+                    return Some(Arc::new(IccProfile::Rgb(
+                        torcular_render::RgbProfile::Lut(lut),
+                    )));
+                }
+            }
+            torcular_render::icc::IccTransform::parse(&data).map(|transform| {
+                Arc::new(IccProfile::Rgb(torcular_render::RgbProfile::Matrix(
+                    transform,
+                )))
+            })
+        }
         4 => torcular_render::cmyk_icc::CmykIccTransform::parse(&data)
             .map(|transform| Arc::new(IccProfile::Cmyk(transform))),
         _ => None,
