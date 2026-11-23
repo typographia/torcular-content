@@ -411,10 +411,15 @@ fn image_ink_supported(image: &ImageData, group: Option<&Arc<IccProfile>>) -> bo
         }
         _ => false,
     };
+    // A JPX codestream carries its own component precision and the renderer
+    // reads it as u16 before quantising, so /BitsPerComponent cannot reject
+    // it (ISO 32000-1 Table 89 leaves the entry optional for JPX); every
+    // other filter needs an 8-bit view.
+    let depth_ok = image.bits_per_component == 8 || matches!(image.filter, ImageFilter::Jpx);
     if !(direct || indexed)
         || image.image_mask
         || image.lab
-        || image.bits_per_component != 8
+        || !depth_ok
         || !icc_ok
         || image.mask_ranges.is_some()
     {
@@ -24306,6 +24311,110 @@ mod page_group_tests {
             "{:?}",
             list.ops
         );
+    }
+
+    /// A page whose /Transparency group is /ICCBased CMYK with a 16-bit CMYK
+    /// JPX image.  /BitsPerComponent is optional for JPX (ISO 32000-1
+    /// Table 89), so the codestream depth must not keep the image out of the
+    /// ink passes.
+    fn run_cmyk_jpx_group(group: Vec<u8>, image: Vec<u8>, dict_bits: Option<i64>) -> DisplayList {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, group));
+        let image_stream = match dict_bits {
+            Some(bits) => Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 32,
+                    "Height" => 32,
+                    "BitsPerComponent" => bits,
+                    "ColorSpace" => "DeviceCMYK",
+                    "Filter" => "JPXDecode",
+                },
+                image,
+            ),
+            None => Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 32,
+                    "Height" => 32,
+                    "ColorSpace" => "DeviceCMYK",
+                    "Filter" => "JPXDecode",
+                },
+                image,
+            ),
+        };
+        let image_id = doc.add_object(image_stream);
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"/Im1 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(group_id),
+                ],
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter.finish_page().1
+    }
+
+    #[test]
+    fn a_sixteen_bit_cmyk_jpx_joins_the_ink_passes() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-render/tests/fixtures/jpx-cmyk16.jp2"
+        );
+        let Ok(image) = std::fs::read(path) else {
+            return;
+        };
+        for dict_bits in [None, Some(16)] {
+            let list = run_cmyk_jpx_group(profile.clone(), image.clone(), dict_bits);
+            let [DrawOp::CmykGroup { cmy, k, .. }] = list.ops.as_slice() else {
+                panic!(
+                    "expected a CMYK group for {dict_bits:?}, got {:?}",
+                    list.ops
+                );
+            };
+            assert!(
+                cmy.iter().any(|op| matches!(op, DrawOp::Image { .. })),
+                "cmy pass lacks the image: {cmy:?}"
+            );
+            assert!(
+                k.iter().any(|op| matches!(op, DrawOp::Image { .. })),
+                "k pass lacks the image: {k:?}"
+            );
+        }
     }
 
     /// Flips one byte at the end of the A2B0 tag's data, leaving the profile
