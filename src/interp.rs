@@ -233,39 +233,97 @@ fn cmyk_tint(components: &[f32]) -> Option<[f32; 4]> {
 /// `to_rgba` is many-to-one.  The pass is applied when the op is emitted,
 /// so the display list carries the same pixels the renderer would have
 /// composited in the group buffer.
-fn shading_for_ink(shading: &ShadingData, ink: Option<InkPass>) -> ShadingData {
+fn shading_for_ink(
+    shading: &ShadingData,
+    ink: Option<InkPass>,
+    group: Option<&Arc<IccProfile>>,
+    intent: u8,
+) -> Option<ShadingData> {
     let mut out = shading.clone();
     let Some(pass) = ink else {
-        return out;
+        return Some(out);
+    };
+    // An ICC shading whose profile is not the group's has to be converted
+    // through the PCS before its tints are complemented (ISO 32000-1 11.6.6):
+    // the pass paints the complement of the ink the group would blend.
+    let link = match (shading.icc.as_ref(), group) {
+        (Some(source), Some(destination)) if source != destination => {
+            match (source.as_ref(), destination.as_ref()) {
+                (IccProfile::Cmyk(source), IccProfile::Cmyk(destination)) => {
+                    Some((source, destination))
+                }
+                // A different RGB/Gray profile cannot be a CMYK destination.
+                _ => return None,
+            }
+        }
+        _ => None,
+    };
+    let map = |components: [f32; 4]| -> Option<[f32; 4]> {
+        let Some((source, destination)) = link else {
+            return Some(components);
+        };
+        let sample = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link(
+            source,
+            destination,
+            [
+                sample(components[0]),
+                sample(components[1]),
+                sample(components[2]),
+                sample(components[3]),
+            ],
+            intent,
+        )?;
+        Some([
+            f32::from(mapped[0]) / 255.0,
+            f32::from(mapped[1]) / 255.0,
+            f32::from(mapped[2]) / 255.0,
+            f32::from(mapped[3]) / 255.0,
+        ])
     };
     if let Some(cmyk_stops) = &shading.cmyk_stops {
         for (stop, components) in out.stops.iter_mut().zip(cmyk_stops.iter()) {
-            stop.1 = ink_pass_color(pass, components);
+            stop.1 = ink_pass_color(pass, &map(*components)?);
         }
     }
     if let Some(background) = shading.cmyk_background {
-        let color = ink_pass_color(pass, &background);
+        let color = ink_pass_color(pass, &map(background)?);
         out.background = Some(color);
         if let ShadingKind::Sampled { background, .. } = &mut out.kind {
             *background = Some(color);
         }
     }
     if let Some(pixels) = &shading.cmyk_pixels {
-        let ShadingKind::Sampled {
-            pixels: rgba, ..
-        } = &mut out.kind
-        else {
-            return out;
+        let ShadingKind::Sampled { pixels: rgba, .. } = &mut out.kind else {
+            return Some(out);
         };
+        // The link evaluates two four-dimensional LUTs per pixel.  Large
+        // mesh shadings reuse their tints heavily, so memoise the byte
+        // mapping; the cache is bounded so a photographic mesh cannot grow
+        // it without limit.
+        let mut memo: std::collections::HashMap<[u8; 4], [f32; 4]> =
+            std::collections::HashMap::new();
         let mut tinted = Vec::with_capacity(pixels.len());
         for pixel in pixels.chunks_exact(4) {
-            let components = [
-                f32::from(pixel[0]) / 255.0,
-                f32::from(pixel[1]) / 255.0,
-                f32::from(pixel[2]) / 255.0,
-                f32::from(pixel[3]) / 255.0,
-            ];
-            let color = ink_pass_color(pass, &components);
+            let key = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            let mapped = match memo.get(&key) {
+                Some(mapped) => *mapped,
+                None => {
+                    let components = [
+                        f32::from(key[0]) / 255.0,
+                        f32::from(key[1]) / 255.0,
+                        f32::from(key[2]) / 255.0,
+                        f32::from(key[3]) / 255.0,
+                    ];
+                    let mapped = map(components)?;
+                    if memo.len() >= 65_536 {
+                        memo.clear();
+                    }
+                    memo.insert(key, mapped);
+                    mapped
+                }
+            };
+            let color = ink_pass_color(pass, &mapped);
             tinted.extend_from_slice(&[
                 (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                 (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -275,7 +333,7 @@ fn shading_for_ink(shading: &ShadingData, ink: Option<InkPass>) -> ShadingData {
         }
         *rgba = Arc::new(tinted);
     }
-    out
+    Some(out)
 }
 
 /// Whether every mark in `ops` has a CMYK tint: solid fills and strokes do,
@@ -335,7 +393,20 @@ fn shading_ink_matches(icc: Option<&Arc<IccProfile>>, group: Option<&Arc<IccProf
     match (icc, group) {
         // Device CMYK is already the group's space (ISO 32000-1 11.7.2).
         (None, _) => true,
-        (Some(shading), Some(group)) => shading.as_ref() == group.as_ref(),
+        (Some(shading), Some(group)) => {
+            if shading.as_ref() == group.as_ref() {
+                return true;
+            }
+            // A different ICC CMYK shading is linked through the PCS, which
+            // needs the group's reverse (B2A) table to be a destination
+            // (ISO 32000-1 8.6.5.5).
+            match (shading.as_ref(), group.as_ref()) {
+                (IccProfile::Cmyk(source), IccProfile::Cmyk(destination)) => {
+                    source.to_pcs([0, 0, 0, 0], 0).is_some() && destination.has_reverse()
+                }
+                _ => false,
+            }
+        }
         // An ICC CMYK shading cannot enter a device-CMYK group without the
         // device-link's reverse (PCS -> device), which the renderer lacks.
         (Some(_), None) => false,
@@ -1095,7 +1166,7 @@ impl Interpreter {
             // annotation appearances are appended to these passes by
             // run_annotations.
             let group = self.page_group_icc.clone();
-            self.page_ink = self.record_ink_passes(&content, group);
+            self.page_ink = self.record_ink_passes(&content, group, 0);
         }
         Ok(())
     }
@@ -1167,6 +1238,8 @@ impl Interpreter {
                 cmy,
                 k,
                 icc: self.page_group_icc.clone(),
+                // A page group has no single Do; 0 is the default intent.
+                intent: 0,
             });
             ops.extend(list.ops.split_off(split));
             list.ops = ops;
@@ -1563,13 +1636,16 @@ impl Interpreter {
                     saved_blend,
                 );
                 let ink_group = group.icc.clone();
-                match self.record_ink_passes(&form.content, ink_group) {
+                match self.record_ink_passes(&form.content, ink_group, saved_render_intent) {
                     Some((cmy, k)) => self.push_op(DrawOp::CmykGroup {
                         alpha: invocation_alpha,
                         blend: saved_blend,
                         cmy,
                         k,
                         icc: group.icc.clone(),
+                        // The intent in force at Do selects the table that
+                        // combines the two passes.
+                        intent: saved_render_intent,
                     }),
                     None => self.push_frame_to_parent(normal),
                 }
@@ -1940,6 +2016,7 @@ impl Interpreter {
         &mut self,
         content: &[u8],
         group: Option<Arc<IccProfile>>,
+        intent: u8,
     ) -> Option<(Vec<DrawOp>, Vec<DrawOp>)> {
         let saved_ink = self.ink;
         let saved_unsupported = self.ink_unsupported;
@@ -1951,7 +2028,10 @@ impl Interpreter {
             let saved_glyphs = self.core.page.glyphs.len();
             self.ink = Some(pass);
             self.ink_unsupported = false;
-            self.render_intent = saved_intent;
+            // Each pass re-interprets the content from the state it starts
+            // in, so the caller-supplied intent (0 for a page, the Do-time
+            // value for a form) is the starting point.
+            self.render_intent = intent;
             let frame = self.run_group_frame(content, 1.0, BlendMode::Normal);
             self.core.page.glyphs.truncate(saved_glyphs);
             let unsupported =
@@ -2761,7 +2841,20 @@ impl Interpreter {
                             }
                         }
                         let flip_y = shading_flip_y(&shading, &ctm);
-                        let shading = Arc::new(shading_for_ink(&shading, self.ink));
+                        let shading = match shading_for_ink(
+                            &shading,
+                            self.ink,
+                            self.ink_group.as_ref(),
+                            self.render_intent,
+                        ) {
+                            Some(tinted) => Arc::new(tinted),
+                            None => {
+                                // The PCS link failed; the pass cannot use
+                                // this shading, so the group falls back.
+                                self.ink_unsupported = true;
+                                Arc::new((*shading).clone())
+                            }
+                        };
                         self.push_op(DrawOp::Shading {
                             bbox,
                             shading,
@@ -2808,6 +2901,7 @@ impl Interpreter {
                                 image,
                                 tint,
                                 ink,
+                                intent: self.render_intent,
                                 alpha: self.fill_alpha,
                                 blend: self.blend,
                             });
@@ -2878,6 +2972,7 @@ impl Interpreter {
                             image,
                             tint,
                             ink,
+                            intent: self.render_intent,
                             alpha: self.fill_alpha,
                             blend: self.blend,
                         });
@@ -3431,7 +3526,18 @@ impl Interpreter {
         // flip (cfx_renderdevice/skia), so the two cancel and only the
         // pattern matrix decides which way the rows run.
         let flip_y = shading_flip_y(&shading, &pattern.matrix);
-        let shading = Arc::new(shading_for_ink(&shading, self.ink));
+        let shading = match shading_for_ink(
+            &shading,
+            self.ink,
+            self.ink_group.as_ref(),
+            self.render_intent,
+        ) {
+            Some(tinted) => Arc::new(tinted),
+            None => {
+                self.ink_unsupported = true;
+                shading.clone()
+            }
+        };
         self.push_op(DrawOp::Shading {
             bbox: gradient_bbox,
             shading,
@@ -14568,7 +14674,7 @@ end
         (doc, page_id)
     }
 
-    fn find_group(ops: &[DrawOp]) -> Option<&DrawOp> {
+    pub(crate) fn find_group(ops: &[DrawOp]) -> Option<&DrawOp> {
         for op in ops {
             match op {
                 DrawOp::Group { .. } | DrawOp::CmykGroup { .. } => return Some(op),
@@ -15294,7 +15400,7 @@ end
         else {
             return;
         };
-        let profile = differing_relative(base);
+        let profile = crate::interp::tests::differing_relative(base);
         let transform =
             torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
@@ -15391,7 +15497,7 @@ end
     /// the relative-colorimetric path diverges from the perceptual one.
     /// Ghostscript deduplicates the three intent tags onto one offset, so
     /// editing in place would change all intents at once.
-    fn differing_relative(mut profile: Vec<u8>) -> Vec<u8> {
+    pub(crate) fn differing_relative(mut profile: Vec<u8>) -> Vec<u8> {
         let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
         for index in 0..count {
             let entry = 132 + index * 12;
@@ -15425,7 +15531,7 @@ end
         else {
             return;
         };
-        let profile = differing_relative(base);
+        let profile = crate::interp::tests::differing_relative(base);
         let transform =
             torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let perceptual = transform.apply_with_intent([0, 255, 0, 0], 0);
@@ -21719,6 +21825,22 @@ mod page_group_tests {
     /// A 200x200 page whose own group /CS and whose image /ColorSpace are
     /// both /ICCBased CMYK profiles (possibly different streams).
     fn page_with_icc_image(group: Vec<u8>, image: Vec<u8>) -> (Document, ObjectId) {
+        page_with_icc_image_parts(
+            group,
+            image,
+            [0, 0, 0, 255],
+            b"q 200 0 0 200 0 0 cm /Im1 Do Q",
+        )
+    }
+
+    /// The same page with a chosen source sample and content stream, so a
+    /// test can put marks under different `ri` settings.
+    fn page_with_icc_image_parts(
+        group: Vec<u8>,
+        image: Vec<u8>,
+        pixel: [u8; 4],
+        content: &[u8],
+    ) -> (Document, ObjectId) {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, group));
@@ -21735,15 +21857,12 @@ mod page_group_tests {
                     Object::Reference(image_profile),
                 ],
             },
-            vec![0u8, 0, 0, 255],
+            pixel.to_vec(),
         ));
         let resources_id = doc.add_object(dictionary! {
             "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
         });
-        let content_id = doc.add_object(Stream::new(
-            dictionary! {},
-            b"q 200 0 0 200 0 0 cm /Im1 Do Q".to_vec(),
-        ));
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
@@ -21780,6 +21899,66 @@ mod page_group_tests {
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         interpreter.finish_page().1
+    }
+
+    fn run_icc_image_page_parts(
+        group: Vec<u8>,
+        image: Vec<u8>,
+        pixel: [u8; 4],
+        content: &[u8],
+    ) -> DisplayList {
+        let (doc, page_id) = page_with_icc_image_parts(group, image, pixel, content);
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter.finish_page().1
+    }
+
+    /// The image `ri` selects the A2B table used to link its samples into
+    /// the group, so the two halves of the page land on different pass tints
+    /// and different rendered pixels.
+    #[test]
+    fn an_image_in_a_cmyk_group_uses_the_rendering_intent() {
+        let Ok(group) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let image = crate::interp::tests::differing_relative(group.clone());
+        let group_transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&group).expect("group");
+        let image_transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&image).expect("image");
+        let content: &[u8] = b"q 100 0 0 100 0 0 cm /Im1 Do Q /RelativeColorimetric ri q 100 0 0 100 100 0 cm /Im1 Do Q";
+        let list = run_icc_image_page_parts(group, image, [0, 255, 0, 0], content);
+        let [DrawOp::CmykGroup { cmy, intent, .. }] = list.ops.as_slice() else {
+            panic!("expected two ink passes, got {:?}", list.ops);
+        };
+        assert_eq!(*intent, 0, "a page group has no single Do");
+        let intents: Vec<u8> = cmy
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Image { intent, .. } => Some(*intent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(intents, vec![0, 1], "{cmy:?}");
+        let mapped = |intent: u8| {
+            torcular_render::cmyk_icc::CmykIccTransform::link(
+                &image_transform,
+                &group_transform,
+                [0, 255, 0, 0],
+                intent,
+            )
+            .expect("link")
+        };
+        let perceptual = mapped(0);
+        let relative = mapped(1);
+        assert_ne!(perceptual, relative, "the tampered A2B1 must differ");
+        let want = |mapped: [u8; 4]| group_transform.apply_with_intent(mapped, 0);
+        let left = painted_pixel_at(&list, 50, 150);
+        assert_eq!(&left[..3], &want(perceptual)[..], "{left:?}");
+        let right = painted_pixel_at(&list, 150, 150);
+        assert_eq!(&right[..3], &want(relative)[..], "{right:?}");
     }
 
     #[test]
@@ -21890,14 +22069,63 @@ mod page_group_tests {
         );
     }
 
+    /// Flattens a shading's first stop to its four pass channels.
+    fn shading_stop(ops: &[DrawOp]) -> Option<[f32; 4]> {
+        ops.iter().find_map(|op| match op {
+            DrawOp::Shading { shading, .. } => shading.stops.first().map(|stop| stop.1),
+            DrawOp::Clip { ops, .. } => shading_stop(ops),
+            _ => None,
+        })
+    }
+
+    /// A shading whose ICC profile is not the group's is linked through the
+    /// PCS (the group has a B2A table), so the passes paint the complement of
+    /// the group-space tint rather than declining the whole group.
     #[test]
-    fn a_cmyk_group_declines_an_icc_shading_with_another_profile() {
+    fn a_cmyk_group_links_an_icc_shading_with_another_profile() {
         let Ok(profile) =
             std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
         else {
             return;
         };
-        let list = run_icc_shading_page(profile.clone(), tampered_cmyk(profile));
+        let shading = tampered_cmyk(profile.clone());
+        let source = torcular_render::cmyk_icc::CmykIccTransform::parse(&shading).expect("source");
+        let group = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("group");
+        let list = run_icc_shading_page(profile, shading);
+        let [DrawOp::CmykGroup { cmy, k, intent, .. }] = list.ops.as_slice() else {
+            panic!("expected two ink passes, got {:?}", list.ops);
+        };
+        assert_eq!(*intent, 0);
+        let mapped =
+            torcular_render::cmyk_icc::CmykIccTransform::link(&source, &group, [0, 255, 0, 0], 0)
+                .expect("link");
+        let want = |channel: usize| f32::from(mapped[channel]) / 255.0;
+        let cmy_stop = shading_stop(cmy).expect("a CMY shading");
+        let k_stop = shading_stop(k).expect("a K shading");
+        for channel in 0..3 {
+            assert!(
+                (cmy_stop[channel] - (1.0 - want(channel))).abs() < 1e-5,
+                "CMY stop {cmy_stop:?}, mapped {mapped:?}"
+            );
+        }
+        for channel in 0..3 {
+            assert!(
+                (k_stop[channel] - (1.0 - want(3))).abs() < 1e-5,
+                "K stop {k_stop:?}, mapped {mapped:?}"
+            );
+        }
+    }
+
+    /// Without a B2A table the group cannot be a link destination and the
+    /// group falls back to its ordinary RGB rendering.
+    #[test]
+    fn a_cmyk_group_declines_a_shading_when_it_has_no_reverse() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let list = run_icc_shading_page(without_reverse(profile.clone()), profile);
         assert!(
             !matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
             "{:?}",
@@ -22006,6 +22234,80 @@ mod page_group_tests {
         }
     }
 
+    /// A form CMYK group keeps the `ri` in force at its Do and combines its
+    /// two passes with that table (a page group has no single Do and uses
+    /// the default).
+    #[test]
+    fn a_form_cmyk_group_combines_its_passes_with_the_intent_at_do() {
+        let Ok(base) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let profile = crate::interp::tests::differing_relative(base);
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+        let perceptual = transform.apply_with_intent([0, 255, 0, 0], 0);
+        let relative = transform.apply_with_intent([0, 255, 0, 0], 1);
+        assert_ne!(perceptual, relative, "the tampered A2B1 must differ");
+
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! {
+                    "S" => "Transparency",
+                    "I" => true,
+                    "CS" => vec![
+                        Object::Name(b"ICCBased".to_vec().into()),
+                        Object::Reference(profile_id),
+                    ],
+                },
+            },
+            b"0 1 0 0 k 0 0 100 100 re f".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/RelativeColorimetric ri q /Fm1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let Some(DrawOp::CmykGroup { intent, .. }) = crate::interp::tests::find_group(&list.ops)
+        else {
+            panic!("expected two ink passes, got {:?}", list.ops);
+        };
+        assert_eq!(*intent, 1, "the Do-time intent");
+        let pixel = painted_pixel_at(&list, 50, 150);
+        assert_eq!(&pixel[..3], &relative[..], "{pixel:?}");
+    }
     /// Renames every B2A tag, leaving a profile with only a forward A2B
     /// direction: it still parses but cannot be a group destination.
     fn without_reverse(mut profile: Vec<u8>) -> Vec<u8> {
@@ -22744,7 +23046,10 @@ mod page_group_tests {
             cmyk_pixels: Some(Arc::new(vec![0, 255, 0, 0])),
             icc: None,
         };
-        let pixels = |pass| match shading_for_ink(&shading, Some(pass)).kind {
+        let pixels = |pass| match shading_for_ink(&shading, Some(pass), None, 0)
+            .expect("no link needed")
+            .kind
+        {
             ShadingKind::Sampled { pixels, .. } => pixels.as_ref().clone(),
             _ => panic!("expected a sampled shading"),
         };
