@@ -172,13 +172,17 @@ enum PageGroup {
 fn page_group(
     doc: &Document,
     page: &torcular_syntax::Dictionary,
+    defaults: &DefaultColorSpaces,
 ) -> Option<(PageGroup, Option<Arc<IccProfile>>)> {
     let group = page.get_deref(b"Group", doc).ok()?.as_dict().ok()?;
     if group.get_deref(b"S", doc).ok()?.as_name().ok()? != b"Transparency" {
         return None;
     }
     let space = group.get_deref(b"CS", doc).ok()?;
-    let components = parse_color_space(doc, &space).map(|space| space.components())?;
+    // A Device* /CS resolves through the page resource dictionary's
+    // /Default* substitutions (ISO 32000-1 8.6.5.6).
+    let components =
+        parse_color_space_with_defaults(doc, &space, defaults).map(|space| space.components())?;
     match components {
         1 => Some((PageGroup::Gray, None)),
         4 => Some((PageGroup::Cmyk, icc_profile(doc, &space))),
@@ -1142,10 +1146,11 @@ impl Interpreter {
     }
 
     pub fn run_page(&mut self, doc: &Document, page_id: ObjectId) -> Result<(), InterpretError> {
+        let page_defaults = self.res().default_color_spaces.clone();
         let page_group = doc
             .get_dictionary(page_id)
             .ok()
-            .and_then(|page| page_group(doc, page));
+            .and_then(|page| page_group(doc, page, &page_defaults));
         self.page_group = page_group.as_ref().map(|(group, _)| *group);
         self.page_group_icc = page_group.and_then(|(_, icc)| icc);
         self.page_ink_possible = self.page_group == Some(PageGroup::Cmyk);
@@ -2458,7 +2463,7 @@ impl Interpreter {
                     if self.ink.is_none() && self.page_group == Some(PageGroup::Cmyk) {
                         self.page_ink_possible = false;
                     }
-                    let space = self.res().default_color_spaces.gray();
+                    let space = self.scoped_default(DefaultSpaceKind::Gray);
                     let color = space.to_rgba_with_intent(&[value as f32], self.render_intent);
                     if operator == "g" {
                         self.fill = color;
@@ -2475,7 +2480,7 @@ impl Interpreter {
                 if self.ink.is_none() && self.page_group == Some(PageGroup::Cmyk) {
                     self.page_ink_possible = false;
                 }
-                let space = self.res().default_color_spaces.rgb();
+                let space = self.scoped_default(DefaultSpaceKind::Rgb);
                 let color = space.to_rgba_with_intent(
                     &[
                         number(&operands, 0).unwrap_or(0.0) as f32,
@@ -2501,7 +2506,7 @@ impl Interpreter {
                 let m = number(&operands, 1).unwrap_or(0.0) as f32;
                 let y = number(&operands, 2).unwrap_or(0.0) as f32;
                 let k = number(&operands, 3).unwrap_or(0.0) as f32;
-                let space = self.res().default_color_spaces.cmyk();
+                let space = self.scoped_default(DefaultSpaceKind::Cmyk);
                 let color = match self.ink {
                     Some(pass) => ink_pass_color(pass, &[c, m, y, k]),
                     None => space.to_rgba_with_intent(&[c, m, y, k], self.render_intent),
@@ -2521,10 +2526,10 @@ impl Interpreter {
             "cs" | "CS" => {
                 if let Some(Object::Name(name)) = operands.first() {
                     let space = match name.as_slice() {
-                        b"DeviceGray" => Some(self.res().default_color_spaces.gray()),
-                        b"DeviceRGB" => Some(self.res().default_color_spaces.rgb()),
-                        b"DeviceCMYK" => Some(self.res().default_color_spaces.cmyk()),
-                        _ => self.res().color_spaces.get(name.as_slice()).cloned(),
+                        b"DeviceGray" => Some(self.scoped_default(DefaultSpaceKind::Gray)),
+                        b"DeviceRGB" => Some(self.scoped_default(DefaultSpaceKind::Rgb)),
+                        b"DeviceCMYK" => Some(self.scoped_default(DefaultSpaceKind::Cmyk)),
+                        _ => self.scoped_color_space(name.as_slice()),
                     };
                     if let Some(space) = space {
                         if operator == "cs" {
@@ -2872,6 +2877,11 @@ impl Interpreter {
             "Do" => {
                 if let Some(Object::Name(name)) = operands.first() {
                     if let Some(image) = self.res().images.get(name.as_slice()).cloned() {
+                        // A form's own resources may omit /ColorSpace while
+                        // the page above names /DefaultCMYK; the image was
+                        // parsed with the form's (empty) defaults, so fill
+                        // them in from the enclosing scopes at paint time.
+                        let image = self.scoped_image(&image);
                         let bbox = unit_square_bbox(self.core.ctm);
                         let matrix = [
                             self.core.ctm.a as f32,
@@ -2944,7 +2954,7 @@ impl Interpreter {
                     // scratch document lets the shared decoder dereference
                     // them without threading the page document through.
                     let scratch = Document::new();
-                    let defaults = self.res().default_color_spaces.clone();
+                    let defaults = self.scoped_default_color_spaces();
                     if let Some(image) = image_data_depth(&scratch, stream, &defaults, 0).map(Arc::new)
                     {
                         let bbox = unit_square_bbox(self.core.ctm);
@@ -5615,6 +5625,18 @@ fn form_data(
             })
         })
         .unwrap_or(Matrix::IDENTITY);
+    // The form's own resource dictionary supplies the /Default* spaces its
+    // `/Group /CS` device names resolve through; parsing only those entries
+    // here keeps the group independent of the full resource-map build below.
+    let resource = stream
+        .dict
+        .get_deref(b"Resources", doc)
+        .and_then(Object::as_dict)
+        .ok();
+    let mut group_defaults = DefaultColorSpaces::default();
+    if let Some(resource) = resource {
+        parse_default_color_spaces(doc, resource, &mut group_defaults);
+    }
     // `/Group` is a transparency group only for `/S /Transparency`
     // (ISO 32000-1 table 143); `/I` isolates it from the page backdrop and
     // `/K` makes its children knock out against the initial backdrop.
@@ -5640,7 +5662,7 @@ fn form_data(
             // space, so its /CS is ignored.
             let space = isolated.then(|| group.get_deref(b"CS", doc).ok()).flatten();
             let components = space
-                .and_then(|space| parse_color_space(doc, space))
+                .and_then(|space| parse_color_space_with_defaults(doc, space, &group_defaults))
                 .map(|space| space.components());
             FormGroup {
                 isolated,
@@ -5684,11 +5706,6 @@ fn form_data(
                 Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
             })
         });
-    let resource = stream
-        .dict
-        .get_deref(b"Resources", doc)
-        .and_then(Object::as_dict)
-        .ok();
     let own_resources = resource.is_some();
     let resources = match resource {
         Some(resource) => {
@@ -10934,6 +10951,41 @@ impl DefaultColorSpaces {
             .clone()
             .unwrap_or(PdfColorSpace::Cmyk { icc: None })
     }
+
+    /// The default space itself, distinguishing "this scope names none" from
+    /// "this scope names the device space".  The scoped lookup walks the
+    /// resource stack and needs the distinction; `gray`/`rgb`/`cmyk` above are
+    /// the single-scope form with the device fallback.
+    fn space(&self, kind: DefaultSpaceKind) -> Option<&PdfColorSpace> {
+        match kind {
+            DefaultSpaceKind::Gray => self.gray.as_ref(),
+            DefaultSpaceKind::Rgb => self.rgb.as_ref(),
+            DefaultSpaceKind::Cmyk => self.cmyk.as_ref(),
+        }
+    }
+
+    /// The ICC profile of one device-space substitution, if it has one.
+    fn profile(&self, kind: DefaultSpaceKind) -> Option<Arc<IccProfile>> {
+        self.profiled(self.space(kind))
+    }
+}
+
+/// Which device-space name a default substitution applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultSpaceKind {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+impl DefaultSpaceKind {
+    fn device(self) -> PdfColorSpace {
+        match self {
+            Self::Gray => PdfColorSpace::Gray { icc: None },
+            Self::Rgb => PdfColorSpace::Rgb { icc: None },
+            Self::Cmyk => PdfColorSpace::Cmyk { icc: None },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -11117,6 +11169,99 @@ impl Interpreter {
 
     fn extgstate_lookup(&self, name: &[u8]) -> Option<ExtGState> {
         self.res().extgstates.get(name).cloned()
+    }
+
+    /// A named colour space resolved from the innermost scope outwards.
+    ///
+    /// ISO 32000-1 7.8.3 makes a form's own dictionary the complete list of
+    /// names it may use, but pdfium (and this interpreter's comment on
+    /// `resource_scopes`) also falls back to the page dictionary for a
+    /// missing resource *type*, so a form that ships only an `/XObject` map
+    /// still finds the page's `/ColorSpace` entries.  Walking the whole stack
+    /// generalises that fallback to nested forms without merging dictionaries.
+    fn scoped_color_space(&self, name: &[u8]) -> Option<PdfColorSpace> {
+        self.resource_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.color_spaces.get(name).cloned())
+    }
+
+    /// The substitution for a device-space name, innermost scope first.
+    fn scoped_default(&self, kind: DefaultSpaceKind) -> PdfColorSpace {
+        self.resource_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.default_color_spaces.space(kind).cloned())
+            .unwrap_or_else(|| kind.device())
+    }
+
+    /// The stack's effective `/Default*` substitutions, merged by category.
+    /// An image parsed while the resource maps were built only knows its own
+    /// scope's defaults; this lets the paint path fill in a default the
+    /// enclosing page or form names (ISO 32000-1 8.6.5.6).
+    fn scoped_default_color_spaces(&self) -> DefaultColorSpaces {
+        let mut merged = DefaultColorSpaces::default();
+        for scope in self.resource_scopes.iter().rev() {
+            for (slot, kind) in [
+                (&mut merged.gray, DefaultSpaceKind::Gray),
+                (&mut merged.rgb, DefaultSpaceKind::Rgb),
+                (&mut merged.cmyk, DefaultSpaceKind::Cmyk),
+            ] {
+                if slot.is_none() {
+                    *slot = scope.default_color_spaces.space(kind).cloned();
+                }
+            }
+        }
+        merged
+    }
+
+    /// An image with the stack's device-space substitutions applied when the
+    /// image was parsed in a scope that named none.  Only the colour metadata
+    /// is patched (the samples are untouched), and the profile Arc is shared
+    /// with the scope so repeated `Do`s keep one cache entry.
+    fn scoped_image(&self, image: &Arc<ImageData>) -> Arc<ImageData> {
+        if image.image_mask {
+            return Arc::clone(image);
+        }
+        let kind = match image.color_space {
+            ImageColorSpace::Gray => DefaultSpaceKind::Gray,
+            ImageColorSpace::Rgb => DefaultSpaceKind::Rgb,
+            ImageColorSpace::Cmyk => DefaultSpaceKind::Cmyk,
+            ImageColorSpace::Indexed => {
+                // An Indexed palette with a CMYK base: the RGB palette was
+                // converted with the scope's default base space, but a group
+                // link needs the profile behind it.
+                let profile = self.scoped_default(DefaultSpaceKind::Cmyk);
+                if image.cmyk_palette_icc.is_some() || image.cmyk_palette.is_none() {
+                    return Arc::clone(image);
+                }
+                let Some(profile) = default_profile(&profile) else {
+                    return Arc::clone(image);
+                };
+                let mut patched = (**image).clone();
+                patched.cmyk_palette_icc = Some(profile);
+                return Arc::new(patched);
+            }
+        };
+        if image.icc.is_some() {
+            return Arc::clone(image);
+        }
+        let Some(profile) = default_profile(&self.scoped_default(kind)) else {
+            return Arc::clone(image);
+        };
+        let mut patched = (**image).clone();
+        patched.icc = Some(profile);
+        Arc::new(patched)
+    }
+}
+
+/// The ICC profile a parsed default space carries, without allocating.
+fn default_profile(space: &PdfColorSpace) -> Option<Arc<IccProfile>> {
+    match space {
+        PdfColorSpace::Gray { icc }
+        | PdfColorSpace::Rgb { icc }
+        | PdfColorSpace::Cmyk { icc } => icc.clone(),
+        _ => None,
     }
 }
 
@@ -11445,7 +11590,11 @@ fn lab_to_rgba(values: &[f32]) -> [f32; 4] {
 
 /// The `/Alternate` space of an `/ICCBased` array, unless it is ICCBased
 /// itself (ISO 32000-1 Table 67 forbids that).
-fn icc_alternate_space(doc: &Document, array: &[Object]) -> Option<PdfColorSpace> {
+fn icc_alternate_space(
+    doc: &Document,
+    array: &[Object],
+    defaults: &DefaultColorSpaces,
+) -> Option<PdfColorSpace> {
     let (_, space) = doc.dereference(array.get(2)?).ok()?;
     let chained = space
         .as_array()
@@ -11456,23 +11605,39 @@ fn icc_alternate_space(doc: &Document, array: &[Object]) -> Option<PdfColorSpace
     if chained {
         return None;
     }
-    parse_color_space(doc, space)
+    parse_color_space_with_defaults(doc, space, defaults)
 }
 
+/// Parses a colour-space object without device-space substitutions.
 fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
+    parse_color_space_with_defaults(doc, object, &DefaultColorSpaces::default())
+}
+
+/// Parses a colour-space object, resolving the device-space names to the
+/// `/DefaultGray//DefaultRGB//DefaultCMYK` substitutions of `defaults`
+/// (ISO 32000-1 8.6.5.6).
+///
+/// The substitutions themselves are already-parsed spaces, so recursion into
+/// them cannot cascade: a `/DefaultCMYK` that is itself a DeviceCMYK name was
+/// resolved with an empty default set when the dictionary was read.
+fn parse_color_space_with_defaults(
+    doc: &Document,
+    object: &Object,
+    defaults: &DefaultColorSpaces,
+) -> Option<PdfColorSpace> {
     let (_, object) = doc.dereference(object).ok()?;
     match object {
         Object::Name(name) => match name.as_slice() {
-            b"DeviceGray" => Some(PdfColorSpace::Gray { icc: None }),
-            b"DeviceRGB" => Some(PdfColorSpace::Rgb { icc: None }),
-            b"DeviceCMYK" => Some(PdfColorSpace::Cmyk { icc: None }),
+            b"DeviceGray" => Some(defaults.gray()),
+            b"DeviceRGB" => Some(defaults.rgb()),
+            b"DeviceCMYK" => Some(defaults.cmyk()),
             _ => None,
         },
         Object::Array(array) => {
             let kind = array.first()?.as_name().ok()?;
             match kind {
                 b"Indexed" => {
-                    let base = parse_color_space(doc, array.get(1)?)?;
+                    let base = parse_color_space_with_defaults(doc, array.get(1)?, defaults)?;
                     let high = doc
                         .dereference(array.get(2)?)
                         .ok()
@@ -11525,7 +11690,7 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                     // itself be ICCBased; refusing that chain also keeps the
                     // recursion finite on a malformed file.
                     if icc.is_none() {
-                        if let Some(alternate) = icc_alternate_space(doc, array) {
+                        if let Some(alternate) = icc_alternate_space(doc, array, defaults) {
                             return Some(alternate);
                         }
                     }
@@ -11596,7 +11761,7 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                 }
                 b"Lab" => Some(PdfColorSpace::Lab),
                 b"Separation" => {
-                    let alternate = parse_color_space(doc, array.get(2)?)?;
+                    let alternate = parse_color_space_with_defaults(doc, array.get(2)?, defaults)?;
                     let tint = array.get(3).and_then(|tint| parse_function(doc, tint));
                     Some(PdfColorSpace::Separation {
                         alternate: Box::new(alternate),
@@ -11610,7 +11775,7 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                         .and_then(|(_, names)| names.as_array().ok())
                         .map(Vec::len)
                         .unwrap_or(1);
-                    let alternate = parse_color_space(doc, array.get(2)?)?;
+                    let alternate = parse_color_space_with_defaults(doc, array.get(2)?, defaults)?;
                     let tint = array.get(3).and_then(|tint| parse_function(doc, tint));
                     Some(PdfColorSpace::DeviceN {
                         count,
@@ -11628,7 +11793,7 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
                     // /Pattern (no base) has no colour components and stays
                     // unregistered.
                     match array.get(1) {
-                        Some(base) => parse_color_space(doc, base),
+                        Some(base) => parse_color_space_with_defaults(doc, base, defaults),
                         None => None,
                     }
                 }
@@ -11639,12 +11804,47 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
     }
 }
 
+/// Reads only the `/DefaultGray//DefaultRGB//DefaultCMYK` entries of one
+/// resource dictionary.  A `/Group /CS` on a form is interpreted before its
+/// resource maps are built and only needs these, and a default that names a
+/// device space resolves to the device space itself (empty defaults), so the
+/// definitions never cascade.
+fn parse_default_color_spaces(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    defaults: &mut DefaultColorSpaces,
+) {
+    let Ok(entries) = resource
+        .get_deref(b"ColorSpace", doc)
+        .and_then(Object::as_dict)
+    else {
+        return;
+    };
+    let empty = DefaultColorSpaces::default();
+    for (name, value) in entries.iter() {
+        let slot = match name.as_slice() {
+            b"DefaultGray" => &mut defaults.gray,
+            b"DefaultRGB" => &mut defaults.rgb,
+            b"DefaultCMYK" => &mut defaults.cmyk,
+            _ => continue,
+        };
+        if slot.is_none() {
+            if let Some(space) = parse_color_space_with_defaults(doc, value, &empty) {
+                *slot = Some(space);
+            }
+        }
+    }
+}
+
 fn extend_color_spaces(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
     spaces: &mut BTreeMap<Vec<u8>, PdfColorSpace>,
     defaults: &mut DefaultColorSpaces,
 ) {
+    // Defaults first: a named space in the same dictionary that names a
+    // device space resolves through them (ISO 32000-1 8.6.5.6).
+    parse_default_color_spaces(doc, resource, defaults);
     let Ok(entries) = resource
         .get_deref(b"ColorSpace", doc)
         .and_then(Object::as_dict)
@@ -11655,13 +11855,7 @@ fn extend_color_spaces(
         if spaces.contains_key(name.as_slice()) {
             continue;
         }
-        if let Some(space) = parse_color_space(doc, value) {
-            match name.as_slice() {
-                b"DefaultGray" => defaults.gray = Some(space.clone()),
-                b"DefaultRGB" => defaults.rgb = Some(space.clone()),
-                b"DefaultCMYK" => defaults.cmyk = Some(space.clone()),
-                _ => {}
-            }
+        if let Some(space) = parse_color_space_with_defaults(doc, value, defaults) {
             spaces.insert(name.to_vec(), space);
         }
     }
@@ -13725,21 +13919,30 @@ fn image_data_depth(
     let is_lab = color_name.as_deref() == Some(b"Lab");
     let mut palette = None;
     let mut cmyk_palette = None;
+    let mut cmyk_palette_icc: Option<Arc<IccProfile>> = None;
     let mut color_space = if image_mask {
         ImageColorSpace::Gray
     } else if color_name.as_deref() == Some(b"Indexed") {
         let array = color_object.and_then(|object| object.as_array().ok())?;
-        let base_components = array
+        // The base may be a name or a full colour-space array (/ICCBased,
+        // /Separation, ...); a Device* base resolves through this scope's
+        // defaults like any other occurrence (ISO 32000-1 8.6.5.6).
+        let base_space = array
             .get(1)
-            .and_then(|object| object.as_name().ok())
-            .map(|name| {
-                if name == b"DeviceGray" {
-                    1
-                } else if name == b"DeviceCMYK" {
-                    4
-                } else {
-                    3
-                }
+            .and_then(|object| parse_color_space_with_defaults(doc, object, defaults));
+        let base_components = base_space
+            .as_ref()
+            .map(PdfColorSpace::components)
+            .or_else(|| {
+                array.get(1).and_then(|object| object.as_name().ok()).map(|name| {
+                    if name == b"DeviceGray" {
+                        1
+                    } else if name == b"DeviceCMYK" {
+                        4
+                    } else {
+                        3
+                    }
+                })
             })
             .unwrap_or(3);
         let high = array
@@ -13759,7 +13962,6 @@ fn image_data_depth(
         });
         if let Some(lookup) = lookup.as_deref() {
             let entries = (high + 1).min(lookup.len() / base_components);
-            let base_space = array.get(1).and_then(|object| parse_color_space(doc, object));
             let mut colors = Vec::with_capacity(entries);
             for index in 0..entries {
                 let offset = index * base_components;
@@ -13804,6 +14006,9 @@ fn image_data_depth(
                         cmyk.push(tint);
                     }
                     cmyk_palette = Some(Arc::new(cmyk));
+                    if let Some(base) = base_space.as_ref() {
+                        cmyk_palette_icc = base.profile();
+                    }
                 }
             }
         }
@@ -13815,7 +14020,7 @@ fn image_data_depth(
         // sample per pixel; the colour comes from the tint transform and its
         // alternate space.  Fold the whole 0..1 range into a 256-entry
         // palette so the renderer's Indexed path applies it unchanged.
-        match color_object.and_then(|object| parse_color_space(doc, object)) {
+        match color_object.and_then(|object| parse_color_space_with_defaults(doc, object, defaults)) {
             Some(space) if space.components() == 1 => {
                 let mut colors = Vec::with_capacity(256);
                 for index in 0..256usize {
@@ -13930,6 +14135,12 @@ fn image_data_depth(
             Some(IccProfile::Gray(_)) => ImageColorSpace::Gray,
             Some(IccProfile::Cmyk(_)) => ImageColorSpace::Cmyk,
             Some(IccProfile::Rgb(_)) => ImageColorSpace::Rgb,
+            // A JPX codestream names its own space in the `colr` box; with
+            // neither that nor an ICC profile the component count decides
+            // (ISO 32000-1 Table 89 leaves /ColorSpace optional for JPX).
+            None if matches!(filter, ImageFilter::Jpx) => {
+                torcular_render::jpx_color_space(&data).unwrap_or(color_space)
+            }
             None => color_space,
         };
     }
@@ -13972,6 +14183,7 @@ fn image_data_depth(
 
     Some(ImageData { lab: is_lab,
         cmyk_palette,
+        cmyk_palette_icc,
         width: width as u32,
         height: height as u32,
         bits_per_component,
@@ -21021,6 +21233,41 @@ mod icc_space_tests {
         assert!(matches!(image.icc.as_deref(), Some(IccProfile::Gray(_))));
     }
 
+
+    #[test]
+    fn a_jpx_image_without_a_color_space_or_profile_uses_the_codestream() {
+        // ISO 32000-1 Table 89 makes /ColorSpace optional for JPX; without
+        // one the codestream's colr box (or its component count) decides.
+        for (name, expected) in [
+            ("jpx-gray.jp2", ImageColorSpace::Gray),
+            ("jpx-rgb.jp2", ImageColorSpace::Rgb),
+        ] {
+            let path = format!(
+                "{}/../torcular-render/tests/fixtures/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let Ok(data) = std::fs::read(path) else {
+                continue;
+            };
+            let stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 4,
+                    "Height" => 4,
+                    "BitsPerComponent" => 8,
+                    "Filter" => "JPXDecode",
+                },
+                data,
+            );
+            let doc = Document::new();
+            let image =
+                image_data(&doc, &stream, &DefaultColorSpaces::default()).expect("image");
+            assert_eq!(image.color_space, expected, "{name}");
+            assert!(image.icc.is_none(), "{name} has no embedded profile");
+        }
+    }
+
     #[test]
     fn output_intents_do_not_change_device_colours() {
         // Decided behaviour: /OutputIntents describe the intended output
@@ -21133,6 +21380,255 @@ mod icc_space_tests {
             image.icc.as_deref(),
             Some(IccProfile::Cmyk(_))
         ));
+    }
+
+
+    #[test]
+    fn an_indexed_device_cmyk_palette_uses_the_default_profile() {
+        // ISO 32000-1 8.6.5.6: the Indexed base space is a colour space of
+        // its own, so its DeviceCMYK name resolves through the scope's
+        // /DefaultCMYK.  The palette bytes are then converted by the profile.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let resource = dictionary! {
+            "ColorSpace" => dictionary! {
+                "DefaultCMYK" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+        };
+        let mut spaces = BTreeMap::new();
+        let mut defaults = DefaultColorSpaces::default();
+        extend_color_spaces(&doc, &resource, &mut spaces, &mut defaults);
+
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => Object::Array(vec![
+                    Object::Name(b"Indexed".to_vec().into()),
+                    Object::Name(b"DeviceCMYK".to_vec().into()),
+                    Object::Integer(1),
+                    Object::String(
+                        vec![0u8, 0, 0, 0, 128, 128, 128, 0].into(),
+                        torcular_syntax::lopdf::StringFormat::Literal,
+                    ),
+                ]),
+            },
+            vec![0, 1],
+        );
+        let image = image_data(&doc, &stream, &defaults).expect("image");
+        assert!(matches!(
+            image.cmyk_palette_icc.as_deref(),
+            Some(IccProfile::Cmyk(_))
+        ));
+        let palette = image.palette.as_deref().expect("rgb palette");
+        assert_eq!(palette[0], transform.apply([0, 0, 0, 0]));
+        assert_eq!(palette[1], transform.apply([128, 128, 128, 0]));
+    }
+
+    #[test]
+    fn a_separation_cmyk_alternate_uses_the_default_profile() {
+        // The tint transform feeds the /Alternate space; a DeviceCMYK
+        // alternate resolves through /DefaultCMYK like a direct device name.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let tint_id = doc.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 4,
+                "Domain" => vec![0.into(), 1.into()],
+                "Range" => vec![
+                    0.into(), 1.into(), 0.into(), 1.into(),
+                    0.into(), 1.into(), 0.into(), 1.into(),
+                ],
+            },
+            b"{ dup dup dup }".to_vec(),
+        ));
+        let resource = dictionary! {
+            "ColorSpace" => dictionary! {
+                "DefaultCMYK" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+        };
+        let mut spaces = BTreeMap::new();
+        let mut defaults = DefaultColorSpaces::default();
+        extend_color_spaces(&doc, &resource, &mut spaces, &mut defaults);
+
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => Object::Array(vec![
+                    Object::Name(b"Separation".to_vec().into()),
+                    Object::Name(b"Spot".to_vec().into()),
+                    Object::Name(b"DeviceCMYK".to_vec().into()),
+                    Object::Reference(tint_id),
+                ]),
+            },
+            vec![128],
+        );
+        let image = image_data(&doc, &stream, &defaults).expect("image");
+        let palette = image.palette.as_deref().expect("rgb palette");
+        assert_eq!(palette[128], transform.apply([128, 128, 128, 128]));
+    }
+
+    #[test]
+    fn a_form_without_color_spaces_inherits_the_page_default_cmyk() {
+        // A form's own /Resources replaces the page dictionary for names it
+        // lists, but a resource type it omits is looked up further out
+        // (pdfium CPDF_Form::ChooseResourcesOfType), so the page's
+        // /DefaultCMYK still converts the form's DeviceCMYK image and fill.
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceCMYK",
+            },
+            vec![0, 255, 0, 0],
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "FormType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "Im0" => Object::Reference(image_id),
+                    },
+                },
+            },
+            b"/Im0 Do 0 1 0 0 k 0 0 10 10 re f".to_vec(),
+        ));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 100 0 0 100 0 0 cm /Fm0 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => dictionary! {
+                "ColorSpace" => dictionary! {
+                    "DefaultCMYK" => vec![
+                        Object::Name(b"ICCBased".to_vec().into()),
+                        Object::Reference(profile_id),
+                    ],
+                },
+                "XObject" => dictionary! {
+                    "Fm0" => Object::Reference(form_id),
+                },
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_, list) = interpreter.finish_page();
+
+        fn visit(ops: &[DrawOp], f: &mut impl FnMut(&DrawOp)) {
+            for op in ops {
+                f(op);
+                match op {
+                    DrawOp::Clip { ops, .. }
+                    | DrawOp::Group { ops, .. }
+                    | DrawOp::SoftMask { ops, .. }
+                    | DrawOp::StencilMask { ops, .. } => visit(ops, f),
+                    DrawOp::CmykGroup { cmy, k, .. } => {
+                        visit(cmy, f);
+                        visit(k, f);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut image_seen = false;
+        let mut fill = None;
+        visit(&list.ops, &mut |op| match op {
+            DrawOp::Image { image, .. } => {
+                assert!(
+                    matches!(
+                        image.icc.as_deref(),
+                        Some(IccProfile::Cmyk(_))
+                    ),
+                    "the form image inherited the page DefaultCMYK"
+                );
+                image_seen = true;
+            }
+            DrawOp::Path {
+                fill: Some(color), ..
+            } => fill = Some(*color),
+            _ => {}
+        });
+        assert!(image_seen, "the form painted its image");
+        let expected = transform.apply([0, 255, 0, 0]);
+        let fill = fill.expect("the form painted a fill");
+        assert_eq!(
+            &fill[..3],
+            &[
+                f32::from(expected[0]) / 255.0,
+                f32::from(expected[1]) / 255.0,
+                f32::from(expected[2]) / 255.0,
+            ]
+        );
     }
 
     #[test]
