@@ -13,9 +13,9 @@ use std::sync::Arc;
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_render::{
-    BlendMode, ClipStroke, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace, ImageData,
-    ImageFilter, InkPass, PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin,
-    StrokeStyle, TilingPatternData,
+    BlendMode, Bpc, ClipStroke, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace,
+    ImageData, ImageFilter, InkPass, PathSegment, ShadingData, ShadingKind, ShadingSource,
+    StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
 };
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
@@ -93,8 +93,10 @@ struct GraphicsState {
     /// Rendering intent in force (from `ri` or `/RI`); 0 = perceptual.
     render_intent: u8,
     /// Black point compensation in force (ExtGState
-    /// /UseBlackPointCompensation); false is the PDF default.
-    black_point: bool,
+    /// /UseBlackPointCompensation or /UseBlackPtComp).  `None` is the
+    /// implementation default: lcms forces BPC for a v4 profile under the
+    /// perceptual/saturation intent.
+    black_point: Option<bool>,
 }
 
 /// The ICC rendering intent index for a PDF intent name (`/RI`, `ri`).
@@ -133,8 +135,12 @@ struct ExtGState {
     font: Option<(Vec<u8>, f32)>,
     /// `/RI`: the rendering intent for this state (ISO 32000-1 Table 58).
     render_intent: Option<u8>,
-    /// `/UseBlackPointCompensation` (ISO 32000-1 Table 58).
-    black_point: Option<bool>,
+    /// `/UseBlackPointCompensation` (ISO 32000-1 Table 58, a boolean) or
+    /// `/UseBlackPtComp` (PDF 2.0, a name).  The outer `None` means the key
+    /// is absent and the current value is kept; the inner `None` is the
+    /// explicit `/Default` name, which resets the policy to the engine
+    /// default.
+    black_point: Option<Option<bool>>,
 }
 
 type ExtGStateMap = FxHashMap<Vec<u8>, ExtGState>;
@@ -235,6 +241,32 @@ fn cmyk_tint(components: &[f32]) -> Option<[f32; 4]> {
     })
 }
 
+/// Re-converts an axial/radial ICC shading's stops and background for the
+/// current intent/BPC when the parse-time values (intent 0, BPC off) are not
+/// what the state asks for.  The Arc in the resource cache is never mutated.
+fn shading_with_policy(shading: &ShadingData, intent: u8, bpc: Bpc) -> Option<ShadingData> {
+    let Some(source) = shading.source.as_ref() else {
+        return Some(shading.clone());
+    };
+    if intent == 0 && bpc == Bpc::Off {
+        return Some(shading.clone());
+    }
+    let mut out = shading.clone();
+    for (stop, components) in out.stops.iter_mut().zip(source.stops.iter()) {
+        stop.1 = source.profile.convert_components(components, intent, bpc)?;
+    }
+    if let Some(components) = source.background {
+        let color = source
+            .profile
+            .convert_components(&components, intent, bpc)?;
+        out.background = Some(color);
+        if let ShadingKind::Sampled { background, .. } = &mut out.kind {
+            *background = Some(color);
+        }
+    }
+    Some(out)
+}
+
 /// Rewrites a shading's RGB samples into one ink pass's complements.
 ///
 /// A DeviceCMYK shading keeps its source samples (`cmyk_stops` for an
@@ -247,7 +279,7 @@ fn shading_for_ink(
     ink: Option<InkPass>,
     group: Option<&Arc<IccProfile>>,
     intent: u8,
-    bpc: bool,
+    bpc: Bpc,
 ) -> Option<ShadingData> {
     let mut out = shading.clone();
     let Some(pass) = ink else {
@@ -273,7 +305,7 @@ fn shading_for_ink(
             return Some(components);
         };
         let sample = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_options(
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_policy(
             source,
             destination,
             [
@@ -640,9 +672,10 @@ pub struct Interpreter {
     /// 0 = perceptual.  pdfium ignores it (cpdf_streamcontentparser.cpp:1238)
     /// but ISO 32000-1 Table 58 makes it a graphics-state parameter.
     render_intent: u8,
-    /// ExtGState /UseBlackPointCompensation for ICC colour conversions;
-    /// false is the PDF default (ISO 32000-1 Table 58).
-    black_point: bool,
+    /// ExtGState /UseBlackPointCompensation / /UseBlackPtComp for ICC
+    /// colour conversions.  `None` is the implementation default (v4
+    /// perceptual/saturation compensate, per lcms).
+    black_point: Option<bool>,
     /// The page's own transparency group, when it is isolated and names a
     /// non-RGB space (ISO 32000-1 11.4.7; Table 145).
     page_group: Option<PageGroup>,
@@ -887,7 +920,7 @@ impl Interpreter {
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
             render_intent: 0,
-            black_point: false,
+            black_point: None,
             ink: None,
             ink_group: None,
             ink_unsupported: false,
@@ -1223,7 +1256,7 @@ impl Interpreter {
             // run_annotations.
             let group = self.page_group_icc.clone();
             // A page group has no single Do; false is the default BPC.
-            self.page_ink = self.record_ink_passes(&content, group, 0, false);
+            self.page_ink = self.record_ink_passes(&content, group, 0, None);
         }
         Ok(())
     }
@@ -1317,7 +1350,7 @@ impl Interpreter {
                 // A page group has no single Do; 0 and false are the
                 // defaults.
                 intent: 0,
-                bpc: false,
+                bpc: None,
             });
             ops.extend(list.ops.split_off(split));
             list.ops = ops;
@@ -2088,12 +2121,12 @@ impl Interpreter {
         for (channel, slot) in cmyk.iter_mut().enumerate() {
             *slot = to_byte(components[channel]);
         }
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_options(
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_policy(
             source,
             dest,
             cmyk,
             self.render_intent,
-            self.black_point,
+            Bpc::from(self.black_point),
         )?;
         Some(
             mapped
@@ -2108,7 +2141,7 @@ impl Interpreter {
         content: &[u8],
         group: Option<Arc<IccProfile>>,
         intent: u8,
-        bpc: bool,
+        bpc: Option<bool>,
     ) -> Option<(Vec<DrawOp>, Vec<DrawOp>)> {
         let saved_ink = self.ink;
         let saved_unsupported = self.ink_unsupported;
@@ -2560,10 +2593,10 @@ impl Interpreter {
                         self.page_ink_possible = false;
                     }
                     let space = self.scoped_default(DefaultSpaceKind::Gray);
-                    let color = space.to_rgba_with_options(
+                    let color = space.to_rgba_with_policy(
                         &[value as f32],
                         self.render_intent,
-                        self.black_point,
+                        Bpc::from(self.black_point),
                     );
                     if operator == "g" {
                         self.fill = color;
@@ -2581,14 +2614,14 @@ impl Interpreter {
                     self.page_ink_possible = false;
                 }
                 let space = self.scoped_default(DefaultSpaceKind::Rgb);
-                let color = space.to_rgba_with_options(
+                let color = space.to_rgba_with_policy(
                     &[
                         number(&operands, 0).unwrap_or(0.0) as f32,
                         number(&operands, 1).unwrap_or(0.0) as f32,
                         number(&operands, 2).unwrap_or(0.0) as f32,
                     ],
                     self.render_intent,
-                    self.black_point,
+                    Bpc::from(self.black_point),
                 );
                 if operator == "rg" {
                     self.fill = color;
@@ -2610,10 +2643,10 @@ impl Interpreter {
                 let space = self.scoped_default(DefaultSpaceKind::Cmyk);
                 let color = match self.ink {
                     Some(pass) => ink_pass_color(pass, &[c, m, y, k]),
-                    None => space.to_rgba_with_options(
+                    None => space.to_rgba_with_policy(
                         &[c, m, y, k],
                         self.render_intent,
-                        self.black_point,
+                        Bpc::from(self.black_point),
                     ),
                 };
                 if operator == "k" {
@@ -2676,10 +2709,10 @@ impl Interpreter {
                             // Every other space's tint is its RGB value, which
                             // a CMYK group would have to convert; decline.
                             self.ink_unsupported = true;
-                            space.to_rgba_with_options(
+                            space.to_rgba_with_policy(
                                 &components,
                                 self.render_intent,
-                                self.black_point,
+                                Bpc::from(self.black_point),
                             )
                         }
                         None => {
@@ -2688,10 +2721,10 @@ impl Interpreter {
                             {
                                 self.page_ink_possible = false;
                             }
-                            space.to_rgba_with_options(
+                            space.to_rgba_with_policy(
                                 &components,
                                 self.render_intent,
-                                self.black_point,
+                                Bpc::from(self.black_point),
                             )
                         }
                     };
@@ -2959,12 +2992,20 @@ impl Interpreter {
                             }
                         }
                         let flip_y = shading_flip_y(&shading, &ctm);
+                        let shading = match shading_with_policy(
+                            &shading,
+                            self.render_intent,
+                            Bpc::from(self.black_point),
+                        ) {
+                            Some(policied) => Arc::new(policied),
+                            None => shading.clone(),
+                        };
                         let shading = match shading_for_ink(
                             &shading,
                             self.ink,
                             self.ink_group.as_ref(),
                             self.render_intent,
-                            self.black_point,
+                            Bpc::from(self.black_point),
                         ) {
                             Some(tinted) => Arc::new(tinted),
                             None => {
@@ -3591,7 +3632,12 @@ impl Interpreter {
                 (Arc::new(shading), bbox, None, None)
             }
         };
-        let background = sampled_background.or(shading_data.background);
+        let shading =
+            match shading_with_policy(&shading, self.render_intent, Bpc::from(self.black_point)) {
+                Some(policied) => Arc::new(policied),
+                None => shading,
+            };
+        let background = sampled_background.or(shading.background);
         let shading_clip = sampled_clip.or_else(|| {
             shading_data.bbox.map(|rect| {
                 transform_bbox(
@@ -3664,7 +3710,7 @@ impl Interpreter {
             self.ink,
             self.ink_group.as_ref(),
             self.render_intent,
-            self.black_point,
+            Bpc::from(self.black_point),
         ) {
             Some(tinted) => Arc::new(tinted),
             None => {
@@ -5274,10 +5320,26 @@ fn extend_extgstates(
             .and_then(Object::as_name)
             .ok()
             .and_then(render_intent_index);
-        let black_point = dict
-            .get_deref(b"UseBlackPointCompensation", doc)
-            .and_then(Object::as_bool)
-            .ok();
+        // PDF 1.7 names the flag /UseBlackPointCompensation (a boolean);
+        // PDF 2.0 renames it /UseBlackPtComp and makes it ON/OFF/Default.
+        // /Default resets the policy to the implementation default, which is
+        // distinct from an absent key (that keeps the current value).
+        let black_point_name = dict
+            .get_deref(b"UseBlackPtComp", doc)
+            .and_then(Object::as_name)
+            .ok()
+            .and_then(|name| match name {
+                b"ON" => Some(Some(true)),
+                b"OFF" => Some(Some(false)),
+                b"Default" => Some(None),
+                _ => None,
+            });
+        let black_point = black_point_name.or_else(|| {
+            dict.get_deref(b"UseBlackPointCompensation", doc)
+                .and_then(Object::as_bool)
+                .ok()
+                .map(Some)
+        });
         let soft_mask_specified = dict.has(b"SMask");
         let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only {
             // A soft mask only affects pixels; skipping it also avoids
@@ -11817,6 +11879,70 @@ impl PdfColorSpace {
         }
     }
 
+    /// The ICC profile that makes this space's RGB conversion depend on the
+    /// rendering intent or BPC.  A CMYK profile always does (per-intent
+    /// tables plus a detected black point), as does an RGB LUT; a matrix/TRC
+    /// RGB shaper and a Gray kTRC do not.  Indexed, Separation and DeviceN
+    /// delegate through their alternate space.
+    fn policy_profile(&self) -> Option<Arc<IccProfile>> {
+        match self {
+            Self::Cmyk { icc: Some(profile) } => {
+                matches!(profile.as_ref(), IccProfile::Cmyk(_)).then(|| Arc::clone(profile))
+            }
+            Self::Rgb { icc: Some(profile) } => {
+                matches!(profile.as_ref(), IccProfile::Rgb(_)).then(|| Arc::clone(profile))
+            }
+            Self::Indexed { base, .. } => base.policy_profile(),
+            Self::Separation { alternate, .. } | Self::DeviceN { alternate, .. } => {
+                alternate.policy_profile()
+            }
+            _ => None,
+        }
+    }
+
+    /// Device components in the space behind [policy_profile](Self::policy_profile),
+    /// padded to four.  `None` when the values do not resolve to such a space.
+    fn profile_components(&self, values: &[f32]) -> Option<[f32; 4]> {
+        let component = |index: usize| values.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        match self {
+            Self::Gray { .. } => Some([component(0), 0.0, 0.0, 0.0]),
+            Self::Rgb { .. } => Some([component(0), component(1), component(2), 0.0]),
+            Self::Cmyk { .. } => Some([component(0), component(1), component(2), component(3)]),
+            Self::Indexed { base, palette } => {
+                let index = values.first().copied().unwrap_or(0.0).max(0.0) as usize;
+                palette
+                    .get(index)
+                    .and_then(|entry| base.profile_components(entry))
+            }
+            Self::Separation { alternate, tint } => {
+                let input = values.first().copied().unwrap_or(0.0);
+                let converted = tint
+                    .as_ref()
+                    .map(|function| function.eval(input))
+                    .unwrap_or_else(|| vec![input]);
+                alternate.profile_components(&converted)
+            }
+            Self::DeviceN {
+                count,
+                alternate,
+                tint,
+            } => {
+                let inputs = values
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat_n(0.0, count.saturating_sub(values.len())))
+                    .take(*count)
+                    .collect::<Vec<_>>();
+                let converted = tint
+                    .as_ref()
+                    .map(|function| function.eval_inputs(&inputs))
+                    .unwrap_or(inputs);
+                alternate.profile_components(&converted)
+            }
+            Self::Lab | Self::CalRgb { .. } => None,
+        }
+    }
+
     fn components(&self) -> usize {
         match self {
             Self::Gray { .. } => 1,
@@ -11827,22 +11953,24 @@ impl PdfColorSpace {
         }
     }
 
+    /// Parse-time conversion: intent 0 with BPC explicitly off.  A shading
+    /// that depends on the state keeps its source behind
+    /// [torcular_render::ShadingSource] and re-converts at paint time.
     fn to_rgba(&self, values: &[f32]) -> [f32; 4] {
-        self.to_rgba_with_options(values, 0, false)
+        self.to_rgba_with_policy(values, 0, Bpc::Off)
     }
 
-    /// [to_rgba_with_options](Self::to_rgba_with_options) without black point
-    /// compensation.
+    /// [to_rgba_with_policy](Self::to_rgba_with_policy) under the engine's
+    /// default BPC policy.
     fn to_rgba_with_intent(&self, values: &[f32], intent: u8) -> [f32; 4] {
-        self.to_rgba_with_options(values, intent, false)
+        self.to_rgba_with_policy(values, intent, Bpc::Default)
     }
 
     /// `intent` is the ICC rendering intent index (0 perceptual, 1 relative
     /// colorimetric, 2 saturation, 3 absolute).  Only ICC LUT spaces carry
     /// per-intent tables; every other space ignores it.  `bpc` is the
-    /// ExtGState /UseBlackPointCompensation flag, which only an ICC LUT
-    /// conversion uses.
-    fn to_rgba_with_options(&self, values: &[f32], intent: u8, bpc: bool) -> [f32; 4] {
+    /// black-point policy, which only an ICC LUT conversion uses.
+    fn to_rgba_with_policy(&self, values: &[f32], intent: u8, bpc: Bpc) -> [f32; 4] {
         match self {
             Self::CalRgb { transform } => {
                 let rgb = transform.apply([
@@ -11873,7 +12001,7 @@ impl PdfColorSpace {
                 let blue = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 match icc.as_deref() {
                     Some(IccProfile::Rgb(profile)) => {
-                        let rgb = profile.apply_with_options(
+                        let rgb = profile.apply_with_policy(
                             [to_byte(red), to_byte(green), to_byte(blue)],
                             intent,
                             bpc,
@@ -11894,7 +12022,7 @@ impl PdfColorSpace {
                 let y = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let k = values.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let rgb = match icc.as_deref() {
-                    Some(IccProfile::Cmyk(profile)) => profile.apply_with_options(
+                    Some(IccProfile::Cmyk(profile)) => profile.apply_with_policy(
                         [to_byte(c), to_byte(m), to_byte(y), to_byte(k)],
                         intent,
                         bpc,
@@ -11913,7 +12041,7 @@ impl PdfColorSpace {
                 let index = values.first().copied().unwrap_or(0.0).max(0.0) as usize;
                 palette
                     .get(index)
-                    .map(|entry| base.to_rgba_with_options(entry, intent, bpc))
+                    .map(|entry| base.to_rgba_with_policy(entry, intent, bpc))
                     .unwrap_or([0.0, 0.0, 0.0, 1.0])
             }
             Self::Separation { alternate, tint } => {
@@ -11922,7 +12050,7 @@ impl PdfColorSpace {
                     .as_ref()
                     .map(|function| function.eval(input))
                     .unwrap_or_else(|| vec![input]);
-                alternate.to_rgba_with_options(&converted, intent, bpc)
+                alternate.to_rgba_with_policy(&converted, intent, bpc)
             }
             Self::DeviceN {
                 count,
@@ -11939,7 +12067,7 @@ impl PdfColorSpace {
                     .as_ref()
                     .map(|function| function.eval_inputs(&inputs))
                     .unwrap_or(inputs);
-                alternate.to_rgba_with_options(&converted, intent, bpc)
+                alternate.to_rgba_with_policy(&converted, intent, bpc)
             }
         }
     }
@@ -12542,6 +12670,12 @@ fn parse_shading(
     let cmyk = matches!(color_space, PdfColorSpace::Cmyk { .. });
     let mut stops = Vec::with_capacity(2048);
     let mut cmyk_stops = cmyk.then(|| Vec::with_capacity(2048));
+    // An ICC LUT space converts differently for another intent or BPC, so
+    // keep the source components for a paint-time re-conversion.  Lab, CalRGB,
+    // a matrix/TRC RGB shaper and a Gray kTRC ignore both and stay baked.
+    let policy_profile = color_space.policy_profile();
+    let mut source_stops = policy_profile.as_ref().map(|_| Vec::with_capacity(2048));
+    let mut source_ok = true;
     for index in 0..=2047 {
         let t = index as f32 / 2047.0;
         let components = function.eval(t);
@@ -12551,12 +12685,25 @@ fn parse_shading(
                 cmyk_stops.push(tint);
             }
         }
+        if let Some(source_stops) = source_stops.as_mut() {
+            match color_space.profile_components(&components) {
+                Some(source) => source_stops.push(source),
+                None => source_ok = false,
+            }
+        }
     }
     if cmyk_stops
         .as_ref()
         .is_some_and(|cmyk_stops| cmyk_stops.len() != stops.len())
     {
         cmyk_stops = None;
+    }
+    if !source_ok
+        || source_stops
+            .as_ref()
+            .is_some_and(|stops| stops.len() != 2048)
+    {
+        source_stops = None;
     }
 
     let kind = if shading_type == 3 {
@@ -12594,6 +12741,26 @@ fn parse_shading(
         .as_ref()
         .filter(|_| cmyk)
         .and_then(|components| cmyk_tint(components));
+    let source = match (policy_profile, source_stops) {
+        (Some(profile), Some(stops)) => {
+            let source_background = match background_components.as_ref() {
+                Some(components) => color_space.profile_components(components),
+                None => None,
+            };
+            // A background that cannot be resolved into the same space would
+            // be lost by a paint-time re-conversion; keep the baked stops.
+            if background_components.is_some() && source_background.is_none() {
+                None
+            } else {
+                Some(ShadingSource {
+                    profile,
+                    stops: Arc::new(stops),
+                    background: source_background,
+                })
+            }
+        }
+        _ => None,
+    };
     let bbox = dict
         .get(b"BBox")
         .ok()
@@ -12628,6 +12795,7 @@ fn parse_shading(
         cmyk_background,
         cmyk_pixels: None,
         icc: color_space.profile(),
+        source,
     })
 }
 
@@ -13717,6 +13885,7 @@ fn parse_mesh_shading(
         cmyk_stops: None,
         cmyk_background: background_cmyk,
         cmyk_pixels: cmyk_pixels.map(Arc::new),
+        source: None,
         icc: color_space.profile(),
     })
 }
@@ -13942,6 +14111,7 @@ fn parse_sampled_shading(
         cmyk_stops: None,
         cmyk_background,
         cmyk_pixels: cmyk_pixels.map(Arc::new),
+        source: None,
         icc: color_space.profile(),
     })
 }
@@ -16321,15 +16491,201 @@ end
         let [DrawOp::CmykGroup { cmy, bpc, .. }] = list.ops.as_slice() else {
             panic!("expected a page ink group, got {:?}", list.ops);
         };
-        assert!(!*bpc, "a page group has no Do and keeps the default");
-        let flags: Vec<bool> = cmy
+        assert_eq!(*bpc, None, "a page group has no Do and keeps the default");
+        let flags: Vec<Option<bool>> = cmy
             .iter()
             .filter_map(|op| match op {
                 DrawOp::Image { bpc, .. } => Some(*bpc),
                 _ => None,
             })
             .collect();
-        assert_eq!(flags, vec![true, false], "{cmy:?}");
+        assert_eq!(flags, vec![Some(true), None], "{cmy:?}");
+    }
+
+    #[test]
+    fn use_black_pt_comp_names_set_the_policy() {
+        // PDF 2.0 renames the boolean /UseBlackPointCompensation to the name
+        // /UseBlackPtComp with ON/OFF/Default; the last resets the policy to
+        // the implementation default rather than keeping the previous value.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerComponent" => 8,
+            },
+            vec![0, 255, 0, 0],
+        ));
+        let on_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPtComp" => "ON",
+        });
+        let off_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPtComp" => "OFF",
+        });
+        let default_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPtComp" => "Default",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            "ExtGState" => dictionary! {
+                "GSOn" => Object::Reference(on_id),
+                "GSOff" => Object::Reference(off_id),
+                "GSDefault" => Object::Reference(default_id),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/GSOn gs /Im1 Do /GSOff gs /Im1 Do /GSDefault gs /Im1 Do".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let flags = list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Image { bpc, .. } => Some(*bpc),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(flags, vec![Some(true), Some(false), None], "{:?}", list.ops);
+    }
+
+    /// An axial ICC CMYK shading is converted at paint time: the default
+    /// (intent 0, implicit BPC for a v4 profile) and an explicit relative
+    /// intent give different stops, each matching a fresh conversion of the
+    /// same source tint.
+    #[test]
+    fn icc_cmyk_shading_is_reconverted_at_paint_time() {
+        let mut a2b = Vec::new();
+        for _ in 0..2usize.pow(4) {
+            a2b.extend_from_slice(&[32640u16, 32768, 32768]);
+        }
+        let mut b2a = Vec::new();
+        for _ in 0..2usize.pow(3) {
+            b2a.extend_from_slice(&[0u16, 0, 0, 0]);
+        }
+        let profile = bpc_build_profile(
+            0x0400_0000,
+            b"CMYK",
+            b"Lab ",
+            &[
+                (b"wtpt", bpc_xyz_tag([0.9642, 1.0, 0.8249])),
+                (b"A2B0", bpc_mft2_tag(4, 3, 2, &a2b)),
+                (b"B2A0", bpc_mft2_tag(3, 4, 2, &b2a)),
+            ],
+        );
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile.clone()));
+        let function_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+            "C1" => vec![1.into(), 1.into(), 1.into(), 1.into()],
+            "N" => 4,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(profile_id),
+            ],
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 0.into()],
+            "Function" => function_id,
+            "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        });
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "RI" => "RelativeColorimetric",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! { "Sh1" => shading_id },
+            "ExtGState" => dictionary! { "GSR" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/Sh1 sh q /GSR gs /Sh1 sh Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let stops = list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Shading { shading, .. } => shading.stops.first().map(|stop| stop.1),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stops.len(), 2, "{:?}", list.ops);
+        let transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("parse v4 grey");
+        let icc = IccProfile::Cmyk(transform);
+        let want_default = icc
+            .convert_components(&[0.0, 0.0, 0.0, 0.0], 0, Bpc::Default)
+            .expect("default conversion");
+        let want_relative = icc
+            .convert_components(&[0.0, 0.0, 0.0, 0.0], 1, Bpc::Default)
+            .expect("relative conversion");
+        for (got, want) in [(stops[0], want_default), (stops[1], want_relative)] {
+            for channel in 0..3 {
+                assert!(
+                    (got[channel] - want[channel]).abs() <= 1.0 / 255.0,
+                    "{got:?} vs {want:?}"
+                );
+            }
+        }
+        assert_ne!(stops[0], stops[1], "the intent must change the stops");
     }
 
     /// A form whose /Group /CS is the synthetic CMYK profile: the two ink
@@ -16398,7 +16754,7 @@ end
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
         interpreter.run_page(&doc, page_id).unwrap();
         let (_layout, list) = interpreter.finish_page();
-        fn collect_groups(ops: &[DrawOp], out: &mut Vec<bool>) {
+        fn collect_groups(ops: &[DrawOp], out: &mut Vec<Option<bool>>) {
             for op in ops {
                 match op {
                     DrawOp::CmykGroup { bpc, .. } => out.push(*bpc),
@@ -16411,7 +16767,7 @@ end
         }
         let mut groups = Vec::new();
         collect_groups(&list.ops, &mut groups);
-        assert_eq!(groups, vec![true, false], "{:?}", list.ops);
+        assert_eq!(groups, vec![Some(true), None], "{:?}", list.ops);
         let viewport = torcular_render::Viewport {
             x: 0.0,
             y: 0.0,
@@ -16526,15 +16882,15 @@ end
         let Some(DrawOp::CmykGroup { bpc, cmy, .. }) = find_cmyk_group(&list.ops) else {
             panic!("expected a CMYK group, got {:?}", list.ops);
         };
-        assert!(*bpc, "the form group took the flag at Do");
-        fn image_bpc(ops: &[DrawOp]) -> Option<bool> {
+        assert_eq!(*bpc, Some(true), "the form group took the flag at Do");
+        fn image_bpc(ops: &[DrawOp]) -> Option<Option<bool>> {
             ops.iter().find_map(|op| match op {
                 DrawOp::Image { bpc, .. } => Some(*bpc),
                 DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => image_bpc(ops),
                 _ => None,
             })
         }
-        assert_eq!(image_bpc(cmy), Some(true), "{cmy:?}");
+        assert_eq!(image_bpc(cmy), Some(Some(true)), "{cmy:?}");
     }
 
     /// The fill and stroke colours of every path op, in order.
@@ -25018,9 +25374,10 @@ mod page_group_tests {
             cmyk_stops: None,
             cmyk_background: None,
             cmyk_pixels: Some(Arc::new(vec![0, 255, 0, 0])),
+            source: None,
             icc: None,
         };
-        let pixels = |pass| match shading_for_ink(&shading, Some(pass), None, 0, false)
+        let pixels = |pass| match shading_for_ink(&shading, Some(pass), None, 0, Bpc::Off)
             .expect("no link needed")
             .kind
         {
