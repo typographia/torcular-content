@@ -14238,7 +14238,14 @@ fn image_data_depth(
     // Raw Lab samples are not RGB: the display list carries the flag so the
     // renderer converts after the codec (Indexed Lab palettes are already
     // converted below and stay RGB).
-    let is_lab = color_name.as_deref() == Some(b"Lab");
+    let mut is_lab = color_name.as_deref() == Some(b"Lab");
+    // A /DefaultRGB that names Lab makes DeviceRGB samples Lab components.
+    if !is_lab
+        && color_name.as_deref() == Some(b"DeviceRGB")
+        && matches!(defaults.rgb(), PdfColorSpace::Lab)
+    {
+        is_lab = true;
+    }
     let mut palette = None;
     let mut cmyk_palette = None;
     let mut cmyk_palette_icc: Option<Arc<IccProfile>> = None;
@@ -22234,6 +22241,36 @@ mod icc_space_tests {
             image.icc.as_deref(),
             Some(IccProfile::CalRgb(_))
         ));
+    }
+
+    #[test]
+    fn a_device_rgb_image_under_a_lab_default_is_decoded_as_lab() {
+        let mut doc = Document::new();
+        let resource = dictionary! {
+            "ColorSpace" => dictionary! {
+                "DefaultRGB" => vec![
+                    Object::Name(b"Lab".to_vec().into()),
+                    Object::Dictionary(dictionary! {}),
+                ],
+            },
+        };
+        let mut spaces = BTreeMap::new();
+        let mut defaults = DefaultColorSpaces::default();
+        extend_color_spaces(&doc, &resource, &mut spaces, &mut defaults);
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![255u8, 128, 128],
+        );
+        let image = image_data(&doc, &stream, &defaults, None).expect("image");
+        assert!(image.lab);
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
     }
 
     #[test]
