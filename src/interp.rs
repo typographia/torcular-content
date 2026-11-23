@@ -92,6 +92,9 @@ struct GraphicsState {
     stroke_pattern_ctm: Matrix,
     /// Rendering intent in force (from `ri` or `/RI`); 0 = perceptual.
     render_intent: u8,
+    /// Black point compensation in force (ExtGState
+    /// /UseBlackPointCompensation); false is the PDF default.
+    black_point: bool,
 }
 
 /// The ICC rendering intent index for a PDF intent name (`/RI`, `ri`).
@@ -130,6 +133,8 @@ struct ExtGState {
     font: Option<(Vec<u8>, f32)>,
     /// `/RI`: the rendering intent for this state (ISO 32000-1 Table 58).
     render_intent: Option<u8>,
+    /// `/UseBlackPointCompensation` (ISO 32000-1 Table 58).
+    black_point: Option<bool>,
 }
 
 type ExtGStateMap = FxHashMap<Vec<u8>, ExtGState>;
@@ -242,6 +247,7 @@ fn shading_for_ink(
     ink: Option<InkPass>,
     group: Option<&Arc<IccProfile>>,
     intent: u8,
+    bpc: bool,
 ) -> Option<ShadingData> {
     let mut out = shading.clone();
     let Some(pass) = ink else {
@@ -267,7 +273,7 @@ fn shading_for_ink(
             return Some(components);
         };
         let sample = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link(
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_options(
             source,
             destination,
             [
@@ -277,6 +283,7 @@ fn shading_for_ink(
                 sample(components[3]),
             ],
             intent,
+            bpc,
         )?;
         Some([
             f32::from(mapped[0]) / 255.0,
@@ -627,6 +634,9 @@ pub struct Interpreter {
     /// 0 = perceptual.  pdfium ignores it (cpdf_streamcontentparser.cpp:1238)
     /// but ISO 32000-1 Table 58 makes it a graphics-state parameter.
     render_intent: u8,
+    /// ExtGState /UseBlackPointCompensation for ICC colour conversions;
+    /// false is the PDF default (ISO 32000-1 Table 58).
+    black_point: bool,
     /// The page's own transparency group, when it is isolated and names a
     /// non-RGB space (ISO 32000-1 11.4.7; Table 145).
     page_group: Option<PageGroup>,
@@ -867,6 +877,7 @@ impl Interpreter {
             mcid_stack: Vec::new(),
             blend: BlendMode::Normal,
             render_intent: 0,
+            black_point: false,
             ink: None,
             ink_group: None,
             ink_unsupported: false,
@@ -1171,7 +1182,8 @@ impl Interpreter {
             // annotation appearances are appended to these passes by
             // run_annotations.
             let group = self.page_group_icc.clone();
-            self.page_ink = self.record_ink_passes(&content, group, 0);
+            // A page group has no single Do; false is the default BPC.
+            self.page_ink = self.record_ink_passes(&content, group, 0, false);
         }
         Ok(())
     }
@@ -1243,8 +1255,10 @@ impl Interpreter {
                 cmy,
                 k,
                 icc: self.page_group_icc.clone(),
-                // A page group has no single Do; 0 is the default intent.
+                // A page group has no single Do; 0 and false are the
+                // defaults.
                 intent: 0,
+                bpc: false,
             });
             ops.extend(list.ops.split_off(split));
             list.ops = ops;
@@ -1318,6 +1332,7 @@ impl Interpreter {
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
         let saved_render_intent = self.render_intent;
+        let saved_black_point = self.black_point;
         let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -1354,6 +1369,7 @@ impl Interpreter {
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
         self.render_intent = saved_render_intent;
+        self.black_point = saved_black_point;
         self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -1433,6 +1449,7 @@ impl Interpreter {
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
         let saved_render_intent = self.render_intent;
+        let saved_black_point = self.black_point;
         let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -1495,6 +1512,7 @@ impl Interpreter {
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
         self.render_intent = saved_render_intent;
+        self.black_point = saved_black_point;
         self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -1539,6 +1557,7 @@ impl Interpreter {
         let saved_dash_offset = self.dash_offset;
         let saved_blend = self.blend;
         let saved_render_intent = self.render_intent;
+        let saved_black_point = self.black_point;
         let saved_soft_mask = self.soft_mask.clone();
         let saved_fill_space = self.fill_space.clone();
         let saved_stroke_space = self.stroke_space.clone();
@@ -1641,16 +1660,22 @@ impl Interpreter {
                     saved_blend,
                 );
                 let ink_group = group.icc.clone();
-                match self.record_ink_passes(&form.content, ink_group, saved_render_intent) {
+                match self.record_ink_passes(
+                    &form.content,
+                    ink_group,
+                    saved_render_intent,
+                    saved_black_point,
+                ) {
                     Some((cmy, k)) => self.push_op(DrawOp::CmykGroup {
                         alpha: invocation_alpha,
                         blend: saved_blend,
                         cmy,
                         k,
                         icc: group.icc.clone(),
-                        // The intent in force at Do selects the table that
-                        // combines the two passes.
+                        // The intent and BPC in force at Do select how the
+                        // two passes combine.
                         intent: saved_render_intent,
+                        bpc: saved_black_point,
                     }),
                     None => self.push_frame_to_parent(normal),
                 }
@@ -1737,6 +1762,7 @@ impl Interpreter {
         self.dash_offset = saved_dash_offset;
         self.blend = saved_blend;
         self.render_intent = saved_render_intent;
+        self.black_point = saved_black_point;
         self.soft_mask = saved_soft_mask;
         self.fill_space = saved_fill_space;
         self.stroke_space = saved_stroke_space;
@@ -2003,11 +2029,12 @@ impl Interpreter {
         for (channel, slot) in cmyk.iter_mut().enumerate() {
             *slot = to_byte(components[channel]);
         }
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link(
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_options(
             source,
             dest,
             cmyk,
             self.render_intent,
+            self.black_point,
         )?;
         Some(
             mapped
@@ -2022,11 +2049,13 @@ impl Interpreter {
         content: &[u8],
         group: Option<Arc<IccProfile>>,
         intent: u8,
+        bpc: bool,
     ) -> Option<(Vec<DrawOp>, Vec<DrawOp>)> {
         let saved_ink = self.ink;
         let saved_unsupported = self.ink_unsupported;
         let saved_group = self.ink_group.take();
         let saved_intent = self.render_intent;
+        let saved_black_point = self.black_point;
         self.ink_group = group.clone();
         let mut passes = Vec::with_capacity(2);
         for pass in [InkPass::Cmy, InkPass::K] {
@@ -2034,9 +2063,10 @@ impl Interpreter {
             self.ink = Some(pass);
             self.ink_unsupported = false;
             // Each pass re-interprets the content from the state it starts
-            // in, so the caller-supplied intent (0 for a page, the Do-time
-            // value for a form) is the starting point.
+            // in, so the caller-supplied intent and BPC (0/false for a page,
+            // the Do-time values for a form) are the starting point.
             self.render_intent = intent;
+            self.black_point = bpc;
             let frame = self.run_group_frame(content, 1.0, BlendMode::Normal);
             self.core.page.glyphs.truncate(saved_glyphs);
             let unsupported =
@@ -2046,12 +2076,14 @@ impl Interpreter {
             if unsupported {
                 self.ink_group = saved_group.clone();
                 self.render_intent = saved_intent;
+                self.black_point = saved_black_point;
                 return None;
             }
             passes.push(frame.ops);
         }
         self.ink_group = saved_group;
         self.render_intent = saved_intent;
+        self.black_point = saved_black_point;
         let k = passes.pop()?;
         let cmy = passes.pop()?;
         Some((cmy, k))
@@ -2253,6 +2285,7 @@ impl Interpreter {
                 frame_depth: self.frames.len(),
                 blend: self.blend,
                 render_intent: self.render_intent,
+                black_point: self.black_point,
                 soft_mask: self.soft_mask.clone(),
                 fill_space: self.fill_space.clone(),
                 stroke_space: self.stroke_space.clone(),
@@ -2282,6 +2315,7 @@ impl Interpreter {
                     self.dash_offset = state.dash_offset;
                     self.blend = state.blend;
                     self.render_intent = state.render_intent;
+                    self.black_point = state.black_point;
                     self.soft_mask = state.soft_mask;
                     self.fill_space = state.fill_space;
                     self.stroke_space = state.stroke_space;
@@ -2403,6 +2437,9 @@ impl Interpreter {
                         if let Some(intent) = state.render_intent {
                             self.render_intent = intent;
                         }
+                        if let Some(black_point) = state.black_point {
+                            self.black_point = black_point;
+                        }
                         if let Some(width) = state.line_width {
                             self.line_width = width;
                         }
@@ -2464,7 +2501,11 @@ impl Interpreter {
                         self.page_ink_possible = false;
                     }
                     let space = self.scoped_default(DefaultSpaceKind::Gray);
-                    let color = space.to_rgba_with_intent(&[value as f32], self.render_intent);
+                    let color = space.to_rgba_with_options(
+                        &[value as f32],
+                        self.render_intent,
+                        self.black_point,
+                    );
                     if operator == "g" {
                         self.fill = color;
                         self.fill_space = space;
@@ -2481,13 +2522,14 @@ impl Interpreter {
                     self.page_ink_possible = false;
                 }
                 let space = self.scoped_default(DefaultSpaceKind::Rgb);
-                let color = space.to_rgba_with_intent(
+                let color = space.to_rgba_with_options(
                     &[
                         number(&operands, 0).unwrap_or(0.0) as f32,
                         number(&operands, 1).unwrap_or(0.0) as f32,
                         number(&operands, 2).unwrap_or(0.0) as f32,
                     ],
                     self.render_intent,
+                    self.black_point,
                 );
                 if operator == "rg" {
                     self.fill = color;
@@ -2509,7 +2551,11 @@ impl Interpreter {
                 let space = self.scoped_default(DefaultSpaceKind::Cmyk);
                 let color = match self.ink {
                     Some(pass) => ink_pass_color(pass, &[c, m, y, k]),
-                    None => space.to_rgba_with_intent(&[c, m, y, k], self.render_intent),
+                    None => space.to_rgba_with_options(
+                        &[c, m, y, k],
+                        self.render_intent,
+                        self.black_point,
+                    ),
                 };
                 if operator == "k" {
                     self.fill = color;
@@ -2571,7 +2617,11 @@ impl Interpreter {
                             // Every other space's tint is its RGB value, which
                             // a CMYK group would have to convert; decline.
                             self.ink_unsupported = true;
-                            space.to_rgba_with_intent(&components, self.render_intent)
+                            space.to_rgba_with_options(
+                                &components,
+                                self.render_intent,
+                                self.black_point,
+                            )
                         }
                         None => {
                             if !matches!(space, PdfColorSpace::Cmyk { .. })
@@ -2579,7 +2629,11 @@ impl Interpreter {
                             {
                                 self.page_ink_possible = false;
                             }
-                            space.to_rgba_with_intent(&components, self.render_intent)
+                            space.to_rgba_with_options(
+                                &components,
+                                self.render_intent,
+                                self.black_point,
+                            )
                         }
                     };
                     if is_fill {
@@ -2851,6 +2905,7 @@ impl Interpreter {
                             self.ink,
                             self.ink_group.as_ref(),
                             self.render_intent,
+                            self.black_point,
                         ) {
                             Some(tinted) => Arc::new(tinted),
                             None => {
@@ -2912,6 +2967,7 @@ impl Interpreter {
                                 tint,
                                 ink,
                                 intent: self.render_intent,
+                                bpc: self.black_point,
                                 alpha: self.fill_alpha,
                                 blend: self.blend,
                             });
@@ -2983,6 +3039,7 @@ impl Interpreter {
                             tint,
                             ink,
                             intent: self.render_intent,
+                            bpc: self.black_point,
                             alpha: self.fill_alpha,
                             blend: self.blend,
                         });
@@ -3541,6 +3598,7 @@ impl Interpreter {
             self.ink,
             self.ink_group.as_ref(),
             self.render_intent,
+            self.black_point,
         ) {
             Some(tinted) => Arc::new(tinted),
             None => {
@@ -3587,6 +3645,7 @@ impl Interpreter {
         let saved_fill_alpha = self.fill_alpha;
         let saved_blend = self.blend;
         let saved_render_intent = self.render_intent;
+        let saved_black_point = self.black_point;
         self.frames.push(Frame {
             clip: None,
             clip_segments: None,
@@ -3627,6 +3686,7 @@ impl Interpreter {
         self.fill_alpha = saved_fill_alpha;
         self.blend = saved_blend;
         self.render_intent = saved_render_intent;
+        self.black_point = saved_black_point;
         let frame = self.frames.pop().expect("pushed above");
         if !drawn {
             return false;
@@ -3681,6 +3741,7 @@ impl Interpreter {
         let saved_stroke_alpha = self.stroke_alpha;
         let saved_blend = self.blend;
         let saved_render_intent = self.render_intent;
+        let saved_black_point = self.black_point;
         self.fill_alpha = 1.0;
         self.stroke_alpha = 1.0;
         self.blend = BlendMode::Normal;
@@ -3700,6 +3761,7 @@ impl Interpreter {
         self.stroke_alpha = saved_stroke_alpha;
         self.blend = saved_blend;
         self.render_intent = saved_render_intent;
+        self.black_point = saved_black_point;
         self.core.page.glyphs.truncate(saved_glyphs);
         self.fill_pattern = saved_fill_pattern;
         self.stroke_pattern = saved_stroke_pattern;
@@ -5116,6 +5178,10 @@ fn extend_extgstates(
             .and_then(Object::as_name)
             .ok()
             .and_then(render_intent_index);
+        let black_point = dict
+            .get_deref(b"UseBlackPointCompensation", doc)
+            .and_then(Object::as_bool)
+            .ok();
         let soft_mask_specified = dict.has(b"SMask");
         let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only {
             // A soft mask only affects pixels; skipping it also avoids
@@ -5237,6 +5303,7 @@ fn extend_extgstates(
                 dash,
                 font,
                 render_intent,
+                black_point,
             },
         );
     }
@@ -9884,6 +9951,7 @@ fn generated_appearance_maps(
             dash: None,
             font: None,
             render_intent: None,
+            black_point: None,
         },
     );
     ResourceMaps {
@@ -11472,13 +11540,21 @@ impl PdfColorSpace {
     }
 
     fn to_rgba(&self, values: &[f32]) -> [f32; 4] {
-        self.to_rgba_with_intent(values, 0)
+        self.to_rgba_with_options(values, 0, false)
+    }
+
+    /// [to_rgba_with_options](Self::to_rgba_with_options) without black point
+    /// compensation.
+    fn to_rgba_with_intent(&self, values: &[f32], intent: u8) -> [f32; 4] {
+        self.to_rgba_with_options(values, intent, false)
     }
 
     /// `intent` is the ICC rendering intent index (0 perceptual, 1 relative
     /// colorimetric, 2 saturation, 3 absolute).  Only ICC LUT spaces carry
-    /// per-intent tables; every other space ignores it.
-    fn to_rgba_with_intent(&self, values: &[f32], intent: u8) -> [f32; 4] {
+    /// per-intent tables; every other space ignores it.  `bpc` is the
+    /// ExtGState /UseBlackPointCompensation flag, which only an ICC LUT
+    /// conversion uses.
+    fn to_rgba_with_options(&self, values: &[f32], intent: u8, bpc: bool) -> [f32; 4] {
         match self {
             Self::CalRgb { transform } => {
                 let rgb = transform.apply([
@@ -11509,9 +11585,10 @@ impl PdfColorSpace {
                 let blue = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 match icc.as_deref() {
                     Some(IccProfile::Rgb(profile)) => {
-                        let rgb = profile.apply_with_intent(
+                        let rgb = profile.apply_with_options(
                             [to_byte(red), to_byte(green), to_byte(blue)],
                             intent,
+                            bpc,
                         );
                         [
                             f32::from(rgb[0]) / 255.0,
@@ -11529,9 +11606,10 @@ impl PdfColorSpace {
                 let y = values.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let k = values.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let rgb = match icc.as_deref() {
-                    Some(IccProfile::Cmyk(profile)) => profile.apply_with_intent(
+                    Some(IccProfile::Cmyk(profile)) => profile.apply_with_options(
                         [to_byte(c), to_byte(m), to_byte(y), to_byte(k)],
                         intent,
+                        bpc,
                     ),
                     _ => torcular_render::cmyk::to_rgb_f32(c, m, y, k),
                 };
@@ -11547,7 +11625,7 @@ impl PdfColorSpace {
                 let index = values.first().copied().unwrap_or(0.0).max(0.0) as usize;
                 palette
                     .get(index)
-                    .map(|entry| base.to_rgba_with_intent(entry, intent))
+                    .map(|entry| base.to_rgba_with_options(entry, intent, bpc))
                     .unwrap_or([0.0, 0.0, 0.0, 1.0])
             }
             Self::Separation { alternate, tint } => {
@@ -11556,7 +11634,7 @@ impl PdfColorSpace {
                     .as_ref()
                     .map(|function| function.eval(input))
                     .unwrap_or_else(|| vec![input]);
-                alternate.to_rgba_with_intent(&converted, intent)
+                alternate.to_rgba_with_options(&converted, intent, bpc)
             }
             Self::DeviceN {
                 count,
@@ -11573,7 +11651,7 @@ impl PdfColorSpace {
                     .as_ref()
                     .map(|function| function.eval_inputs(&inputs))
                     .unwrap_or(inputs);
-                alternate.to_rgba_with_intent(&converted, intent)
+                alternate.to_rgba_with_options(&converted, intent, bpc)
             }
         }
     }
@@ -15569,6 +15647,453 @@ end
         });
         doc.trailer.set("Root", catalog_id);
         (doc, page_id)
+    }
+
+    /// A 200x200 page whose /CS1 is the given /ICCBased profile and whose
+    /// /GS1 ExtGState turns black point compensation on.
+    fn page_with_icc_space_and_bpc(
+        profile: Vec<u8>,
+        n: i64,
+        content: &str,
+    ) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(dictionary! { "N" => n }, profile));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPointCompensation" => true,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(profile_id),
+                ],
+            },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn bpc_fixed(value: f32) -> [u8; 4] {
+        ((value * 65536.0).round() as i32).to_be_bytes()
+    }
+
+    fn bpc_xyz_tag(xyz: [f32; 3]) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"XYZ ");
+        tag.extend_from_slice(&[0u8; 4]);
+        for value in xyz {
+            tag.extend_from_slice(&bpc_fixed(value));
+        }
+        tag
+    }
+
+    fn bpc_build_profile(
+        version: u32,
+        color_space: &[u8; 4],
+        pcs: &[u8; 4],
+        tags: &[(&[u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; 132];
+        data[8..12].copy_from_slice(&version.to_be_bytes());
+        data[12..16].copy_from_slice(b"prtr");
+        data[16..20].copy_from_slice(color_space);
+        data[20..24].copy_from_slice(pcs);
+        data[36..40].copy_from_slice(b"acsp");
+        data[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+        let base = 132 + tags.len() * 12;
+        data.resize(base, 0);
+        let mut blob = Vec::new();
+        for (index, (signature, tag)) in tags.iter().enumerate() {
+            let entry = 132 + index * 12;
+            let offset = base + blob.len();
+            data[entry..entry + 4].copy_from_slice(*signature);
+            data[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_be_bytes());
+            data[entry + 8..entry + 12].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+            blob.extend_from_slice(tag);
+            while blob.len() % 4 != 0 {
+                blob.push(0);
+            }
+        }
+        data.extend_from_slice(&blob);
+        data
+    }
+
+    fn bpc_mft2_tag(input: usize, output: usize, grid: usize, clut: &[u16]) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"mft2");
+        tag.extend_from_slice(&[0u8; 4]);
+        tag.push(input as u8);
+        tag.push(output as u8);
+        tag.push(grid as u8);
+        tag.push(0);
+        for index in 0..9 {
+            let value = if index % 4 == 0 { 1.0 } else { 0.0 };
+            tag.extend_from_slice(&bpc_fixed(value));
+        }
+        tag.extend_from_slice(&256u16.to_be_bytes());
+        tag.extend_from_slice(&256u16.to_be_bytes());
+        for _ in 0..input {
+            for value in 0..256u16 {
+                tag.extend_from_slice(&(value * 257).to_be_bytes());
+            }
+        }
+        for value in clut {
+            tag.extend_from_slice(&value.to_be_bytes());
+        }
+        for _ in 0..output {
+            for value in 0..256u16 {
+                tag.extend_from_slice(&(value * 257).to_be_bytes());
+            }
+        }
+        tag
+    }
+
+    /// A synthetic v2 CMYK printer profile whose A2B0 is a constant mid-grey
+    /// (Lab 50,0,0), with a bkpt of 0.05 and a reverse table.  lcms detects
+    /// the black point from the tables rather than bkpt, but the constant
+    /// grey still gives a non-zero black point, so BPC visibly darkens it.
+    fn constant_grey_cmyk_profile() -> Vec<u8> {
+        let mut a2b = Vec::new();
+        for _ in 0..2usize.pow(4) {
+            a2b.extend_from_slice(&[32640u16, 32768, 32768]);
+        }
+        let mut b2a = Vec::new();
+        for _ in 0..2usize.pow(3) {
+            b2a.extend_from_slice(&[0u16, 0, 0, 0]);
+        }
+        bpc_build_profile(
+            0x0210_0000,
+            b"CMYK",
+            b"Lab ",
+            &[
+                (b"wtpt", bpc_xyz_tag([0.9642, 1.0, 0.8249])),
+                (b"bkpt", bpc_xyz_tag([0.05, 0.05, 0.05])),
+                (b"A2B0", bpc_mft2_tag(4, 3, 2, &a2b)),
+                (b"B2A0", bpc_mft2_tag(3, 4, 2, &b2a)),
+            ],
+        )
+    }
+
+    #[test]
+    fn bpc_darkens_an_iccbased_cmyk_fill_and_q_restores() {
+        let profile = constant_grey_cmyk_profile();
+        let transform = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile)
+            .expect("parse synthetic bpc profile");
+        let compensated = transform.apply_with_options([0, 0, 0, 0], 0, true);
+        let plain = transform.apply_with_options([0, 0, 0, 0], 0, false);
+        assert_ne!(compensated, plain, "the detected black point must matter");
+        let (doc, page_id) = page_with_icc_space_and_bpc(
+            profile,
+            4,
+            "q /GS1 gs /CS1 cs 0 0 0 0 scn 0 0 100 100 re f Q \
+             /CS1 cs 0 0 0 0 scn 0 0 100 100 re f",
+        );
+        let (fills, _strokes) = page_fills_and_strokes(&doc, page_id);
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        assert_eq!(&fills[0][..3], &rgb_channels(compensated));
+        // Q restored the graphics state, so the second fill has BPC off.
+        assert_eq!(&fills[1][..3], &rgb_channels(plain));
+    }
+
+    #[test]
+    fn bpc_reaches_image_ops_and_survives_q() {
+        // A page group's own CmykGroup has no Do and keeps bpc false; the
+        // image marks inside it take the flag from the graphics state, and Q
+        // restores it.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerComponent" => 8,
+            },
+            vec![0, 255, 0, 0],
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPointCompensation" => true,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /GS1 gs 100 0 0 100 0 0 cm /Im1 Do Q 100 0 0 100 100 0 cm /Im1 Do".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, bpc, .. }] = list.ops.as_slice() else {
+            panic!("expected a page ink group, got {:?}", list.ops);
+        };
+        assert!(!*bpc, "a page group has no Do and keeps the default");
+        let flags: Vec<bool> = cmy
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Image { bpc, .. } => Some(*bpc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![true, false], "{cmy:?}");
+    }
+
+    /// A form whose /Group /CS is the synthetic CMYK profile: the two ink
+    /// passes combine through the group profile with the BPC flag in force at
+    /// Do, so the same tint renders differently inside and outside gs.
+    #[test]
+    fn a_form_cmyk_group_combines_with_bpc() {
+        let profile = constant_grey_cmyk_profile();
+        let transform = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile)
+            .expect("parse synthetic bpc profile");
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! {
+                    "S" => "Transparency",
+                    "I" => true,
+                    "CS" => vec![
+                        Object::Name(b"ICCBased".to_vec().into()),
+                        Object::Reference(profile_id),
+                    ],
+                },
+            },
+            b"0 0 0 0 k 0 0 100 100 re f".to_vec(),
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPointCompensation" => true,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /GS1 gs 100 0 0 100 0 0 cm /Fm1 Do Q q 100 0 0 100 100 0 cm /Fm1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        fn collect_groups(ops: &[DrawOp], out: &mut Vec<bool>) {
+            for op in ops {
+                match op {
+                    DrawOp::CmykGroup { bpc, .. } => out.push(*bpc),
+                    DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => {
+                        collect_groups(ops, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut groups = Vec::new();
+        collect_groups(&list.ops, &mut groups);
+        assert_eq!(groups, vec![true, false], "{:?}", list.ops);
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&list, &viewport).expect("renders");
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4]
+                .try_into()
+                .expect("four channels")
+        };
+        let left = pixel(50, 150);
+        let right = pixel(150, 150);
+        let compensated = transform.apply_with_options([0, 0, 0, 0], 0, true);
+        let plain = transform.apply_with_options([0, 0, 0, 0], 0, false);
+        assert_ne!(compensated, plain, "the detected black point must matter");
+        assert_eq!(&left[..3], &compensated[..], "{left:?}");
+        assert_eq!(&right[..3], &plain[..], "{right:?}");
+    }
+
+    #[test]
+    fn bpc_reaches_an_icc_image_inside_a_cmyk_group() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile.clone()));
+        let image_profile = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(image_profile),
+                ],
+            },
+            vec![0u8, 255, 0, 0],
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! {
+                    "S" => "Transparency",
+                    "I" => true,
+                    "CS" => vec![
+                        Object::Name(b"ICCBased".to_vec().into()),
+                        Object::Reference(group_id),
+                    ],
+                },
+            },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "UseBlackPointCompensation" => true,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Im1" => Object::Reference(image_id),
+                "Fm1" => Object::Reference(form_id),
+            },
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(state_id) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /GS1 gs 100 0 0 100 0 0 cm /Fm1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        fn find_cmyk_group(ops: &[DrawOp]) -> Option<&DrawOp> {
+            ops.iter().find_map(|op| match op {
+                DrawOp::CmykGroup { .. } => Some(op),
+                DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => find_cmyk_group(ops),
+                _ => None,
+            })
+        }
+        let Some(DrawOp::CmykGroup { bpc, cmy, .. }) = find_cmyk_group(&list.ops) else {
+            panic!("expected a CMYK group, got {:?}", list.ops);
+        };
+        assert!(*bpc, "the form group took the flag at Do");
+        fn image_bpc(ops: &[DrawOp]) -> Option<bool> {
+            ops.iter().find_map(|op| match op {
+                DrawOp::Image { bpc, .. } => Some(*bpc),
+                DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => image_bpc(ops),
+                _ => None,
+            })
+        }
+        assert_eq!(image_bpc(cmy), Some(true), "{cmy:?}");
     }
 
     /// The fill and stroke colours of every path op, in order.
@@ -23564,7 +24089,7 @@ mod page_group_tests {
             cmyk_pixels: Some(Arc::new(vec![0, 255, 0, 0])),
             icc: None,
         };
-        let pixels = |pass| match shading_for_ink(&shading, Some(pass), None, 0)
+        let pixels = |pass| match shading_for_ink(&shading, Some(pass), None, 0, false)
             .expect("no link needed")
             .kind
         {
