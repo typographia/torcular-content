@@ -290,14 +290,23 @@ fn image_ink_supported(image: &ImageData, group: Option<&Arc<IccProfile>>) -> bo
     let indexed = image.color_space == ImageColorSpace::Indexed
         && image.palette.is_some()
         && image.cmyk_palette.is_some();
-    // An /ICCBased CMYK image joins the passes only when its samples are
-    // already in the group's space, i.e. both carry the same profile (a
-    // reorder, not a conversion).  A different profile needs the device-link
-    // through the PCS, which the renderer applies.
+    // An /ICCBased CMYK image joins the passes when its samples are already
+    // in the group's space (same profile) or when the renderer can link the
+    // image profile into the group's through the PCS.  The group must have
+    // the reverse (B2A) direction to be a destination (ISO 32000-1 8.6.5.5).
     let icc_ok = match (image.icc.as_ref(), group) {
         (None, _) => true,
         (Some(source), Some(destination)) => {
-            Arc::ptr_eq(source, destination) || source.as_ref() == destination.as_ref()
+            if Arc::ptr_eq(source, destination) || source.as_ref() == destination.as_ref() {
+                true
+            } else {
+                match (source.as_ref(), destination.as_ref()) {
+                    (IccProfile::Cmyk(source), IccProfile::Cmyk(destination)) => {
+                        source.to_pcs([0, 0, 0, 0], 0).is_some() && destination.has_reverse()
+                    }
+                    _ => false,
+                }
+            }
         }
         _ => false,
     };
@@ -1863,6 +1872,45 @@ impl Interpreter {
     /// Each pass re-runs the content with its colours replaced by that
     /// pass's tints; the glyphs are not collected a second time (the normal
     /// frame already took them).  `None` when a mark has no CMYK tint.
+    /// Maps a mark's CMYK components into the group's blend space.  A mark is
+    /// converted to the group's colour space before it is composited (ISO
+    /// 32000-1 11.6.6 Table 147); a DeviceCMYK mark is already in that space
+    /// (11.7.2), and so is one whose profile matches the group's.  A profile
+    /// without a B2A table cannot be a group space, so the group falls back.
+    fn ink_components(&self, space: &PdfColorSpace, components: &[f32]) -> Option<Vec<f32>> {
+        let Some(IccProfile::Cmyk(dest)) = self.ink_group.as_deref() else {
+            return Some(components.to_vec());
+        };
+        let PdfColorSpace::Cmyk {
+            icc: Some(source),
+        } = space
+        else {
+            return Some(components.to_vec());
+        };
+        let IccProfile::Cmyk(source) = source.as_ref() else {
+            return Some(components.to_vec());
+        };
+        if source == dest || components.len() < 4 {
+            return Some(components.to_vec());
+        }
+        let mut cmyk = [0u8; 4];
+        for (channel, slot) in cmyk.iter_mut().enumerate() {
+            *slot = to_byte(components[channel]);
+        }
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link(
+            source,
+            dest,
+            cmyk,
+            self.render_intent,
+        )?;
+        Some(
+            mapped
+                .iter()
+                .map(|value| f32::from(*value) / 255.0)
+                .collect(),
+        )
+    }
+
     fn record_ink_passes(
         &mut self,
         content: &[u8],
@@ -2397,7 +2445,13 @@ impl Interpreter {
                     };
                     let color = match self.ink {
                         Some(pass) if matches!(space, PdfColorSpace::Cmyk { .. }) => {
-                            ink_pass_color(pass, &components)
+                            match self.ink_components(space, &components) {
+                                Some(mapped) => ink_pass_color(pass, &mapped),
+                                None => {
+                                    self.ink_unsupported = true;
+                                    ink_pass_color(pass, &components)
+                                }
+                            }
                         }
                         Some(_) => {
                             // Every other space's tint is its RGB value, which
@@ -11060,13 +11114,19 @@ impl ShadingFunction {
 #[derive(Clone, Debug)]
 enum PdfColorSpace {
     /// `/DeviceGray`, or an `/ICCBased` one-channel profile with a kTRC.
-    Gray { icc: Option<Arc<IccProfile>> },
+    Gray {
+        icc: Option<Arc<IccProfile>>,
+    },
     /// `/DeviceRGB`, or an `/ICCBased` three-channel profile that converts
     /// the components to sRGB.
-    Rgb { icc: Option<Arc<IccProfile>> },
+    Rgb {
+        icc: Option<Arc<IccProfile>>,
+    },
     /// `/DeviceCMYK`, or an `/ICCBased` four-channel profile that converts
     /// the tints to sRGB.
-    Cmyk { icc: Option<Arc<IccProfile>> },
+    Cmyk {
+        icc: Option<Arc<IccProfile>>,
+    },
     Lab,
     /// CalRGB: the parametric CIE pipeline (Bradford to the D50 PCS), not
     /// plain sRGB components.
@@ -11253,9 +11313,9 @@ fn parse_color_space(doc: &Document, object: &Object) -> Option<PdfColorSpace> {
     let (_, object) = doc.dereference(object).ok()?;
     match object {
         Object::Name(name) => match name.as_slice() {
-                b"DeviceGray" => Some(PdfColorSpace::Gray { icc: None }),
-                b"DeviceRGB" => Some(PdfColorSpace::Rgb { icc: None }),
-                b"DeviceCMYK" => Some(PdfColorSpace::Cmyk { icc: None }),
+            b"DeviceGray" => Some(PdfColorSpace::Gray { icc: None }),
+            b"DeviceRGB" => Some(PdfColorSpace::Rgb { icc: None }),
+            b"DeviceCMYK" => Some(PdfColorSpace::Cmyk { icc: None }),
             _ => None,
         },
         Object::Array(array) => {
@@ -13499,7 +13559,7 @@ fn image_data_depth(
     let is_lab = color_name.as_deref() == Some(b"Lab");
     let mut palette = None;
     let mut cmyk_palette = None;
-    let color_space = if image_mask {
+    let mut color_space = if image_mask {
         ImageColorSpace::Gray
     } else if color_name.as_deref() == Some(b"Indexed") {
         let array = color_object.and_then(|object| object.as_array().ok())?;
@@ -13688,7 +13748,25 @@ fn image_data_depth(
             Some(b"DeviceRGB") => defaults.rgb_profile(),
             Some(b"DeviceCMYK") => defaults.cmyk_profile(),
             _ => None,
+        })
+        .or_else(|| {
+            // Table 89 requires /ColorSpace except for JPX; a codestream ICC
+            // profile is the only colour definition such a repaired file
+            // carries.  With a /ColorSpace present the PDF one wins.
+            if color_object.is_none() && !image_mask {
+                torcular_render::embedded_icc(&filter, &data)
+            } else {
+                None
+            }
         });
+    if color_object.is_none() && !image_mask {
+        color_space = match icc.as_deref() {
+            Some(IccProfile::Gray(_)) => ImageColorSpace::Gray,
+            Some(IccProfile::Cmyk(_)) => ImageColorSpace::Cmyk,
+            Some(IccProfile::Rgb(_)) => ImageColorSpace::Rgb,
+            None => color_space,
+        };
+    }
 
     let interpolate = stream
         .dict
@@ -20577,6 +20655,32 @@ mod icc_space_tests {
     }
 
     #[test]
+    fn an_image_without_a_color_space_uses_the_embedded_profile() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-render/tests/fixtures/embedded-icc-gray.jpg"
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4,
+                "Height" => 4,
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            data,
+        );
+        let doc = Document::new();
+        let image = image_data(&doc, &stream, &DefaultColorSpaces::default()).expect("image");
+        assert_eq!(image.color_space, ImageColorSpace::Gray);
+        assert!(matches!(image.icc.as_deref(), Some(IccProfile::Gray(_))));
+    }
+
+    #[test]
     fn a_device_image_uses_the_resource_default_space() {
         // ISO 32000-1 8.6.5.6: a DeviceCMYK image name in a resource scope
         // whose /DefaultCMYK is an /ICCBased space decodes through that
@@ -21433,14 +21537,154 @@ mod page_group_tests {
     }
 
     #[test]
-    fn a_cmyk_group_falls_back_for_an_image_with_another_profile() {
+    fn a_cmyk_group_converts_a_mark_with_another_icc_profile() {
+        // A mark in one ICC CMYK space painted into a group whose /CS is a
+        // different ICC CMYK space is converted through the PCS first
+        // (ISO 32000-1 11.6.6 Table 147).
+        let Ok(group) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let fill_profile = tampered_cmyk(group.clone());
+        let group_transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&group).expect("group");
+        let fill_transform =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&fill_profile).expect("fill");
+
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, group));
+        let fill_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, fill_profile));
+        let resources_id = doc.add_object(dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(fill_id),
+                ],
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/CS1 cs 0 1 0 0 scn 0 0 100 100 re f".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(group_id),
+                ],
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, k, .. }] = list.ops.as_slice() else {
+            panic!("expected two ink passes, got {:?}", list.ops);
+        };
+        let fill = |ops: &[DrawOp]| -> [f32; 4] {
+            ops.iter()
+                .find_map(|op| match op {
+                    DrawOp::Path {
+                        fill: Some(fill), ..
+                    } => Some(*fill),
+                    _ => None,
+                })
+                .expect("a filled path")
+        };
+        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link(
+            &fill_transform,
+            &group_transform,
+            [0, 255, 0, 0],
+            0,
+        )
+        .expect("link");
+        let want = |channel: usize| f32::from(mapped[channel]) / 255.0;
+        let cmy_fill = fill(cmy);
+        for channel in 0..3 {
+            assert!(
+                (cmy_fill[channel] - (1.0 - want(channel))).abs() < 0.002,
+                "CMY pass {cmy_fill:?}, mapped {mapped:?}"
+            );
+        }
+        let k_fill = fill(k);
+        for channel in 0..3 {
+            assert!(
+                (k_fill[channel] - (1.0 - want(3))).abs() < 0.002,
+                "K pass {k_fill:?}, mapped {mapped:?}"
+            );
+        }
+    }
+
+    /// Renames every B2A tag, leaving a profile with only a forward A2B
+    /// direction: it still parses but cannot be a group destination.
+    fn without_reverse(mut profile: Vec<u8>) -> Vec<u8> {
+        let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+        for index in 0..count {
+            let entry = 132 + index * 12;
+            if &profile[entry..entry + 3] == b"B2A" {
+                profile[entry..entry + 4].copy_from_slice(b"zzzz");
+            }
+        }
+        profile
+    }
+
+    #[test]
+    fn a_cmyk_group_links_an_image_with_another_profile() {
+        // The image profile is converted into the group's through the PCS
+        // (ISO 32000-1 11.6.6), so the pass result matches the image's own
+        // device->sRGB conversion and not a raw sample reinterpretation.
         let Ok(group) =
             std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
         else {
             return;
         };
         let image = tampered_cmyk(group.clone());
+        let expected =
+            torcular_render::cmyk_icc::CmykIccTransform::parse(&image).expect("image profile");
         let list = run_icc_image_page(group, image);
+        assert!(
+            matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+            "{:?}",
+            list.ops
+        );
+        let pixel = painted_pixel(&list);
+        let want = expected.apply([0, 0, 0, 255]);
+        for channel in 0..3 {
+            let delta = i32::from(pixel[channel]) - i32::from(want[channel]);
+            assert!(delta.abs() <= 2, "{pixel:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmyk_group_falls_back_when_its_profile_has_no_reverse() {
+        let Ok(group) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let list = run_icc_image_page(without_reverse(group.clone()), tampered_cmyk(group));
         assert!(
             !matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
             "{:?}",
