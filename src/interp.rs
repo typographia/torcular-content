@@ -11716,17 +11716,26 @@ impl Interpreter {
                 }
                 image.color_space = ImageColorSpace::Indexed;
                 image.palette = Some(Arc::new(colors));
-                image.palette_icc = match policy_profile {
-                    Some(profile) if !matches!(profile.as_ref(), IccProfile::Cmyk(_)) => {
-                        Some(profile)
+                image.palette_icc = None;
+                image.palette_src = None;
+                if let Some(profile) = policy_profile {
+                    if matches!(profile.as_ref(), IccProfile::Cmyk(_)) {
+                        // A CMYK alternate feeds the ink passes: each tint's
+                        // transformed device components are already 0..1, so
+                        // they become the indexed ink palette and keep the
+                        // profile for the PCS link into the group.  The baked
+                        // RGB ramp above remains the no-ink fallback.
+                        if source_ok {
+                            image.cmyk_palette = Some(Arc::new(source_entries));
+                            image.cmyk_palette_icc = Some(profile);
+                        }
+                    } else {
+                        image.palette_icc = Some(profile);
+                        if source_ok {
+                            image.palette_src = Some(Arc::new(source_entries));
+                        }
                     }
-                    _ => None,
-                };
-                image.palette_src = if image.palette_icc.is_some() && source_ok {
-                    Some(Arc::new(source_entries))
-                } else {
-                    None
-                };
+                }
                 image.icc = None;
                 image.lab = false;
             }
@@ -15173,7 +15182,18 @@ fn image_data_depth(
                 }
                 palette = Some(Arc::new(colors));
                 if let Some(profile) = policy_profile {
-                    if !matches!(profile.as_ref(), IccProfile::Cmyk(_)) {
+                    if matches!(profile.as_ref(), IccProfile::Cmyk(_)) {
+                        // A CMYK alternate drives the ink passes, not the RGB
+                        // re-conversion: each tint transform result is already
+                        // the alternate's four device components in 0..1, so
+                        // they form the cmyk_palette the indexed ink decoder
+                        // complements per pass.  The baked RGB palette above
+                        // stays as the no-ink fallback.
+                        if source_ok {
+                            cmyk_palette = Some(Arc::new(source_entries));
+                            cmyk_palette_icc = Some(profile);
+                        }
+                    } else {
                         palette_icc = Some(profile);
                         if source_ok {
                             palette_src = Some(Arc::new(source_entries));
@@ -24499,16 +24519,184 @@ mod icc_space_tests {
             vec![128],
         );
         let image = image_data(&doc, &stream, &defaults, None).expect("image");
-        // A CMYK alternate stays on the baked ramp: the per-intent hook
-        // would need cmyk_palette/cmyk_palette_icc (the ink-pass route),
-        // which this path deliberately does not build.
+        // A CMYK alternate builds the ink-pass palette from the tint
+        // transform's device components and keeps its profile for the link;
+        // the RGB hook stays off, so the baked ramp is the no-ink fallback.
         assert!(image.palette_icc.is_none(), "{:?}", image.palette_icc);
         assert!(image.palette_src.is_none());
+        let cmyk = image.cmyk_palette.as_deref().expect("cmyk palette");
+        assert_eq!(cmyk.len(), 256);
+        assert_eq!(cmyk[128], [128, 128, 128, 128]);
+        assert!(matches!(
+            image.cmyk_palette_icc.as_deref(),
+            Some(IccProfile::Cmyk(_))
+        ));
         let palette = image.palette.as_deref().expect("rgb palette");
         assert_eq!(
             palette[128],
             transform.apply_with_options([128, 128, 128, 128], 0, false)
         );
+    }
+
+    /// A /Separation image whose /Alternate is an ICCBased CMYK profile now
+    /// feeds the ink passes: its tint ramp becomes the indexed CMYK palette
+    /// (the tint transform's device components) tagged with that profile, so
+    /// an isolated /DeviceCMYK page group records the image in both passes.
+    /// The baked RGB ramp stays as the no-ink fallback.
+    #[test]
+    fn a_separation_cmyk_alternate_image_joins_the_ink_passes() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let tint = Object::Dictionary(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+            "N" => Object::Integer(1),
+        });
+        let space = Object::Array(vec![
+            Object::Name(b"Separation".to_vec().into()),
+            Object::Name(b"Spot".to_vec().into()),
+            Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(profile_id),
+            ]),
+            tint,
+        ]);
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => space,
+            },
+            vec![128],
+        ));
+        let (mut doc, page_id) = page_with_resources(
+            doc,
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            },
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        );
+        if let Some(Object::Dictionary(page)) = doc.objects.get_mut(&page_id) {
+            page.set(
+                "Group",
+                dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceCMYK" },
+            );
+        }
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, k, .. }] = list.ops.as_slice() else {
+            panic!("expected a CMYK group, got {:?}", list.ops);
+        };
+        let image_in = |ops: &[DrawOp]| -> ImageData {
+            ops.iter()
+                .find_map(|op| match op {
+                    DrawOp::Image { image, .. } => Some((**image).clone()),
+                    _ => None,
+                })
+                .expect("the image is recorded in the pass")
+        };
+        let cmy_image = image_in(cmy);
+        let k_image = image_in(k);
+        assert_eq!(cmy_image.color_space, ImageColorSpace::Indexed);
+        let cmyk = cmy_image.cmyk_palette.as_deref().expect("cmyk palette");
+        assert_eq!(cmyk.len(), 256);
+        // The tint transform ramps only M from 0 to 1.
+        assert_eq!(cmyk[128], [0, 128, 0, 0]);
+        assert!(matches!(
+            cmy_image.cmyk_palette_icc.as_deref(),
+            Some(IccProfile::Cmyk(_))
+        ));
+        assert!(
+            cmy_image.palette.is_some(),
+            "the baked RGB fallback remains"
+        );
+        assert!(k_image.cmyk_palette.is_some());
+
+        // The passes recover the palette tint, and a /DeviceCMYK group has no
+        // ICC link, so the combine uses the same table conversion as a fill.
+        let tint = cmyk[128];
+        let want = torcular_render::cmyk::to_rgb(tint[0], tint[1], tint[2], tint[3]);
+        let pixel = rendered_pixel_at(&list, 200.0, 200.0, 50, 150);
+        assert_eq!(&pixel[..3], &want[..], "{pixel:?}");
+    }
+
+    /// The inline reader fills the same ink fields for a named /Separation
+    /// whose /Alternate is an ICCBased CMYK profile.
+    #[test]
+    fn an_inline_separation_cmyk_alternate_builds_the_ink_palette() {
+        let Ok(profile) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let mut doc = Document::new();
+        let profile_id = doc.add_object(Stream::new(
+            dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
+            profile,
+        ));
+        let tint = Object::Dictionary(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 1.into(), 0.into(), 0.into()],
+            "N" => Object::Integer(1),
+        });
+        let space = Object::Array(vec![
+            Object::Name(b"Separation".to_vec().into()),
+            Object::Name(b"Spot".to_vec().into()),
+            Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(profile_id),
+            ]),
+            tint,
+        ]);
+        let (mut doc, page_id) = page_with_resources(
+            doc,
+            dictionary! {
+                "ColorSpace" => dictionary! { "CS2" => space },
+            },
+            b"q 100 0 0 100 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /CS2 ID \x80 EI Q".to_vec(),
+        );
+        if let Some(Object::Dictionary(page)) = doc.objects.get_mut(&page_id) {
+            page.set(
+                "Group",
+                dictionary! { "S" => "Transparency", "I" => true, "CS" => "DeviceCMYK" },
+            );
+        }
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, list) = interpreter.finish_page();
+        let [DrawOp::CmykGroup { cmy, k, .. }] = list.ops.as_slice() else {
+            panic!("expected a CMYK group, got {:?}", list.ops);
+        };
+        for ops in [cmy.as_slice(), k.as_slice()] {
+            let image = find_image(ops).expect("the inline image is recorded in the pass");
+            assert_eq!(image.color_space, ImageColorSpace::Indexed);
+            let cmyk = image.cmyk_palette.as_deref().expect("cmyk palette");
+            assert_eq!(cmyk.len(), 256);
+            assert_eq!(cmyk[128], [0, 128, 0, 0]);
+            assert!(matches!(
+                image.cmyk_palette_icc.as_deref(),
+                Some(IccProfile::Cmyk(_))
+            ));
+            assert!(image.palette.is_some(), "the baked RGB fallback remains");
+        }
     }
 
     #[test]
