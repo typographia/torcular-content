@@ -2583,6 +2583,15 @@ impl Font {
         }
         if self.composite {
             DecodedText::Char('\u{FFFD}')
+        } else if self.base_encoding_table.is_some() {
+            // A known base encoding (WinAnsi/Standard/MacRoman) that does not
+            // name this code has no character here: ISO 32000-1 9.6.6.2 and
+            // Annex D define the table, and an undefined code is not a text
+            // character.  pdfium's text page drops these glyphs (the
+            // example_055 character grid draws bytes 0x00-0x1F); emitting the
+            // raw code (previous behaviour) and pdf.js's fallback characters
+            // are both inventions.
+            DecodedText::Owned(String::new())
         } else {
             match code as u8 {
                 0 => DecodedText::Char('\u{FFFD}'),
