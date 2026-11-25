@@ -6551,9 +6551,9 @@ cleartomark
             .unwrap()
             .clone();
         let font = Font::from_dict(&doc, &dict);
-        // WinAnsi 0x0E is unmapped too — the code stays raw rather than
-        // taking the built-in 'ffi'.
-        assert_eq!(font.decode(0x0E, 1), "\u{0e}");
+        // WinAnsi 0x0E is unmapped: the code has no character (the built-in
+        // 'ffi' must not leak through an explicit base encoding).
+        assert_eq!(font.decode(0x0E, 1), "");
     }
 
     #[test]
