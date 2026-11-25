@@ -675,6 +675,9 @@ pub struct Interpreter {
     build_line_text: bool,
     /// Emit fill-only glyphs as FreeType bitmap ops (TORCULAR_FT_TEXT).
     ft_text: bool,
+    /// A show operator painted a glyph since the last line advance.  The
+    /// next T*/Td/TD/Tm line move marks that glyph's EOL flag.
+    showed_since_eol: bool,
     /// Resource environments, innermost last.  Each entry is one content
     /// stream's complete name -> object dictionary; a lookup never falls back
     /// to an outer entry (ISO 32000-1 7.8.3; pdfium chooses a single
@@ -944,6 +947,7 @@ impl Interpreter {
                 && std::env::var("TORCULAR_FT_TEXT")
                     .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
+            showed_since_eol: false,
             resource_scopes: vec![Arc::new(resources)],
             inline_spaces: VecDeque::new(),
             fill_pattern: None,
@@ -3384,6 +3388,20 @@ impl Interpreter {
             }
             "Tm" => {
                 if let Some(matrix) = matrix_from_operands(&operands) {
+                    let old = self.core.text_matrix;
+                    let vertical = self
+                        .current_font
+                        .as_ref()
+                        .is_some_and(|font| font.vertical);
+                    let threshold = (self.core.text_state.font_size.abs() * 0.5).max(1e-6);
+                    let advanced = if vertical {
+                        (matrix.e - old.e).abs() > threshold
+                    } else {
+                        (matrix.f - old.f).abs() > threshold
+                    };
+                    if advanced {
+                        self.mark_eol();
+                    }
                     self.line_matrix = matrix;
                     self.core.text_matrix = matrix;
                 }
@@ -3425,12 +3443,32 @@ impl Interpreter {
         }
     }
 
+    /// Mark the last painted glyph as the end of a line.  Rule: a line
+    /// advance (T*, Td/TD with a vertical component, or a Tm that changes the
+    /// baseline) ends the preceding line; a horizontal Td/TD or same-baseline
+    /// Tm does not.
+    fn mark_eol(&mut self) {
+        if !self.showed_since_eol {
+            return;
+        }
+        if let Some(glyph) = self.core.page.glyphs.last_mut() {
+            glyph.flags.set_eol(true);
+        }
+        self.showed_since_eol = false;
+    }
+
     fn move_text_line(&mut self, tx: f64, ty: f64) {
+        let vertical = self.current_font.as_ref().is_some_and(|font| font.vertical);
+        let threshold = (self.core.text_state.font_size.abs() * 0.5).max(1e-6);
+        if (if vertical { tx.abs() } else { ty.abs() }) > threshold {
+            self.mark_eol();
+        }
         self.line_matrix = Matrix::translate(tx, ty).then(self.line_matrix);
         self.core.text_matrix = self.line_matrix;
     }
 
     fn next_line(&mut self) {
+        self.mark_eol();
         self.move_text_line(0.0, -self.core.text_state.leading);
     }
 
@@ -4507,6 +4545,7 @@ impl Interpreter {
                 trm.f += df;
             }
         }
+        self.showed_since_eol = true;
     }
 
     #[inline]
