@@ -3393,7 +3393,12 @@ impl Interpreter {
                         .current_font
                         .as_ref()
                         .is_some_and(|font| font.vertical);
-                    let threshold = (self.core.text_state.font_size.abs() * 0.5).max(1e-6);
+                    let leading = self.core.text_state.leading.abs();
+                    let threshold = if leading > 1e-6 {
+                        leading * 0.5
+                    } else {
+                        (self.core.text_state.font_size.abs() * 0.5).max(1e-6)
+                    };
                     let advanced = if vertical {
                         (matrix.e - old.e).abs() > threshold
                     } else {
@@ -3459,7 +3464,12 @@ impl Interpreter {
 
     fn move_text_line(&mut self, tx: f64, ty: f64) {
         let vertical = self.current_font.as_ref().is_some_and(|font| font.vertical);
-        let threshold = (self.core.text_state.font_size.abs() * 0.5).max(1e-6);
+        let leading = self.core.text_state.leading.abs();
+        let threshold = if leading > 1e-6 {
+            leading * 0.5
+        } else {
+            (self.core.text_state.font_size.abs() * 0.5).max(1e-6)
+        };
         if (if vertical { tx.abs() } else { ty.abs() }) > threshold {
             self.mark_eol();
         }
