@@ -627,6 +627,7 @@ impl ContentInterpreter {
                     text_object: self.text_object,
                     show_object: self.show_object,
                     mcid,
+                    marked: 0,
                     tfs: clamp_i32(tfs_micro),
                     rise: clamp_i32(rise_device),
                     italic_angle_mdeg: input.italic_angle_mdeg,

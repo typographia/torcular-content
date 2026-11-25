@@ -727,6 +727,10 @@ pub struct Interpreter {
     /// Marked-content ids of the open `/P <</MCID ..>> BDC .. EMC` spans,
     /// innermost last; joined against the structure tree downstream.
     mcid_stack: Vec<Option<u32>>,
+    /// Monotonic marked-content boundary epoch.  Every BMC/BDC/EMC bumps it,
+    /// so glyphs on either side never share a text chunk (pdf.js flushes at
+    /// each marked-content operator, with or without an MCID).
+    marked_epoch: u32,
     blend: BlendMode,
     /// Rendering intent for colour conversions (`ri`, ExtGState `/RI`);
     /// 0 = perceptual.  pdfium ignores it (cpdf_streamcontentparser.cpp:1238)
@@ -984,6 +988,7 @@ impl Interpreter {
                 gray: false,
             }],
             mcid_stack: Vec::new(),
+            marked_epoch: 0,
             blend: BlendMode::Normal,
             render_intent: 0,
             black_point: None,
@@ -3225,6 +3230,7 @@ impl Interpreter {
                 }
             }
             "BDC" | "BMC" => {
+                self.marked_epoch = self.marked_epoch.wrapping_add(1);
                 let (property, property_id) = match operands.get(1) {
                     Some(Object::Dictionary(dict)) => (Some(dict), None),
                     Some(Object::Name(name)) => (
@@ -3269,6 +3275,7 @@ impl Interpreter {
                 }));
             }
             "EMC" => {
+                self.marked_epoch = self.marked_epoch.wrapping_add(1);
                 self.mcid_stack.pop();
                 if let Some(Some(span)) = self.marked_stack.pop() {
                     self.apply_actual_text(span);
@@ -4516,6 +4523,7 @@ impl Interpreter {
             text_object: self.core.text_object,
             show_object: self.core.show_object,
             mcid,
+            marked: self.marked_epoch,
             tfs: clamp_i32(tfs_micro),
             rise: clamp_i32(rise_device),
             // The face's own /ItalicAngle drives the synthetic-oblique
@@ -23525,6 +23533,7 @@ end
             text: GlyphText::char(text.chars().next().unwrap_or(' ')),
             text_object: 0,
             mcid: NO_MCID,
+            marked: 0,
             font: 0,
             font_size,
             tfs: font_size,
