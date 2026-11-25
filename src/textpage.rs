@@ -68,6 +68,11 @@ pub fn structure_text_page(
                     baseline,
                     orientation: 0,
                     mcid: None,
+                    transform: None,
+                    font: None,
+                    dir: None,
+                    has_eol: false,
+                    font_size: 0,
                 });
             }
             ReadingItem::AltText { text, mcids } => {
@@ -90,6 +95,11 @@ pub fn structure_text_page(
                         baseline: 0,
                         orientation: 0,
                         mcid: None,
+                        transform: None,
+                        font: None,
+                        dir: None,
+                        has_eol: false,
+                        font_size: 0,
                     });
                 }
             }
