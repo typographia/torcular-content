@@ -282,6 +282,11 @@ pub enum DecodedText {
     Char(char),
     Shared(Arc<str>),
     Owned(String),
+    /// A known base encoding has no entry for this code: there is no
+    /// character, but the glyph still advances and occludes ink.  The layout
+    /// keeps it as an advance-only glyph so a translation's slot width does
+    /// not shrink (GlyphFlags::unicode_map_error).
+    Unmapped,
 }
 
 impl DecodedText {
@@ -298,6 +303,8 @@ impl DecodedText {
             Self::Char(ch) => ignorable(*ch),
             Self::Shared(text) => text.is_empty() || text.chars().all(ignorable),
             Self::Owned(text) => text.is_empty() || text.chars().all(ignorable),
+            // Unmapped is not "ignorable": the glyph keeps its advance.
+            Self::Unmapped => false,
         }
     }
 
@@ -574,8 +581,9 @@ impl ContentInterpreter {
             || column_length(trm.a, trm.b).min(column_length(trm.c, trm.d)),
             |metrics| metrics.effective_size,
         );
+        let unmapped = matches!(input.text, DecodedText::Unmapped);
         let visible = effective_size >= MIN_TEXT_SIZE
-            && !input.text.is_ignorable()
+            && (unmapped || !input.text.is_ignorable())
             && self.type3_char_depth == 0;
         if visible {
             let advance = Point::new(to_micro(next_x - base_x), to_micro(next_y - base_y));
@@ -640,6 +648,8 @@ impl ContentInterpreter {
                 })
             };
             let origin_compact = self.page.compact_origin(origin);
+            let mut glyph_flags = torcular_layout::GlyphFlags::default();
+            glyph_flags.set_unicode_map_error(unmapped);
             macro_rules! push_glyph {
                 ($ch:expr, $text:expr, $last:expr) => {
                     let advance = if $last { advance } else { Point::ZERO };
@@ -659,7 +669,7 @@ impl ContentInterpreter {
                         } else {
                             TextDirection::Ltr
                         },
-                        flags: torcular_layout::GlyphFlags::default(),
+                        flags: glyph_flags,
                         text_flags,
                     });
                     self.page.bboxes.push(input.bbox_tight);
@@ -691,6 +701,12 @@ impl ContentInterpreter {
                         let last = characters.peek().is_none();
                         push_glyph!(ch, GlyphText::char(ch), last);
                     }
+                }
+                DecodedText::Unmapped => {
+                    // Advance-only glyph: no character reaches the text layer,
+                    // but the ink keeps its width for the translation budget.
+                    let id = self.page.empty_text_id();
+                    push_glyph!('\u{0}', GlyphText::id(id), true);
                 }
             }
         }

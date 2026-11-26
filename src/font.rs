@@ -2510,6 +2510,7 @@ impl Font {
             DecodedText::Char(ch) => ch.to_string(),
             DecodedText::Shared(text) => text.to_string(),
             DecodedText::Owned(text) => text,
+            DecodedText::Unmapped => String::new(),
         }
     }
 
@@ -2520,6 +2521,7 @@ impl Font {
             DecodedText::Char(ch) => Some(ch),
             DecodedText::Shared(text) => text.chars().next(),
             DecodedText::Owned(text) => text.chars().next(),
+            DecodedText::Unmapped => None,
         }
     }
 
@@ -2591,7 +2593,7 @@ impl Font {
             // example_055 character grid draws bytes 0x00-0x1F); emitting the
             // raw code (previous behaviour) and pdf.js's fallback characters
             // are both inventions.
-            DecodedText::Owned(String::new())
+            DecodedText::Unmapped
         } else {
             match code as u8 {
                 0 => DecodedText::Char('\u{FFFD}'),
@@ -2840,6 +2842,8 @@ impl Font {
                             DecodedText::Char(ch) => decoded.push(ch),
                             DecodedText::Shared(text) => decoded.push_str(&text),
                             DecodedText::Owned(text) => decoded.push_str(&text),
+                            // A code with no character contributes nothing here.
+                            DecodedText::Unmapped => {}
                         }
                     }
                 }
@@ -2928,6 +2932,7 @@ impl Font {
                     }
                     DecodedText::Shared(text) => text.as_ref() == &*target,
                     DecodedText::Owned(text) => text.as_str() == &*target,
+                    DecodedText::Unmapped => false,
                 };
                 if matches {
                     return Some(code);
@@ -6552,8 +6557,13 @@ cleartomark
             .clone();
         let font = Font::from_dict(&doc, &dict);
         // WinAnsi 0x0E is unmapped: the code has no character (the built-in
-        // 'ffi' must not leak through an explicit base encoding).
+        // 'ffi' must not leak through an explicit base encoding), but it stays
+        // an advance-only glyph for the layout's width budget.
         assert_eq!(font.decode(0x0E, 1), "");
+        assert!(matches!(
+            font.decode_text(0x0E, 1),
+            DecodedText::Unmapped
+        ));
     }
 
     #[test]
