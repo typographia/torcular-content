@@ -290,6 +290,17 @@ pub enum DecodedText {
 }
 
 impl DecodedText {
+    /// True when the text is a non-empty run of white-space: a word boundary
+    /// even if the layout gate drops the glyph.
+    pub fn is_whitespace(&self) -> bool {
+        match self {
+            Self::Char(ch) => ch.is_whitespace(),
+            Self::Shared(text) => !text.is_empty() && text.chars().all(char::is_whitespace),
+            Self::Owned(text) => !text.is_empty() && text.chars().all(char::is_whitespace),
+            Self::Unmapped => false,
+        }
+    }
+
     /// True when the text carries no visible character: empty, or only
     /// zero-width format marks.
     pub fn is_ignorable(&self) -> bool {
@@ -417,6 +428,11 @@ pub struct ContentInterpreter {
     /// sees only the Type3 character that showed it (CPDF_Type3Char renders
     /// the form outside the page object list).
     pub(crate) type3_char_depth: usize,
+    /// A whitespace glyph was dropped since the last visible glyph (size gate
+    /// or an empty show).  pdf.js keeps the same page-global "last two
+    /// characters" state (saveLastChar) so two words stay separated even when
+    /// the glyph itself never reaches the text layer.
+    pending_space: bool,
 }
 
 impl ContentInterpreter {
@@ -432,6 +448,7 @@ impl ContentInterpreter {
             font_ids: FxHashMap::default(),
             font_ptr_ids: FxHashMap::default(),
             type3_char_depth: 0,
+            pending_space: false,
         }
     }
 
@@ -585,6 +602,11 @@ impl ContentInterpreter {
         let visible = effective_size >= MIN_TEXT_SIZE
             && (unmapped || !input.text.is_ignorable())
             && self.type3_char_depth == 0;
+        if !visible && !unmapped && input.text.is_whitespace() {
+            // The glyph is not recorded (e.g. a degenerate [0 0 0 1 0 0]
+            // matrix), but it still separates two words.
+            self.pending_space = true;
+        }
         if visible {
             let advance = Point::new(to_micro(next_x - base_x), to_micro(next_y - base_y));
             let origin = Point::new(to_micro(origin_x), to_micro(origin_y));
@@ -648,6 +670,7 @@ impl ContentInterpreter {
                 })
             };
             let origin_compact = self.page.compact_origin(origin);
+            let mut pending_space = std::mem::take(&mut self.pending_space);
             let mut glyph_flags = torcular_layout::GlyphFlags::default();
             glyph_flags.set_unicode_map_error(unmapped);
             macro_rules! push_glyph {
@@ -657,6 +680,11 @@ impl ContentInterpreter {
                     let advance_id = self.page.compact_advance(advance);
                     let pen_delta = self.page.compact_pen(pen_value, advance);
                     let text_flags = torcular_layout::text_flags_for_char($ch);
+                    let mut flags = glyph_flags;
+                    if pending_space {
+                        flags.set_synthetic_space_before(true);
+                        pending_space = false;
+                    }
                     self.page.glyphs.push(GlyphCompact {
                         text: $text,
                         origin: origin_compact,
@@ -669,7 +697,7 @@ impl ContentInterpreter {
                         } else {
                             TextDirection::Ltr
                         },
-                        flags: glyph_flags,
+                        flags,
                         text_flags,
                     });
                     self.page.bboxes.push(input.bbox_tight);
