@@ -782,6 +782,11 @@ pub struct Interpreter {
     pending_tj: Option<f64>,
     text_clip: Vec<PathSegment>,
     path: Vec<PathSegment>,
+    /// User→page matrix in force when the current path began.  PDF path
+    /// coordinates are painted with the CTM at paint time (all reference
+    /// engines rotate a path after a later `cm`), so the page-space buffer
+    /// is re-mapped by `current ∘ begin⁻¹` when it is emitted.
+    path_ctm: Option<Matrix>,
     current_point: Option<Point>,
     subpath_start: Option<Point>,
     fill: [f32; 4],
@@ -1006,6 +1011,7 @@ impl Interpreter {
             pending_tj: None,
             text_clip: Vec::new(),
             path: Vec::new(),
+            path_ctm: None,
             current_point: None,
             subpath_start: None,
             fill: [0.0, 0.0, 0.0, 1.0],
@@ -1294,6 +1300,7 @@ impl Interpreter {
         self.fill_shading_pattern = None;
         self.stroke_shading_pattern = None;
         self.path.clear();
+        self.path_ctm = None;
         self.pending_clip = None;
         self.current_point = None;
         self.subpath_start = None;
@@ -1479,6 +1486,7 @@ impl Interpreter {
         let saved_stack = std::mem::take(&mut self.stack);
         let saved_font = self.current_font.clone();
         let saved_path = std::mem::take(&mut self.path);
+        let saved_path_ctm = self.path_ctm.take();
         let saved_pending = self.pending_clip.take();
         let saved_glyphs = self.core.page.glyphs.len();
         let saved_text_matrix = self.core.text_matrix;
@@ -1516,6 +1524,7 @@ impl Interpreter {
         self.stack = saved_stack;
         self.current_font = saved_font;
         self.path = saved_path;
+        self.path_ctm = saved_path_ctm;
         self.pending_clip = saved_pending;
         self.core.page.glyphs.truncate(saved_glyphs);
         self.core.text_matrix = saved_text_matrix;
@@ -1597,6 +1606,7 @@ impl Interpreter {
         let saved_text_state = self.core.text_state;
         let saved_font = self.current_font.clone();
         let saved_path = std::mem::take(&mut self.path);
+        let saved_path_ctm = self.path_ctm.take();
         let saved_pending_clip = self.pending_clip.take();
         let saved_current_point = self.current_point;
         let saved_subpath_start = self.subpath_start;
@@ -1660,6 +1670,7 @@ impl Interpreter {
         self.core.text_state = saved_text_state;
         self.current_font = saved_font;
         self.path = saved_path;
+        self.path_ctm = saved_path_ctm;
         self.pending_clip = saved_pending_clip;
         self.current_point = saved_current_point;
         self.subpath_start = saved_subpath_start;
@@ -1705,6 +1716,7 @@ impl Interpreter {
         let saved_text_state = self.core.text_state;
         let saved_font = self.current_font.clone();
         let saved_path = std::mem::take(&mut self.path);
+        let saved_path_ctm = self.path_ctm.take();
         let saved_pending_clip = self.pending_clip.take();
         let saved_current_point = self.current_point;
         let saved_subpath_start = self.subpath_start;
@@ -1915,6 +1927,7 @@ impl Interpreter {
         self.core.text_state = saved_text_state;
         self.current_font = saved_font;
         self.path = saved_path;
+        self.path_ctm = saved_path_ctm;
         self.pending_clip = saved_pending_clip;
         self.current_point = saved_current_point;
         self.subpath_start = saved_subpath_start;
@@ -2851,6 +2864,7 @@ impl Interpreter {
             }
             "m" => {
                 if let Some(point) = self.path_point(&operands, 0) {
+                    self.note_path_start();
                     self.path.push(PathSegment::MoveTo(point));
                     self.current_point = Some(point);
                     self.subpath_start = Some(point);
@@ -2858,6 +2872,7 @@ impl Interpreter {
             }
             "l" => {
                 if let Some(point) = self.path_point(&operands, 0) {
+                    self.note_path_start();
                     self.path.push(PathSegment::LineTo(point));
                     self.current_point = Some(point);
                 }
@@ -2867,6 +2882,7 @@ impl Interpreter {
                 let control2 = self.path_point(&operands, 2);
                 let to = self.path_point(&operands, 4);
                 if let (Some(control1), Some(control2), Some(to)) = (control1, control2, to) {
+                    self.note_path_start();
                     self.path.push(PathSegment::CubicTo {
                         control1,
                         control2,
@@ -2881,6 +2897,7 @@ impl Interpreter {
                 if let (Some(control1), Some(control2), Some(to)) =
                     (self.current_point, control2, to)
                 {
+                    self.note_path_start();
                     self.path.push(PathSegment::CubicTo {
                         control1,
                         control2,
@@ -2893,6 +2910,7 @@ impl Interpreter {
                 let control1 = self.path_point(&operands, 0);
                 let to = self.path_point(&operands, 2);
                 if let (Some(control1), Some(to)) = (control1, to) {
+                    self.note_path_start();
                     self.path.push(PathSegment::CubicTo {
                         control1,
                         control2: to,
@@ -2935,16 +2953,23 @@ impl Interpreter {
                     });
                 }
                 self.path.clear();
+                self.path_ctm = None;
                 self.current_point = None;
                 self.subpath_start = None;
             }
             "W" | "W*" => {
                 if !self.path.is_empty() {
-                    self.pending_clip = Some((
-                        path_bbox(&self.path),
-                        self.path.clone(),
-                        operator == "W*",
-                    ));
+                    let mut path = self.path.clone();
+                    if let Some(start) = self.path_ctm {
+                        if let Some(delta) =
+                            start.inverse().map(|inverse| inverse.then(self.core.ctm))
+                        {
+                            if delta != Matrix::IDENTITY {
+                                transform_segments(&mut path, delta);
+                            }
+                        }
+                    }
+                    self.pending_clip = Some((path_bbox(&path), path, operator == "W*"));
                 }
             }
             "sh" => {
@@ -3499,6 +3524,16 @@ impl Interpreter {
         ))
     }
 
+    /// Remembers the user→page matrix in force when the path starts.  The
+    /// whole path is re-mapped to the CTM at paint time (see emit_path):
+    /// pdfium, MuPDF, Ghostscript and pdf.js all rotate a path built before
+    /// a later `cm` (corpus/fx/matrix/bug_cm_rotate.pdf).
+    fn note_path_start(&mut self) {
+        if self.path.is_empty() && self.path_ctm.is_none() {
+            self.path_ctm = Some(self.core.ctm);
+        }
+    }
+
     fn close_path(&mut self) {
         if self.subpath_start.is_some() && !matches!(self.path.last(), Some(PathSegment::Close)) {
             self.path.push(PathSegment::Close);
@@ -3507,6 +3542,7 @@ impl Interpreter {
     }
 
     fn rectangle_path(&mut self, operands: &[Object]) {
+        self.note_path_start();
         let Some(x) = number(operands, 0) else {
             return;
         };
@@ -3546,7 +3582,15 @@ impl Interpreter {
         if self.path.is_empty() {
             return;
         }
-        let segments = std::mem::take(&mut self.path);
+        let paint_ctm = self.core.ctm;
+        let mut segments = std::mem::take(&mut self.path);
+        if let Some(start) = self.path_ctm.take() {
+            if let Some(delta) = start.inverse().map(|inverse| inverse.then(paint_ctm)) {
+                if delta != Matrix::IDENTITY {
+                    transform_segments(&mut segments, delta);
+                }
+            }
+        }
         let bbox = path_bbox(&segments);
         let shading_pattern = fill.then(|| self.fill_shading_pattern.clone()).flatten();
         let pattern = fill.then(|| self.fill_pattern.clone()).flatten();
@@ -5034,6 +5078,21 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
         };
         if !has_view_intent {
             states.insert(*id, true);
+            continue;
+        }
+        // pdfium checks the OCG's /Usage View /ViewState before the
+        // configuration and returns it directly (cpdf_occontext.cpp:151-173),
+        // so a usage state overrides /BaseState, /ON and /OFF.
+        let view_state = dict
+            .get_deref(b"Usage", doc)
+            .ok()
+            .and_then(|usage| usage.as_dict().ok())
+            .and_then(|usage| usage.get_deref(b"View", doc).ok())
+            .and_then(|view| view.as_dict().ok())
+            .and_then(|view| view.get_deref(b"ViewState", doc).ok())
+            .and_then(|state| state.as_name().ok().map(Vec::from));
+        if let Some(state) = view_state {
+            states.insert(*id, state == b"ON");
         }
     }
 
@@ -15789,6 +15848,28 @@ fn fill_rect_op(rect: Rect, color: [f32; 4], blend: BlendMode) -> DrawOp {
     }
 }
 
+fn transform_segments(segments: &mut [PathSegment], delta: Matrix) {
+    let map = |point: Point| {
+        let (x, y) = delta.apply_xy(point.x as f64 / 1_000_000.0, point.y as f64 / 1_000_000.0);
+        Point::new(to_micro(x), to_micro(y))
+    };
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => *point = map(*point),
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                *control1 = map(*control1);
+                *control2 = map(*control2);
+                *to = map(*to);
+            }
+            PathSegment::Close => {}
+        }
+    }
+}
+
 fn path_bbox(segments: &[PathSegment]) -> Rect {
     let mut points = Vec::new();
     for segment in segments {
@@ -21144,6 +21225,133 @@ end
         let (_layout, display_list) = interpreter.finish_page();
         // Only "design" paints (6 glyph paths); the plain OCG stays off.
         assert_eq!(display_list.ops.len(), 6, "ops: {}", display_list.ops.len());
+    }
+
+    #[test]
+    fn a_path_built_before_a_cm_is_stroked_with_the_paint_time_ctm() {
+        // bug_cm_rotate.pdf: constructing a path and then changing the CTM
+        // before S still rotates the path; pdfium, MuPDF, Ghostscript and
+        // pdf.js agree.  The first path is the control (painted under the
+        // identity CTM), the second is the same square painted after a 45°
+        // cm.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 0 0 0 RG 100 20 m 140 20 l 140 60 l 100 60 l h S Q               q 0 0 0 RG 100 20 m 140 20 l 140 60 l 100 60 l h               0.70710678 0.70710678 -0.70710678 0.70710678 0 0 cm S Q"
+                .to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        let paths: Vec<_> = display_list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Path { bbox, .. } => Some(*bbox),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths.len(), 2, "ops: {}", display_list.ops.len());
+        let pt = |value: i64| value as f64 / 1_000_000.0;
+        // Control: the square stays where it was built.
+        assert!((pt(paths[0].left) - 100.0).abs() < 0.01);
+        assert!((pt(paths[0].top) - 60.0).abs() < 0.01);
+        // Rotated 45° about the origin: left 28.28, top 141.42.
+        assert!((pt(paths[1].left) - 28.284).abs() < 0.02, "{:?}", paths[1]);
+        assert!((pt(paths[1].bottom) - 84.853).abs() < 0.02, "{:?}", paths[1]);
+        assert!((pt(paths[1].top) - 141.421).abs() < 0.02, "{:?}", paths[1]);
+    }
+
+    #[test]
+    fn ocg_usage_view_state_overrides_the_configuration() {
+        // pdfium reads /Usage /View /ViewState before /BaseState, /ON and
+        // /OFF and returns it directly (cpdf_occontext.cpp:151-173).
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let usage_on = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"UsageOn".to_vec()),
+            "Usage" => dictionary! {
+                "View" => dictionary! { "ViewState" => "ON" },
+            },
+        });
+        let usage_off = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"UsageOff".to_vec()),
+            "Usage" => dictionary! {
+                "View" => dictionary! { "ViewState" => "OFF" },
+            },
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Properties" => dictionary! {
+                "P1" => Object::Reference(usage_on),
+                "P2" => Object::Reference(usage_off),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td               /OC /P1 BDC (usage-on) Tj EMC               /OC /P2 BDC (usage-off) Tj EMC ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![
+                    Object::Reference(usage_on),
+                    Object::Reference(usage_off),
+                ],
+                "D" => dictionary! { "BaseState" => "OFF", "ON" => vec![Object::Reference(usage_off)] },
+            },
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // "usage-on" is 8 glyph paths; the usage-off OCG stays hidden even
+        // though the configuration lists it in /ON.
+        assert_eq!(display_list.ops.len(), 8, "ops: {}", display_list.ops.len());
     }
 
     #[test]
