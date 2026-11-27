@@ -661,8 +661,26 @@ fn normalize_width_threshold(width: f64) -> f64 {
     }
 }
 
+/// Which annotation flags suppress painting.
+///
+/// ISO 32000-1 12.5.3: Invisible (1) and Hidden (2) are never displayed;
+/// NoView (32) is hidden on screen but may print.  pdfium's bitmap path and
+/// pdf.js ignore the flags entirely, so a caller that wants to reproduce
+/// their output can select `All`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnnotationVisibility {
+    /// Hide Invisible, Hidden and NoView (the specification's screen rule).
+    #[default]
+    Screen,
+    /// Hide Invisible and Hidden, but print NoView annotations.
+    Print,
+    /// Paint every annotation appearance, ignoring the /F bits.
+    All,
+}
+
 pub struct Interpreter {
     core: ContentInterpreter,
+    annotation_visibility: AnnotationVisibility,
     line_matrix: Matrix,
     /// Layout-only mode: no image decoding, patterns, shadings or display
     /// list.  Text geometry is identical to a full run.
@@ -1010,6 +1028,7 @@ impl Interpreter {
             pending_clip: None,
             pending_tj: None,
             text_clip: Vec::new(),
+            annotation_visibility: AnnotationVisibility::Screen,
             path: Vec::new(),
             path_ctm: None,
             current_point: None,
@@ -1046,6 +1065,12 @@ impl Interpreter {
     /// does not serialize or translate per-glyph paint data.
     pub fn set_paint_glyphs(&mut self, enabled: bool) {
         self.core.set_paint_glyphs(enabled);
+    }
+
+    /// Selects which /F bits suppress annotation painting; see
+    /// AnnotationVisibility.  Defaults to the specification's screen rule.
+    pub fn set_annotation_visibility(&mut self, visibility: AnnotationVisibility) {
+        self.annotation_visibility = visibility;
     }
 
     /// The resolver for the stream being decoded, or `None` in text-only mode
@@ -1144,8 +1169,12 @@ impl Interpreter {
                 continue;
             };
             let flags = annotation.get(b"F").and_then(Object::as_i64).unwrap_or(0);
-            // Invisible, hidden and NoView annotations do not paint on screen.
-            if flags & 0x23 != 0 {
+            let hidden = match self.annotation_visibility {
+                AnnotationVisibility::Screen => flags & 0x23 != 0,
+                AnnotationVisibility::Print => flags & 0x03 != 0,
+                AnnotationVisibility::All => false,
+            };
+            if hidden {
                 continue;
             }
             let Some(mut rect) = annotation.get_deref(b"Rect", doc).ok().and_then(|object| {
@@ -10640,7 +10669,12 @@ fn generated_annotation_appearance(
         (!values.is_empty()).then_some(values)
     };
     let background = mk_colour(b"BG");
-    let border_colour = mk_colour(b"BC");
+    // A widget with no /MK /BC still gets the viewer's form-theme border:
+    // pdfium paints a 1 pt gray (0.749) frame around an unchecked box or an
+    // empty field, which is what makes the component visible at all
+    // (check_box_no_color.pdf).  Without this we paint nothing for /AS /Off
+    // widgets whose /N has no Off stream.
+    let border_colour = mk_colour(b"BC").or(Some(vec![0.749, 0.749, 0.749]));
     let caption = mk
         .as_ref()
         .and_then(|dict| dict.get_deref(b"CA", doc).ok())
@@ -18523,6 +18557,59 @@ end
             .map(|glyph| page.text(glyph.text))
             .collect::<String>();
         assert_eq!(text, "Regenerated");
+    }
+
+    #[test]
+    fn annotation_visibility_modes_control_invisible_and_noview() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let mut annots = Vec::new();
+        for (index, flags) in [4i64, 32, 1].into_iter().enumerate() {
+            let annot = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Square",
+                "Rect" => vec![
+                    Object::Integer(10 + index as i64 * 30),
+                    Object::Integer(10),
+                    Object::Integer(30 + index as i64 * 30),
+                    Object::Integer(30),
+                ],
+                "F" => flags,
+            });
+            annots.push(Object::Reference(annot));
+        }
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 120.into(), 60.into()],
+            "Annots" => annots,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let count = |visibility| {
+            let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+            interpreter.set_annotation_visibility(visibility);
+            interpreter.run_page(&doc, page_id).unwrap();
+            interpreter
+                .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+                .unwrap();
+            interpreter.finish_page().1.ops.len()
+        };
+        assert_eq!(count(AnnotationVisibility::Screen), 1);
+        assert_eq!(count(AnnotationVisibility::Print), 2);
+        assert_eq!(count(AnnotationVisibility::All), 3);
     }
 
     #[test]
