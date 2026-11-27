@@ -39,15 +39,22 @@ use crate::substitute::{CjkCharset, FontRequest, FontSearch, SubstituteFont};
 use crate::symbol_encoding::{MSSYMBOL, ZAPF};
 use crate::{cmap, DecodedText, Matrix};
 
-/// TrueType hinting opt-in.  Off by default: skrifa's embedded TT
-/// interpreter diverges from pdfium's FreeType build (see
-/// docs/notes/feature-gap-analysis.md), so unhinted outlines match the
-/// corpus better overall.
 /// The FreeType bridge gate: the `freetype-hinting` feature, flopped by
 /// TORCULAR_NO_FREETYPE=0 for comparison runs.
 #[cfg(feature = "freetype-hinting")]
 fn freetype_hinting_enabled() -> bool {
     std::env::var_os("TORCULAR_NO_FREETYPE").is_none()
+}
+
+/// Hint **all** TrueType outlines, not just FreeType's TRICKY faces.  This is
+/// the old A/B switch (TORCULAR_HINTING=1); the default is to hint only faces
+/// pdfium's `LoadGlyphPath` hints (cfx_face.cpp:1326-1329).
+#[cfg(feature = "freetype-hinting")]
+fn all_outline_hinting_enabled() -> bool {
+    freetype_hinting_enabled()
+        && std::env::var("TORCULAR_HINTING")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
 }
 
 /// TORCULAR_NOTDEF=1 extends the .notdef mark to composite (CID) fonts, which
@@ -1684,7 +1691,11 @@ impl Font {
                     // pdfium's glyph pipeline exactly (64px face, the size
                     // riding the transform, TT bytecode hinting).
                     #[cfg(feature = "freetype-hinting")]
-                    if is_tt && freetype_hinting_enabled() {
+                    if is_tt
+                        && freetype_hinting_enabled()
+                        && (torcular_freetype::face_is_tricky(data, 0)
+                            || all_outline_hinting_enabled())
+                    {
                         if std::env::var_os("TORCULAR_FT_DEBUG").is_some() {
                             std::eprintln!("ft: gid={gid} size={size} len={}", data.len());
                         }
@@ -1768,7 +1779,7 @@ impl Font {
             // coordinate pipeline (CFF substitutes load unhinted, like
             // pdfium's non-TT faces).
             #[cfg(feature = "freetype-hinting")]
-            if freetype_hinting_enabled() {
+            if all_outline_hinting_enabled() {
                 let gid = match FontRef::from_index(substitute.raw_data(), substitute.face_index())
                 {
                     Ok(font) => self
