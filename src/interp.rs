@@ -1148,7 +1148,7 @@ impl Interpreter {
             if flags & 0x23 != 0 {
                 continue;
             }
-            let Some(rect) = annotation.get_deref(b"Rect", doc).ok().and_then(|object| {
+            let Some(mut rect) = annotation.get_deref(b"Rect", doc).ok().and_then(|object| {
                 let array = object.as_array().ok()?;
                 let values = array
                     .iter()
@@ -1173,6 +1173,19 @@ impl Interpreter {
             }) else {
                 continue;
             };
+            // pdfium's GenerateTextAP enlarges a /Text annotation to 20x20
+            // for its generated icon (cpdf_generateap.cpp:1239-1243); the
+            // placement and the /Rect clip follow that box.
+            if annotation.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Text")
+                && !has_normal_appearance(doc, annotation)
+            {
+                rect = Rect::new(
+                    rect.left,
+                    rect.bottom,
+                    rect.left + 20_000_000,
+                    rect.bottom + 20_000_000,
+                );
+            }
             let (form, bbox) = if need_appearances {
                 generated_annotation_appearance(doc, annotation, rect, acroform, search)
             } else {
@@ -5043,19 +5056,70 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
         .ok()
         .and_then(|object| object.as_array().ok())
     {
-        for pair in pairs.chunks(2) {
-            let (Some(id), Some(state)) = (
-                pair.first().and_then(|item| item.as_reference().ok()),
-                pair.get(1).and_then(|item| item.as_name().ok()),
-            ) else {
+        let mut index = 0;
+        while index < pairs.len() {
+            let entry = &pairs[index];
+            // pdfium's AS reader takes an entry dictionary, matches /Event,
+            // requires the OCG in /OCGs and reads /View << /ViewState >> for
+            // the viewer context (cpdf_occontext.cpp:114-140).
+            let dict = match entry {
+                Object::Dictionary(dict) => Some(dict),
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                _ => None,
+            };
+            if let Some(dict) = dict {
+                index += 1;
+                let event = dict
+                    .get(b"Event")
+                    .and_then(Object::as_name)
+                    .unwrap_or(b"View");
+                if event != b"View" {
+                    continue;
+                }
+                let Some(ocgs) = dict
+                    .get_deref(b"OCGs", doc)
+                    .ok()
+                    .and_then(|object| object.as_array().ok())
+                else {
+                    continue;
+                };
+                let Some(view) = dict
+                    .get_deref(b"View", doc)
+                    .ok()
+                    .and_then(|object| object.as_dict().ok())
+                else {
+                    // No /View state for this event: pdfium leaves the
+                    // configuration state alone (cpdf_occontext.cpp:130-138).
+                    continue;
+                };
+                let view_state = view
+                    .get_deref(b"ViewState", doc)
+                    .ok()
+                    .and_then(|state| state.as_name().ok().map(Vec::from));
+                let on = match view_state.as_deref() {
+                    Some(state) => state != b"OFF",
+                    None => true,
+                };
+                for ocg in ocgs {
+                    if let Ok(id) = ocg.as_reference() {
+                        states.insert(id, on);
+                    }
+                }
                 continue;
-            };
-            let on = match state {
-                b"ON" => true,
-                b"OFF" => false,
-                _ => continue,
-            };
-            states.insert(id, on);
+            }
+            // The legacy pair form [ocg /ON|/OFF ...].
+            if let Ok(id) = entry.as_reference() {
+                if let Some(state) = pairs.get(index + 1).and_then(|item| item.as_name().ok()) {
+                    if state == b"ON" {
+                        states.insert(id, true);
+                    } else if state == b"OFF" {
+                        states.insert(id, false);
+                    }
+                }
+                index += 2;
+                continue;
+            }
+            index += 1;
         }
     }
     // pdfium's HasIntent(.., "View", "View") rejects an /Intent that names
@@ -6339,6 +6403,78 @@ fn annotation_dash_string(doc: &Document, annotation: &torcular_syntax::Dictiona
 /// the reference build builds their appearance (cpdf_appearancegenerator.
 /// cpp:93-97) but paints nothing, so these subtypes stay blank without a
 /// stored /AP — see tools/pdfium-annot-shapes.py.
+
+/// pdfium's GenerateTextAP (cpdf_generateap.cpp:1234-1251) moves a /Text
+/// annotation to a 20x20 square at its /Rect lower-left and paints the
+/// standard comment icon there: yellow fill, 1 pt black border, a speech
+/// bubble with a 4 pt tail and three inner rules.
+fn generated_text_note_appearance(
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Option<(FormData, Rect)> {
+    let mut left = rect.left as f64 / 1_000_000.0 + 0.5;
+    let mut bottom = rect.bottom as f64 / 1_000_000.0 + 0.5;
+    let mut right = rect.right as f64 / 1_000_000.0 - 0.5;
+    let mut top = rect.top as f64 / 1_000_000.0 - 0.5;
+    bottom += 4.0;
+    if right <= left || top <= bottom {
+        return None;
+    }
+    let (mut content, resources) =
+        generated_appearance_state(annotation, BlendMode::Normal);
+    content.push_str("1 1 0 rg 0 0 0 RG 1 w ");
+    let tip_left = left + 4.0;
+    let tip_right = tip_left + 4.0;
+    let tip_bottom = bottom - 4.0;
+    let middle = (tip_left + tip_right) / 2.0;
+    content.push_str(&format!(
+        "{} {} m {} {} l {} {} l {} {} l {} {} l {} {} l {} {} l h ",
+        appearance_number(left),
+        appearance_number(bottom),
+        appearance_number(left),
+        appearance_number(top),
+        appearance_number(right),
+        appearance_number(top),
+        appearance_number(right),
+        appearance_number(bottom),
+        appearance_number(tip_right),
+        appearance_number(bottom),
+        appearance_number(middle),
+        appearance_number(tip_bottom),
+        appearance_number(tip_left),
+        appearance_number(bottom),
+    ));
+    let line_left = left + 2.0;
+    let line_right = right - 2.0;
+    if line_right > line_left {
+        let step = (top - bottom) / 4.0;
+        for index in 1..=3 {
+            let y = top - step * index as f64;
+            content.push_str(&format!(
+                "{} {} m {} {} l ",
+                appearance_number(line_left),
+                appearance_number(y),
+                appearance_number(line_right),
+                appearance_number(y),
+            ));
+        }
+    }
+    content.push_str("B*");
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(rect),
+            group: None,
+            resources,
+            own_resources: true,
+            page_fallback: false,
+        },
+        rect,
+    ))
+}
+
 fn generated_shape_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
@@ -6347,6 +6483,7 @@ fn generated_shape_appearance(
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
     match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
+        b"Text" => generated_text_note_appearance(annotation, rect),
         b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts, search),
         b"Ink" => generated_ink_appearance(doc, annotation),
         b"Highlight" | b"Underline" | b"Squiggly" | b"StrikeOut" => {
@@ -10340,6 +10477,18 @@ fn generated_appearance_maps(
         extgstates: Arc::new(extgstates),
         ..ResourceMaps::default()
     }
+}
+
+fn has_normal_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> bool {
+    annotation
+        .get_deref(b"AP", doc)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+        .and_then(|appearance| appearance.get_deref(b"N", doc).ok())
+        .is_some()
 }
 
 fn stored_annotation_appearance(
@@ -18377,6 +18526,76 @@ end
     }
 
     #[test]
+    fn text_annotation_without_ap_generates_the_note_icon() {
+        // pdfium GenerateTextAP: a /Text annotation without /AP becomes a
+        // 20x20 comment icon at the /Rect lower-left, yellow fill + black
+        // 1 pt border (cpdf_generateap.cpp:1234-1251).
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![10.into(), 10.into(), 40.into(), 30.into()],
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Annots" => vec![Object::Reference(annot_id)],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        fn paths(ops: &[DrawOp], out: &mut Vec<(torcular_layout::Rect, Option<[f32; 4]>, Option<[f32; 4]>)>) {
+            for op in ops {
+                match op {
+                    DrawOp::Path { bbox, fill, stroke, .. } => out.push((*bbox, *fill, *stroke)),
+                    DrawOp::Group { ops, .. }
+                    | DrawOp::CmykGroup { cmy: ops, .. }
+                    | DrawOp::SoftMask { ops, .. }
+                    | DrawOp::Clip { ops, .. } => paths(ops, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        paths(&display_list.ops, &mut found);
+        let icon = found
+            .into_iter()
+            .find(|(bbox, fill, _)| {
+                fill.is_some_and(|fill| fill[0] == 1.0 && fill[1] == 1.0 && fill[2] == 0.0)
+                    && (bbox.left as f64 / 1_000_000.0 - 10.5).abs() < 0.01
+            })
+            .expect("the note icon should paint");
+        let pt = |value: i64| value as f64 / 1_000_000.0;
+        // The 20 pt design box at (10,10); the stroked outline is inset by
+        // half the 1 pt border and the tail reaches the box bottom.
+        assert!((pt(icon.0.left) - 10.5).abs() < 0.01);
+        assert!((pt(icon.0.bottom) - 10.5).abs() < 0.01);
+        assert!((pt(icon.0.right) - 29.5).abs() < 0.01);
+        assert!((pt(icon.0.top) - 29.5).abs() < 0.01);
+        assert_eq!(icon.1.map(|fill| fill[0..3].to_vec()), Some(vec![1.0, 1.0, 0.0]));
+        assert_eq!(icon.2.map(|stroke| stroke[0..3].to_vec()), Some(vec![0.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn widget_without_as_uses_its_value_state() {
         // A merged field/widget often has /V but no /AS.  The selected
         // appearance is /V's state (pdfium cpdf_annot.cpp:133-142), not Off.
@@ -21352,6 +21571,66 @@ end
         // "usage-on" is 8 glyph paths; the usage-off OCG stays hidden even
         // though the configuration lists it in /ON.
         assert_eq!(display_list.ops.len(), 8, "ops: {}", display_list.ops.len());
+    }
+
+    #[test]
+    fn ocg_as_view_state_overrides_base_state() {
+        // pdfium's AS entry dictionary form: /Event /View, /OCGs, and
+        // /View << /ViewState >> (cpdf_occontext.cpp:114-140).
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let ocg = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"AS".to_vec()),
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Properties" => dictionary! { "P1" => Object::Reference(ocg) },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td /OC /P1 BDC (design) Tj EMC ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![Object::Reference(ocg)],
+                "D" => dictionary! {
+                    "BaseState" => "OFF",
+                    "AS" => vec![Object::Dictionary(dictionary! {
+                        "Event" => "View",
+                        "OCGs" => vec![Object::Reference(ocg)],
+                        "View" => dictionary! { "ViewState" => "ON" },
+                    })],
+                },
+            },
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        assert_eq!(display_list.ops.len(), 6, "ops: {}", display_list.ops.len());
     }
 
     #[test]
