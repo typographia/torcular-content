@@ -10271,20 +10271,26 @@ fn stored_annotation_appearance(
         .and_then(|object| object.as_dict().ok())?;
     let normal = appearance.get_deref(b"N", doc).ok()?;
     let stream = match normal {
-        Object::Dictionary(states) => appearance_state(doc, annotation)
-            .and_then(|state| states.get(&state).ok())
-            .and_then(|value| dereference_stream(doc, value))
-            .or_else(|| {
-                states
-                    .get(b"Off")
-                    .ok()
-                    .and_then(|value| dereference_stream(doc, value))
-            })
-            .or_else(|| {
-                states
-                    .iter()
-                    .find_map(|(_, value)| dereference_stream(doc, value))
-            }),
+        Object::Dictionary(states) => match appearance_state(doc, annotation) {
+            // A named state that is absent from /N has no appearance.  Do not
+            // borrow another state's stream: a widget with /AS /Off and only
+            // a /Yes stream would otherwise paint the checked mark while it
+            // is off (check_box_no_color.pdf).
+            Some(state) => states
+                .get(&state)
+                .ok()
+                .and_then(|value| dereference_stream(doc, value)),
+            // No state at all: keep the historical Off/first fallback.
+            None => states
+                .get(b"Off")
+                .ok()
+                .and_then(|value| dereference_stream(doc, value))
+                .or_else(|| {
+                    states
+                        .iter()
+                        .find_map(|(_, value)| dereference_stream(doc, value))
+                }),
+        },
         _ => dereference_stream(doc, normal),
     }?;
     let mut cache = ResourceCache::default();
@@ -18340,6 +18346,80 @@ end
         assert_eq!(texts.concat(), "On", "got {texts:?}");
     }
 
+
+    #[test]
+    fn widget_off_state_does_not_borrow_the_yes_appearance() {
+        // check_box_no_color.pdf: /AS /Off but /N only carries a /Yes stream.
+        // A named state missing from /N has no appearance; falling back to
+        // the dictionary's first entry painted the check mark on an
+        // unchecked box while pdfium and pdf.js paint nothing there.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let yes_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                "Resources" => resources_id,
+            },
+            b"BT /F1 12 Tf 2 5 Td (Yes) Tj ET".to_vec(),
+        ));
+        let ap_id = doc.add_object(dictionary! {
+            "N" => dictionary! { "Yes" => Object::Reference(yes_id) },
+        });
+        let widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Btn",
+            "Rect" => vec![10.into(), 10.into(), 110.into(), 30.into()],
+            "AS" => Object::Name(b"Off".to_vec().into()),
+            "AP" => Object::Reference(ap_id),
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => vec![Object::Reference(widget_id)],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter
+            .run_annotations(&doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let page = interpreter.finish();
+        let texts = page
+            .glyphs
+            .iter()
+            .map(|glyph| page.text(glyph.text))
+            .collect::<Vec<_>>();
+        assert!(
+            !texts.iter().any(|text| text == "Yes"),
+            "the Off state borrowed the Yes appearance: {texts:?}"
+        );
+    }
 
     #[test]
     fn square_annotation_without_ap_is_generated() {
