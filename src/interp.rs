@@ -4623,6 +4623,74 @@ impl Interpreter {
         self.showed_since_eol = true;
     }
 
+    /// Paints one positioned text run that did not come from a content
+    /// stream (the XFA template layout).  The run is shaped with `font`
+    /// (already resolved through the substitute path), then goes through the
+    /// exact glyph/marking path a `Tj` would: the glyphs enter
+    /// `LayoutPage` (text, search, item lines, translate) and the paint ops
+    /// come from the same outline/bitmap emitters.
+    ///
+    /// `origin_x`/`baseline` are page-space points; `color` is sRGB.
+    pub fn draw_xfa_text(
+        &mut self,
+        font: &Arc<Font>,
+        size: f64,
+        origin_x: f64,
+        baseline: f64,
+        text: &str,
+        color: [u8; 4],
+    ) {
+        if text.is_empty() || size <= 0.0 {
+            return;
+        }
+        let Some(pieces) = font.encode_text_pieces(text) else {
+            return;
+        };
+        let saved_state = self.core.text_state;
+        let saved_matrix = self.core.text_matrix;
+        let saved_ctm = self.core.ctm;
+        let saved_font = self.current_font.take();
+        let saved_fill = self.fill;
+        let saved_space = self.fill_space.clone();
+        let saved_showed = self.showed_since_eol;
+        self.core.text_state = TextState {
+            font_size: size,
+            ..TextState::default()
+        };
+        self.core.ctm = Matrix::IDENTITY;
+        self.core.text_matrix = Matrix::translate(origin_x, baseline);
+        self.fill = [
+            f32::from(color[0]) / 255.0,
+            f32::from(color[1]) / 255.0,
+            f32::from(color[2]) / 255.0,
+            1.0,
+        ];
+        self.fill_space = PdfColorSpace::Rgb { icc: None };
+        self.current_font = Some(Arc::clone(font));
+        // One text object per run: glyph grouping never joins two fields.
+        self.core.text_object = self.core.text_object.wrapping_add(1);
+        for piece in pieces {
+            match piece {
+                crate::font::TextPiece::Codes(bytes) => {
+                    self.core.show_object = self.core.show_object.wrapping_add(1);
+                    self.show_string(&bytes);
+                }
+                crate::font::TextPiece::Gap(advance) => {
+                    let dx = advance / 1000.0 * size;
+                    self.core.text_matrix =
+                        Matrix::translate(dx, 0.0).then(self.core.text_matrix);
+                }
+            }
+        }
+        self.core.text_state = saved_state;
+        self.core.text_matrix = saved_matrix;
+        self.core.ctm = saved_ctm;
+        self.current_font = saved_font;
+        self.fill = saved_fill;
+        self.fill_space = saved_space;
+        self.showed_since_eol = saved_showed;
+    }
+
     #[inline]
     fn show_code(
         &mut self,

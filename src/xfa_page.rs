@@ -1,0 +1,546 @@
+//! XFA template painting for pages whose content stream is only the
+//! "Please wait..." fallback.
+//!
+//! The geometry comes from torcular_xfa::layout; this module only turns the
+//! layout IR into the page's normal marks.  Text goes through
+//! Interpreter::draw_xfa_text, which reuses the content interpreter's font
+//! substitution, encoding and glyph rasterisation, so XFA fields land in the
+//! same LayoutPage as page text (text extraction, search, item lines and
+//! translation all see them).
+//!
+//! Only documents whose form model is XFA *and* whose page content stream is
+//! the placeholder are replaced.  A page with real content keeps it: the
+//! "content background + XFA foreground" combination is not handled here.
+//! Scripts and FormCalc are never executed; the layout reports them as
+//! warnings.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use torcular_layout::{LayoutPage, PageBox};
+use torcular_render::DisplayList;
+use torcular_syntax::lopdf::{dictionary, Document};
+use torcular_syntax::ObjectId;
+use torcular_xfa::layout::{
+    self, TextMeasure, XfaBox, XfaEdgeStyle, XfaFont, XfaItem, XfaItemKind, XfaLayoutPage,
+    XfaTextRun,
+};
+use torcular_xfa::{FormModel, XfaError, XfaForm};
+
+use crate::font::Font;
+use crate::substitute::FontSearch;
+use crate::Interpreter;
+
+/// What a page needs from the XFA painter.
+#[derive(Debug)]
+pub enum XfaPaintOutcome {
+    /// Not an XFA-owned page, or the content stream is not the placeholder.
+    NotXfa,
+    /// The XFA template was painted; the page content stream was not run.
+    Painted { warnings: Vec<String> },
+    /// The document is XFA-owned but the template could not be laid out.
+    /// The caller should fall back to the content stream and report this.
+    Failed(String),
+}
+
+/// A finished XFA page: the normal layout + display list pair the renderer
+/// and the text layer consume.
+#[derive(Debug)]
+pub struct XfaPageRender {
+    pub layout: LayoutPage,
+    pub display_list: DisplayList,
+    pub warnings: Vec<String>,
+}
+
+/// The XFA page's placeholder text.  The checked-in dynamic-XFA corpus ships
+/// one 960-byte content stream that prints this and nothing else; a page that
+/// carries real marks keeps them.
+fn is_fallback_content(document: &Document, page_id: ObjectId) -> bool {
+    let content = document.get_page_content(page_id);
+    content.len() <= 2048
+        && content
+            .windows(b"Please wait".len())
+            .any(|window| window.eq_ignore_ascii_case(b"Please wait"))
+}
+
+/// True when the page is an XFA-owned page whose stream only holds the
+/// fallback text.
+pub fn page_is_xfa_fallback(document: &Document, page_id: ObjectId) -> bool {
+    torcular_xfa::form_model(document) == FormModel::Xfa
+        && XfaForm::from_document(document).ok().flatten().is_some()
+        && is_fallback_content(document, page_id)
+}
+
+/// Fonts for XFA typefaces, resolved through the ordinary substitute path.
+///
+/// XFA names a typeface ("Myriad Pro") but embeds nothing; a family the host
+/// cannot supply falls back to the default sans, the same direction pdfium's
+/// font mapper takes for an unknown family.  Widths and glyph outlines then
+/// come from the same face, so centre/right alignment and the painter agree.
+struct XfaFonts<'a> {
+    search: &'a FontSearch,
+    document: Document,
+    cache: RefCell<HashMap<(String, bool, bool), Arc<Font>>>,
+}
+
+impl<'a> XfaFonts<'a> {
+    fn new(search: &'a FontSearch) -> Self {
+        Self {
+            search,
+            document: Document::new(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn resolve(&self, spec: &XfaFont) -> Arc<Font> {
+        let key = (spec.family.clone(), spec.bold, spec.italic);
+        if let Some(font) = self.cache.borrow().get(&key) {
+            return Arc::clone(font);
+        }
+        let font = Arc::new(self.build(&spec.family, spec.bold, spec.italic));
+        self.cache.borrow_mut().insert(key, Arc::clone(&font));
+        font
+    }
+
+    fn build(&self, family: &str, bold: bool, italic: bool) -> Font {
+        let family = {
+            let trimmed = family.trim();
+            if trimmed.is_empty() {
+                "Helvetica"
+            } else {
+                trimmed
+            }
+        };
+        let mut named = family.to_string();
+        match (bold, italic) {
+            (true, true) => named.push_str(",BoldItalic"),
+            (true, false) => named.push_str(",Bold"),
+            (false, true) => named.push_str(",Italic"),
+            (false, false) => {}
+        }
+        let font = self.load(&named);
+        if font.substitute.is_none() && !font.is_embedded() {
+            // Unknown typeface: pdfium falls back to the default sans rather
+            // than painting nothing (cfx_fontmapper.cpp, GetDefaultFont).
+            let mut fallback = String::from("Helvetica");
+            match (bold, italic) {
+                (true, true) => fallback.push_str(",BoldItalic"),
+                (true, false) => fallback.push_str(",Bold"),
+                (false, true) => fallback.push_str(",Italic"),
+                (false, false) => {}
+            }
+            return self.load(&fallback);
+        }
+        font
+    }
+
+    fn load(&self, base_font: &str) -> Font {
+        let dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => base_font,
+        };
+        Font::from_dict_with_search(&self.document, &dict, self.search)
+    }
+
+    /// Advances for one text run in points.
+    fn run_width(&self, text: &str, spec: &XfaFont) -> f64 {
+        let font = self.resolve(spec);
+        let code_len = usize::from(font.code_len.clamp(1, 4));
+        let mut units = 0.0;
+        match font.encode_text_pieces(text) {
+            Some(pieces) => {
+                for piece in pieces {
+                    match piece {
+                        crate::font::TextPiece::Codes(bytes) => {
+                            for chunk in bytes.chunks(code_len) {
+                                let code = chunk
+                                    .iter()
+                                    .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                                units += font.width(code) * font.font_matrix_a;
+                            }
+                        }
+                        crate::font::TextPiece::Gap(advance) => units += advance / 1000.0,
+                    }
+                }
+            }
+            None => units = text.chars().count() as f64 * 0.5,
+        }
+        units * spec.size
+    }
+}
+
+impl TextMeasure for XfaFonts<'_> {
+    fn width(&self, text: &str, font: &XfaFont) -> f64 {
+        self.run_width(text, font)
+    }
+}
+
+/// Lays out page page_number of an XFA form, mirroring
+/// torcular_xfa::layout::layout_page but with the real substitute font, so
+/// centre/right alignment and the painter use the same advances.
+fn layout_page_with_fonts<'a>(
+    form: &XfaForm,
+    page_number: u32,
+    page_count: u32,
+    search: &'a FontSearch,
+) -> Result<(XfaLayoutPage, XfaFonts<'a>), XfaError> {
+    let fonts = XfaFonts::new(search);
+    let page = layout::layout_page(form, page_number, page_count, &fonts)?;
+    Ok((page, fonts))
+}
+
+/// Paints the XFA template into interpreter when the page is an XFA-owned
+/// fallback page.  The caller still runs the content stream and annotations
+/// for every other outcome.
+pub fn paint_xfa_page(
+    interpreter: &mut Interpreter,
+    document: &Document,
+    page_id: ObjectId,
+    page_number: u32,
+    search: &FontSearch,
+) -> XfaPaintOutcome {
+    if !page_is_xfa_fallback(document, page_id) {
+        return XfaPaintOutcome::NotXfa;
+    }
+    let Ok(Some(form)) = XfaForm::from_document(document) else {
+        return XfaPaintOutcome::NotXfa;
+    };
+    let page_count = document.get_pages().len().max(1) as u32;
+    let (page, fonts) = match layout_page_with_fonts(&form, page_number, page_count, search) {
+        Ok(result) => result,
+        Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
+    };
+    for item in &page.items {
+        paint_item(interpreter, &fonts, item);
+    }
+    XfaPaintOutcome::Painted {
+        warnings: page.warnings,
+    }
+}
+
+/// Convenience entry: the whole XFA page as (LayoutPage, DisplayList).
+///
+/// Equivalent to building an interpreter, calling paint_xfa_page and then
+/// finish_page().  Ok(None) means the page is not an XFA fallback page.
+pub fn layout_xfa_page(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+    page_box: &PageBox,
+    search: &FontSearch,
+    paint_glyphs: bool,
+) -> Result<Option<XfaPageRender>, XfaError> {
+    if !page_is_xfa_fallback(document, page_id) {
+        return Ok(None);
+    }
+    let mut interpreter =
+        Interpreter::for_page_with_search(document, page_id, page_index, page_box.clone(), search);
+    interpreter.set_paint_glyphs(paint_glyphs);
+    let warnings = match paint_xfa_page(&mut interpreter, document, page_id, page_index, search) {
+        XfaPaintOutcome::Painted { warnings } => warnings,
+        XfaPaintOutcome::NotXfa => return Ok(None),
+        XfaPaintOutcome::Failed(message) => {
+            return Err(XfaError::Malformed(message));
+        }
+    };
+    let (layout, display_list) = interpreter.finish_page();
+    Ok(Some(XfaPageRender {
+        layout,
+        display_list,
+        warnings,
+    }))
+}
+
+fn paint_item(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, item: &XfaItem) {
+    match item.kind {
+        XfaItemKind::Border => paint_border(interpreter, item),
+        XfaItemKind::Text => {
+            if let Some(run) = &item.text {
+                paint_text(interpreter, fonts, run);
+            }
+        }
+        // Barcodes and images are reported by the layout warnings; M2 paints
+        // neither.
+        XfaItemKind::Barcode | XfaItemKind::Image => {}
+    }
+}
+
+fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaTextRun) {
+    let font = fonts.resolve(&run.font);
+    // The line box top is font independent; the baseline comes from the face
+    // the painter actually uses.
+    let baseline = run.rect.top - font.ascent * run.font.size;
+    interpreter.draw_xfa_text(
+        &font,
+        run.font.size,
+        run.origin_x,
+        baseline,
+        &run.text,
+        run.font.color,
+    );
+}
+
+/// Paints a widget/draw border.
+///
+/// Solid edges are a centred stroke.  The 3-D styles follow
+/// CXFA_Rectangle::StrokeLowered/StrokeRaised (cxfa_rectangle.cpp:420-470):
+/// a band inside the box, light on the top/left and dark on the bottom/right.
+/// The goldens (Acrobat) place the light band on top/left for lowered, which
+/// is the opposite assignment from pdfium's own painter; the golden is the
+/// content reference for appearance, so the colours follow it.
+fn paint_border(interpreter: &mut Interpreter, item: &XfaItem) {
+    if item.ui.as_deref() == Some("checkMark") {
+        paint_check_mark(interpreter, item.rect);
+        return;
+    }
+    let rect = item.rect;
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, rect, fill);
+    }
+    let thickness = item.edge_thickness.max(0.5);
+    match item.edge {
+        Some(XfaEdgeStyle::Solid) => {
+            push_stroke(&mut ops, rect, [0x80, 0x80, 0x80, 0xFF], thickness);
+        }
+        Some(XfaEdgeStyle::Lowered) => {
+            push_band(&mut ops, rect, thickness, false);
+            push_band(&mut ops, deflate(rect, thickness), thickness, true);
+        }
+        Some(XfaEdgeStyle::Raised) => {
+            push_band(&mut ops, rect, thickness, true);
+            push_band(&mut ops, deflate(rect, thickness), thickness, false);
+        }
+        Some(XfaEdgeStyle::Etched) => {
+            push_band(&mut ops, rect, thickness, true);
+            push_band(&mut ops, deflate(rect, thickness), thickness, false);
+        }
+        Some(XfaEdgeStyle::Engraved) => {
+            push_band(&mut ops, rect, thickness, false);
+            push_band(&mut ops, deflate(rect, thickness), thickness, true);
+        }
+        None => {}
+    }
+    if !ops.is_empty() {
+        let _ = interpreter.run(ops.as_bytes());
+    }
+}
+
+fn paint_check_mark(interpreter: &mut Interpreter, rect: XfaBox) {
+    let inset = 2.0f64.min(rect.width() / 4.0).min(rect.height() / 4.0);
+    let left = rect.left + inset;
+    let right = rect.right - inset;
+    let bottom = rect.bottom + inset;
+    let top = rect.top - inset;
+    let ops = format!(
+        "q 0 0 0 RG 1 w {left:.4} {bottom:.4} m {right:.4} {top:.4} l S \
+         {left:.4} {top:.4} m {right:.4} {bottom:.4} l S Q"
+    );
+    let _ = interpreter.run(ops.as_bytes());
+}
+
+fn push_fill(ops: &mut String, rect: XfaBox, color: [u8; 4]) {
+    ops.push_str(&format!(
+        "q {:.4} {:.4} {:.4} rg {:.4} {:.4} {:.4} {:.4} re f Q\n",
+        f64::from(color[0]) / 255.0,
+        f64::from(color[1]) / 255.0,
+        f64::from(color[2]) / 255.0,
+        rect.left,
+        rect.bottom,
+        rect.width(),
+        rect.height(),
+    ));
+}
+
+fn push_stroke(ops: &mut String, rect: XfaBox, color: [u8; 4], width: f64) {
+    ops.push_str(&format!(
+        "q {:.4} {:.4} {:.4} RG {width:.4} w {:.4} {:.4} {:.4} {:.4} re S Q\n",
+        f64::from(color[0]) / 255.0,
+        f64::from(color[1]) / 255.0,
+        f64::from(color[2]) / 255.0,
+        rect.left,
+        rect.bottom,
+        rect.width(),
+        rect.height(),
+    ));
+}
+
+/// One 3-D edge band: four thin rectangles just inside rect.
+/// top_left_light puts the light colour on the top/left (lowered in the
+/// goldens) and the dark colour on the bottom/right.
+fn push_band(ops: &mut String, rect: XfaBox, thickness: f64, top_left_light: bool) {
+    let light = [0xC0, 0xC0, 0xC0, 0xFF];
+    let dark = [0x80, 0x80, 0x80, 0xFF];
+    let (top_left, bottom_right) = if top_left_light {
+        (light, dark)
+    } else {
+        (dark, light)
+    };
+    let w = rect.width();
+    let h = rect.height();
+    let t = thickness.min(w / 2.0).min(h / 2.0);
+    if t <= 0.0 {
+        return;
+    }
+    let bars = [
+        // top, left, width, height, colour
+        (rect.left, rect.top - t, w, t, top_left),
+        (rect.left, rect.bottom, t, h - 2.0 * t, top_left),
+        (rect.left + t, rect.bottom, w - 2.0 * t, t, bottom_right),
+        (
+            rect.right - t,
+            rect.bottom + t,
+            t,
+            h - 2.0 * t,
+            bottom_right,
+        ),
+    ];
+    for (left, bottom, width, height, color) in bars {
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        push_fill(
+            ops,
+            XfaBox {
+                left,
+                bottom,
+                right: left + width,
+                top: bottom + height,
+            },
+            color,
+        );
+    }
+}
+
+fn deflate(rect: XfaBox, amount: f64) -> XfaBox {
+    XfaBox {
+        left: rect.left + amount,
+        bottom: rect.bottom + amount,
+        right: (rect.right - amount).max(rect.left + amount),
+        top: (rect.top - amount).max(rect.bottom + amount),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torcular_layout::PageBox;
+    use torcular_syntax::lopdf::{dictionary, Document, Object, Stream};
+
+    const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="TextField1" x="189pt" y="189pt" w="100pt" h="20pt">
+            <ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui>
+            <font typeface="Myriad Pro"/>
+            <margin topInset="2pt" bottomInset="2pt" leftInset="2pt" rightInset="2pt"/>
+            <para vAlign="middle"/>
+            <caption reserve="60pt"><para vAlign="middle"/><value><text>Text Field</text></value></caption>
+            <value><text>abcdefg</text></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#;
+
+    fn document(content: &[u8]) -> (Document, ObjectId) {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {},
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, TEMPLATE.as_bytes().to_vec())),
+            ]),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "NeedsRendering" => true,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        (document, page_id)
+    }
+
+    #[test]
+    fn fallback_page_paints_fields_into_the_text_layer() {
+        let (document, page_id) = document(b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        assert!(page_is_xfa_fallback(&document, page_id));
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let items = page.layout.text_items();
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert!(texts.contains(&"Text Field"), "captions: {texts:?}");
+        assert!(texts.contains(&"abcdefg"), "values: {texts:?}");
+        assert!(!page.display_list.ops.is_empty());
+    }
+
+    #[test]
+    fn page_with_real_content_is_not_replaced() {
+        let (document, page_id) = document(b"0 0 100 100 re f");
+        assert!(!page_is_xfa_fallback(&document, page_id));
+        assert!(layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .is_none());
+    }
+
+    #[test]
+    fn acroform_page_is_not_replaced() {
+        let (mut document, page_id) = document(b"Please wait...");
+        // A non-signature /Fields entry means the widget tree owns the form.
+        let field_id = document
+            .add_object(dictionary! { "FT" => "Tx", "T" => Object::string_literal(b"x".to_vec()) });
+        let root = document
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .unwrap();
+        let catalog = document.get_dictionary_mut(root).unwrap();
+        let acroform_id = catalog
+            .get(b"AcroForm")
+            .and_then(Object::as_reference)
+            .unwrap();
+        let acroform = document.get_dictionary_mut(acroform_id).unwrap();
+        acroform.set("Fields", vec![Object::Reference(field_id)]);
+        assert!(!page_is_xfa_fallback(&document, page_id));
+    }
+}
