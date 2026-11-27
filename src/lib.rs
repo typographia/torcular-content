@@ -29,6 +29,7 @@ pub mod structure;
 pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
+pub mod xfa_page;
 
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
@@ -45,6 +46,7 @@ pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use spans::{scan_text_spans, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
+pub use xfa_page::{layout_xfa_page, paint_xfa_page, page_is_xfa_fallback, XfaPageRender, XfaPaintOutcome};
 
 use torcular_layout::{
     FontId, GlyphCompact, GlyphPaint, GlyphStyle, GlyphText, LayoutPage, Point, Rect,
