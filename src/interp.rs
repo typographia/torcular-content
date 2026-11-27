@@ -5014,6 +5014,29 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
             states.insert(id, on);
         }
     }
+    // pdfium's HasIntent(.., "View", "View") rejects an /Intent that names
+    // neither View nor All, and LoadOCGState then returns true before the
+    // config is consulted (cpdf_occontext.cpp:139-142): Design-intent
+    // content paints in a viewer even under /BaseState /OFF.  pdf.js hides
+    // it; the corpus golden follows pdfium (octest.pdf).
+    for id in &all {
+        let Ok(dict) = doc.get_dictionary(*id) else {
+            continue;
+        };
+        let has_view_intent = match dict.get_deref(b"Intent", doc).ok() {
+            None => true,
+            Some(Object::Name(name)) => name == b"View" || name == b"All",
+            Some(Object::Array(items)) => items.iter().any(|item| {
+                item.as_name()
+                    .is_ok_and(|name| name == b"View" || name == b"All")
+            }),
+            _ => true,
+        };
+        if !has_view_intent {
+            states.insert(*id, true);
+        }
+    }
+
     let hidden_names = states
         .iter()
         .filter(|(_, on)| !**on)
@@ -21054,6 +21077,73 @@ end
             "ops: {}",
             display_list.ops.len()
         );
+    }
+
+    #[test]
+    fn ocg_with_design_intent_is_visible_under_base_state_off() {
+        // octest.pdf: /BaseState /OFF plus an OCG with /Intent [/Design].
+        // pdfium's HasIntent(.., "View", "View") is false for that group, and
+        // LoadOCGState then returns true before consulting the config
+        // (cpdf_occontext.cpp:139-142), so its Design-intent content paints.
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let design = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Design".to_vec()),
+            "Intent" => vec![Object::Name(b"Design".to_vec().into())],
+        });
+        let plain = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Plain".to_vec()),
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Properties" => dictionary! {
+                "P1" => Object::Reference(design),
+                "P2" => Object::Reference(plain),
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td               /OC /P1 BDC (design) Tj EMC               /OC /P2 BDC (plain) Tj EMC ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![
+                    Object::Reference(design),
+                    Object::Reference(plain),
+                ],
+                "D" => dictionary! { "BaseState" => "OFF" },
+            },
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let (_layout, display_list) = interpreter.finish_page();
+        // Only "design" paints (6 glyph paths); the plain OCG stays off.
+        assert_eq!(display_list.ops.len(), 6, "ops: {}", display_list.ops.len());
     }
 
     #[test]
