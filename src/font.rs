@@ -4722,6 +4722,47 @@ mod tests {
         fn close(&mut self) {}
     }
 
+    #[cfg(feature = "freetype-hinting")]
+    #[test]
+    fn tricky_font_outline_uses_freetype_hinting() {
+        // Same 4.9 KB Liberation Sans subset twice, only the family name
+        // differs: "cpop Test" is in FreeType's hard-coded TRICKY list, the
+        // other is not.  The TRICKY face must take the FreeType hinted
+        // outline; the ordinary face keeps skrifa's unhinted one.
+        let tricky = include_bytes!("../../torcular-freetype/tests/data/tricky.ttf");
+        let plain = include_bytes!("../../torcular-freetype/tests/data/nontricky.ttf");
+        let font = |data: &[u8]| Font {
+            font_data: Some(Arc::new(data.to_vec())),
+            code_len: 1,
+            ..Font::default()
+        };
+        let mut tricky_pen = RecordingPen::default();
+        assert!(font(tricky).outline_to(65, 1, 100.0, &mut tricky_pen));
+        let mut plain_pen = RecordingPen::default();
+        assert!(font(plain).outline_to(65, 1, 100.0, &mut plain_pen));
+        assert!(!tricky_pen.points.is_empty());
+        assert_ne!(
+            tricky_pen.points, plain_pen.points,
+            "the TRICKY face must not use the same unhinted outline"
+        );
+
+        let gid = torcular_freetype::glyph_index(tricky, 0, 'A').expect("glyph index");
+        let events = torcular_freetype::glyph_outline_events(tricky, gid, 100.0, true)
+            .expect("FreeType hinted outline");
+        let first = events
+            .iter()
+            .find_map(|event| match event {
+                torcular_freetype::OutlineEvent::MoveTo(x, y) => Some((*x as f32, *y as f32)),
+                _ => None,
+            })
+            .expect("move_to");
+        let point = tricky_pen.points[0];
+        assert!(
+            (point.0 - first.0).abs() < 0.01 && (point.1 - first.1).abs() < 0.01,
+            "outline {point:?} != FreeType hinted {first:?}"
+        );
+    }
+
     #[test]
     fn cff_endchar_seac_draws_base_and_accent_at_its_offset() {
         // Type 2 charstrings: base "A" is a triangle, accent "acute" a small
