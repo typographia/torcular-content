@@ -291,9 +291,35 @@ fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaText
 /// is the opposite assignment from pdfium's own painter; the golden is the
 /// content reference for appearance, so the colours follow it.
 fn paint_border(interpreter: &mut Interpreter, item: &XfaItem) {
-    if item.ui.as_deref() == Some("checkMark") {
-        paint_check_mark(interpreter, item.rect);
-        return;
+    if let Some(ui) = item.ui.as_deref() {
+        if let Some(mark) = ui.strip_prefix("checkMark:") {
+            paint_check_mark(interpreter, item.rect, mark);
+            return;
+        }
+        match ui {
+            // Older layout IR: a bare checkMark meant a cross.
+            "checkMark" => {
+                paint_check_mark(interpreter, item.rect, "cross");
+                return;
+            }
+            "comboButton" => {
+                paint_combo_button(interpreter, item);
+                return;
+            }
+            "checkButton:round" => {
+                paint_round_border(interpreter, item);
+                return;
+            }
+            "choiceRow" => {
+                if let Some(fill) = item.fill {
+                    let mut ops = String::new();
+                    push_fill(&mut ops, item.rect, fill);
+                    let _ = interpreter.run(ops.as_bytes());
+                }
+                return;
+            }
+            _ => {}
+        }
     }
     let rect = item.rect;
     let mut ops = String::new();
@@ -328,17 +354,192 @@ fn paint_border(interpreter: &mut Interpreter, item: &XfaItem) {
     }
 }
 
-fn paint_check_mark(interpreter: &mut Interpreter, rect: XfaBox) {
-    let inset = 2.0f64.min(rect.width() / 4.0).min(rect.height() / 4.0);
-    let left = rect.left + inset;
-    let right = rect.right - inset;
-    let bottom = rect.bottom + inset;
-    let top = rect.top - inset;
-    let ops = format!(
-        "q 0 0 0 RG 1 w {left:.4} {bottom:.4} m {right:.4} {top:.4} l S \
-         {left:.4} {top:.4} m {right:.4} {bottom:.4} l S Q"
-    );
+/// One check/cross/circle/diamond/square/star sign.
+///
+/// CFWL_CheckBoxTP::DrawCheckSign deflates the widget box by a quarter of
+/// its width and height before drawing (cfwl_checkboxtp.cpp:225-249), and
+/// the cross is a 1 pt stroke through the sign rect (ib.:80-97).  The mark
+/// attribute picks the shape (cxfa_ffcheckbutton.cpp:64-100).
+fn paint_check_mark(interpreter: &mut Interpreter, rect: XfaBox, mark: &str) {
+    let inset_x = rect.width() / 4.0;
+    let inset_y = rect.height() / 4.0;
+    let sign = XfaBox {
+        left: rect.left + inset_x,
+        bottom: rect.bottom + inset_y,
+        right: rect.right - inset_x,
+        top: rect.top - inset_y,
+    };
+    let ops = match mark {
+        "circle" => ellipse_ops(sign, Some([0, 0, 0, 0xFF]), 0.0),
+        "square" => {
+            format!(
+                "q 0 g {:.4} {:.4} {:.4} {:.4} re f Q",
+                sign.left,
+                sign.bottom,
+                sign.width(),
+                sign.height()
+            )
+        }
+        "diamond" => diamond_ops(sign),
+        "star" => star_ops(sign),
+        "check" => {
+            let width = (sign.height() * 0.18).max(1.0);
+            let left = sign.left + sign.width() * 0.08;
+            let elbow_x = sign.left + sign.width() * 0.36;
+            let elbow_y = sign.bottom + sign.height() * 0.12;
+            let right = sign.right - sign.width() * 0.06;
+            let top = sign.bottom + sign.height() * 0.98;
+            format!(
+                "q 0 g 1 J 1 j {width:.4} w {left:.4} {:.4} m {elbow_x:.4} {elbow_y:.4} l {right:.4} {top:.4} l S Q",
+                sign.bottom + sign.height() * 0.55
+            )
+        }
+        // "cross" and any unknown mark.
+        _ => format!(
+            "q 0 g 1 w {:.4} {:.4} m {:.4} {:.4} l S {:.4} {:.4} m {:.4} {:.4} l S Q",
+            sign.left,
+            sign.bottom,
+            sign.right,
+            sign.top,
+            sign.left,
+            sign.top,
+            sign.right,
+            sign.bottom
+        ),
+    };
     let _ = interpreter.run(ops.as_bytes());
+}
+
+/// Round widget frame: the border edge as an ellipse.  pdfium strokes two
+/// half-arcs with the 3-D colours (cxfa_box.cpp:281-340); the golden ring is
+/// a single light grey line, so this paints the solid edge colour that the
+/// square path already uses.
+fn paint_round_border(interpreter: &mut Interpreter, item: &XfaItem) {
+    let rect = item.rect;
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        ops.push_str(&ellipse_ops(rect, Some(fill), 0.0));
+    }
+    ops.push_str(&ellipse_ops(rect, None, item.edge_thickness.max(0.5)));
+    let _ = interpreter.run(ops.as_bytes());
+}
+
+/// Combo-box drop-down button: normal-state fill #AFCCFB, border #CAD8F9,
+/// and the down arrow polygon from CFWL_WidgetTP::DrawArrow
+/// (cfwl_widgettp.cpp:141-213).
+fn paint_combo_button(interpreter: &mut Interpreter, item: &XfaItem) {
+    let rect = item.rect;
+    let fill = item.fill.unwrap_or([0xAF, 0xCC, 0xFB, 0xFF]);
+    let mut ops = String::new();
+    push_fill(&mut ops, rect, fill);
+    push_stroke(&mut ops, rect, [0xCA, 0xD8, 0xF9, 0xFF], 1.0);
+    let left = rect.left + (rect.width() - 9.0) / 2.0 + 0.5;
+    let top = rect.top - ((rect.height() - 6.0) / 2.0 + 0.5);
+    let points = [
+        (0.0, 1.0),
+        (4.0, 5.0),
+        (8.0, 1.0),
+        (7.0, 0.0),
+        (4.0, 3.0),
+        (1.0, 0.0),
+    ];
+    ops.push_str("q 0.3020 0.3804 0.5216 rg ");
+    for (index, (dx, dy)) in points.iter().enumerate() {
+        let operator = if index == 0 { 'm' } else { 'l' };
+        ops.push_str(&format!("{:.4} {:.4} {operator} ", left + dx, top - dy));
+    }
+    ops.push_str("h f Q\n");
+    let _ = interpreter.run(ops.as_bytes());
+}
+
+/// PDF path for an ellipse: four cubic Beziers with the standard 0.5523
+/// control-point factor.
+fn ellipse_ops(rect: XfaBox, fill: Option<[u8; 4]>, stroke_width: f64) -> String {
+    const KAPPA: f64 = 0.552_284_749_8;
+    let cx = rect.left + rect.width() / 2.0;
+    let cy = rect.bottom + rect.height() / 2.0;
+    let rx = rect.width() / 2.0;
+    let ry = rect.height() / 2.0;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let (paint, operator) = match fill {
+        Some(color) => (
+            format!(
+                "{:.4} {:.4} {:.4} rg",
+                f64::from(color[0]) / 255.0,
+                f64::from(color[1]) / 255.0,
+                f64::from(color[2]) / 255.0
+            ),
+            'f',
+        ),
+        None => (format!("0.5020 g {stroke_width:.4} w"), 'S'),
+    };
+    format!(
+        "q {paint} {:.4} {:.4} m \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c h {operator} Q",
+        cx + rx,
+        cy,
+        cx + rx,
+        cy + ky,
+        cx + kx,
+        cy + ry,
+        cx,
+        cy + ry,
+        cx - kx,
+        cy + ry,
+        cx - rx,
+        cy + ky,
+        cx - rx,
+        cy,
+        cx - rx,
+        cy - ky,
+        cx - kx,
+        cy - ry,
+        cx,
+        cy - ry,
+        cx + kx,
+        cy - ry,
+        cx + rx,
+        cy - ky,
+        cx + rx,
+        cy
+    )
+}
+
+fn diamond_ops(sign: XfaBox) -> String {
+    let cx = sign.left + sign.width() / 2.0;
+    let cy = sign.bottom + sign.height() / 2.0;
+    format!(
+        "q 0 g {cx:.4} {:.4} m {:.4} {cy:.4} l {cx:.4} {:.4} l {:.4} {cy:.4} l h f Q",
+        sign.top, sign.right, sign.bottom, sign.left
+    )
+}
+
+fn star_ops(sign: XfaBox) -> String {
+    const STAR: [(f64, f64); 10] = [
+        (0.50, 1.00),
+        (0.62, 0.62),
+        (1.00, 0.62),
+        (0.69, 0.38),
+        (0.81, 0.00),
+        (0.50, 0.24),
+        (0.19, 0.00),
+        (0.31, 0.38),
+        (0.00, 0.62),
+        (0.38, 0.62),
+    ];
+    let mut ops = String::from("q 0 g ");
+    for (index, (fx, fy)) in STAR.iter().enumerate() {
+        let x = sign.left + sign.width() * fx;
+        let y = sign.bottom + sign.height() * fy;
+        let operator = if index == 0 { 'm' } else { 'l' };
+        ops.push_str(&format!("{x:.4} {y:.4} {operator} "));
+    }
+    ops.push_str("h f Q");
+    ops
 }
 
 fn push_fill(ops: &mut String, rect: XfaBox, color: [u8; 4]) {
