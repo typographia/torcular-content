@@ -5500,6 +5500,28 @@ fn extend_fonts(
     }
 }
 
+/// Fonts reachable from one resource dictionary (a page's or a Form XObject's
+/// `/Resources`), keyed by resource name.
+///
+/// Text surgery resolves show-operator geometry from these: a form may carry
+/// fonts the page's own resource dictionary never lists.
+pub fn fonts_for_resources(
+    doc: &Document,
+    resources: &Object,
+    search: &crate::substitute::FontSearch,
+) -> BTreeMap<Vec<u8>, Font> {
+    let mut fonts = BTreeMap::new();
+    let dict = match resources {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    };
+    if let Some(dict) = dict {
+        extend_fonts(doc, dict, search, &mut fonts);
+    }
+    fonts
+}
+
 fn extend_fonts_arc(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,

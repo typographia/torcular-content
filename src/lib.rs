@@ -22,6 +22,7 @@ pub mod links;
 pub mod metadata;
 pub mod outline;
 pub mod page;
+pub mod regions;
 mod rich_break;
 pub mod standard_font_cid;
 pub mod spans;
@@ -36,14 +37,17 @@ pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};
 pub use forms::{build_submit_request, document_form_fields, FieldActions, FieldType, FormField, SubmitRequest};
 pub use interp::{
-    page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache, InterpretError,
-    Interpreter,
+    fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
+    InterpretError, Interpreter,
 };
 pub use labels::{document_page_labels, PageLabel};
 pub use links::{document_links, Link, LinkTarget};
 pub use metadata::{document_metadata, DocumentMetadata};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
+pub use regions::{
+    line_for_box, page_regions, LayoutRegion, PageRegions, RegionKind, RegionOverlap, RegionTextLine,
+};
 pub use spans::{scan_text_spans, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 pub use xfa_page::{layout_xfa_page, paint_xfa_page, page_is_xfa_fallback, XfaPageRender, XfaPaintOutcome};
