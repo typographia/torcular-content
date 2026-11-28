@@ -37,3 +37,33 @@ font.save("droid-fallback-subset.ttf")
 
 The upstream family name ("Droid Sans Fallback") is kept so the fixture reads
 like a real request; the rewrite only trims the outlines.
+
+## `noto-arabic-subset.ttf` (5.8 KB)
+
+A subset of **Noto Sans Arabic** (SIL Open Font License, see
+`../LICENSE_NOTO`) rebuilt to keep the letters of "السلام" plus the space and
+`.notdef`, with GSUB/GPOS intact so the joining forms (initial/medial/final
+and the lam-alef ligature) survive. Unit tests use it to pin that shaped
+advances differ from summing isolated-form advances; without the layout
+tables Arabic would measure like disconnected letters.
+
+Rebuild with fontTools (4.65 or newer) from
+`/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf`:
+
+```python
+from fontTools import subset
+
+options = subset.Options()
+options.hinting = False
+options.desubroutinize = True
+options.name_IDs = ["*"]
+options.notdef_outline = True
+options.recalc_bounds = True
+options.layout_features = ["*"]
+
+font = subset.load_font("NotoSansArabic-Regular.ttf", options)
+subsetter = subset.Subsetter(options=options)
+subsetter.populate(text="\u0627\u0644\u0633\u0645 ")
+subsetter.subset(font)
+font.save("noto-arabic-subset.ttf")
+```
