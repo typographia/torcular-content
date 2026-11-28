@@ -297,9 +297,11 @@ fn layout_page_with_fonts<'a>(
     page_number: u32,
     page_count: u32,
     search: &'a FontSearch,
+    bind_datasets: bool,
 ) -> Result<(XfaLayoutPage, XfaFonts<'a>), XfaError> {
     let fonts = XfaFonts::new(search);
-    let page = layout::layout_page(form, page_number, page_count, &fonts)?;
+    let page =
+        layout::layout_page_with_datasets(form, page_number, page_count, &fonts, bind_datasets)?;
     Ok((page, fonts))
 }
 
@@ -313,6 +315,20 @@ pub fn paint_xfa_page(
     page_number: u32,
     search: &FontSearch,
 ) -> XfaPaintOutcome {
+    paint_xfa_page_with_datasets(interpreter, document, page_id, page_number, search, false)
+}
+
+/// Like [paint_xfa_page], but binds field values to the static datasets
+/// packet.  `translate --xfa-datasets` uses this after the rewrite so the
+/// painted page shows the translated data instead of the template value.
+pub fn paint_xfa_page_with_datasets(
+    interpreter: &mut Interpreter,
+    document: &Document,
+    page_id: ObjectId,
+    page_number: u32,
+    search: &FontSearch,
+    bind_datasets: bool,
+) -> XfaPaintOutcome {
     if !page_is_xfa_fallback(document, page_id) {
         return XfaPaintOutcome::NotXfa;
     }
@@ -320,10 +336,11 @@ pub fn paint_xfa_page(
         return XfaPaintOutcome::NotXfa;
     };
     let page_count = document.get_pages().len().max(1) as u32;
-    let (page, fonts) = match layout_page_with_fonts(&form, page_number, page_count, search) {
-        Ok(result) => result,
-        Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
-    };
+    let (page, fonts) =
+        match layout_page_with_fonts(&form, page_number, page_count, search, bind_datasets) {
+            Ok(result) => result,
+            Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
+        };
     for item in &page.items {
         paint_item(interpreter, &fonts, item);
     }
@@ -344,13 +361,41 @@ pub fn layout_xfa_page(
     search: &FontSearch,
     paint_glyphs: bool,
 ) -> Result<Option<XfaPageRender>, XfaError> {
+    layout_xfa_page_with_datasets(
+        document,
+        page_id,
+        page_index,
+        page_box,
+        search,
+        paint_glyphs,
+        false,
+    )
+}
+
+/// Like [layout_xfa_page], with optional datasets binding.
+pub fn layout_xfa_page_with_datasets(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+    page_box: &PageBox,
+    search: &FontSearch,
+    paint_glyphs: bool,
+    bind_datasets: bool,
+) -> Result<Option<XfaPageRender>, XfaError> {
     if !page_is_xfa_fallback(document, page_id) {
         return Ok(None);
     }
     let mut interpreter =
         Interpreter::for_page_with_search(document, page_id, page_index, page_box.clone(), search);
     interpreter.set_paint_glyphs(paint_glyphs);
-    let warnings = match paint_xfa_page(&mut interpreter, document, page_id, page_index, search) {
+    let warnings = match paint_xfa_page_with_datasets(
+        &mut interpreter,
+        document,
+        page_id,
+        page_index,
+        search,
+        bind_datasets,
+    ) {
         XfaPaintOutcome::Painted { warnings } => warnings,
         XfaPaintOutcome::NotXfa => return Ok(None),
         XfaPaintOutcome::Failed(message) => {
