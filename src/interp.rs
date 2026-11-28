@@ -10680,11 +10680,37 @@ fn generated_annotation_appearance(
     acroform: Option<&torcular_syntax::Dictionary>,
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
+    generated_annotation_appearance_with(doc, annotation, rect, acroform, search, None, None)
+        .map(|generated| (generated.form, generated.bbox))
+}
+
+/// A generated widget appearance plus the `/DA` font resource name its
+/// content draws with, so a writer can reference the same object.
+struct GeneratedAppearance {
+    form: FormData,
+    bbox: Rect,
+    font_name: Vec<u8>,
+}
+
+/// The body of [`generated_annotation_appearance`], with optional overrides
+/// used when a writer regenerates a field appearance from a new value: the
+/// value replaces the inherited `/V` and the font replaces the one resolved
+/// from `/DR`.
+#[allow(clippy::too_many_arguments)]
+fn generated_annotation_appearance_with(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    acroform: Option<&torcular_syntax::Dictionary>,
+    search: &crate::substitute::FontSearch,
+    value_override: Option<&str>,
+    font_override: Option<&Font>,
+) -> Option<GeneratedAppearance> {
     // A widget inherits /FT, /Ff, /V, /DA, /MK and /BS from its field
     // through the /Parent chain (ISO 32000-1 12.7.3.1).
     let mut current = Some(annotation);
     let (mut field_type, mut flags, mut value, mut da, mut mk) =
-        (None, 0i64, None, None, None);
+        (None, 0i64, value_override.map(str::to_string), None, None);
     let mut depth = 0;
     while let Some(dict) = current {
         if depth > 32 {
@@ -10904,13 +10930,16 @@ fn generated_annotation_appearance(
     let body_right = right - 2.0 * width;
     let body_bottom = bottom + width;
     let body_top = top - width;
-    let font = free_text_font(
-        doc,
-        &parsed.font,
-        &std::collections::BTreeMap::new(),
-        acroform,
-        search,
-    );
+    let font = match font_override {
+        Some(font) => Arc::new(font.clone()),
+        None => free_text_font(
+            doc,
+            &parsed.font,
+            &std::collections::BTreeMap::new(),
+            acroform,
+            search,
+        ),
+    };
     maps.fonts.insert(parsed.font.clone(), Arc::clone(&font));
     let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
 
@@ -11164,8 +11193,8 @@ Q
         }
     }
 
-    Some((
-        FormData {
+    Some(GeneratedAppearance {
+        form: FormData {
             object_id: None,
             content: Arc::new(content.into_bytes()),
             matrix: Matrix::IDENTITY,
@@ -11175,8 +11204,106 @@ Q
             own_resources: true,
             page_fallback: false,
         },
-        rect,
-    ))
+        bbox: rect,
+        font_name: parsed.font.clone(),
+    })
+}
+
+/// A text field appearance regenerated from a new value, ready to be written
+/// as a widget's `/AP /N` form XObject.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFieldAppearance {
+    /// The form stream content, in the same page coordinate space as `/BBox`.
+    pub content: Vec<u8>,
+    /// The form `/BBox` in PDF points (the field `/Rect`).
+    pub bbox: [f64; 4],
+    /// The `/DA` font resource name the content draws with; the written
+    /// stream's `/Resources /Font` must map this name to the same face.
+    pub font_name: String,
+    /// Characters of the value the supplied face cannot encode.  A non-empty
+    /// list means the caller must not write the appearance (the value would
+    /// not match the ink).
+    pub missing_glyphs: Vec<char>,
+}
+
+/// Builds the `/AP /N` content for a text field the way the renderer
+/// generates a missing widget appearance: the same CPVT line layout, `/Q`
+/// alignment, `/MK` background and `/BS` border (`/NeedAppearances`).
+///
+/// `font` is the caller's resolved `/DA` face (from `/DR`), so the written
+/// stream can reference the same font object.  Returns `None` when the
+/// dictionary is not a text field or its `/Rect` is unusable.
+pub fn generate_text_field_appearance(
+    doc: &Document,
+    widget: &torcular_syntax::Dictionary,
+    rect: [f64; 4],
+    value: &str,
+    font: &Font,
+    acroform: Option<&torcular_syntax::Dictionary>,
+) -> Option<TextFieldAppearance> {
+    let micro = Rect::new(
+        to_micro(rect[0]),
+        to_micro(rect[1]),
+        to_micro(rect[2]),
+        to_micro(rect[3]),
+    );
+    let generated = generated_annotation_appearance_with(
+        doc,
+        widget,
+        micro,
+        acroform,
+        &crate::substitute::FontSearch::default(),
+        Some(value),
+        Some(font),
+    )?;
+    // The painted string is the value after whitespace collapsing; a password
+    // field paints asterisks, which are covered whenever the face is Latin.
+    let mut flags = 0i64;
+    let mut current = Some(widget);
+    for _ in 0..33 {
+        let Some(dict) = current else {
+            break;
+        };
+        if flags == 0 {
+            flags = dict
+                .get(b"Ff")
+                .ok()
+                .and_then(|object| object.as_i64().ok())
+                .unwrap_or(0);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+            .and_then(|id| doc.get_dictionary(id).ok());
+    }
+    let password = (flags >> 13) & 1 == 1;
+    let painted = if password {
+        "*".repeat(value.chars().count())
+    } else {
+        collapse_widget_whitespace(value)
+    };
+    // The writer's show-text path writes a literal string for a simple font
+    // and the face's codes for a composite one, so a simple font must encode
+    // the character as that same ASCII byte (WinAnsi/Standard pass through).
+    let missing_glyphs = painted
+        .chars()
+        .filter(|character| *character != '\n')
+        .filter(|character| {
+            let encoded = font.encode_text(&character.to_string());
+            if font.composite {
+                encoded.is_none()
+            } else {
+                !character.is_ascii() || encoded.as_deref() != Some(&[*character as u8])
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(TextFieldAppearance {
+        content: generated.form.content.as_ref().clone(),
+        bbox: rect,
+        font_name: String::from_utf8_lossy(&generated.font_name).into_owned(),
+        missing_glyphs,
+    })
 }
 
 /// The symbol styles a check box or radio button can show
