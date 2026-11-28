@@ -7600,6 +7600,72 @@ fn emit_free_text_border(
     content.push_str("Q\n");
 }
 
+/// The viewer's form-theme frame for a widget with no /MK /BC: a 1 pt bevel
+/// whose half-bands are light grey 242 on the top/left and dark grey 174 on
+/// the bottom/right, around an outer rim in the same dark grey
+/// (CFX_RenderDevice::DrawBorder, kBeveled branch,
+/// core/fxge/cfx_renderdevice.cpp:1468-1533).  The theme colours are the
+/// "242 top / 174 bottom" pair pdfium's reference build paints around an
+/// unchecked box or an empty field (check_box_no_color.pdf).
+///
+/// pdfium draws the border as three filled shapes: the left/top trapezoid,
+/// the right/bottom trapezoid, and the outer half-width ring.  `left` and
+/// `top` here are the outer edge of the band, so the caller passes the widget
+/// rect expanded by half the width.
+fn emit_widget_theme_bevel(content: &mut String, left: f64, bottom: f64, right: f64, top: f64) {
+    const THEME_LIGHT: [f64; 3] = [242.0 / 255.0, 242.0 / 255.0, 242.0 / 255.0];
+    const THEME_DARK: [f64; 3] = [174.0 / 255.0, 174.0 / 255.0, 174.0 / 255.0];
+    let width = 1.0;
+    let half = width / 2.0;
+    if right - left <= 2.0 * width || top - bottom <= 2.0 * width {
+        return;
+    }
+    content.push_str("q\n");
+    // Left and top half-band.
+    content.push_str(&appearance_colour_string(&THEME_LIGHT, true));
+    write_point(content, (left + half, bottom + half));
+    content.push_str(" m ");
+    write_point(content, (left + half, top - half));
+    content.push_str(" l ");
+    write_point(content, (right - half, top - half));
+    content.push_str(" l ");
+    write_point(content, (right - width, top - width));
+    content.push_str(" l ");
+    write_point(content, (left + width, top - width));
+    content.push_str(" l ");
+    write_point(content, (left + width, bottom + width));
+    content.push_str(" l f\n");
+    // Right and bottom half-band.
+    content.push_str(&appearance_colour_string(&THEME_DARK, true));
+    write_point(content, (right - half, top - half));
+    content.push_str(" m ");
+    write_point(content, (right - half, bottom + half));
+    content.push_str(" l ");
+    write_point(content, (left + half, bottom + half));
+    content.push_str(" l ");
+    write_point(content, (left + width, bottom + width));
+    content.push_str(" l ");
+    write_point(content, (right - width, bottom + width));
+    content.push_str(" l ");
+    write_point(content, (right - width, top - width));
+    content.push_str(" l f\n");
+    // Outer half-width ring, in the dark theme grey.
+    content.push_str(&appearance_colour_string(&THEME_DARK, true));
+    write_point(content, (left, bottom));
+    content.push_str(&format!(
+        " {} {} re\n",
+        appearance_number(right - left),
+        appearance_number(top - bottom)
+    ));
+    write_point(content, (left + half, bottom + half));
+    content.push_str(&format!(
+        " {} {} re f*\n",
+        appearance_number((right - left) - width),
+        appearance_number((top - bottom) - width)
+    ));
+    content.push_str("Q\n");
+}
+
 /// The reference lays a plain box out as ONE line: every run of whitespace
 /// (spaces, CR, LF, tabs) collapses to a single space and the text is never
 /// wrapped (measured with tools/pdfium-annot-freetext.py; the source's
@@ -10785,11 +10851,12 @@ fn generated_annotation_appearance_with(
         (!values.is_empty()).then_some(values)
     };
     let background = mk_colour(b"BG");
-    // A widget with no /MK /BC still gets the viewer's form-theme border:
-    // pdfium paints a 1 pt gray (0.749) frame around an unchecked box or an
-    // empty field, which is what makes the component visible at all
-    // (check_box_no_color.pdf).  Without this we paint nothing for /AS /Off
-    // widgets whose /N has no Off stream.
+    // A widget with no /MK /BC still gets the viewer's form-theme frame:
+    // pdfium draws a 1 pt bevel around an unchecked box or an empty field,
+    // which is what makes the component visible at all (check_box_no_color.pdf).
+    // Without this we paint nothing for /AS /Off widgets whose /N has no Off
+    // stream.  An explicit /MK /BC keeps the plain solid border.
+    let theme_frame = mk_colour(b"BC").is_none();
     let border_colour = mk_colour(b"BC").or(Some(vec![0.749, 0.749, 0.749]));
     let caption = mk
         .as_ref()
@@ -10872,8 +10939,19 @@ fn generated_annotation_appearance_with(
         }
     }
     if width > 0.0 && !radio_circle {
-        if let Some(border) = &border_colour {
-            let solid = matches!(style.style, FreeTextBorderStyle::Solid);
+        let solid = matches!(style.style, FreeTextBorderStyle::Solid);
+        if theme_frame && solid {
+            // The theme frame straddles the widget edge (pdfium strokes the
+            // widget rect), so shift the drawn band out by half its width.
+            let half = width / 2.0;
+            emit_widget_theme_bevel(
+                &mut content,
+                left - half,
+                bottom - half,
+                right + half,
+                top + half,
+            );
+        } else if let Some(border) = &border_colour {
             if solid {
                 let half = width / 2.0;
                 content.push_str("q\n");
@@ -19045,6 +19123,77 @@ end
         assert!(
             !texts.iter().any(|text| text == "Yes"),
             "the Off state borrowed the Yes appearance: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn widget_theme_frame_is_a_bevel_without_a_border_colour() {
+        // check_box_no_color.pdf: no /MK /BC and no /Off appearance.  pdfium's
+        // form theme paints a 1 pt bevel, light on the top/left and dark on the
+        // bottom/right, not the solid frame an explicit /MK /BC asks for.
+        let doc = Document::new();
+        let widget = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Btn",
+            "Rect" => vec![10.into(), 10.into(), 110.into(), 50.into()],
+            "AS" => Object::Name(b"Off".to_vec().into()),
+        };
+        let (form, _bbox) = generated_annotation_appearance(
+            &doc,
+            &widget,
+            Rect::new(10_000_000, 10_000_000, 110_000_000, 50_000_000),
+            None,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("a generated widget appearance");
+        let content = String::from_utf8_lossy(&form.content);
+        assert!(
+            content.contains("0.949 0.949 0.949 rg"),
+            "top/left light bevel band missing: {content}"
+        );
+        assert!(
+            content.contains("0.6824 0.6824 0.6824 rg"),
+            "bottom/right dark bevel band missing: {content}"
+        );
+        assert!(
+            !content.contains(" w\n"),
+            "the theme frame must be filled, not stroked: {content}"
+        );
+    }
+
+    #[test]
+    fn widget_explicit_border_colour_keeps_the_solid_frame() {
+        // An explicit /MK /BC is the author's colour, not the viewer theme, so
+        // it keeps the single solid ring.
+        let doc = Document::new();
+        let widget = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Btn",
+            "Rect" => vec![10.into(), 10.into(), 110.into(), 50.into()],
+            "AS" => Object::Name(b"Off".to_vec().into()),
+            "MK" => dictionary! {
+                "BC" => vec![Object::Real(0.0), Object::Real(0.0), Object::Real(0.0)],
+            },
+        };
+        let (form, _bbox) = generated_annotation_appearance(
+            &doc,
+            &widget,
+            Rect::new(10_000_000, 10_000_000, 110_000_000, 50_000_000),
+            None,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("a generated widget appearance");
+        let content = String::from_utf8_lossy(&form.content);
+        assert!(content.contains("0 0 0 RG"), "solid border missing: {content}");
+        assert!(
+            content.contains("1 w"),
+            "the solid frame keeps the 1 pt stroke: {content}"
+        );
+        assert!(
+            !content.contains("0.949 0.949 0.949 rg"),
+            "an explicit colour must not become the theme bevel: {content}"
         );
     }
 
