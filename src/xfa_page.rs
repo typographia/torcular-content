@@ -20,11 +20,11 @@ use std::sync::Arc;
 
 use torcular_layout::{LayoutPage, PageBox};
 use torcular_render::DisplayList;
-use torcular_syntax::lopdf::{dictionary, Document};
+use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
 use torcular_xfa::layout::{
     self, TextMeasure, XfaBox, XfaEdgeStyle, XfaFont, XfaItem, XfaItemKind, XfaLayoutPage,
-    XfaTextRun,
+    XfaTextRun, ASCENT_FACTOR,
 };
 use torcular_xfa::{FormModel, XfaError, XfaForm};
 
@@ -72,6 +72,9 @@ pub fn page_is_xfa_fallback(document: &Document, page_id: ObjectId) -> bool {
         && is_fallback_content(document, page_id)
 }
 
+/// Cache key for a fallback face: the character plus the requested style.
+type FallbackKey = (char, bool, bool);
+
 /// Fonts for XFA typefaces, resolved through the ordinary substitute path.
 ///
 /// XFA names a typeface ("Myriad Pro") but embeds nothing; a family the host
@@ -82,6 +85,9 @@ struct XfaFonts<'a> {
     search: &'a FontSearch,
     document: Document,
     cache: RefCell<HashMap<(String, bool, bool), Arc<Font>>>,
+    /// Faces tried for a character the run's own face cannot encode, keyed
+    /// by (character, bold, italic).
+    fallback_cache: RefCell<HashMap<FallbackKey, Option<Arc<Font>>>>,
 }
 
 impl<'a> XfaFonts<'a> {
@@ -90,6 +96,7 @@ impl<'a> XfaFonts<'a> {
             search,
             document: Document::new(),
             cache: RefCell::new(HashMap::new()),
+            fallback_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -144,31 +151,136 @@ impl<'a> XfaFonts<'a> {
         Font::from_dict_with_search(&self.document, &dict, self.search)
     }
 
+    fn load_identity(&self, base_font: &str) -> Font {
+        let descendant = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => base_font,
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => "Adobe",
+                "Ordering" => "Identity",
+                "Supplement" => 0,
+            },
+            "DW" => 1000,
+        };
+        let dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => base_font,
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Dictionary(descendant)],
+        };
+        Font::from_dict_with_search(&self.document, &dict, self.search)
+    }
+
     /// Advances for one text run in points.
     fn run_width(&self, text: &str, spec: &XfaFont) -> f64 {
-        let font = self.resolve(spec);
-        let code_len = usize::from(font.code_len.clamp(1, 4));
-        let mut units = 0.0;
-        match font.encode_text_pieces(text) {
-            Some(pieces) => {
-                for piece in pieces {
-                    match piece {
-                        crate::font::TextPiece::Codes(bytes) => {
-                            for chunk in bytes.chunks(code_len) {
-                                let code = chunk
-                                    .iter()
-                                    .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
-                                units += font.width(code) * font.font_matrix_a;
-                            }
-                        }
-                        crate::font::TextPiece::Gap(advance) => units += advance / 1000.0,
-                    }
+        text_width(&self.resolve(spec), text, spec.size)
+    }
+
+    /// A face that can encode `ch`, tried through pdfium's substitution
+    /// families for the character's script (font.rs `fallback_families`).
+    /// The run's own face is always tried first by the caller.
+    fn fallback_face(&self, spec: &XfaFont, ch: char) -> Option<Arc<Font>> {
+        let key: FallbackKey = (ch, spec.bold, spec.italic);
+        if let Some(cached) = self.fallback_cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let mut found = None;
+        'outer: for family in crate::font::fallback_families(ch) {
+            for (bold, italic) in [(spec.bold, spec.italic), (false, false)] {
+                let mut named = (*family).to_string();
+                match (bold, italic) {
+                    (true, true) => named.push_str(",BoldItalic"),
+                    (true, false) => named.push_str(",Bold"),
+                    (false, true) => named.push_str(",Italic"),
+                    (false, false) => {}
+                }
+                let font = self.load_identity(&named);
+                if font
+                    .substitute
+                    .as_ref()
+                    .is_some_and(|face| face.glyph_bbox(ch).is_some())
+                {
+                    found = Some(Arc::new(font));
+                    break 'outer;
                 }
             }
-            None => units = text.chars().count() as f64 * 0.5,
         }
-        units * spec.size
+        self.fallback_cache.borrow_mut().insert(key, found.clone());
+        found
     }
+
+    /// Splits a run the primary face cannot encode into same-face segments,
+    /// leaving every encodable character in the primary face.  Characters no
+    /// face can encode are skipped (they painted nothing before either).
+    fn split_runs(
+        &self,
+        spec: &XfaFont,
+        primary: &Arc<Font>,
+        text: &str,
+    ) -> Vec<(Arc<Font>, String)> {
+        let mut runs: Vec<(Arc<Font>, String)> = Vec::new();
+        let mut buffer = [0u8; 4];
+        for ch in text.chars() {
+            let encoded = ch.encode_utf8(&mut buffer);
+            let face = if primary.encode_text_pieces(encoded).is_some() {
+                Some(Arc::clone(primary))
+            } else {
+                self.fallback_face(spec, ch)
+            };
+            let Some(face) = face else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some((current, segment)) if Arc::ptr_eq(current, &face) => segment.push(ch),
+                _ => runs.push((face, ch.to_string())),
+            }
+        }
+        runs
+    }
+}
+
+/// Advances of a fallback segment.  The identity-composite fallback reports
+/// the CID default width (1000) for every code, so take each character's
+/// advance from the substitute face when it has one.
+fn segment_width(font: &Font, text: &str, size: f64) -> f64 {
+    if font.composite {
+        if let Some(substitute) = &font.substitute {
+            let units: f64 = text
+                .chars()
+                .map(|ch| substitute.width(ch).unwrap_or(1000.0))
+                .sum();
+            return units / 1000.0 * size;
+        }
+    }
+    text_width(font, text, size)
+}
+
+/// Advances of `text` in `font` at `size` points.  A face that cannot encode
+/// the text at all keeps the historical 0.5 em estimate.
+fn text_width(font: &Font, text: &str, size: f64) -> f64 {
+    let code_len = usize::from(font.code_len.clamp(1, 4));
+    let mut units = 0.0;
+    match font.encode_text_pieces(text) {
+        Some(pieces) => {
+            for piece in pieces {
+                match piece {
+                    crate::font::TextPiece::Codes(bytes) => {
+                        for chunk in bytes.chunks(code_len) {
+                            let code = chunk
+                                .iter()
+                                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                            units += font.width(code) * font.font_matrix_a;
+                        }
+                    }
+                    crate::font::TextPiece::Gap(advance) => units += advance / 1000.0,
+                }
+            }
+        }
+        None => units = text.chars().count() as f64 * 0.5,
+    }
+    units * size
 }
 
 impl TextMeasure for XfaFonts<'_> {
@@ -269,17 +381,48 @@ fn paint_item(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, item: &XfaIte
 
 fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaTextRun) {
     let font = fonts.resolve(&run.font);
-    // The line box top is font independent; the baseline comes from the face
-    // the painter actually uses.
-    let baseline = run.rect.top - font.ascent * run.font.size;
-    interpreter.draw_xfa_text(
-        &font,
-        run.font.size,
-        run.origin_x,
-        baseline,
-        &run.text,
-        run.font.color,
-    );
+    // Baseline inside the line box.  Static XFA text is laid out by
+    // CFGAS_TxtBreak, whose GetDisplayPos (cfgas_txtbreak.cpp:679-682) uses
+    // the ascent normalised to the font's ascent..descent span.  A widget's
+    // value and caption are painted by the FWL control, which keeps the
+    // face's raw ascent (the M3a baseline).  The layout already centred the
+    // line box, so only this intra-line offset is font dependent.
+    let span = font.ascent - font.descent;
+    let ascent = if run.role == "draw" && span > 0.0 {
+        font.ascent / span
+    } else if span > 0.0 {
+        font.ascent
+    } else {
+        ASCENT_FACTOR
+    };
+    let baseline = run.rect.top - ascent * run.font.size;
+    if font.encode_text_pieces(&run.text).is_some() {
+        interpreter.draw_xfa_text(
+            &font,
+            run.font.size,
+            run.origin_x,
+            baseline,
+            &run.text,
+            run.font.color,
+        );
+        return;
+    }
+    // A glyph the run's face lacks (a full-width colon in a Latin face) does
+    // not drop the whole string: keep the encodable characters in their own
+    // face and paint the missing ones with a fallback face, advancing by each
+    // segment's own width on the same baseline.
+    let mut origin_x = run.origin_x;
+    for (face, segment) in fonts.split_runs(&run.font, &font, &run.text) {
+        interpreter.draw_xfa_text(
+            &face,
+            run.font.size,
+            origin_x,
+            baseline,
+            &segment,
+            run.font.color,
+        );
+        origin_x += segment_width(&face, &segment, run.font.size);
+    }
 }
 
 /// Paints a widget/draw border.
