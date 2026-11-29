@@ -31,6 +31,9 @@ torcular-render = { path = "../torcular-render" }
 torcular-xfa = { path = "../torcular-xfa" }
 encoding_rs = "0.8"
 indexmap = "2"
+# Pure-Rust QR encoder for XFA barcode fields (XFA-2d).  Layout carries the
+# spec; the painter asks qrcodegen for the smallest error-corrected matrix.
+qrcodegen = "1.8"
 rustc-hash = "2.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"

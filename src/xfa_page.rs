@@ -418,10 +418,117 @@ fn paint_item(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, item: &XfaIte
                 paint_text(interpreter, fonts, run);
             }
         }
-        // Barcodes and images are reported by the layout warnings; M2 paints
-        // neither.
-        XfaItemKind::Barcode | XfaItemKind::Image => {}
+        XfaItemKind::Barcode => paint_barcode(interpreter, item),
+        // Images are reported by the layout warnings; the painter has no
+        // image-only XFA item yet.
+        XfaItemKind::Image => {}
     }
+}
+
+/// Paints a QR Code barcode inside its field box.
+///
+/// The module grid follows pdfium's `CBC_TwoDimWriter` (BC_TwoDimWriter.cpp:
+/// 25-125): the module is an integer number of points taken from
+/// `moduleWidth`/`moduleHeight` (1..=8, default 1), a one-module quiet zone
+/// surrounds the symbol, and the symbol is centred in the widget.  pdfium's
+/// fixed-size writer refuses to draw when the box is smaller than that grid;
+/// here the module shrinks to the largest integer that still fits (down to
+/// one point, and nothing when even that does not fit, like pdfium).
+///
+/// Other barcode types are left unpainted; the layout reports them as
+/// unsupported, and PDF417 needs a full encoder (XFA-2d follow-up).
+fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) {
+    let Some(barcode) = &item.barcode else {
+        return;
+    };
+    if !barcode.kind.eq_ignore_ascii_case("QRCode") || barcode.value.is_empty() {
+        return;
+    }
+    let Some(code) = qr_code(&barcode.value, qr_ecc(barcode.error_correction)) else {
+        return;
+    };
+
+    // A dark module grid one module smaller than the symbol on every side is
+    // pdfium's quiet zone (start_x_output = x + 1, BC_TwoDimWriter.cpp:107-110).
+    let modules = code.size() + 2;
+    let fit = (item.rect.width().min(item.rect.height()) / f64::from(modules)).floor();
+    if fit < 1.0 {
+        return;
+    }
+    let module = f64::from(barcode_module(barcode).min(fit as i32));
+    let size = module * f64::from(modules);
+    // pdfium centres with integer padding (left_padding_ = (width_ -
+    // output_width_) / 2, BC_TwoDimWriter.cpp:69-70), so truncate instead of
+    // leaving a half-point offset.
+    let pad_x = ((item.rect.width() - size) / 2.0).floor().max(0.0);
+    let pad_y = ((item.rect.height() - size) / 2.0).floor().max(0.0);
+    let left = item.rect.left + pad_x;
+    let top = item.rect.top - pad_y;
+
+    let mut ops = String::new();
+    // The field's own background (when declared) stays visible; the page
+    // background is the quiet zone otherwise, so do not paint an opaque white
+    // box over a bordered widget.
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, item.rect, fill);
+    }
+    for y in 0..code.size() {
+        for x in 0..code.size() {
+            if !code.get_module(x, y) {
+                continue;
+            }
+            let x0 = left + (f64::from(x) + 1.0) * module;
+            let y0 = top - (f64::from(y) + 1.0) * module;
+            push_fill(
+                &mut ops,
+                XfaBox {
+                    left: x0,
+                    bottom: y0,
+                    right: x0 + module,
+                    top: y0 + module,
+                },
+                [0, 0, 0, 0xFF],
+            );
+        }
+    }
+    if !ops.is_empty() {
+        let _ = interpreter.run(ops.as_bytes());
+    }
+}
+
+/// Smallest QR symbol that fits `value` at the requested error-correction
+/// level.  `None` when the encoder rejects the data (too long for version 40).
+fn qr_code(value: &str, ecc: qrcodegen::QrCodeEcc) -> Option<qrcodegen::QrCode> {
+    qrcodegen::QrCode::encode_text(value, ecc).ok()
+}
+
+/// XFA `errorCorrectionLevel` is 0..3 (L/M/Q/H) for QR; pdfium maps it
+/// through CBC_QRCodeWriter::Encode (BC_QRCodeWriter.cpp:46-64) and defaults
+/// to M (BC_TwoDimWriter.h:44).  Out-of-range levels already warned in the
+/// layout, so they fall back to M here.
+fn qr_ecc(level: Option<i32>) -> qrcodegen::QrCodeEcc {
+    match level {
+        Some(0) => qrcodegen::QrCodeEcc::Low,
+        Some(2) => qrcodegen::QrCodeEcc::Quartile,
+        Some(3) => qrcodegen::QrCodeEcc::High,
+        _ => qrcodegen::QrCodeEcc::Medium,
+    }
+}
+
+/// Module size in points: pdfium truncates each measurement to an integer,
+/// rejects values outside 1..=10 (leaving the 1-point default) and clamps the
+/// smaller of the two to 1..=8 (BC_Writer.cpp:13-29, BC_TwoDimWriter.cpp:34).
+fn barcode_module(barcode: &torcular_xfa::layout::XfaBarcode) -> i32 {
+    let measure = |value: Option<f64>| {
+        let points = value.map(|point| point as i32).unwrap_or(1);
+        if (1..=10).contains(&points) {
+            points
+        } else {
+            1
+        }
+    };
+    let module = measure(barcode.module_width).min(measure(barcode.module_height));
+    module.clamp(1, 8)
 }
 
 fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaTextRun) {
@@ -840,6 +947,10 @@ mod tests {
     </template>"#;
 
     fn document(content: &[u8]) -> (Document, ObjectId) {
+        document_with_template(TEMPLATE, content)
+    }
+
+    fn document_with_template(template: &str, content: &[u8]) -> (Document, ObjectId) {
         let mut document = Document::new();
         let pages_id = document.new_object_id();
         let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
@@ -862,7 +973,7 @@ mod tests {
             "Fields" => Vec::<Object>::new(),
             "XFA" => Object::Array(vec![
                 Object::string_literal(b"template".to_vec()),
-                Object::Stream(Stream::new(dictionary! {}, TEMPLATE.as_bytes().to_vec())),
+                Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
             ]),
         });
         let catalog_id = document.add_object(dictionary! {
@@ -1042,5 +1153,141 @@ mod tests {
         let acroform = document.get_dictionary_mut(acroform_id).unwrap();
         acroform.set("Fields", vec![Object::Reference(field_id)]);
         assert!(!page_is_xfa_fallback(&document, page_id));
+    }
+
+    const QR_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="QRCodeBarcode1" x="100pt" y="100pt" w="72pt" h="72pt" access="readOnly">
+            <ui><barcode type="QRCode" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in" errorCorrectionLevel="1"/></ui>
+            <value><text>1234567890</text></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#;
+
+    fn path_ops(page: &XfaPageRender) -> Vec<(i64, i64, i64, i64)> {
+        page.display_list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                torcular_render::DrawOp::Path { bbox, .. } => {
+                    Some((bbox.left, bbox.bottom, bbox.right, bbox.top))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn qr_fixture_paints_a_module_grid_inside_the_field() {
+        let (document, page_id) = document_with_template(
+            QR_TEMPLATE,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+
+        // 10 numeric characters at level M fit QR version 1 (21 modules).
+        let code = qr_code("1234567890", qr_ecc(Some(1))).expect("encode");
+        assert_eq!(code.size(), 21, "version 1 is 21 modules wide");
+        let dark = (0..code.size())
+            .flat_map(|y| (0..code.size()).map(move |x| (x, y)))
+            .filter(|&(x, y)| code.get_module(x, y))
+            .count();
+        assert!(dark > 0);
+
+        let paths = path_ops(&page);
+        assert_eq!(paths.len(), dark, "one path per dark module");
+        // moduleWidth is 1.2 pt, truncated to pdfium's 1-point module.
+        for (x0, y0, x1, y1) in &paths {
+            assert_eq!(x1 - x0, 1_000_000, "one-point module: {x0}");
+            assert_eq!(y1 - y0, 1_000_000, "one-point module: {y0}");
+        }
+        // The 21x21 symbol sits inside the 72 x 72 pt field.
+        let left = paths.iter().map(|path| path.0).min().expect("min x");
+        let bottom = paths.iter().map(|path| path.1).min().expect("min y");
+        let right = paths.iter().map(|path| path.2).max().expect("max x");
+        let top = paths.iter().map(|path| path.3).max().expect("max y");
+        assert_eq!(right - left, 21_000_000);
+        assert_eq!(top - bottom, 21_000_000);
+    }
+
+    #[test]
+    fn empty_qr_value_paints_nothing() {
+        let template = QR_TEMPLATE.replace(
+            "<value><text>1234567890</text></value>",
+            "<value><text></text></value>",
+        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(
+            path_ops(&page).is_empty(),
+            "no barcode marks for an empty value"
+        );
+        assert!(
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("has no value")),
+            "warnings: {:?}",
+            page.warnings
+        );
+    }
+
+    #[test]
+    fn pdf417_fixture_keeps_the_warning_and_paints_no_symbol() {
+        let template = QR_TEMPLATE
+            .replace(
+                "<field name=\"QRCodeBarcode1\"",
+                "<field name=\"PDF417BarCode1\"",
+            )
+            .replace(
+                r#"type="QRCode" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in" errorCorrectionLevel="1""#,
+                r#"type="pdf417" dataLength="100" moduleWidth="0.0133in"
+                         moduleHeight="0.02661in" errorCorrectionLevel="5""#,
+            );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(path_ops(&page).is_empty(), "PDF417 has no encoder yet");
+        assert!(page
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("not implemented")));
     }
 }
