@@ -67,3 +67,19 @@ subsetter.populate(text="\u0627\u0644\u0633\u0645 ")
 subsetter.subset(font)
 font.save("noto-arabic-subset.ttf")
 ```
+
+## `noto-serif-fi-liga-subset.otf` (2.7 KB)
+
+A subset of **Noto Serif CJK SC** (SIL Open Font License, see
+`../LICENSE_NOTO`) keeping only `f`, `i`, `.notdef` and the `liga` glyph those
+two characters substitute to.  A test uses it to pin that a run the shaper
+rewrites (one glyph for two characters) is *not* written as a TJ adjustment
+array; the write-back keeps a plain `Tj` for it.
+
+Rebuild with fontTools (4.65 or newer) from `../NotoSerifCJKsc-Regular.otf`:
+
+```sh
+python3 -m fontTools.subset NotoSerifCJKsc-Regular.otf \
+    --text=fi --layout-features=liga \
+    --output-file=noto-serif-fi-liga-subset.otf
+```
