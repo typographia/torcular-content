@@ -892,7 +892,14 @@ mod tests {
         let items = page.layout.text_items();
         let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
         assert!(texts.contains(&"Text Field"), "captions: {texts:?}");
-        assert!(texts.contains(&"abcdefg"), "values: {texts:?}");
+        // The 100pt field reserves a 60pt caption, so the 36pt value box
+        // wraps "abcdefg" into pieces; the characters survive in order.
+        let value: String = texts
+            .iter()
+            .copied()
+            .filter(|text| *text != "Text Field")
+            .collect();
+        assert_eq!(value, "abcdefg", "values: {texts:?}");
         assert!(!page.display_list.ops.is_empty());
     }
 
@@ -956,6 +963,48 @@ mod tests {
                 "baselines not 20pt apart: {ys:?}"
             );
         }
+    }
+
+    #[test]
+    fn wrapped_fixture_extracts_three_lines_and_flows_the_next_leaf() {
+        let path = format!(
+            "{}/tests/fixtures/xfa/wrap_multi_line.pdf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(path).expect("fixture");
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = file.document().expect("parse");
+        let page_id = *document.get_pages().values().next().expect("page");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let items = page.layout.text_items();
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "absolute bootstrap",
+                "creation dwelling",
+                "elephant familiar",
+                "After"
+            ]
+        );
+        // The 100pt draw wraps at 10pt into three lines 12pt apart; the leaf
+        // consumes 3 * 12 + 4 + 4 = 44pt, so "After" starts 44pt lower.
+        let ys: Vec<f64> = items.iter().map(|item| item.origin[1]).collect();
+        assert!((ys[0] - ys[1] - 12.0).abs() < 0.01, "baselines: {ys:?}");
+        assert!((ys[1] - ys[2] - 12.0).abs() < 0.01, "baselines: {ys:?}");
+        assert!(
+            (ys[0] - ys[3] - 44.0).abs() < 0.01,
+            "next leaf baseline: {ys:?}"
+        );
     }
 
     #[test]

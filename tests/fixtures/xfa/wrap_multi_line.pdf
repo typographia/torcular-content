@@ -1,0 +1,105 @@
+%PDF-1.3
+%‚„œ”
+1 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+/Info <<
+/Producer (MuPDF 1.29.0)
+>>
+/AcroForm 7 0 R
+/NeedsRendering true
+>>
+endobj
+2 0 obj
+<<
+/Type /Pages
+/Count 1
+/Kids [ 3 0 R ]
+>>
+endobj
+3 0 obj
+<<
+/Type /Page
+/MediaBox [ 0 0 612 792 ]
+/Rotate 0
+/Resources 4 0 R
+/Parent 2 0 R
+/Contents [ 6 0 R ]
+>>
+endobj
+4 0 obj
+<<
+/Font <<
+/helv 5 0 R
+>>
+>>
+endobj
+5 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+/Encoding /WinAnsiEncoding
+>>
+endobj
+6 0 obj
+<<
+/Length 60
+>>
+stream
+q
+BT
+1 0 0 1 72 720 Tm
+/helv 12 Tf (Please wait...) Tj
+ET
+Q
+
+endstream
+endobj
+7 0 obj
+<<
+/Fields [ ]
+/XFA [ (template) 8 0 R ]
+>>
+endobj
+8 0 obj
+<<
+/Length 720
+>>
+stream
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+  <subform name="form1" layout="tb">
+    <pageSet>
+      <pageArea name="Page1"><contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea>
+    </pageSet>
+    <subform w="576pt" h="756pt">
+      <subform name="Block" layout="tb">
+        <draw name="Wrap" w="100pt"><font size="10pt"/><margin topInset="4pt" bottomInset="4pt"/><value><text>absolute bootstrap creation dwelling elephant familiar</text></value></draw>
+        <draw name="After" w="100pt"><font size="10pt"/><margin topInset="4pt" bottomInset="4pt"/><value><text>After</text></value></draw>
+      </subform>
+    </subform>
+  </subform>
+</template>
+
+endstream
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000138 00000 n 
+0000000197 00000 n 
+0000000317 00000 n 
+0000000362 00000 n 
+0000000459 00000 n 
+0000000569 00000 n 
+0000000628 00000 n 
+trailer
+<<
+/Size 9
+/Root 1 0 R
+>>
+startxref
+1399
+%%EOF
