@@ -34,6 +34,9 @@ indexmap = "2"
 # Pure-Rust QR encoder for XFA barcode fields (XFA-2d).  Layout carries the
 # spec; the painter asks qrcodegen for the smallest error-corrected matrix.
 qrcodegen = "1.8"
+# Vendored no-std PDF417 encoder for XFA barcode fields (XFA-2d).  Upstream
+# panics on bad dimensions; `xfa_pdf417` validates the value/box first.
+pdf417 = { path = "../../vendor/pdf417" }
 rustc-hash = "2.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"

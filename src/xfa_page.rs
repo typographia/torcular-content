@@ -388,12 +388,13 @@ pub fn paint_xfa_page_with_options(
         Ok(result) => result,
         Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
     };
+    let mut warnings = page.warnings;
     for item in &page.items {
-        paint_item(interpreter, &fonts, item);
+        if let Some(warning) = paint_item(interpreter, &fonts, item) {
+            warnings.push(warning);
+        }
     }
-    XfaPaintOutcome::Painted {
-        warnings: page.warnings,
-    }
+    XfaPaintOutcome::Painted { warnings }
 }
 
 /// Convenience entry: the whole XFA page as (LayoutPage, DisplayList).
@@ -457,7 +458,11 @@ pub fn layout_xfa_page_with_datasets(
     }))
 }
 
-fn paint_item(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, item: &XfaItem) {
+fn paint_item(
+    interpreter: &mut Interpreter,
+    fonts: &XfaFonts<'_>,
+    item: &XfaItem,
+) -> Option<String> {
     match item.kind {
         XfaItemKind::Border => paint_border(interpreter, item),
         XfaItemKind::Text => {
@@ -465,10 +470,26 @@ fn paint_item(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, item: &XfaIte
                 paint_text(interpreter, fonts, run);
             }
         }
-        XfaItemKind::Barcode => paint_barcode(interpreter, item),
+        XfaItemKind::Barcode => return paint_barcode(interpreter, item),
         // Images are reported by the layout warnings; the painter has no
         // image-only XFA item yet.
         XfaItemKind::Image => {}
+    }
+    None
+}
+
+/// Paints a barcode widget.  QR and PDF417 are implemented; other symbologies
+/// are left unpainted and reported by the layout as unsupported.
+fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
+    let barcode = item.barcode.as_ref()?;
+    if barcode.kind.eq_ignore_ascii_case("QRCode") {
+        paint_qr(interpreter, item, barcode);
+        None
+    } else if barcode.kind.eq_ignore_ascii_case("pdf417") {
+        paint_pdf417(interpreter, item, barcode)
+    } else {
+        // Unknown symbologies are already reported by the layout.
+        None
     }
 }
 
@@ -481,14 +502,12 @@ fn paint_item(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, item: &XfaIte
 /// fixed-size writer refuses to draw when the box is smaller than that grid;
 /// here the module shrinks to the largest integer that still fits (down to
 /// one point, and nothing when even that does not fit, like pdfium).
-///
-/// Other barcode types are left unpainted; the layout reports them as
-/// unsupported, and PDF417 needs a full encoder (XFA-2d follow-up).
-fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) {
-    let Some(barcode) = &item.barcode else {
-        return;
-    };
-    if !barcode.kind.eq_ignore_ascii_case("QRCode") || barcode.value.is_empty() {
+fn paint_qr(
+    interpreter: &mut Interpreter,
+    item: &XfaItem,
+    barcode: &torcular_xfa::layout::XfaBarcode,
+) {
+    if barcode.value.is_empty() {
         return;
     }
     let Some(code) = qr_code(&barcode.value, qr_ecc(barcode.error_correction)) else {
@@ -541,6 +560,86 @@ fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) {
     if !ops.is_empty() {
         let _ = interpreter.run(ops.as_bytes());
     }
+}
+
+/// Paints a PDF417 symbol inside its field box.
+///
+/// The matrix comes from the validated adapter in [crate::xfa_pdf417]; this
+/// function owns the geometry.  It reuses the QR painter's rules — an integer
+/// module, a one-module quiet zone and integer centring — with one difference
+/// from pdfium: `CBC_PDF417Writer` is constructed as a non-fixed-size writer
+/// (BC_PDF417Writer.cpp:39), so it does not refuse a box that is one module too
+/// small for the quiet zone.  The quiet zone is therefore dropped (padding
+/// clamps at zero) before the field is rejected; a field that cannot hold the
+/// bare symbol only produces a warning.
+fn paint_pdf417(
+    interpreter: &mut Interpreter,
+    item: &XfaItem,
+    barcode: &torcular_xfa::layout::XfaBarcode,
+) -> Option<String> {
+    if barcode.value.is_empty() {
+        return None;
+    }
+    let module = f64::from(barcode_module(barcode));
+    let box_w = item.rect.width();
+    let box_h = item.rect.height();
+    if box_w <= 0.0 || box_h <= 0.0 {
+        return Some(format!("{}: PDF417 field has no area", item.name));
+    }
+    let max_w = (box_w / module).floor().max(0.0) as u32;
+    let max_h = (box_h / module).floor().max(0.0) as u32;
+    let symbol =
+        match crate::xfa_pdf417::encode(&barcode.value, barcode.error_correction, max_w, max_h) {
+            Ok(symbol) => symbol,
+            Err(error) => {
+                return Some(format!(
+                    "{}: PDF417 barcode {error}; no symbol painted",
+                    item.name
+                ));
+            }
+        };
+
+    let width = f64::from(symbol.width) * module;
+    // pdfium repeats the whole symbol (including its quiet zone) by the same
+    // integer height factor, so the vertical module is row_scale modules.
+    let row_module = module * f64::from(symbol.row_scale);
+    let height = f64::from(symbol.rows) * row_module;
+    let pad_x = ((box_w - (width + 2.0 * module)) / 2.0).floor().max(0.0);
+    let pad_y = ((box_h - (height + 2.0 * row_module)) / 2.0)
+        .floor()
+        .max(0.0);
+    let left = item.rect.left + pad_x;
+    let top = item.rect.top - pad_y;
+
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, item.rect, fill);
+    }
+    for y in 0..u32::from(symbol.rows) {
+        for x in 0..symbol.width {
+            if !symbol.module(x, y) {
+                continue;
+            }
+            let x0 = left + (f64::from(x) + 1.0) * module;
+            // `top` is the outer edge of the quiet zone; the first data row
+            // starts one row-scale below it so the quiet zone is symmetric.
+            let y0 = top - (f64::from(y) + 2.0) * row_module;
+            push_fill(
+                &mut ops,
+                XfaBox {
+                    left: x0,
+                    bottom: y0,
+                    right: x0 + module,
+                    top: y0 + row_module,
+                },
+                [0, 0, 0, 0xFF],
+            );
+        }
+    }
+    if !ops.is_empty() {
+        let _ = interpreter.run(ops.as_bytes());
+    }
+    None
 }
 
 /// Smallest QR symbol that fits `value` at the requested error-correction
@@ -1306,9 +1405,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pdf417_fixture_keeps_the_warning_and_paints_no_symbol() {
-        let template = QR_TEMPLATE
+    /// The pdf417 variant of [QR_TEMPLATE]: same field box, the module sizes
+    /// and level used by `barcode_test.pdf`.
+    fn pdf417_template(value: &str) -> String {
+        QR_TEMPLATE
             .replace(
                 "<field name=\"QRCodeBarcode1\"",
                 "<field name=\"PDF417BarCode1\"",
@@ -1318,7 +1418,14 @@ mod tests {
                          moduleHeight="0.0167in" errorCorrectionLevel="1""#,
                 r#"type="pdf417" dataLength="100" moduleWidth="0.0133in"
                          moduleHeight="0.02661in" errorCorrectionLevel="5""#,
-            );
+            )
+            .replace("w=\"72pt\" h=\"72pt\"", "w=\"189pt\" h=\"72pt\"")
+            .replace("<value><text>1234567890</text></value>", value)
+    }
+
+    #[test]
+    fn pdf417_fixture_paints_a_module_grid_inside_the_field() {
+        let template = pdf417_template("<value><text>1234567890</text></value>");
         let (document, page_id) =
             document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
         let page = layout_xfa_page(
@@ -1331,10 +1438,96 @@ mod tests {
         )
         .expect("layout")
         .expect("xfa page");
-        assert!(path_ops(&page).is_empty(), "PDF417 has no encoder yet");
+
+        assert!(
+            !page
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not implemented")),
+            "warnings: {:?}",
+            page.warnings
+        );
+        let symbol =
+            crate::xfa_pdf417::encode("1234567890", Some(5), 189, 72).expect("reference symbol");
+        let paths = path_ops(&page);
+        assert_eq!(
+            paths.len(),
+            symbol.dark_modules(),
+            "one path per dark module"
+        );
+        assert!(paths.len() > 0, "PDF417 must paint marks");
+        // moduleWidth 0.9576pt and moduleHeight 1.9159pt both truncate to the
+        // 1-point default; the vertical module is row_scale points (pdfium's
+        // height factor fills the field).
+        for (x0, y0, x1, y1) in &paths {
+            assert_eq!(x1 - x0, 1_000_000, "one-point module: {x0}");
+            assert_eq!(
+                y1 - y0,
+                i64::from(symbol.row_scale) * 1_000_000,
+                "row height: {y0}"
+            );
+        }
+        // The chosen symbol fits the 189pt field; only the quiet zone may be
+        // clipped on the horizontal axis.
+        let left = paths.iter().map(|path| path.0).min().expect("min x");
+        let bottom = paths.iter().map(|path| path.1).min().expect("min y");
+        let right = paths.iter().map(|path| path.2).max().expect("max x");
+        let top = paths.iter().map(|path| path.3).max().expect("max y");
+        assert!(
+            right - left <= i64::from(symbol.width) * 1_000_000,
+            "symbol width fit: {left}..{right}"
+        );
+        assert!(
+            top - bottom <= i64::from(symbol.height) * 1_000_000,
+            "symbol height fit: {bottom}..{top}"
+        );
+    }
+
+    #[test]
+    fn empty_pdf417_value_paints_nothing() {
+        let template = pdf417_template("<value><text></text></value>");
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(path_ops(&page).is_empty());
         assert!(page
             .warnings
             .iter()
-            .any(|warning| warning.contains("not implemented")));
+            .any(|warning| warning.contains("pdf417 barcode has no value")));
+    }
+
+    #[test]
+    fn pdf417_too_small_field_warns_instead_of_panicking() {
+        let template = pdf417_template("<value><text>1234567890</text></value>")
+            .replace("w=\"189pt\" h=\"72pt\"", "w=\"20pt\" h=\"8pt\"");
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(path_ops(&page).is_empty());
+        assert!(
+            page.warnings.iter().any(|warning| {
+                warning.contains("PDF417") && warning.contains("no symbol painted")
+            }),
+            "warnings: {:?}",
+            page.warnings
+        );
     }
 }

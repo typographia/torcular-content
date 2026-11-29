@@ -31,6 +31,7 @@ pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
 pub mod xfa_page;
+pub mod xfa_pdf417;
 
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
