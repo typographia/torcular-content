@@ -298,10 +298,17 @@ fn layout_page_with_fonts<'a>(
     page_count: u32,
     search: &'a FontSearch,
     bind_datasets: bool,
+    include_page_area_furniture: bool,
 ) -> Result<(XfaLayoutPage, XfaFonts<'a>), XfaError> {
     let fonts = XfaFonts::new(search);
-    let page =
-        layout::layout_page_with_datasets(form, page_number, page_count, &fonts, bind_datasets)?;
+    let page = layout::layout_page_with_options(
+        form,
+        page_number,
+        page_count,
+        &fonts,
+        bind_datasets,
+        include_page_area_furniture,
+    )?;
     Ok((page, fonts))
 }
 
@@ -329,18 +336,58 @@ pub fn paint_xfa_page_with_datasets(
     search: &FontSearch,
     bind_datasets: bool,
 ) -> XfaPaintOutcome {
+    paint_xfa_page_with_options(
+        interpreter,
+        document,
+        page_id,
+        page_number,
+        search,
+        bind_datasets,
+        true,
+    )
+}
+
+/// Like [paint_xfa_page_with_datasets], but controls whether the pageArea's
+/// own draw/field children are included.
+///
+/// `render` and `translate` pass `false` until the multi-page renderer
+/// slice: the furniture paint has no reference-validated output yet, so
+/// painting it would move the corpus page numbers.  `layout dump`/`text`
+/// pass `true`, so the page area's static text is visible to layout and text
+/// extraction.
+pub fn paint_xfa_page_with_options(
+    interpreter: &mut Interpreter,
+    document: &Document,
+    page_id: ObjectId,
+    page_number: u32,
+    search: &FontSearch,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+) -> XfaPaintOutcome {
     if !page_is_xfa_fallback(document, page_id) {
         return XfaPaintOutcome::NotXfa;
     }
     let Ok(Some(form)) = XfaForm::from_document(document) else {
         return XfaPaintOutcome::NotXfa;
     };
-    let page_count = document.get_pages().len().max(1) as u32;
-    let (page, fonts) =
-        match layout_page_with_fonts(&form, page_number, page_count, search, bind_datasets) {
-            Ok(result) => result,
-            Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
-        };
+    // The XFA page set decides how many logical pages the template has; the
+    // PDF page tree of a dynamic XFA document only carries one placeholder
+    // page, so it cannot be the page count.  `page_number` is the XFA page
+    // to lay out (the CLI maps a virtual `--page N` onto the placeholder
+    // page's object, keeping this number as the XFA page).
+    let page_count = layout::page_count(&form).unwrap_or(1).max(1);
+    let page_number = page_number.clamp(1, page_count);
+    let (page, fonts) = match layout_page_with_fonts(
+        &form,
+        page_number,
+        page_count,
+        search,
+        bind_datasets,
+        include_page_area_furniture,
+    ) {
+        Ok(result) => result,
+        Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
+    };
     for item in &page.items {
         paint_item(interpreter, &fonts, item);
     }

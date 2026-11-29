@@ -52,7 +52,8 @@ pub use spans::{scan_text_spans, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 pub use xfa_page::{
     layout_xfa_page, layout_xfa_page_with_datasets, paint_xfa_page,
-    paint_xfa_page_with_datasets, page_is_xfa_fallback, XfaPageRender, XfaPaintOutcome,
+    paint_xfa_page_with_datasets, paint_xfa_page_with_options, page_is_xfa_fallback, XfaPageRender,
+    XfaPaintOutcome,
 };
 
 use torcular_layout::{
