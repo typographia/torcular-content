@@ -897,6 +897,34 @@ mod tests {
     }
 
     #[test]
+    fn repeated_subform_fixture_extracts_three_ordered_lines() {
+        let path = format!(
+            "{}/tests/fixtures/xfa/repeat_subforms.pdf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(path).expect("fixture");
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = file.document().expect("parse");
+        let page_id = *document.get_pages().values().next().expect("page");
+        let page = layout_xfa_page_with_datasets(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        // One repeated instance per datasets element: each line is the value
+        // the instance's own node carries, in top-to-bottom order.
+        let items = page.layout.text_items();
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["A", "B", "C"]);
+    }
+
+    #[test]
     fn page_with_real_content_is_not_replaced() {
         let (document, page_id) = document(b"0 0 100 100 re f");
         assert!(!page_is_xfa_fallback(&document, page_id));

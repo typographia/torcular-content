@@ -1,0 +1,75 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 45 >>
+stream
+BT /F1 12 Tf 72 720 Td (Please wait...) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Fields [ ] /XFA [ (template) 7 0 R (datasets) 8 0 R ] >>
+endobj
+7 0 obj
+<< /Length 1272 >>
+stream
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+  <subform name="form1" layout="tb">
+    <pageSet>
+      <pageArea name="Page1"><contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea>
+    </pageSet>
+    <subform w="576pt" h="756pt">
+      <subform name="Items" layout="tb" h="20pt">
+        <occur max="-1"/>
+        <field name="A" x="0pt" y="0pt" w="190pt" h="20pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin topInset="1pt" bottomInset="1pt" leftInset="1pt" rightInset="1pt"/><para vAlign="middle"/>
+        </field>
+        <field name="B" x="190pt" y="0pt" w="190pt" h="20pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin topInset="1pt" bottomInset="1pt" leftInset="1pt" rightInset="1pt"/><para vAlign="middle"/>
+        </field>
+        <field name="C" x="380pt" y="0pt" w="190pt" h="20pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin topInset="1pt" bottomInset="1pt" leftInset="1pt" rightInset="1pt"/><para vAlign="middle"/>
+        </field>
+      </subform>
+    </subform>
+  </subform>
+</template>
+endstream
+endobj
+8 0 obj
+<< /Length 190 >>
+stream
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+<Items><A>A</A></Items>
+<Items><B>B</B></Items>
+<Items><C>C</C></Items>
+</form1></xfa:data></xfa:datasets>
+endstream
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000262 00000 n 
+0000000000 65535 f 
+0000000357 00000 n 
+0000000433 00000 n 
+0000001757 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R >>
+startxref
+1998
+%%EOF
