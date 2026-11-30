@@ -586,35 +586,50 @@ fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaText
         ASCENT_FACTOR
     };
     let baseline = run.rect.top - ascent * run.font.size;
-    if font.encode_text_pieces(&run.text).is_some() {
-        interpreter.draw_xfa_text(
-            &font,
-            run.font.size,
-            run.origin_x,
-            baseline,
-            &run.text,
-            run.font.color,
-            run.word_spacing,
-        );
-        return;
-    }
-    // A glyph the run's face lacks (a full-width colon in a Latin face) does
-    // not drop the whole string: keep the encodable characters in their own
-    // face and paint the missing ones with a fallback face, advancing by each
-    // segment's own width on the same baseline.
-    let mut origin_x = run.origin_x;
-    for (face, segment) in fonts.split_runs(&run.font, &font, &run.text) {
-        interpreter.draw_xfa_text(
-            &face,
-            run.font.size,
-            origin_x,
-            baseline,
-            &segment,
-            run.font.color,
-            run.word_spacing,
-        );
-        origin_x += segment_width(&face, &segment, run.font.size)
-            + segment.matches(' ').count() as f64 * run.word_spacing;
+    // A line with tabs paints each tab-separated segment at its own x
+    // (origin_x + dx), so a tab jumps to the next stop instead of taking a
+    // space width.  A line without tabs is one segment at dx 0.
+    // Key off the tab in the text, not the segment list: a run of only tabs
+    // has no segment to paint.
+    let segments: Vec<(f64, &str)> = if run.text.contains('\t') {
+        run.tabs
+            .iter()
+            .map(|(dx, text)| (*dx, text.as_str()))
+            .collect()
+    } else {
+        vec![(0.0, run.text.as_str())]
+    };
+    for (dx, text) in segments {
+        let mut origin_x = run.origin_x + dx;
+        if font.encode_text_pieces(text).is_some() {
+            interpreter.draw_xfa_text(
+                &font,
+                run.font.size,
+                origin_x,
+                baseline,
+                text,
+                run.font.color,
+                run.word_spacing,
+            );
+            continue;
+        }
+        // A glyph the run's face lacks (a full-width colon in a Latin face)
+        // does not drop the whole string: keep the encodable characters in
+        // their own face and paint the missing ones with a fallback face,
+        // advancing by each segment's own width on the same baseline.
+        for (face, piece) in fonts.split_runs(&run.font, &font, text) {
+            interpreter.draw_xfa_text(
+                &face,
+                run.font.size,
+                origin_x,
+                baseline,
+                &piece,
+                run.font.color,
+                run.word_spacing,
+            );
+            origin_x += segment_width(&face, &piece, run.font.size)
+                + piece.matches(' ').count() as f64 * run.word_spacing;
+        }
     }
 }
 
@@ -815,6 +830,58 @@ mod tests {
             last_span < 199.5,
             "last line was stretched: {last_span} (text {:?})",
             last.text
+        );
+    }
+
+    #[test]
+    fn painter_places_text_after_a_tab_on_the_next_stop() {
+        // "A\tB" at 20pt: the tab must jump to the 36pt default stop, so B's
+        // pen sits 36pt to the right of A's pen (not at A's advance).
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Tabbed" x="0pt" y="0pt" w="300pt">
+            <font typeface="Helvetica" size="20pt"/>
+            <value><text>A{tab}B</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#,
+            tab = '\t'
+        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        const SCALE: f64 = 1_000_000.0;
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        for index in 0..render.layout.glyphs.len() {
+            let Some(glyph) = render.layout.glyph(index) else {
+                continue;
+            };
+            let x = glyph.origin.x as f64 / SCALE;
+            left = left.min(x);
+            right = right.max(x);
+        }
+        assert!(
+            (right - left - 36.0).abs() < 0.5,
+            "B pen at {right}, A at {left}: gap {}",
+            right - left
         );
     }
 
