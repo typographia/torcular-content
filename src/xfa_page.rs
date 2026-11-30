@@ -350,9 +350,9 @@ pub fn paint_xfa_page_with_datasets(
 /// Like [paint_xfa_page_with_datasets], but controls whether the pageArea's
 /// own draw/field children are included.
 ///
-/// `render` and `translate` pass `false` until the multi-page renderer
-/// slice: the furniture paint has no reference-validated output yet, so
-/// painting it would move the corpus page numbers.  `layout dump`/`text`
+/// `render` passes `false` for a document's page 1 and `true` for a virtual
+/// XFA page N>1 (there is nothing else on a later page); page 1 keeps the
+/// pre-multi-page output.  `translate` passes `false`.  `layout dump`/`text`
 /// pass `true`, so the page area's static text is visible to layout and text
 /// extraction.
 pub fn paint_xfa_page_with_options(
