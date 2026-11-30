@@ -1,14 +1,15 @@
 //! Shared XFA mark string builders.
 //!
-//! The painter (this crate) and the multi-page writer (torcular-write) must
-//! emit byte-identical fill/stroke/band operators for an XfaItem border, so
-//! the strings live here and both callers use one copy.
+//! The painter (crate::xfa_page) and the multi-page writer (torcular-write)
+//! must emit byte-identical operators for the marks an XfaItem paints, so the
+//! strings live here and both callers use one copy: an item border, a special
+//! UI mark (check marks, combo arrows, round frames, choice highlights) and a
+//! QR/PDF417 module grid.
 
-use torcular_xfa::layout::{XfaBox, XfaEdgeStyle, XfaItem};
+use torcular_xfa::layout::{XfaBarcode, XfaBox, XfaEdgeStyle, XfaItem};
 
-/// True for the UI marks the painter handles with a dedicated path and the
-/// slice-1 writer must skip (check marks, combo arrows, round frames, choice
-/// highlights).
+/// True for the UI marks that have a dedicated path (check marks, combo
+/// arrows, round frames, choice highlights) rather than a plain border.
 pub fn is_special_ui(ui: Option<&str>) -> bool {
     match ui {
         Some(value) => {
@@ -19,6 +20,47 @@ pub fn is_special_ui(ui: Option<&str>) -> bool {
                 )
         }
         None => false,
+    }
+}
+
+/// Operators for one special UI mark, or `None` for a normal border (the
+/// caller uses [border_ops]).  Every `is_special_ui` value yields `Some`.
+pub fn special_ui_ops(item: &XfaItem) -> Option<String> {
+    let ui = item.ui.as_deref()?;
+    if let Some(mark) = ui.strip_prefix("checkMark:") {
+        return Some(check_mark_ops(item.rect, mark));
+    }
+    match ui {
+        // Older layout IR: a bare checkMark meant a cross.
+        "checkMark" => Some(check_mark_ops(item.rect, "cross")),
+        "comboButton" => Some(combo_button_ops(item)),
+        "checkButton:round" => Some(round_border_ops(item)),
+        "choiceRow" => {
+            let mut ops = String::new();
+            if let Some(fill) = item.fill {
+                push_fill(&mut ops, item.rect, fill);
+            }
+            Some(ops)
+        }
+        _ => None,
+    }
+}
+
+/// Operators for a barcode widget.  The string is empty when nothing is
+/// painted; the optional message explains a skip worth reporting (an encoder
+/// rejection or a field too small for one module).  An empty value is already
+/// reported by the layout, so it is silent here.
+pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
+    let Some(barcode) = item.barcode.as_ref() else {
+        return (String::new(), None);
+    };
+    if barcode.kind.eq_ignore_ascii_case("QRCode") {
+        qr_ops(item, barcode)
+    } else if barcode.kind.eq_ignore_ascii_case("pdf417") {
+        pdf417_ops(item, barcode)
+    } else {
+        // Unknown symbologies are already reported by the layout.
+        (String::new(), None)
     }
 }
 
@@ -58,6 +100,382 @@ pub fn border_ops(item: &XfaItem) -> Option<String> {
         None => {}
     }
     Some(ops)
+}
+
+/// Paints a QR Code barcode inside its field box.
+///
+/// The module grid follows pdfium's `CBC_TwoDimWriter` (BC_TwoDimWriter.cpp:
+/// 25-125): the module is an integer number of points taken from
+/// `moduleWidth`/`moduleHeight` (1..=8, default 1), a one-module quiet zone
+/// surrounds the symbol, and the symbol is centred in the widget.  pdfium's
+/// fixed-size writer refuses to draw when the box is smaller than that grid;
+/// here the module shrinks to the largest integer that still fits (down to
+/// one point, and nothing when even that does not fit, like pdfium).
+fn qr_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (String::new(), None);
+    }
+    let Some(code) = qr_code(&barcode.value, qr_ecc(barcode.error_correction)) else {
+        return (
+            String::new(),
+            Some(format!(
+                "{}: QRCode value does not fit a QR symbol; no symbol painted",
+                item.name
+            )),
+        );
+    };
+
+    // A dark module grid one module smaller than the symbol on every side is
+    // pdfium's quiet zone (start_x_output = x + 1, BC_TwoDimWriter.cpp:107-110).
+    let modules = code.size() + 2;
+    let fit = (item.rect.width().min(item.rect.height()) / f64::from(modules)).floor();
+    if fit < 1.0 {
+        return (
+            String::new(),
+            Some(format!(
+                "{}: QRCode field is too small for a one-point module; no symbol painted",
+                item.name
+            )),
+        );
+    }
+    let module = f64::from(barcode_module(barcode).min(fit as i32));
+    let size = module * f64::from(modules);
+    // pdfium centres with integer padding (left_padding_ = (width_ -
+    // output_width_) / 2, BC_TwoDimWriter.cpp:69-70), so truncate instead of
+    // leaving a half-point offset.
+    let pad_x = ((item.rect.width() - size) / 2.0).floor().max(0.0);
+    let pad_y = ((item.rect.height() - size) / 2.0).floor().max(0.0);
+    let left = item.rect.left + pad_x;
+    let top = item.rect.top - pad_y;
+
+    let mut ops = String::new();
+    // The field's own background (when declared) stays visible; the page
+    // background is the quiet zone otherwise, so do not paint an opaque white
+    // box over a bordered widget.
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, item.rect, fill);
+    }
+    for y in 0..code.size() {
+        for x in 0..code.size() {
+            if !code.get_module(x, y) {
+                continue;
+            }
+            let x0 = left + (f64::from(x) + 1.0) * module;
+            let y0 = top - (f64::from(y) + 1.0) * module;
+            push_fill(
+                &mut ops,
+                XfaBox {
+                    left: x0,
+                    bottom: y0,
+                    right: x0 + module,
+                    top: y0 + module,
+                },
+                [0, 0, 0, 0xFF],
+            );
+        }
+    }
+    (ops, None)
+}
+
+/// Paints a PDF417 symbol inside its field box.
+///
+/// The matrix comes from the validated adapter in crate::xfa_pdf417; this
+/// function owns the geometry.  It reuses the QR rules — an integer module, a
+/// one-module quiet zone and integer centring — with one difference from
+/// pdfium: `CBC_PDF417Writer` is constructed as a non-fixed-size writer
+/// (BC_PDF417Writer.cpp:39), so it does not refuse a box that is one module too
+/// small for the quiet zone.  The quiet zone is therefore dropped (padding
+/// clamps at zero) before the field is rejected; a field that cannot hold the
+/// bare symbol only produces a warning.
+fn pdf417_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (String::new(), None);
+    }
+    let module = f64::from(barcode_module(barcode));
+    let box_w = item.rect.width();
+    let box_h = item.rect.height();
+    if box_w <= 0.0 || box_h <= 0.0 {
+        return (
+            String::new(),
+            Some(format!("{}: PDF417 field has no area", item.name)),
+        );
+    }
+    let max_w = (box_w / module).floor().max(0.0) as u32;
+    let max_h = (box_h / module).floor().max(0.0) as u32;
+    let symbol =
+        match crate::xfa_pdf417::encode(&barcode.value, barcode.error_correction, max_w, max_h) {
+            Ok(symbol) => symbol,
+            Err(error) => {
+                return (
+                    String::new(),
+                    Some(format!(
+                        "{}: PDF417 barcode {error}; no symbol painted",
+                        item.name
+                    )),
+                );
+            }
+        };
+
+    let width = f64::from(symbol.width) * module;
+    // pdfium repeats the whole symbol (including its quiet zone) by the same
+    // integer height factor, so the vertical module is row_scale modules.
+    let row_module = module * f64::from(symbol.row_scale);
+    let height = f64::from(symbol.rows) * row_module;
+    let pad_x = ((box_w - (width + 2.0 * module)) / 2.0).floor().max(0.0);
+    let pad_y = ((box_h - (height + 2.0 * row_module)) / 2.0)
+        .floor()
+        .max(0.0);
+    let left = item.rect.left + pad_x;
+    let top = item.rect.top - pad_y;
+
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, item.rect, fill);
+    }
+    for y in 0..u32::from(symbol.rows) {
+        for x in 0..symbol.width {
+            if !symbol.module(x, y) {
+                continue;
+            }
+            let x0 = left + (f64::from(x) + 1.0) * module;
+            // `top` is the outer edge of the quiet zone; the first data row
+            // starts one row-scale below it so the quiet zone is symmetric.
+            let y0 = top - (f64::from(y) + 2.0) * row_module;
+            push_fill(
+                &mut ops,
+                XfaBox {
+                    left: x0,
+                    bottom: y0,
+                    right: x0 + module,
+                    top: y0 + row_module,
+                },
+                [0, 0, 0, 0xFF],
+            );
+        }
+    }
+    (ops, None)
+}
+
+/// Smallest QR symbol that fits `value` at the requested error-correction
+/// level.  `None` when the encoder rejects the data (too long for version 40).
+pub(crate) fn qr_code(value: &str, ecc: qrcodegen::QrCodeEcc) -> Option<qrcodegen::QrCode> {
+    qrcodegen::QrCode::encode_text(value, ecc).ok()
+}
+
+/// XFA `errorCorrectionLevel` is 0..3 (L/M/Q/H) for QR; pdfium maps it
+/// through CBC_QRCodeWriter::Encode (BC_QRCodeWriter.cpp:46-64) and defaults
+/// to M (BC_TwoDimWriter.h:44).  Out-of-range levels already warned in the
+/// layout, so they fall back to M here.
+pub(crate) fn qr_ecc(level: Option<i32>) -> qrcodegen::QrCodeEcc {
+    match level {
+        Some(0) => qrcodegen::QrCodeEcc::Low,
+        Some(2) => qrcodegen::QrCodeEcc::Quartile,
+        Some(3) => qrcodegen::QrCodeEcc::High,
+        _ => qrcodegen::QrCodeEcc::Medium,
+    }
+}
+
+/// Module size in points: pdfium truncates each measurement to an integer,
+/// rejects values outside 1..=10 (leaving the 1-point default) and clamps the
+/// smaller of the two to 1..=8 (BC_Writer.cpp:13-29, BC_TwoDimWriter.cpp:34).
+fn barcode_module(barcode: &XfaBarcode) -> i32 {
+    let measure = |value: Option<f64>| {
+        let points = value.map(|point| point as i32).unwrap_or(1);
+        if (1..=10).contains(&points) {
+            points
+        } else {
+            1
+        }
+    };
+    let module = measure(barcode.module_width).min(measure(barcode.module_height));
+    module.clamp(1, 8)
+}
+
+/// One check/cross/circle/diamond/square/star sign.
+///
+/// CFWL_CheckBoxTP::DrawCheckSign deflates the widget box by a quarter of
+/// its width and height before drawing (cfwl_checkboxtp.cpp:225-249), and
+/// the cross is a 1 pt stroke through the sign rect (ib.:80-97).  The mark
+/// attribute picks the shape (cxfa_ffcheckbutton.cpp:64-100).
+pub fn check_mark_ops(rect: XfaBox, mark: &str) -> String {
+    let inset_x = rect.width() / 4.0;
+    let inset_y = rect.height() / 4.0;
+    let sign = XfaBox {
+        left: rect.left + inset_x,
+        bottom: rect.bottom + inset_y,
+        right: rect.right - inset_x,
+        top: rect.top - inset_y,
+    };
+    match mark {
+        "circle" => ellipse_ops(sign, Some([0, 0, 0, 0xFF]), 0.0),
+        "square" => {
+            format!(
+                "q 0 g {:.4} {:.4} {:.4} {:.4} re f Q",
+                sign.left,
+                sign.bottom,
+                sign.width(),
+                sign.height()
+            )
+        }
+        "diamond" => diamond_ops(sign),
+        "star" => star_ops(sign),
+        "check" => {
+            let width = (sign.height() * 0.18).max(1.0);
+            let left = sign.left + sign.width() * 0.08;
+            let elbow_x = sign.left + sign.width() * 0.36;
+            let elbow_y = sign.bottom + sign.height() * 0.12;
+            let right = sign.right - sign.width() * 0.06;
+            let top = sign.bottom + sign.height() * 0.98;
+            format!(
+                "q 0 g 1 J 1 j {width:.4} w {left:.4} {:.4} m {elbow_x:.4} {elbow_y:.4} l {right:.4} {top:.4} l S Q",
+                sign.bottom + sign.height() * 0.55
+            )
+        }
+        // "cross" and any unknown mark.
+        _ => format!(
+            "q 0 g 1 w {:.4} {:.4} m {:.4} {:.4} l S {:.4} {:.4} m {:.4} {:.4} l S Q",
+            sign.left,
+            sign.bottom,
+            sign.right,
+            sign.top,
+            sign.left,
+            sign.top,
+            sign.right,
+            sign.bottom
+        ),
+    }
+}
+
+/// Round widget frame: the border edge as an ellipse.  pdfium strokes two
+/// half-arcs with the 3-D colours (cxfa_box.cpp:281-340); the golden ring is
+/// a single light grey line, so this paints the solid edge colour that the
+/// square path already uses.
+fn round_border_ops(item: &XfaItem) -> String {
+    let rect = item.rect;
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        ops.push_str(&ellipse_ops(rect, Some(fill), 0.0));
+    }
+    ops.push_str(&ellipse_ops(rect, None, item.edge_thickness.max(0.5)));
+    ops
+}
+
+/// Combo-box drop-down button: normal-state fill #AFCCFB, border #CAD8F9,
+/// and the down arrow polygon from CFWL_WidgetTP::DrawArrow
+/// (cfwl_widgettp.cpp:141-213).
+fn combo_button_ops(item: &XfaItem) -> String {
+    let rect = item.rect;
+    let fill = item.fill.unwrap_or([0xAF, 0xCC, 0xFB, 0xFF]);
+    let mut ops = String::new();
+    push_fill(&mut ops, rect, fill);
+    push_stroke(&mut ops, rect, [0xCA, 0xD8, 0xF9, 0xFF], 1.0);
+    let left = rect.left + (rect.width() - 9.0) / 2.0 + 0.5;
+    let top = rect.top - ((rect.height() - 6.0) / 2.0 + 0.5);
+    let points = [
+        (0.0, 1.0),
+        (4.0, 5.0),
+        (8.0, 1.0),
+        (7.0, 0.0),
+        (4.0, 3.0),
+        (1.0, 0.0),
+    ];
+    ops.push_str("q 0.3020 0.3804 0.5216 rg ");
+    for (index, (dx, dy)) in points.iter().enumerate() {
+        let operator = if index == 0 { 'm' } else { 'l' };
+        ops.push_str(&format!("{:.4} {:.4} {operator} ", left + dx, top - dy));
+    }
+    ops.push_str("h f Q\n");
+    ops
+}
+
+/// PDF path for an ellipse: four cubic Beziers with the standard 0.5523
+/// control-point factor.
+fn ellipse_ops(rect: XfaBox, fill: Option<[u8; 4]>, stroke_width: f64) -> String {
+    const KAPPA: f64 = 0.552_284_749_8;
+    let cx = rect.left + rect.width() / 2.0;
+    let cy = rect.bottom + rect.height() / 2.0;
+    let rx = rect.width() / 2.0;
+    let ry = rect.height() / 2.0;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let (paint, operator) = match fill {
+        Some(color) => (
+            format!(
+                "{:.4} {:.4} {:.4} rg",
+                f64::from(color[0]) / 255.0,
+                f64::from(color[1]) / 255.0,
+                f64::from(color[2]) / 255.0
+            ),
+            'f',
+        ),
+        None => (format!("0.5020 g {stroke_width:.4} w"), 'S'),
+    };
+    format!(
+        "q {paint} {:.4} {:.4} m \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c \
+         {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c h {operator} Q",
+        cx + rx,
+        cy,
+        cx + rx,
+        cy + ky,
+        cx + kx,
+        cy + ry,
+        cx,
+        cy + ry,
+        cx - kx,
+        cy + ry,
+        cx - rx,
+        cy + ky,
+        cx - rx,
+        cy,
+        cx - rx,
+        cy - ky,
+        cx - kx,
+        cy - ry,
+        cx,
+        cy - ry,
+        cx + kx,
+        cy - ry,
+        cx + rx,
+        cy - ky,
+        cx + rx,
+        cy
+    )
+}
+
+fn diamond_ops(sign: XfaBox) -> String {
+    let cx = sign.left + sign.width() / 2.0;
+    let cy = sign.bottom + sign.height() / 2.0;
+    format!(
+        "q 0 g {cx:.4} {:.4} m {:.4} {cy:.4} l {cx:.4} {:.4} l {:.4} {cy:.4} l h f Q",
+        sign.top, sign.right, sign.bottom, sign.left
+    )
+}
+
+fn star_ops(sign: XfaBox) -> String {
+    const STAR: [(f64, f64); 10] = [
+        (0.50, 1.00),
+        (0.62, 0.62),
+        (1.00, 0.62),
+        (0.69, 0.38),
+        (0.81, 0.00),
+        (0.50, 0.24),
+        (0.19, 0.00),
+        (0.31, 0.38),
+        (0.00, 0.62),
+        (0.38, 0.62),
+    ];
+    let mut ops = String::from("q 0 g ");
+    for (index, (fx, fy)) in STAR.iter().enumerate() {
+        let x = sign.left + sign.width() * fx;
+        let y = sign.bottom + sign.height() * fy;
+        let operator = if index == 0 { 'm' } else { 'l' };
+        ops.push_str(&format!("{x:.4} {y:.4} {operator} "));
+    }
+    ops.push_str("h f Q");
+    ops
 }
 
 pub(crate) fn push_fill(ops: &mut String, rect: XfaBox, color: [u8; 4]) {
@@ -139,5 +557,155 @@ pub(crate) fn deflate(rect: XfaBox, amount: f64) -> XfaBox {
         bottom: rect.bottom + amount,
         right: (rect.right - amount).max(rect.left + amount),
         top: (rect.top - amount).max(rect.bottom + amount),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torcular_xfa::layout::{XfaBarcode, XfaItemKind};
+
+    fn rect() -> XfaBox {
+        XfaBox {
+            left: 10.0,
+            bottom: 20.0,
+            right: 30.0,
+            top: 40.0,
+        }
+    }
+
+    fn item(ui: &str, kind: XfaItemKind) -> XfaItem {
+        XfaItem {
+            kind,
+            name: "Widget".to_string(),
+            rect: rect(),
+            fill: None,
+            edge: Some(XfaEdgeStyle::Solid),
+            edge_thickness: 1.0,
+            ui: Some(ui.to_string()),
+            bind: None,
+            text: None,
+            barcode: None,
+        }
+    }
+
+    #[test]
+    fn every_check_mark_style_emits_its_shape() {
+        let cases = [
+            ("check", " l S"),
+            ("cross", " l S"),
+            ("circle", " c "),
+            ("diamond", "h f"),
+            ("square", " re f"),
+            ("star", "h f"),
+        ];
+        for (mark, needle) in cases {
+            let ops = check_mark_ops(rect(), mark);
+            assert!(ops.contains(needle), "{mark}: {ops}");
+            assert!(ops.starts_with("q "), "{mark} must be a balanced q/Q block");
+            assert!(ops.ends_with('Q'), "{mark}: {ops}");
+        }
+        // The cross is two independent 1 pt strokes.
+        assert_eq!(check_mark_ops(rect(), "cross").matches(" l S").count(), 2);
+        // An unknown mark falls back to the cross.
+        assert_eq!(
+            check_mark_ops(rect(), "bogus"),
+            check_mark_ops(rect(), "cross")
+        );
+    }
+
+    #[test]
+    fn special_ui_dispatch_covers_every_special_ui() {
+        for ui in [
+            "checkMark",
+            "checkMark:star",
+            "comboButton",
+            "checkButton:round",
+            "choiceRow",
+        ] {
+            assert!(is_special_ui(Some(ui)), "{ui}");
+            let ops = special_ui_ops(&item(ui, XfaItemKind::Border));
+            assert!(ops.is_some(), "{ui} must produce ops: {ops:?}");
+        }
+        // Normal borders are not special UI.
+        assert!(!is_special_ui(Some("textEdit")));
+        assert!(special_ui_ops(&item("textEdit", XfaItemKind::Border)).is_none());
+        // choiceRow paints only its declared fill.
+        let mut choice = item("choiceRow", XfaItemKind::Border);
+        choice.fill = Some([1, 2, 3, 0xFF]);
+        let ops = special_ui_ops(&choice).expect("choiceRow");
+        assert_eq!(ops.matches(" re ").count(), 1);
+    }
+
+    fn barcode_item(kind: &str, value: &str, width: f64) -> XfaItem {
+        let mut widget = item("barcode", XfaItemKind::Barcode);
+        widget.rect = XfaBox {
+            left: 10.0,
+            bottom: 20.0,
+            right: 10.0 + width,
+            top: 20.0 + 72.0,
+        };
+        widget.barcode = Some(XfaBarcode {
+            kind: kind.to_string(),
+            value: value.to_string(),
+            error_correction: Some(1),
+            module_width: Some(1.2),
+            module_height: Some(1.2),
+        });
+        widget
+    }
+
+    #[test]
+    fn qr_modules_are_one_point_rectangles() {
+        let (ops, warning) = barcode_ops(&barcode_item("QRCode", "1234567890", 72.0));
+        assert!(warning.is_none(), "{warning:?}");
+        let code = qr_code("1234567890", qr_ecc(Some(1))).expect("encode");
+        let dark = (0..code.size())
+            .flat_map(|y| (0..code.size()).map(move |x| (x, y)))
+            .filter(|&(x, y)| code.get_module(x, y))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark, "one rect per module");
+        assert_eq!(
+            ops.matches(" 1.0000 1.0000 re f Q").count(),
+            dark,
+            "every module is one point square"
+        );
+    }
+
+    #[test]
+    fn pdf417_emits_a_module_grid() {
+        let (ops, warning) = barcode_ops(&barcode_item("pdf417", "1234567890", 189.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(ops.matches(" re f Q").count() > 10);
+    }
+
+    #[test]
+    fn empty_and_tiny_barcodes_warn_without_panicking() {
+        let (ops, warning) = barcode_ops(&barcode_item("QRCode", "", 72.0));
+        assert!(ops.is_empty());
+        assert!(warning.is_none(), "the layout reports the empty value");
+        let (ops, warning) = barcode_ops(&barcode_item("pdf417", "", 72.0));
+        assert!(ops.is_empty());
+        assert!(warning.is_none());
+
+        let (ops, warning) = barcode_ops(&barcode_item("QRCode", "1234567890", 8.0));
+        assert!(ops.is_empty());
+        assert!(warning.expect("too small").contains("too small"));
+
+        let (ops, warning) = barcode_ops(&barcode_item("pdf417", "1234567890", 0.0));
+        assert!(ops.is_empty());
+        assert!(warning.expect("no area").contains("no area"));
+
+        // A QR value past version 40 is reported, not a panic.
+        let long = "a".repeat(5000);
+        let (ops, warning) = barcode_ops(&barcode_item("QRCode", &long, 72.0));
+        assert!(ops.is_empty());
+        assert!(warning.expect("too long").contains("does not fit"));
+    }
+
+    #[test]
+    fn unknown_symbology_is_silent() {
+        let (ops, warning) = barcode_ops(&barcode_item("Code128", "123", 72.0));
+        assert!(ops.is_empty());
+        assert!(warning.is_none(), "the layout warns about the type");
     }
 }
