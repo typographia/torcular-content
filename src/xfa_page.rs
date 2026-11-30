@@ -75,9 +75,40 @@ pub fn page_is_xfa_fallback(document: &Document, page_id: ObjectId) -> bool {
 /// Cache key for a fallback face: the character plus the requested style.
 type FallbackKey = (char, bool, bool);
 
+/// Typefaces XFA documents name but the host cannot supply, mapped to the
+/// installed family that matches their advance widths.
+///
+/// pdfium keeps a per-platform XFA font map (xfa/fgas/font/fgas_fontutils.cpp;
+/// the POSIX branch is the one this build follows): "MyriadPro" tries
+/// "Ubuntu Condensed", then "Droid Sans Japanese", and finally "FreeSerif", a
+/// Times-metric serif; "MinionPro" likewise ends on a serif.  Ubuntu
+/// Condensed is not reachable through the installed variable Ubuntu face
+/// (only its default width is exposed), so FreeSerif is the first slot that
+/// exists here.
+///
+/// Liberation Serif carries the same Times advances, and the goldens agree:
+/// on Date_FormCale the label "Date Field" at 10 pt is 41 px wide in the
+/// golden (Myriad Pro), 41 px with Liberation Serif and 45 px with the
+/// previous Chrome Sans, which measures ~10 % wide.  The serif face is thus
+/// the metric match rather than only the last resort.
+fn xfa_typeface_alias(family: &str) -> Option<&'static str> {
+    let key: String = family
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match key.as_str() {
+        "myriadpro" | "myriadproregular" | "minionpro" | "minionproregular" => {
+            Some("Liberation Serif")
+        }
+        _ => None,
+    }
+}
+
 /// Fonts for XFA typefaces, resolved through the ordinary substitute path.
 ///
-/// XFA names a typeface ("Myriad Pro") but embeds nothing; a family the host
+/// XFA names a typeface ("Myriad Pro") but embeds nothing; known XFA
+/// typefaces go through [xfa_typeface_alias], and any other family the host
 /// cannot supply falls back to the default sans, the same direction pdfium's
 /// font mapper takes for an unknown family.  Widths and glyph outlines then
 /// come from the same face, so centre/right alignment and the painter agree.
@@ -119,6 +150,7 @@ impl<'a> XfaFonts<'a> {
                 trimmed
             }
         };
+        let family = xfa_typeface_alias(family).unwrap_or(family);
         let mut named = family.to_string();
         match (bold, italic) {
             (true, true) => named.push_str(",BoldItalic"),
@@ -346,7 +378,7 @@ pub fn paint_xfa_page_with_datasets(
         search,
         bind_datasets,
         true,
-        false,
+        true,
     )
 }
 
@@ -684,6 +716,36 @@ mod tests {
         </subform>
       </subform>
     </template>"#;
+
+    #[test]
+    fn xfa_typefaces_alias_to_the_times_metric_face() {
+        // pdfium's POSIX XFA map for MyriadPro ends on FreeSerif; Liberation
+        // Serif is the installed face with the same Times advances.
+        for family in ["Myriad Pro", "MyriadPro", "Minion Pro", "MinionPro"] {
+            assert_eq!(
+                xfa_typeface_alias(family),
+                Some("Liberation Serif"),
+                "{family}"
+            );
+        }
+        assert_eq!(xfa_typeface_alias("Arial"), None);
+        assert_eq!(xfa_typeface_alias("Times New Roman"), None);
+
+        let search = FontSearch::bundled();
+        let fonts = XfaFonts::new(&search);
+        let spec = XfaFont {
+            family: "Myriad Pro".to_string(),
+            size: 10.0,
+            bold: false,
+            italic: false,
+            color: [0, 0, 0, 255],
+        };
+        let font = fonts.resolve(&spec);
+        assert_eq!(
+            font.substitute.as_ref().map(|face| face.family.as_str()),
+            Some("Liberation Serif")
+        );
+    }
 
     fn document(content: &[u8]) -> (Document, ObjectId) {
         document_with_template(TEMPLATE, content)
