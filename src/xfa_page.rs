@@ -493,6 +493,35 @@ pub fn layout_xfa_page_items(
     .map(|(page, _)| page)
 }
 
+/// Lays out the whole XFA form as a sequence of pages, continuing the body
+/// flow across the template's page areas.
+///
+/// This is the multi-page writer's entry point: it returns pages 1..N, each
+/// with its own pageArea furniture and the body items that fit on it.  The
+/// page count is the template's page set count or the number of pages the body
+/// overflows into, whichever is larger.  `None` means the page is not an XFA
+/// placeholder page.
+pub fn layout_xfa_pages(
+    document: &Document,
+    page_id: ObjectId,
+    search: &FontSearch,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+) -> Option<Vec<XfaLayoutPage>> {
+    if !page_is_xfa_fallback(document, page_id) {
+        return None;
+    }
+    let form = XfaForm::from_document(document).ok().flatten()?;
+    let fonts = XfaFonts::new(search);
+    layout::layout_pages_with_options(
+        &form,
+        &fonts,
+        bind_datasets,
+        include_page_area_furniture,
+    )
+    .ok()
+}
+
 /// The substitute face the painter resolves for an XFA typeface spec.
 ///
 /// The multi-page writer needs the exact same face to subset a font whose
@@ -1439,6 +1468,43 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("pdf417 barcode has no value")));
+    }
+
+    #[test]
+    fn layout_xfa_pages_continues_the_body_on_a_second_page() {
+        let draws: String = (1..=10)
+            .map(|index| {
+                format!(
+                    r#"<draw name="D{index}" w="180pt" h="20pt"><font size="10pt"/><value><text>L{index}</text></value></draw>"#
+                )
+            })
+            .collect();
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>
+                  <pageArea name="Page1">
+                    <contentArea x="0pt" y="0pt" w="200pt" h="100pt"/>
+                    <medium short="612pt" long="792pt"/>
+                  </pageArea>
+                </pageSet>
+                <subform w="200pt" h="100pt">{draws}</subform>
+              </subform>
+            </template>"#
+        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let pages = layout_xfa_pages(&document, page_id, &FontSearch::bundled(), false, true)
+            .expect("xfa pages");
+        assert_eq!(pages.len(), 2);
+        let texts = |page: &torcular_xfa::layout::XfaLayoutPage| {
+            page.items
+                .iter()
+                .filter_map(|item| item.text.as_ref().map(|run| run.text.clone()))
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(texts(&pages[0]), vec!["L1", "L2", "L3", "L4", "L5"]);
+        assert_eq!(texts(&pages[1]), vec!["L6", "L7", "L8", "L9", "L10"]);
     }
 
     #[test]

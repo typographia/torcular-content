@@ -53,7 +53,8 @@ pub use regions::{
 pub use spans::{scan_text_spans, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 pub use xfa_page::{
-    layout_xfa_page, layout_xfa_page_items, layout_xfa_page_with_datasets, paint_xfa_page,
+    layout_xfa_page, layout_xfa_page_items, layout_xfa_page_with_datasets, layout_xfa_pages,
+    paint_xfa_page,
     paint_xfa_page_with_datasets, paint_xfa_page_with_options, page_is_xfa_fallback,
     xfa_substitute_face, XfaPageRender, XfaPaintOutcome,
 };
