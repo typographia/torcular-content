@@ -886,6 +886,62 @@ mod tests {
     }
 
     #[test]
+    fn painter_right_tab_stop_anchors_the_segment_end() {
+        // "A\tB" at 20pt with a right stop at 72: B's pen is at 62, i.e. its
+        // own width (10pt) before the stop.
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Tabbed" x="0pt" y="0pt" w="300pt">
+            <font typeface="Helvetica" size="20pt"/>
+            <para tabStops="right 72pt"/>
+            <value><text>A{tab}B</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#,
+            tab = '\t'
+        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        const SCALE: f64 = 1_000_000.0;
+        let (mut left, mut right_edge) = (f64::INFINITY, f64::NEG_INFINITY);
+        for index in 0..render.layout.glyphs.len() {
+            let Some(glyph) = render.layout.glyph(index) else {
+                continue;
+            };
+            let x = glyph.origin.x as f64 / SCALE;
+            let advance = glyph.advance.x as f64 / SCALE;
+            left = left.min(x);
+            right_edge = right_edge.max(x + advance);
+        }
+        // B ends on the 72pt stop even though its real face is wider than the
+        // layout's approximate 10pt, so the line reaches the stop exactly.
+        assert!(
+            (right_edge - left - 72.0).abs() < 0.5,
+            "line right edge {right_edge}, A at {left}: span {}",
+            right_edge - left
+        );
+    }
+
+    #[test]
     fn repeated_subform_fixture_extracts_three_ordered_lines() {
         let path = format!(
             "{}/tests/fixtures/xfa/repeat_subforms.pdf",
