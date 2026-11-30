@@ -1066,6 +1066,100 @@ mod tests {
             .any(|warning| warning.contains("pdf417 barcode has no value")));
     }
 
+    /// The dataMatrix variant of [QR_TEMPLATE]: same field box, the module
+    /// size pdfium would use, and no errorCorrectionLevel (ECC 200 derives it
+    /// from the symbol).
+    fn datamatrix_template(value: &str) -> String {
+        QR_TEMPLATE
+            .replace(
+                "<field name=\"QRCodeBarcode1\"",
+                "<field name=\"DataMatrixBarCode1\"",
+            )
+            .replace(
+                r#"type="QRCode" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in" errorCorrectionLevel="1""#,
+                r#"type="dataMatrix" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in""#,
+            )
+            .replace("<value><text>1234567890</text></value>", value)
+    }
+
+    #[test]
+    fn datamatrix_fixture_paints_a_module_grid_inside_the_field() {
+        let template = datamatrix_template("<value><text>12345</text></value>");
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+
+        assert!(
+            !page
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not implemented")),
+            "warnings: {:?}",
+            page.warnings
+        );
+        let symbol = crate::xfa_datamatrix::encode("12345", 70, 70).expect("reference symbol");
+        assert_eq!((symbol.cols, symbol.rows), (10, 10));
+        let paths = path_ops(&page);
+        assert_eq!(
+            paths.len(),
+            symbol.dark_modules(),
+            "one path per dark module"
+        );
+        // moduleWidth 1.2 pt truncates to pdfium's 1-point module.
+        for (x0, y0, x1, y1) in &paths {
+            assert_eq!(x1 - x0, 1_000_000, "one-point module: {x0}");
+            assert_eq!(y1 - y0, 1_000_000, "one-point module: {y0}");
+        }
+        // The 10x10 symbol is centred with a one-module quiet zone; the solid
+        // left column and bottom/right edges make the dark bbox the full
+        // 10x10 symbol.
+        let left = paths.iter().map(|path| path.0).min().expect("min x");
+        let bottom = paths.iter().map(|path| path.1).min().expect("min y");
+        let right = paths.iter().map(|path| path.2).max().expect("max x");
+        let top = paths.iter().map(|path| path.3).max().expect("max y");
+        assert_eq!(right - left, 10_000_000);
+        assert_eq!(top - bottom, 10_000_000);
+    }
+
+    #[test]
+    fn empty_datamatrix_value_paints_nothing() {
+        let template = datamatrix_template("<value><text></text></value>");
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(
+            path_ops(&page).is_empty(),
+            "no barcode marks for an empty value"
+        );
+        assert!(
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("dataMatrix barcode has no value")),
+            "warnings: {:?}",
+            page.warnings
+        );
+    }
+
     #[test]
     fn layout_xfa_pages_continues_the_body_on_a_second_page() {
         let draws: String = (1..=10)

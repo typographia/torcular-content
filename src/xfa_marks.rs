@@ -58,6 +58,8 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         qr_ops(item, barcode)
     } else if barcode.kind.eq_ignore_ascii_case("pdf417") {
         pdf417_ops(item, barcode)
+    } else if barcode.kind.eq_ignore_ascii_case("dataMatrix") {
+        datamatrix_ops(item, barcode)
     } else {
         // Unknown symbologies are already reported by the layout.
         (String::new(), None)
@@ -248,6 +250,91 @@ fn pdf417_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
                     bottom: y0,
                     right: x0 + module,
                     top: y0 + row_module,
+                },
+                [0, 0, 0, 0xFF],
+            );
+        }
+    }
+    (ops, None)
+}
+
+/// Paints a Data Matrix (ECC 200) symbol inside its field box.
+///
+/// The matrix comes from the validated adapter in crate::xfa_datamatrix; this
+/// function owns the geometry.  pdfium's `CBC_DataMatrixWriter` is a
+/// fixed-size two-dimensional writer (BC_DataMatrixWriter.cpp:117), so it uses
+/// the same rules as QR: an integer module from `moduleWidth`/`moduleHeight`
+/// (1..=8, default 1), a one-module quiet zone and integer centring.  A box
+/// that cannot hold even one module, or that cannot hold the smallest symbol
+/// for the value, only warns.
+fn datamatrix_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: dataMatrix barcode has no value", item.name)),
+        );
+    }
+    let module = f64::from(barcode_module(barcode));
+    let box_w = item.rect.width();
+    let box_h = item.rect.height();
+    if box_w < module || box_h < module {
+        return (
+            String::new(),
+            Some(format!(
+                "{}: dataMatrix field is smaller than a {module}-point module; no symbol painted",
+                item.name
+            )),
+        );
+    }
+    // A one-module quiet zone on each side is part of the field budget.
+    let max_w = ((box_w / module).floor() as usize).saturating_sub(2);
+    let max_h = ((box_h / module).floor() as usize).saturating_sub(2);
+    let symbol = match crate::xfa_datamatrix::encode(&barcode.value, max_w, max_h) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: dataMatrix barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+
+    let symbol_w = symbol.cols as f64 * module;
+    let symbol_h = symbol.rows as f64 * module;
+    let total_w = symbol_w + 2.0 * module;
+    let total_h = symbol_h + 2.0 * module;
+    // Integer padding around the quiet zone, like pdfium's
+    // `(width_ - output_width_) / 2` truncation (BC_TwoDimWriter.cpp:69-70).
+    let pad_x = ((box_w - total_w) / 2.0).floor().max(0.0);
+    let pad_y = ((box_h - total_h) / 2.0).floor().max(0.0);
+    let left = item.rect.left + pad_x;
+    let top = item.rect.top - pad_y;
+    // One-module quiet zone on every side (ISO/IEC 16022).  `top` is the
+    // outer edge of the quiet zone; the first data row starts one module
+    // below it so the quiet zone is symmetric.
+    let symbol_top = top - module;
+
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, item.rect, fill);
+    }
+    for y in 0..symbol.rows {
+        for x in 0..symbol.cols {
+            if !symbol.module(x, y) {
+                continue;
+            }
+            let x0 = left + (x as f64 + 1.0) * module;
+            let y0 = symbol_top - (y as f64 + 1.0) * module;
+            push_fill(
+                &mut ops,
+                XfaBox {
+                    left: x0,
+                    bottom: y0,
+                    right: x0 + module,
+                    top: y0 + module,
                 },
                 [0, 0, 0, 0xFF],
             );
@@ -676,6 +763,57 @@ mod tests {
         let (ops, warning) = barcode_ops(&barcode_item("pdf417", "1234567890", 189.0));
         assert!(warning.is_none(), "{warning:?}");
         assert!(ops.matches(" re f Q").count() > 10);
+    }
+
+    #[test]
+    fn datamatrix_emits_a_module_grid() {
+        let (ops, warning) = barcode_ops(&barcode_item("dataMatrix", "12345", 72.0));
+        assert!(warning.is_none(), "{warning:?}");
+        let symbol = crate::xfa_datamatrix::encode("12345", 70, 70).expect("encode");
+        assert_eq!((symbol.cols, symbol.rows), (10, 10));
+        assert_eq!(
+            ops.matches(" re f Q").count(),
+            symbol.dark_modules(),
+            "one rect per dark module"
+        );
+        assert_eq!(
+            ops.matches(" 1.0000 1.0000 re f Q").count(),
+            symbol.dark_modules(),
+            "every module is one point square"
+        );
+    }
+
+    #[test]
+    fn empty_and_undersized_datamatrix_warn_without_panicking() {
+        let (ops, warning) = barcode_ops(&barcode_item("dataMatrix", "", 72.0));
+        assert!(ops.is_empty());
+        assert!(
+            warning
+                .expect("empty")
+                .contains("dataMatrix barcode has no value"),
+            "the painter reports the empty value"
+        );
+
+        // A 20x72 field leaves 18 modules wide after the quiet zone, so the
+        // 10x10 numeric symbol still fits; an 8pt width leaves only 6.
+        let (ops, warning) = barcode_ops(&barcode_item("dataMatrix", "12345", 8.0));
+        assert!(ops.is_empty());
+        assert!(
+            warning.expect("too small").contains("no symbol painted"),
+            "undersized field is reported"
+        );
+
+        // Smaller than a single 1-point module.
+        let mut tiny = barcode_item("dataMatrix", "12345", 72.0);
+        tiny.rect.right = tiny.rect.left + 0.5;
+        let (ops, warning) = barcode_ops(&tiny);
+        assert!(ops.is_empty());
+        assert!(
+            warning
+                .expect("sub-module")
+                .contains("smaller than a 1-point module"),
+            "sub-module field is reported"
+        );
     }
 
     #[test]
