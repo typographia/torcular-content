@@ -23,13 +23,14 @@ use torcular_render::DisplayList;
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
 use torcular_xfa::layout::{
-    self, TextMeasure, XfaBox, XfaEdgeStyle, XfaFont, XfaItem, XfaItemKind, XfaLayoutPage,
-    XfaTextRun, ASCENT_FACTOR,
+    self, TextMeasure, XfaBox, XfaFont, XfaItem, XfaItemKind, XfaLayoutPage, XfaTextRun,
+    ASCENT_FACTOR,
 };
 use torcular_xfa::{FormModel, XfaError, XfaForm};
 
 use crate::font::Font;
-use crate::substitute::FontSearch;
+use crate::substitute::{FontSearch, SubstituteFont};
+use crate::xfa_marks::{border_ops, push_fill, push_stroke};
 use crate::Interpreter;
 
 /// What a page needs from the XFA painter.
@@ -458,6 +459,49 @@ pub fn layout_xfa_page_with_datasets(
     }))
 }
 
+/// Lays out one logical XFA page and returns its item IR without painting.
+///
+/// This is the multi-page writer's entry point: it reuses the same
+/// font-aware layout the painter runs (so centre/right alignment and the
+/// baseline formula agree) but stops at the items and warnings.  `None`
+/// means the page is not an XFA placeholder page.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_xfa_page_items(
+    document: &Document,
+    page_id: ObjectId,
+    page_number: u32,
+    page_count: u32,
+    search: &FontSearch,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+) -> Option<XfaLayoutPage> {
+    if !page_is_xfa_fallback(document, page_id) {
+        return None;
+    }
+    let form = XfaForm::from_document(document).ok().flatten()?;
+    let page_count = page_count.max(1);
+    let page_number = page_number.clamp(1, page_count);
+    layout_page_with_fonts(
+        &form,
+        page_number,
+        page_count,
+        search,
+        bind_datasets,
+        include_page_area_furniture,
+    )
+    .ok()
+    .map(|(page, _)| page)
+}
+
+/// The substitute face the painter resolves for an XFA typeface spec.
+///
+/// The multi-page writer needs the exact same face to subset a font whose
+/// advances match the painted page.
+pub fn xfa_substitute_face(search: &FontSearch, spec: &XfaFont) -> Option<Arc<SubstituteFont>> {
+    let fonts = XfaFonts::new(search);
+    fonts.resolve(spec).substitute.clone()
+}
+
 fn paint_item(
     interpreter: &mut Interpreter,
     fonts: &XfaFonts<'_>,
@@ -762,36 +806,10 @@ fn paint_border(interpreter: &mut Interpreter, item: &XfaItem) {
             _ => {}
         }
     }
-    let rect = item.rect;
-    let mut ops = String::new();
-    if let Some(fill) = item.fill {
-        push_fill(&mut ops, rect, fill);
-    }
-    let thickness = item.edge_thickness.max(0.5);
-    match item.edge {
-        Some(XfaEdgeStyle::Solid) => {
-            push_stroke(&mut ops, rect, [0x80, 0x80, 0x80, 0xFF], thickness);
+    if let Some(ops) = border_ops(item) {
+        if !ops.is_empty() {
+            let _ = interpreter.run(ops.as_bytes());
         }
-        Some(XfaEdgeStyle::Lowered) => {
-            push_band(&mut ops, rect, thickness, false);
-            push_band(&mut ops, deflate(rect, thickness), thickness, true);
-        }
-        Some(XfaEdgeStyle::Raised) => {
-            push_band(&mut ops, rect, thickness, true);
-            push_band(&mut ops, deflate(rect, thickness), thickness, false);
-        }
-        Some(XfaEdgeStyle::Etched) => {
-            push_band(&mut ops, rect, thickness, true);
-            push_band(&mut ops, deflate(rect, thickness), thickness, false);
-        }
-        Some(XfaEdgeStyle::Engraved) => {
-            push_band(&mut ops, rect, thickness, false);
-            push_band(&mut ops, deflate(rect, thickness), thickness, true);
-        }
-        None => {}
-    }
-    if !ops.is_empty() {
-        let _ = interpreter.run(ops.as_bytes());
     }
 }
 
@@ -981,88 +999,6 @@ fn star_ops(sign: XfaBox) -> String {
     }
     ops.push_str("h f Q");
     ops
-}
-
-fn push_fill(ops: &mut String, rect: XfaBox, color: [u8; 4]) {
-    ops.push_str(&format!(
-        "q {:.4} {:.4} {:.4} rg {:.4} {:.4} {:.4} {:.4} re f Q\n",
-        f64::from(color[0]) / 255.0,
-        f64::from(color[1]) / 255.0,
-        f64::from(color[2]) / 255.0,
-        rect.left,
-        rect.bottom,
-        rect.width(),
-        rect.height(),
-    ));
-}
-
-fn push_stroke(ops: &mut String, rect: XfaBox, color: [u8; 4], width: f64) {
-    ops.push_str(&format!(
-        "q {:.4} {:.4} {:.4} RG {width:.4} w {:.4} {:.4} {:.4} {:.4} re S Q\n",
-        f64::from(color[0]) / 255.0,
-        f64::from(color[1]) / 255.0,
-        f64::from(color[2]) / 255.0,
-        rect.left,
-        rect.bottom,
-        rect.width(),
-        rect.height(),
-    ));
-}
-
-/// One 3-D edge band: four thin rectangles just inside rect.
-/// top_left_light puts the light colour on the top/left (lowered in the
-/// goldens) and the dark colour on the bottom/right.
-fn push_band(ops: &mut String, rect: XfaBox, thickness: f64, top_left_light: bool) {
-    let light = [0xC0, 0xC0, 0xC0, 0xFF];
-    let dark = [0x80, 0x80, 0x80, 0xFF];
-    let (top_left, bottom_right) = if top_left_light {
-        (light, dark)
-    } else {
-        (dark, light)
-    };
-    let w = rect.width();
-    let h = rect.height();
-    let t = thickness.min(w / 2.0).min(h / 2.0);
-    if t <= 0.0 {
-        return;
-    }
-    let bars = [
-        // top, left, width, height, colour
-        (rect.left, rect.top - t, w, t, top_left),
-        (rect.left, rect.bottom, t, h - 2.0 * t, top_left),
-        (rect.left + t, rect.bottom, w - 2.0 * t, t, bottom_right),
-        (
-            rect.right - t,
-            rect.bottom + t,
-            t,
-            h - 2.0 * t,
-            bottom_right,
-        ),
-    ];
-    for (left, bottom, width, height, color) in bars {
-        if width <= 0.0 || height <= 0.0 {
-            continue;
-        }
-        push_fill(
-            ops,
-            XfaBox {
-                left,
-                bottom,
-                right: left + width,
-                top: bottom + height,
-            },
-            color,
-        );
-    }
-}
-
-fn deflate(rect: XfaBox, amount: f64) -> XfaBox {
-    XfaBox {
-        left: rect.left + amount,
-        bottom: rect.bottom + amount,
-        right: (rect.right - amount).max(rect.left + amount),
-        top: (rect.top - amount).max(rect.bottom + amount),
-    }
 }
 
 #[cfg(test)]
