@@ -299,6 +299,7 @@ fn layout_page_with_fonts<'a>(
     search: &'a FontSearch,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> Result<(XfaLayoutPage, XfaFonts<'a>), XfaError> {
     let fonts = XfaFonts::new(search);
     let page = layout::layout_page_with_options(
@@ -308,6 +309,7 @@ fn layout_page_with_fonts<'a>(
         &fonts,
         bind_datasets,
         include_page_area_furniture,
+        wrap_fixed,
     )?;
     Ok((page, fonts))
 }
@@ -344,6 +346,7 @@ pub fn paint_xfa_page_with_datasets(
         search,
         bind_datasets,
         true,
+        false,
     )
 }
 
@@ -355,6 +358,7 @@ pub fn paint_xfa_page_with_datasets(
 /// pre-multi-page output.  `translate` passes `false`.  `layout dump`/`text`
 /// pass `true`, so the page area's static text is visible to layout and text
 /// extraction.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_xfa_page_with_options(
     interpreter: &mut Interpreter,
     document: &Document,
@@ -363,6 +367,7 @@ pub fn paint_xfa_page_with_options(
     search: &FontSearch,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> XfaPaintOutcome {
     if !page_is_xfa_fallback(document, page_id) {
         return XfaPaintOutcome::NotXfa;
@@ -384,6 +389,7 @@ pub fn paint_xfa_page_with_options(
         search,
         bind_datasets,
         include_page_area_furniture,
+        wrap_fixed,
     ) {
         Ok(result) => result,
         Err(err) => return XfaPaintOutcome::Failed(err.to_string()),
@@ -487,6 +493,7 @@ pub fn layout_xfa_page_items(
         search,
         bind_datasets,
         include_page_area_furniture,
+        false,
     )
     .ok()
     .map(|(page, _)| page)
@@ -506,14 +513,21 @@ pub fn layout_xfa_pages(
     search: &FontSearch,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> Option<Vec<XfaLayoutPage>> {
     if !page_is_xfa_fallback(document, page_id) {
         return None;
     }
     let form = XfaForm::from_document(document).ok().flatten()?;
     let fonts = XfaFonts::new(search);
-    layout::layout_pages_with_options(&form, &fonts, bind_datasets, include_page_area_furniture)
-        .ok()
+    layout::layout_pages_with_options(
+        &form,
+        &fonts,
+        bind_datasets,
+        include_page_area_furniture,
+        wrap_fixed,
+    )
+    .ok()
 }
 
 /// The substitute face the painter resolves for an XFA typeface spec.
@@ -1267,7 +1281,7 @@ mod tests {
         );
         let (document, page_id) =
             document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
-        let pages = layout_xfa_pages(&document, page_id, &FontSearch::bundled(), false, true)
+        let pages = layout_xfa_pages(&document, page_id, &FontSearch::bundled(), false, true, false)
             .expect("xfa pages");
         assert_eq!(pages.len(), 2);
         let texts = |page: &torcular_xfa::layout::XfaLayoutPage| {
