@@ -580,6 +580,7 @@ fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaText
             baseline,
             &run.text,
             run.font.color,
+            run.word_spacing,
         );
         return;
     }
@@ -596,8 +597,10 @@ fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaText
             baseline,
             &segment,
             run.font.color,
+            run.word_spacing,
         );
-        origin_x += segment_width(&face, &segment, run.font.size);
+        origin_x += segment_width(&face, &segment, run.font.size)
+            + segment.matches(' ').count() as f64 * run.word_spacing;
     }
 }
 
@@ -719,6 +722,86 @@ mod tests {
             .collect();
         assert_eq!(value, "abcdefg", "values: {texts:?}");
         assert!(!page.display_list.ops.is_empty());
+    }
+
+    const JUSTIFY_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Just" x="0pt" y="0pt" w="200pt">
+            <font typeface="Helvetica" size="10pt"/>
+            <para hAlign="justify"/>
+            <value><text>alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#;
+
+    #[test]
+    fn justified_painted_line_fills_the_box_and_the_last_line_does_not() {
+        let (document, page_id) = document_with_template(
+            JUSTIFY_TEMPLATE,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        // Measure the painted ink span of a line: glyph origin to the end of
+        // the last glyph's advance.  The first line fills the 200pt box because
+        // every space took its share of the leftover width.
+        let items = render.layout.text_items();
+        let span = |baseline: f64| {
+            let mut left = f64::INFINITY;
+            let mut right = f64::NEG_INFINITY;
+            for index in 0..render.layout.glyphs.len() {
+                let Some(glyph) = render.layout.glyph(index) else {
+                    continue;
+                };
+                const SCALE: f64 = 1_000_000.0;
+                let y = glyph.origin.y as f64 / SCALE;
+                let x = glyph.origin.x as f64 / SCALE;
+                let advance = glyph.advance.x as f64 / SCALE;
+                if (y - baseline).abs() > 0.5 {
+                    continue;
+                }
+                left = left.min(x);
+                right = right.max(x + advance);
+            }
+            right - left
+        };
+        let first = items
+            .iter()
+            .find(|item| item.text.starts_with("alpha"))
+            .expect("first line item");
+        let first_span = span(first.origin[1]);
+        assert!(
+            (first_span - 200.0).abs() < 0.5,
+            "first line span {first_span} (text {:?})",
+            first.text
+        );
+        let last = items
+            .iter()
+            .rev()
+            .find(|item| item.text.contains("lima"))
+            .expect("last line item");
+        let last_span = span(last.origin[1]);
+        assert!(
+            last_span < 199.5,
+            "last line was stretched: {last_span} (text {:?})",
+            last.text
+        );
     }
 
     #[test]

@@ -4668,6 +4668,7 @@ impl Interpreter {
         baseline: f64,
         text: &str,
         color: [u8; 4],
+        word_spacing: f64,
     ) {
         if text.is_empty() || size <= 0.0 {
             return;
@@ -4698,14 +4699,45 @@ impl Interpreter {
         self.current_font = Some(Arc::clone(font));
         // One text object per run: glyph grouping never joins two fields.
         self.core.text_object = self.core.text_object.wrapping_add(1);
+        // A justified run widens each inter-word space by `word_spacing`
+        // points.  The shaper has no per-space adjustment, so fixed-length
+        // code strings are shown in slices that end at a whitespace code and
+        // the text matrix is advanced by each slice's own width plus the
+        // extra spacing.  `word_spacing == 0` keeps the old single show.
+        let split_fixed = font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk;
+        let step = usize::from(font.code_len.clamp(1, 4));
         for piece in pieces {
             match piece {
                 crate::font::TextPiece::Codes(bytes) => {
-                    self.core.show_object = self.core.show_object.wrapping_add(1);
-                    self.show_string(&bytes);
+                    if word_spacing == 0.0 || !split_fixed || step == 0 || bytes.len() < step {
+                        self.core.show_object = self.core.show_object.wrapping_add(1);
+                        self.show_string(&bytes);
+                        continue;
+                    }
+                    let mut start = 0;
+                    let mut offset = 0;
+                    while offset + step <= bytes.len() {
+                        let code = bytes[offset..offset + step]
+                            .iter()
+                            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                        offset += step;
+                        if Self::is_word_space(&font.decode_text(code, font.code_len.max(1))) {
+                            self.core.show_object = self.core.show_object.wrapping_add(1);
+                            self.show_string(&bytes[start..offset]);
+                            let advance = Self::xfa_span_width(font, &bytes[start..offset], size)
+                                + word_spacing;
+                            self.core.text_matrix =
+                                Matrix::translate(advance, 0.0).then(self.core.text_matrix);
+                            start = offset;
+                        }
+                    }
+                    if start < bytes.len() {
+                        self.core.show_object = self.core.show_object.wrapping_add(1);
+                        self.show_string(&bytes[start..]);
+                    }
                 }
                 crate::font::TextPiece::Gap(advance) => {
-                    let dx = advance / 1000.0 * size;
+                    let dx = advance / 1000.0 * size + word_spacing;
                     self.core.text_matrix =
                         Matrix::translate(dx, 0.0).then(self.core.text_matrix);
                 }
@@ -4718,6 +4750,33 @@ impl Interpreter {
         self.fill = saved_fill;
         self.fill_space = saved_space;
         self.showed_since_eol = saved_showed;
+    }
+
+    /// True only for an ASCII space: justification counts the same character
+    /// the XML paragraph wrapping does, so a tab or no-break space is not
+    /// stretched.
+    fn is_word_space(text: &crate::DecodedText) -> bool {
+        match text {
+            crate::DecodedText::Char(ch) => *ch == ' ',
+            crate::DecodedText::Shared(text) => text.as_ref() == " ",
+            crate::DecodedText::Owned(text) => text == " ",
+            crate::DecodedText::Unmapped => false,
+        }
+    }
+
+    /// Advance in points of a fixed-length code slice, matching the metrics
+    /// `show_string` uses (glyph width times the font matrix).  Used to step
+    /// the text matrix between slices of a justified run.
+    fn xfa_span_width(font: &Font, bytes: &[u8], size: f64) -> f64 {
+        let step = usize::from(font.code_len.clamp(1, 4)).max(1);
+        let mut units = 0.0;
+        for chunk in bytes.chunks(step) {
+            let code = chunk
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+            units += font.width(code) * font.font_matrix_a;
+        }
+        units / 1000.0 * size
     }
 
     #[inline]
