@@ -56,5 +56,9 @@ torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 torcular-freetype = { path = "../torcular-freetype" }
 
+[dev-dependencies]
+# Decode the checked-in pdfium AGG golden for the XFA image painter test.
+png = "0.18"
+
 [lints]
 workspace = true

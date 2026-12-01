@@ -18,17 +18,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use torcular_layout::{LayoutPage, PageBox};
-use torcular_render::DisplayList;
+use torcular_layout::{LayoutPage, PageBox, Rect};
+use torcular_render::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
 use torcular_xfa::layout::{
-    self, TextMeasure, XfaFont, XfaItem, XfaItemKind, XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
+    self, TextMeasure, XfaFont, XfaImageAspect, XfaImageFormat, XfaImageSource, XfaItem,
+    XfaItemKind, XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
 };
 use torcular_xfa::{FormModel, XfaError, XfaForm};
 
 use crate::font::Font;
 use crate::substitute::{FontSearch, SubstituteFont};
+use crate::to_micro;
 use crate::xfa_marks::{barcode_ops, border_ops, special_ui_ops, text_clip_ops};
 use crate::Interpreter;
 
@@ -584,9 +586,7 @@ fn paint_item(
             }
         }
         XfaItemKind::Barcode => return paint_barcode(interpreter, item),
-        // Images are reported by the layout warnings; the painter has no
-        // image-only XFA item yet.
-        XfaItemKind::Image => {}
+        XfaItemKind::Image => return paint_image(interpreter, item),
     }
     None
 }
@@ -600,6 +600,169 @@ fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String
         let _ = interpreter.run(ops.as_bytes());
     }
     warning
+}
+
+/// Paints an XFA template image.  Only an inline JPEG with `aspect="fit"` is
+/// drawn: its intrinsic size comes from the SOF marker and the bytes go
+/// straight to the renderer's DCT decoder.  href, PNG, CMYK and other aspects
+/// warn and skip the image (never the page), matching the multi-page writer.
+fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
+    let image = item.image.as_ref()?;
+    if image.aspect != XfaImageAspect::Fit {
+        return Some(format!(
+            "{}: image aspect {:?} is not implemented; image skipped",
+            item.name, image.aspect
+        ));
+    }
+    let data = match &image.source {
+        XfaImageSource::Inline(data) => Arc::clone(data),
+        XfaImageSource::Href(href) => {
+            return Some(format!(
+                "{}: image href {href:?} is not resolved; image skipped",
+                item.name
+            ));
+        }
+    };
+    if image.format != XfaImageFormat::Jpeg {
+        return Some(format!(
+            "{}: image format {:?} is not implemented; image skipped",
+            item.name, image.format
+        ));
+    }
+    let Some((width, height, precision, components)) = jpeg_sof(&data) else {
+        return Some(format!(
+            "{}: could not read JPEG frame header; image skipped",
+            item.name
+        ));
+    };
+    if width == 0 || height == 0 {
+        return Some(format!(
+            "{}: JPEG reports a zero dimension; image skipped",
+            item.name
+        ));
+    }
+    if precision != 8 {
+        return Some(format!(
+            "{}: {precision}-bit JPEG is not supported; image skipped",
+            item.name
+        ));
+    }
+    let color_space = match components {
+        1 => ImageColorSpace::Gray,
+        3 => ImageColorSpace::Rgb,
+        other => {
+            return Some(format!(
+                "{}: JPEG with {other} components is not supported; image skipped",
+                item.name
+            ));
+        }
+    };
+    // Fit the intrinsic image into the frame, anchored top-left and clipped
+    // to the frame -- the same geometry as the writer's image_ops, so the
+    // painted page and a written page place the pixels identically.
+    let frame = item.rect;
+    let scale = (frame.width() / f64::from(width)).min(frame.height() / f64::from(height));
+    let draw_width = f64::from(width) * scale;
+    let draw_height = f64::from(height) * scale;
+    if !(draw_width > 0.0 && draw_height > 0.0) {
+        return Some(format!(
+            "{}: image frame has no drawable area; image skipped",
+            item.name
+        ));
+    }
+    let x = frame.left;
+    let y = frame.top - draw_height;
+    let bbox = Rect::new(
+        to_micro(x),
+        to_micro(y),
+        to_micro(x + draw_width),
+        to_micro(y + draw_height),
+    );
+    let matrix = [
+        draw_width as f32,
+        0.0,
+        0.0,
+        draw_height as f32,
+        x as f32,
+        y as f32,
+    ];
+    let image_data = Arc::new(ImageData {
+        lab: false,
+        width,
+        height,
+        bits_per_component: 8,
+        color_space,
+        filter: ImageFilter::Dct,
+        data,
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    });
+    interpreter.draw_xfa_image(bbox, image_data, matrix);
+    None
+}
+
+/// Reads a JPEG's frame size from its first SOF marker: (width, height,
+/// sample precision, component count).  Only the header is scanned; the
+/// painter never re-encodes or decodes the samples itself.
+fn jpeg_sof(data: &[u8]) -> Option<(u32, u32, u8, u8)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = data[i + 1];
+        // Fill bytes are a run of 0xFF before the marker code.
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        i += 2;
+        // Standalone markers carry no segment length.
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        // EOI or the start of entropy-coded data means no SOF was found.
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if i + 2 > data.len() {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        if length < 2 || i + length > data.len() {
+            return None;
+        }
+        let segment = &data[i + 2..i + length];
+        // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC).
+        let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof {
+            if segment.len() < 6 {
+                return None;
+            }
+            let precision = segment[0];
+            let height = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
+            let width = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
+            let components = segment[5];
+            return Some((width, height, precision, components));
+        }
+        i += length;
+    }
+    None
 }
 
 fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaTextRun) {
@@ -1615,5 +1778,132 @@ mod tests {
             "warnings: {:?}",
             page.warnings
         );
+    }
+
+    /// The pdfium xfa_image_edit fixture: a dynamic XFA page with an inline
+    /// base64 mona_lisa.jpg (120x120 RGB).  The page has no /Contents, so add
+    /// the "Please wait..." placeholder the fallback guard expects instead of
+    /// relaxing that global predicate.  Fit places 120x120 into the 425x80
+    /// field as 80x80 at (18, 694) in user space -> pixels (18,18)-(97,97).
+    #[test]
+    fn paints_inline_jpeg_image_at_the_fit_rect() {
+        let input = torcular_syntax::PdfFile::from_bytes(
+            include_bytes!("../tests/fixtures/xfa_image_edit.pdf").to_vec(),
+        );
+        let mut document = input.document().expect("fixture document");
+        let page_id = *document.get_pages().values().next().expect("one page");
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        document
+            .get_dictionary_mut(page_id)
+            .expect("page")
+            .set("Contents", Object::Reference(content_id));
+
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+
+        let (bbox, image) = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
+                _ => None,
+            })
+            .expect("image op");
+        assert_eq!(image.width, 120);
+        assert_eq!(image.height, 120);
+        assert_eq!(image.bits_per_component, 8);
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.filter, ImageFilter::Dct);
+        assert_eq!(image.data.len(), 6167);
+        // 80x80 at (18, 694) in PDF user space (micro-points).
+        assert_eq!(
+            bbox,
+            Rect::new(18_000_000, 694_000_000, 98_000_000, 774_000_000)
+        );
+
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&render.display_list, &viewport).expect("renders");
+        let width = pixmap.width() as usize;
+        let height = pixmap.height() as usize;
+        assert_eq!((width, height), (612, 792));
+        let data = pixmap.data();
+
+        // Non-white bounds: exactly the 80x80 image, with no spill.
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0, 0);
+        for y in 0..height {
+            for x in 0..width {
+                let pixel = &data[(y * width + x) * 4..][..3];
+                if pixel.iter().any(|channel| *channel < 250) {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert_eq!((min_x, min_y, max_x, max_y), (18, 18, 97, 97));
+
+        // Against pdfium's AGG golden, over the crop and the whole page.
+        let golden_path = format!(
+            "{}/../../../refs/engines/pdfium/testing/resources/embedder_tests/xfa_image_edit_agg.png",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let golden_bytes = std::fs::read(&golden_path).expect("golden png");
+        let decoder = png::Decoder::new(std::io::Cursor::new(golden_bytes));
+        let mut reader = decoder.read_info().expect("golden info");
+        let mut buffer = vec![0; reader.output_buffer_size().expect("golden size")];
+        let info = reader.next_frame(&mut buffer).expect("golden frame");
+        let golden = &buffer[..info.buffer_size()];
+        assert_eq!((info.width as usize, info.height as usize), (612, 792));
+        let channels = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            other => panic!("unexpected golden colour type {other:?}"),
+        };
+
+        let mut full_diff = 0u64;
+        let mut crop_diff = 0u64;
+        let mut crop_samples = 0u64;
+        for y in 0..792 {
+            for x in 0..612 {
+                for channel in 0..3 {
+                    let ours = i32::from(data[(y * 612 + x) * 4 + channel]);
+                    let reference = i32::from(golden[(y * 612 + x) * channels + channel]);
+                    let diff = u64::from((ours - reference).unsigned_abs());
+                    full_diff += diff;
+                    if (18..98).contains(&x) && (18..98).contains(&y) {
+                        crop_diff += diff;
+                        crop_samples += 1;
+                    }
+                }
+            }
+        }
+        let full_mae = full_diff as f64 / (612.0 * 792.0 * 3.0 * 255.0);
+        let crop_mae = crop_diff as f64 / (crop_samples as f64 * 255.0);
+        eprintln!("xfa image: full MAE {full_mae:.8}, crop MAE {crop_mae:.8}");
+        // The AGG golden and this render resample the 120x120 JPEG to 80x80
+        // through the same pdfium stretch engine; both agree to well under a
+        // thousandth of a level over the crop.
+        assert!(full_mae < 0.001, "full-page MAE {full_mae:.8}");
+        assert!(crop_mae < 0.005, "crop MAE {crop_mae:.8}");
     }
 }

@@ -4752,6 +4752,26 @@ impl Interpreter {
         self.showed_since_eol = saved_showed;
     }
 
+    /// Paints one positioned image that did not come from a content stream
+    /// (the XFA template's `<value><image>`).  `bbox` is the image's
+    /// page-space rectangle; `matrix` maps its unit square to page space, so
+    /// an upright fit is `[w, 0, 0, h, x, y]`.  The bytes reach the
+    /// renderer's DCT decoder unchanged, exactly like a `Do` on a DCTDecode
+    /// image XObject.
+    pub fn draw_xfa_image(&mut self, bbox: Rect, image: Arc<ImageData>, matrix: [f32; 6]) {
+        self.push_op(DrawOp::Image {
+            bbox,
+            image,
+            matrix,
+            tint: None,
+            ink: None,
+            intent: self.render_intent,
+            bpc: self.black_point,
+            alpha: self.fill_alpha,
+            blend: self.blend,
+        });
+    }
+
     /// True only for an ASCII space: justification counts the same character
     /// the XML paragraph wrapping does, so a tab or no-break space is not
     /// stretched.
