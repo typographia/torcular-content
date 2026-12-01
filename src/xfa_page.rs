@@ -22,9 +22,10 @@ use torcular_layout::{LayoutPage, PageBox, Rect};
 use torcular_render::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
+use torcular_xfa::image::{image_placement, jpeg_dpi};
 use torcular_xfa::layout::{
-    self, TextMeasure, XfaFont, XfaImageAspect, XfaImageFormat, XfaImageSource, XfaItem,
-    XfaItemKind, XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
+    self, TextMeasure, XfaBox, XfaFont, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
+    XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
 };
 use torcular_xfa::{FormModel, XfaError, XfaForm};
 
@@ -602,18 +603,13 @@ fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String
     warning
 }
 
-/// Paints an XFA template image.  Only an inline JPEG with `aspect="fit"` is
-/// drawn: its intrinsic size comes from the SOF marker and the bytes go
-/// straight to the renderer's DCT decoder.  href, PNG, CMYK and other aspects
-/// warn and skip the image (never the page), matching the multi-page writer.
+/// Paints an XFA template image with every `aspect` mode and alignment:
+/// its intrinsic size comes from the SOF marker and the bytes go straight to
+/// the renderer's DCT decoder.  href and CMYK warn and skip the image (never
+/// the page); the rectangle comes from the same [image_placement] geometry
+/// the multi-page writer uses.
 fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
     let image = item.image.as_ref()?;
-    if image.aspect != XfaImageAspect::Fit {
-        return Some(format!(
-            "{}: image aspect {:?} is not implemented; image skipped",
-            item.name, image.aspect
-        ));
-    }
     let data = match &image.source {
         XfaImageSource::Inline(data) => Arc::clone(data),
         XfaImageSource::Href(href) => {
@@ -657,34 +653,53 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
             ));
         }
     };
-    // Fit the intrinsic image into the frame, anchored top-left and clipped
-    // to the frame -- the same geometry as the writer's image_ops, so the
-    // painted page and a written page place the pixels identically.
+    // Resolve the aspect/alignment rectangle exactly as the writer's
+    // image_ops does, so the painted page and a written page place the pixels
+    // identically.  The draw matrix uses the full rect; a rect that spills
+    // past the frame is clipped to it, and the bbox reports the visible part.
     let frame = item.rect;
-    let scale = (frame.width() / f64::from(width)).min(frame.height() / f64::from(height));
-    let draw_width = f64::from(width) * scale;
-    let draw_height = f64::from(height) * scale;
-    if !(draw_width > 0.0 && draw_height > 0.0) {
+    let dpi = jpeg_dpi(&data).unwrap_or(96.0);
+    let Some(placement) = image_placement(
+        frame,
+        f64::from(width),
+        f64::from(height),
+        image.aspect,
+        dpi,
+        image.h_align,
+        image.v_align,
+    ) else {
         return Some(format!(
             "{}: image frame has no drawable area; image skipped",
             item.name
         ));
-    }
-    let x = frame.left;
-    let y = frame.top - draw_height;
+    };
+    let spills = placement.x < frame.left - 1e-9
+        || placement.y < frame.bottom - 1e-9
+        || placement.right() > frame.right + 1e-9
+        || placement.top() > frame.top + 1e-9;
+    let visible = if spills {
+        placement.clip
+    } else {
+        XfaBox {
+            left: placement.x,
+            bottom: placement.y,
+            right: placement.right(),
+            top: placement.top(),
+        }
+    };
     let bbox = Rect::new(
-        to_micro(x),
-        to_micro(y),
-        to_micro(x + draw_width),
-        to_micro(y + draw_height),
+        to_micro(visible.left),
+        to_micro(visible.bottom),
+        to_micro(visible.right),
+        to_micro(visible.top),
     );
     let matrix = [
-        draw_width as f32,
+        placement.width as f32,
         0.0,
         0.0,
-        draw_height as f32,
-        x as f32,
-        y as f32,
+        placement.height as f32,
+        placement.x as f32,
+        placement.y as f32,
     ];
     let image_data = Arc::new(ImageData {
         lab: false,
@@ -708,7 +723,15 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
         icc: None,
         interpolate: false,
     });
+    // Overflowing images need the frame clip; a fitted image stays inside it,
+    // which keeps the default display list (and its bytes) unchanged.
+    if spills {
+        let _ = interpreter.run(format!("q {}", text_clip_ops(frame)).as_bytes());
+    }
     interpreter.draw_xfa_image(bbox, image_data, matrix);
+    if spills {
+        let _ = interpreter.run(b"Q\n");
+    }
     None
 }
 
@@ -1905,5 +1928,69 @@ mod tests {
         // thousandth of a level over the crop.
         assert!(full_mae < 0.001, "full-page MAE {full_mae:.8}");
         assert!(crop_mae < 0.005, "crop MAE {crop_mae:.8}");
+    }
+
+    /// Rewrites the fixture's `aspect="fit"` image as a width-scaled,
+    /// centre/middle image and paints it: the draw matrix must match the
+    /// writer's `image_ops` rectangle (425x425 at 18,521.5) while the bbox
+    /// reports the part the 694..774 frame clip shows.
+    #[test]
+    fn paints_width_image_with_centred_alignment_and_frame_clip() {
+        let file = torcular_syntax::PdfFile::from_bytes(
+            include_bytes!("../tests/fixtures/xfa_image_edit.pdf").to_vec(),
+        );
+        let source = file.document().expect("fixture document");
+        let template = XfaForm::from_document(&source)
+            .expect("xfa packets")
+            .expect("xfa form")
+            .packet("template")
+            .expect("template packet")
+            .to_string();
+        let patched = template.replace(
+            r#"<image contentType="image/jpg">"#,
+            r#"<image contentType="image/jpg" aspect="width" hAlign="center" vAlign="middle">"#,
+        );
+        assert_ne!(patched, template, "fixture carries the image element");
+        let (document, page_id) = document_with_template(
+            &patched,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        // The overflowing image is nested under its frame clip.
+        fn find_image(ops: &[torcular_render::DrawOp]) -> Option<(Rect, [f32; 6])> {
+            for op in ops {
+                match op {
+                    torcular_render::DrawOp::Image { bbox, matrix, .. } => {
+                        return Some((*bbox, *matrix))
+                    }
+                    torcular_render::DrawOp::Clip { ops, .. } => {
+                        if let Some(found) = find_image(ops) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let (bbox, matrix) = find_image(&render.display_list.ops).expect("image op");
+        // Visible area is exactly the 425x80 frame (18,694)-(443,774).
+        assert_eq!(
+            bbox,
+            Rect::new(18_000_000, 694_000_000, 443_000_000, 774_000_000)
+        );
+        assert!((matrix[0] - 425.0).abs() < 1e-3, "matrix {matrix:?}");
+        assert!((matrix[3] - 425.0).abs() < 1e-3, "matrix {matrix:?}");
+        assert!((matrix[4] - 18.0).abs() < 1e-3, "matrix {matrix:?}");
+        assert!((matrix[5] - 521.5).abs() < 1e-3, "matrix {matrix:?}");
     }
 }
