@@ -591,8 +591,9 @@ fn paint_item(
     None
 }
 
-/// Paints a barcode widget.  QR and PDF417 are implemented; other symbologies
-/// are left unpainted and reported by the layout as unsupported.
+/// Paints a barcode widget.  QR, PDF417, Data Matrix and Code 128 are
+/// implemented; other symbologies are left unpainted and reported by the
+/// layout as unsupported.
 fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
     let (ops, warning) = barcode_ops(item);
     if !ops.is_empty() {
@@ -1253,6 +1254,107 @@ mod tests {
             page.warnings
                 .iter()
                 .any(|warning| warning.contains("has no value")),
+            "warnings: {:?}",
+            page.warnings
+        );
+    }
+
+    /// A Code 128 field: the 101-module "123456" symbol plus two ten-module
+    /// quiet zones (121 modules) fits a 200pt-wide field at a 1pt module.
+    fn code128_template(value: &str) -> String {
+        QR_TEMPLATE
+            .replace(
+                "<field name=\"QRCodeBarcode1\"",
+                "<field name=\"Code128Barcode1\"",
+            )
+            .replace(
+                "x=\"100pt\" y=\"100pt\" w=\"72pt\" h=\"72pt\"",
+                "x=\"100pt\" y=\"100pt\" w=\"200pt\" h=\"40pt\"",
+            )
+            .replace(
+                r#"<ui><barcode type="QRCode" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in" errorCorrectionLevel="1"/></ui>"#,
+                r#"<ui><barcode type="code128" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in"/></ui>"#,
+            )
+            .replace(
+                "<value><text>1234567890</text></value>",
+                &format!("<value><text>{value}</text></value>"),
+            )
+    }
+
+    #[test]
+    fn code128_fixture_paints_bars_inside_its_quiet_zone() {
+        let template = code128_template("123456");
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(
+            !page
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("barcode")),
+            "warnings: {:?}",
+            page.warnings
+        );
+
+        let symbol = crate::xfa_code128::encode("123456").expect("encode");
+        let paths = path_ops(&page);
+        assert_eq!(
+            paths.len(),
+            symbol.dark_modules(),
+            "one path per dark module"
+        );
+        // moduleWidth is 1.2 pt, truncated to pdfium's 1-point module; the
+        // bars run the full 40pt field height.
+        for (x0, y0, x1, y1) in &paths {
+            assert_eq!(x1 - x0, 1_000_000, "one-point bar: {x0}");
+            assert_eq!(y1 - y0, 40_000_000, "full-height bar: {y0}");
+        }
+        // (200 - 121) / 2 = 39pt of integer padding, then the ten-module
+        // quiet zone: the first bar starts 49pt into the field and the stop
+        // bar ends 150pt in (101 modules later).
+        let left = paths.iter().map(|path| path.0).min().expect("min x");
+        let right = paths.iter().map(|path| path.2).max().expect("max x");
+        // The subform sits at the contentArea's x=0.25in (18pt), so the field
+        // starts at 118pt and the ink at 118 + 49 = 167pt.
+        let field_left = 118_000_000;
+        assert_eq!(left - field_left, 49_000_000, "quiet zone starts the ink");
+        assert_eq!(right - left, 101_000_000, "symbol is 101 modules wide");
+    }
+
+    #[test]
+    fn code128_fixture_with_a_too_narrow_field_warns_and_paints_nothing() {
+        let template = code128_template("123456").replace(
+            "x=\"100pt\" y=\"100pt\" w=\"200pt\" h=\"40pt\"",
+            "x=\"100pt\" y=\"100pt\" w=\"100pt\" h=\"40pt\"",
+        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let page = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(path_ops(&page).is_empty(), "no bars in a 100pt field");
+        assert!(
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("Code128") && warning.contains("no symbol painted")),
             "warnings: {:?}",
             page.warnings
         );

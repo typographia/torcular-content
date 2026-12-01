@@ -33,6 +33,7 @@ mod symbol_encoding;
 pub mod xfa_marks;
 pub mod xfa_page;
 pub mod xfa_pdf417;
+pub mod xfa_code128;
 pub mod xfa_datamatrix;
 
 pub use annotations::{document_annotations, Annotation};
