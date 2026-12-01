@@ -771,6 +771,7 @@ mod tests {
             bind: None,
             text: None,
             barcode: None,
+            image: None,
         }
     }
 
