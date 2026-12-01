@@ -21,6 +21,9 @@ freetype-hinting = []
 # Link the system HarfBuzz for RTL/complex shaping.  Off by default: the
 # default build stays pure Rust, and the wasm target has no libharfbuzz.
 harfbuzz = ["dep:torcular-harfbuzz"]
+# Decode inline PNG template images (RGB/Gray plus RGBA/GrayAlpha alpha as a
+# /SMask equivalent).  Off by default: no PNG decoder is compiled or linked.
+image-png = ["dep:png"]
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
@@ -48,6 +51,9 @@ unicode-bidi = "0.3"
 unicode-properties = "0.1"
 stet-fonts = "0.8"
 torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
+# PNG template images are opt-in through the `image-png` feature; tests
+# always get the decoder through [dev-dependencies] below.
+png = { version = "0.18", optional = true }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
 # so the face is needed even when outline hinting is off.  FreeType is a C

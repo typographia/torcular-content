@@ -603,9 +603,121 @@ fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String
     warning
 }
 
+/// One decoded template image ready for a `DrawOp::Image`: the colour
+/// plane plus an optional grayscale /SMask equivalent.
+struct PaintedImage {
+    width: u32,
+    height: u32,
+    dpi: f64,
+    color_space: ImageColorSpace,
+    filter: ImageFilter,
+    data: Arc<Vec<u8>>,
+    smask: Option<Arc<ImageData>>,
+}
+
+/// Decodes an inline PNG (8-bit RGB/Gray/RGBA/GrayAlpha) into raw samples.
+/// An alpha channel becomes a Gray [ImageData] the renderer composites like a
+/// PDF /SMask; a fully opaque channel is dropped.  Indexed PNGs still need a
+/// palette path, so they warn and skip.
+#[cfg(feature = "image-png")]
+fn decode_png_image(data: &[u8]) -> Result<PaintedImage, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| format!("PNG header parse failed: {error}; image skipped"))?;
+    if reader.info().bit_depth != png::BitDepth::Eight {
+        return Err("PNG is not 8 bits per channel; image skipped".to_string());
+    }
+    if reader.info().color_type == png::ColorType::Indexed {
+        return Err(
+            "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
+        );
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
+    let mut buffer = vec![0u8; size];
+    let output = reader
+        .next_frame(&mut buffer)
+        .map_err(|error| format!("PNG decode failed: {error}; image skipped"))?;
+    buffer.truncate(output.buffer_size());
+    let pixels = output.width as usize * output.height as usize;
+    let (color_space, base, alpha): (ImageColorSpace, Vec<u8>, Option<Vec<u8>>) =
+        match output.color_type {
+            png::ColorType::Rgb => (ImageColorSpace::Rgb, buffer, None),
+            png::ColorType::Grayscale => (ImageColorSpace::Gray, buffer, None),
+            png::ColorType::Rgba => {
+                let mut rgb = Vec::with_capacity(pixels * 3);
+                let mut mask = Vec::with_capacity(pixels);
+                for pixel in buffer.chunks_exact(4) {
+                    rgb.extend_from_slice(&pixel[..3]);
+                    mask.push(pixel[3]);
+                }
+                (ImageColorSpace::Rgb, rgb, Some(mask))
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut gray = Vec::with_capacity(pixels);
+                let mut mask = Vec::with_capacity(pixels);
+                for pixel in buffer.chunks_exact(2) {
+                    gray.push(pixel[0]);
+                    mask.push(pixel[1]);
+                }
+                (ImageColorSpace::Gray, gray, Some(mask))
+            }
+            png::ColorType::Indexed => {
+                return Err(
+                    "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
+                )
+            }
+        };
+    let smask = alpha
+        .filter(|mask| mask.iter().any(|sample| *sample != 255))
+        .map(|mask| {
+            Arc::new(ImageData {
+                lab: false,
+                width: output.width,
+                height: output.height,
+                bits_per_component: 8,
+                color_space: ImageColorSpace::Gray,
+                filter: ImageFilter::Raw,
+                data: Arc::new(mask),
+                palette: None,
+                cmyk_palette: None,
+                cmyk_palette_icc: None,
+                palette_icc: None,
+                palette_src: None,
+                mask_ranges: None,
+                decode: None,
+                image_mask: false,
+                smask: None,
+                mask_image: None,
+                matte: None,
+                icc: None,
+                interpolate: false,
+            })
+        });
+    Ok(PaintedImage {
+        width: output.width,
+        height: output.height,
+        dpi: 96.0,
+        color_space,
+        filter: ImageFilter::Raw,
+        data: Arc::new(base),
+        smask,
+    })
+}
+
+#[cfg(not(feature = "image-png"))]
+fn decode_png_image(_data: &[u8]) -> Result<PaintedImage, String> {
+    Err("PNG image requires the image-png feature; image skipped".to_string())
+}
+
 /// Paints an XFA template image with every `aspect` mode and alignment:
-/// its intrinsic size comes from the SOF marker and the bytes go straight to
-/// the renderer's DCT decoder.  href and CMYK warn and skip the image (never
+/// a JPEG's intrinsic size comes from the SOF marker and its bytes go
+/// straight to the renderer's DCT decoder; a PNG is decoded only when the
+/// `image-png` feature is on and its alpha rides along as a Gray smask.
+/// href, CMYK and a PNG without the feature warn and skip the image (never
 /// the page); the rectangle comes from the same [image_placement] geometry
 /// the multi-page writer uses.
 fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
@@ -619,37 +731,54 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
             ));
         }
     };
-    if image.format != XfaImageFormat::Jpeg {
-        return Some(format!(
-            "{}: image format {:?} is not implemented; image skipped",
-            item.name, image.format
-        ));
-    }
-    let Some((width, height, precision, components)) = jpeg_sof(&data) else {
-        return Some(format!(
-            "{}: could not read JPEG frame header; image skipped",
-            item.name
-        ));
-    };
-    if width == 0 || height == 0 {
-        return Some(format!(
-            "{}: JPEG reports a zero dimension; image skipped",
-            item.name
-        ));
-    }
-    if precision != 8 {
-        return Some(format!(
-            "{}: {precision}-bit JPEG is not supported; image skipped",
-            item.name
-        ));
-    }
-    let color_space = match components {
-        1 => ImageColorSpace::Gray,
-        3 => ImageColorSpace::Rgb,
+    let painted = match image.format {
+        XfaImageFormat::Jpeg => {
+            let Some((width, height, precision, components)) = jpeg_sof(&data) else {
+                return Some(format!(
+                    "{}: could not read JPEG frame header; image skipped",
+                    item.name
+                ));
+            };
+            if width == 0 || height == 0 {
+                return Some(format!(
+                    "{}: JPEG reports a zero dimension; image skipped",
+                    item.name
+                ));
+            }
+            if precision != 8 {
+                return Some(format!(
+                    "{}: {precision}-bit JPEG is not supported; image skipped",
+                    item.name
+                ));
+            }
+            let color_space = match components {
+                1 => ImageColorSpace::Gray,
+                3 => ImageColorSpace::Rgb,
+                other => {
+                    return Some(format!(
+                        "{}: JPEG with {other} components is not supported; image skipped",
+                        item.name
+                    ));
+                }
+            };
+            PaintedImage {
+                width,
+                height,
+                dpi: jpeg_dpi(&data).unwrap_or(96.0),
+                color_space,
+                filter: ImageFilter::Dct,
+                data,
+                smask: None,
+            }
+        }
+        XfaImageFormat::Png => match decode_png_image(&data) {
+            Ok(painted) => painted,
+            Err(message) => return Some(format!("{}: {message}", item.name)),
+        },
         other => {
             return Some(format!(
-                "{}: JPEG with {other} components is not supported; image skipped",
-                item.name
+                "{}: image format {:?} is not implemented; image skipped",
+                item.name, other
             ));
         }
     };
@@ -658,13 +787,12 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
     // identically.  The draw matrix uses the full rect; a rect that spills
     // past the frame is clipped to it, and the bbox reports the visible part.
     let frame = item.rect;
-    let dpi = jpeg_dpi(&data).unwrap_or(96.0);
     let Some(placement) = image_placement(
         frame,
-        f64::from(width),
-        f64::from(height),
+        f64::from(painted.width),
+        f64::from(painted.height),
         image.aspect,
-        dpi,
+        painted.dpi,
         image.h_align,
         image.v_align,
     ) else {
@@ -703,12 +831,12 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
     ];
     let image_data = Arc::new(ImageData {
         lab: false,
-        width,
-        height,
+        width: painted.width,
+        height: painted.height,
         bits_per_component: 8,
-        color_space,
-        filter: ImageFilter::Dct,
-        data,
+        color_space: painted.color_space,
+        filter: painted.filter,
+        data: painted.data,
         palette: None,
         cmyk_palette: None,
         cmyk_palette_icc: None,
@@ -717,7 +845,7 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
         mask_ranges: None,
         decode: None,
         image_mask: false,
-        smask: None,
+        smask: painted.smask,
         mask_image: None,
         matte: None,
         icc: None,
@@ -1992,5 +2120,158 @@ mod tests {
         assert!((matrix[3] - 425.0).abs() < 1e-3, "matrix {matrix:?}");
         assert!((matrix[4] - 18.0).abs() < 1e-3, "matrix {matrix:?}");
         assert!((matrix[5] - 521.5).abs() < 1e-3, "matrix {matrix:?}");
+    }
+
+    // A 2x2 8-bit RGBA PNG.  Top row: red at alpha 0, blue at alpha 255.
+    // Bottom row: green at alpha 128, yellow at alpha 0.  The three alpha
+    // classes (transparent, half, opaque) pin the SMask compositing path.
+    const PNG_RGBA_2X2: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP4zwAC/4HUf4YGEAUANl4GewhMaNgAAAAASUVORK5CYII=";
+
+    fn png_image_template(base64: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="18pt" y="18pt" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="ImageField" x="18pt" y="18pt" w="80pt" h="80pt">
+            <ui><imageEdit data="embed"/></ui>
+            <value><image contentType="image/png" aspect="fit" transferEncoding="base64">{base64}</image></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#
+        )
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn paints_rgba_png_with_a_gray_smask_and_blends_alpha() {
+        let (document, page_id) = document_with_template(
+            &png_image_template(PNG_RGBA_2X2),
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+
+        let (bbox, image) = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
+                _ => None,
+            })
+            .expect("image op");
+        // The base plane is raw RGB; the alpha strip is a separate gray plane.
+        assert_eq!(image.width, 2);
+        assert_eq!(image.height, 2);
+        assert_eq!(image.bits_per_component, 8);
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.filter, ImageFilter::Raw);
+        assert_eq!(
+            image.data.as_slice(),
+            &[255u8, 0, 0, 0, 0, 255, 0, 255, 0, 255, 255, 0]
+        );
+        let smask = image.smask.as_ref().expect("PNG alpha smask");
+        assert_eq!(smask.width, 2);
+        assert_eq!(smask.height, 2);
+        assert_eq!(smask.bits_per_component, 8);
+        assert_eq!(smask.color_space, ImageColorSpace::Gray);
+        assert_eq!(smask.filter, ImageFilter::Raw);
+        assert_eq!(smask.data.as_slice(), &[0u8, 255, 128, 0]);
+
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&render.display_list, &viewport).expect("renders");
+        let width = pixmap.width() as usize;
+        let height = pixmap.height() as usize;
+        let data = pixmap.data();
+        let sample = |user_x: f64, user_y: f64| -> [u8; 3] {
+            let x = user_x.round() as usize;
+            let y = (height as f64 - user_y).round() as usize;
+            let pixel = &data[(y * width + x) * 4..][..3];
+            [pixel[0], pixel[1], pixel[2]]
+        };
+        let left = bbox.left as f64 / 1e6;
+        let right = bbox.right as f64 / 1e6;
+        let top = bbox.top as f64 / 1e6;
+        let bottom = bbox.bottom as f64 / 1e6;
+        let xl = left + (right - left) / 4.0;
+        let xr = left + 3.0 * (right - left) / 4.0;
+        let yt = top - (top - bottom) / 4.0;
+        let yb = top - 3.0 * (top - bottom) / 4.0;
+        let near = |actual: [u8; 3], expected: [u8; 3]| {
+            for channel in 0..3 {
+                let diff = i32::from(actual[channel]) - i32::from(expected[channel]);
+                assert!(
+                    diff.abs() <= 3,
+                    "pixel {actual:?} is not near {expected:?} (channel {channel})"
+                );
+            }
+        };
+        // alpha 0 paints nothing -> page white.
+        near(sample(xl, yt), [255, 255, 255]);
+        // alpha 255 paints the source colour straight.
+        near(sample(xr, yt), [0, 0, 255]);
+        // alpha 128 blends green over white: 0*128/255+255*127/255 ~= 127.
+        near(sample(xl, yb), [127, 255, 127]);
+        // The second transparent source pixel also leaves the page white.
+        near(sample(xr, yb), [255, 255, 255]);
+    }
+
+    #[cfg(not(feature = "image-png"))]
+    #[test]
+    fn png_image_without_feature_warns_and_paints_nothing() {
+        let (document, page_id) = document_with_template(
+            &png_image_template(PNG_RGBA_2X2),
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        assert!(
+            !render
+                .display_list
+                .ops
+                .iter()
+                .any(|op| matches!(op, torcular_render::DrawOp::Image { .. })),
+            "PNG without the feature must paint no image"
+        );
+        assert!(
+            render
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")
+                    && warning.contains("requires the image-png feature")),
+            "expected the feature gate warning: {:?}",
+            render.warnings
+        );
     }
 }
