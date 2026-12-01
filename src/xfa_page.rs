@@ -29,7 +29,7 @@ use torcular_xfa::{FormModel, XfaError, XfaForm};
 
 use crate::font::Font;
 use crate::substitute::{FontSearch, SubstituteFont};
-use crate::xfa_marks::{barcode_ops, border_ops, special_ui_ops};
+use crate::xfa_marks::{barcode_ops, border_ops, special_ui_ops, text_clip_ops};
 use crate::Interpreter;
 
 /// What a page needs from the XFA painter.
@@ -602,6 +602,13 @@ fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String
 }
 
 fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaTextRun) {
+    // Fixed-h static text that overflows its box is clipped to that run's
+    // rect: the q/W/n ring is opened here and closed after every segment, so
+    // tab segments share the same clip and a wrapped line uses its own rect.
+    let clip = run.clip.then(|| format!("q {}", text_clip_ops(run.rect)));
+    if let Some(ops) = &clip {
+        let _ = interpreter.run(ops.as_bytes());
+    }
     let font = fonts.resolve(&run.font);
     // Baseline inside the line box.  Static XFA text is laid out by
     // CFGAS_TxtBreak, whose GetDisplayPos (cfgas_txtbreak.cpp:679-682) uses
@@ -662,6 +669,9 @@ fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaText
             origin_x += segment_width(&face, &piece, run.font.size)
                 + piece.matches(' ').count() as f64 * run.word_spacing;
         }
+    }
+    if clip.is_some() {
+        let _ = interpreter.run(b"Q\n");
     }
 }
 

@@ -565,6 +565,20 @@ fn star_ops(sign: XfaBox) -> String {
     ops
 }
 
+/// Clip operators for one XFA text run's box, without the surrounding `q`/`Q`.
+/// The painter feeds these to the interpreter before `draw_xfa_text`; the
+/// multi-page writer puts the same bytes into the page content stream, so a
+/// written page clips its text at exactly the same rectangle.
+pub fn text_clip_ops(rect: XfaBox) -> String {
+    format!(
+        "{:.4} {:.4} {:.4} {:.4} re W n ",
+        rect.left,
+        rect.bottom,
+        rect.width(),
+        rect.height(),
+    )
+}
+
 pub(crate) fn push_fill(ops: &mut String, rect: XfaBox, color: [u8; 4]) {
     ops.push_str(&format!(
         "q {:.4} {:.4} {:.4} rg {:.4} {:.4} {:.4} {:.4} re f Q\n",
