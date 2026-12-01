@@ -53,6 +53,21 @@ pub struct TextSpans {
     pub ambiguous_images: usize,
 }
 
+/// One `/P <</MCID m>> BDC … EMC` pair in a decoded content stream.
+///
+/// ISO 32000-1 §14.8.4.4 keys a content sequence by an MCID unique within
+/// the page's concatenated streams.  A translation that reuses an MCID must
+/// remove the emptied source pair first; these byte ranges make that splice
+/// possible without touching any other marked content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkedContentSpan {
+    pub mcid: u32,
+    /// Operands through the `BDC` keyword.
+    pub begin: std::ops::Range<usize>,
+    /// The matching `EMC` keyword.
+    pub end: std::ops::Range<usize>,
+}
+
 impl TextSpans {
     /// True when the stream has no text to remove.
     pub fn is_empty(&self) -> bool {
@@ -386,6 +401,176 @@ pub fn scan_text_spans(data: &[u8]) -> TextSpans {
         }
     }
     spans
+}
+
+/// Finds the integer value of `/MCID` in a BDC property dictionary (or any
+/// operand slice).  A name such as `/MCIDish` is not a match, and a negative
+/// or overflowing value is ignored — a conservative scanner never invents a
+/// tag from malformed bytes.
+fn dict_mcid(data: &[u8]) -> Option<u32> {
+    let mut at = 0usize;
+    while at + 5 <= data.len() {
+        if data[at] == b'/'
+            && &data[at + 1..at + 5] == b"MCID"
+            && (at + 5 == data.len() || is_delimiter(data[at + 5]))
+        {
+            let mut cursor = at + 5;
+            while cursor < data.len() && is_white(data[cursor]) {
+                cursor += 1;
+            }
+            let start = cursor;
+            if cursor < data.len() && matches!(data[cursor], b'+' | b'-') {
+                cursor += 1;
+            }
+            while cursor < data.len() && data[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > start {
+                if let Ok(text) = std::str::from_utf8(&data[start..cursor]) {
+                    if let Ok(value) = text.parse::<i64>() {
+                        if value >= 0 {
+                            return u32::try_from(value).ok();
+                        }
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Lexes one decoded content stream and reports the MCID-bearing
+/// `BDC … EMC` pairs with their byte ranges.  Untagged `BMC` sequences are
+/// tracked only to keep `EMC` matching balanced.  Inline-image bytes are
+/// skipped as opaque, exactly as in [`scan_text_spans`].
+pub fn scan_marked_content_spans(data: &[u8]) -> Vec<MarkedContentSpan> {
+    struct Open {
+        begin: std::ops::Range<usize>,
+        mcid: Option<u32>,
+    }
+    let mut stack: Vec<Open> = Vec::new();
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    // Starts of the operand tokens since the previous operator keyword.
+    // Tracking them while lexing handles `<< … >>` properly; the generic
+    // backward `operand_start` walk stops at the inner `<` of a dictionary.
+    let mut operands: Vec<usize> = Vec::new();
+
+    while at < data.len() {
+        let b = data[at];
+        if is_white(b) {
+            at += 1;
+            continue;
+        }
+        if b == b'%' {
+            while at < data.len() && data[at] != b'\r' && data[at] != b'\n' {
+                at += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                let token = at;
+                at = skip_literal_string(data, at);
+                operands.push(token);
+            }
+            b'<' if data.get(at + 1) == Some(&b'<') => {
+                let token = at;
+                at = skip_dictionary(data, at);
+                operands.push(token);
+            }
+            b'<' => {
+                let token = at;
+                at = skip_hex_string(data, at);
+                operands.push(token);
+            }
+            b'\\' => at = (at + 2).min(data.len()),
+            b'/' => {
+                let token = at;
+                at = skip_name(data, at);
+                operands.push(token);
+            }
+            _ if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') => {
+                let token = at;
+                at += 1;
+                while at < data.len() && !is_delimiter(data[at]) && !matches!(data[at], b'+' | b'-')
+                {
+                    at += 1;
+                }
+                operands.push(token);
+            }
+            _ if b.is_ascii_alphabetic() => {
+                let start = at;
+                at = skip_name(data, at);
+                match &data[start..at] {
+                    b"BDC" => {
+                        // The tag name is the first operand; the property
+                        // dictionary/name carries the MCID.
+                        let begin = operands.first().copied().unwrap_or(start);
+                        let mcid = dict_mcid(&data[begin..start]);
+                        stack.push(Open {
+                            begin: begin..at,
+                            mcid,
+                        });
+                    }
+                    b"BMC" => stack.push(Open {
+                        begin: start..at,
+                        mcid: None,
+                    }),
+                    b"EMC" => {
+                        if let Some(open) = stack.pop() {
+                            if let Some(mcid) = open.mcid {
+                                spans.push(MarkedContentSpan {
+                                    mcid,
+                                    begin: open.begin,
+                                    end: start..at,
+                                });
+                            }
+                        }
+                    }
+                    b"BI" => {
+                        if let Some((data_start, _)) = find_inline_id(data, at) {
+                            match find_inline_end(data, data_start) {
+                                Some(end) => at = end,
+                                None => return spans,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                operands.clear();
+            }
+            _ => at += 1,
+        }
+    }
+    spans
+}
+
+/// Skips a `<< … >>` dictionary as one balanced operand, ignoring strings and
+/// hex strings inside it (§7.3.7).
+fn skip_dictionary(data: &[u8], start: usize) -> usize {
+    let mut at = start + 2;
+    let mut depth = 1usize;
+    while at < data.len() {
+        match data[at] {
+            b'<' if data.get(at + 1) == Some(&b'<') => {
+                depth += 1;
+                at += 2;
+            }
+            b'>' if data.get(at + 1) == Some(&b'>') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            b'(' => at = skip_literal_string(data, at),
+            b'<' => at = skip_hex_string(data, at),
+            _ => at += 1,
+        }
+    }
+    data.len()
 }
 
 /// Skips a literal string starting at its `(`, returning the byte after the
@@ -733,5 +918,41 @@ mod tests {
             .collect();
         assert!(!kept.contains("(F)") && !kept.contains("4142"));
     }
-}
 
+    #[test]
+    fn marked_content_spans_cover_operands_and_matching_emc() {
+        let data = b"BT /P <</MCID 0>> BDC (hello) Tj EMC /Span <</MCID 3 /ActualText (x)>> BDC (y) Tj EMC ET";
+        let spans = scan_marked_content_spans(data);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].mcid, 0);
+        assert_eq!(&data[spans[0].begin.clone()], b"/P <</MCID 0>> BDC");
+        assert_eq!(&data[spans[0].end.clone()], b"EMC");
+        assert_eq!(spans[1].mcid, 3);
+        assert_eq!(
+            &data[spans[1].begin.clone()],
+            b"/Span <</MCID 3 /ActualText (x)>> BDC"
+        );
+    }
+
+    #[test]
+    fn marked_content_spans_skip_untagged_and_nested_is_balanced() {
+        let data = b"/Artifact BMC 1 0 0 1 cm /P <</MCID 2>> BDC q /Span <</MCID 5>> BDC (x) Tj EMC Q EMC EMC";
+        let spans = scan_marked_content_spans(data);
+        // The outer /Artifact BMC has no MCID; its trailing EMC matches it
+        // and is not paired with a tagged BDC.  The two tagged pairs are
+        // matched in nesting order.
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            spans.iter().map(|span| span.mcid).collect::<Vec<_>>(),
+            vec![5, 2]
+        );
+    }
+
+    #[test]
+    fn marked_content_scanner_ignores_fake_operators_in_strings() {
+        let data = b"/P <</MCID 0 /ActualText (BDC EMC)>> BDC (hello) Tj EMC";
+        let spans = scan_marked_content_spans(data);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].mcid, 0);
+    }
+}

@@ -51,7 +51,7 @@ pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use regions::{
     line_for_box, page_regions, LayoutRegion, PageRegions, RegionKind, RegionOverlap, RegionTextLine,
 };
-pub use spans::{scan_text_spans, TextSpans};
+pub use spans::{scan_marked_content_spans, scan_text_spans, MarkedContentSpan, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 pub use xfa_page::{
     layout_xfa_page, layout_xfa_page_items, layout_xfa_page_with_datasets, layout_xfa_pages,
