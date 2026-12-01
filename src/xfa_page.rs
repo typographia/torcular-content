@@ -2274,4 +2274,155 @@ mod tests {
             render.warnings
         );
     }
+
+
+    // 2x2 red placeholder (template) vs 4x4 blue image (form packet).
+    const PLACEHOLDER_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9Uz/2Q==";
+    const FORM_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAEAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD896KKK/1TPhz/2Q==";
+
+    fn decode_b64(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u32;
+        let mut bits = 0;
+        for ch in text.bytes() {
+            let value = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a' + 26,
+                b'0'..=b'9' => ch - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => continue,
+            } as u32;
+            acc = (acc << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1u32 << bits) - 1;
+            }
+        }
+        out
+    }
+
+    fn document_with_form_packet(template: &str, form_xml: &str) -> (Document, ObjectId) {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {},
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let template_id =
+            document.add_object(Stream::new(dictionary! {}, template.as_bytes().to_vec()));
+        let form_id =
+            document.add_object(Stream::new(dictionary! {}, form_xml.as_bytes().to_vec()));
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Reference(template_id),
+                Object::string_literal(b"form".to_vec()),
+                Object::Reference(form_id),
+            ]),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "NeedsRendering" => true,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        (document, page_id)
+    }
+
+    #[test]
+    fn form_packet_image_is_painted_instead_of_the_template_placeholder() {
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet><pageArea name="Page1"><contentArea x="18pt" y="18pt" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea></pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="Photo" x="0pt" y="0pt" w="100pt" h="100pt">
+            <ui><imageEdit data="embed"/></ui>
+            <value><image contentType="image/jpeg" aspect="fit">{ph}</image></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#,
+            ph = PLACEHOLDER_JPEG_B64,
+        );
+        let form_xml = format!(
+            r#"<form xmlns="http://www.xfa.org/schema/xfa-form/2.6/">
+      <form1><Photo><value><image contentType="image/jpeg" transferEncoding="base64">{fm}</image></value></Photo></form1>
+    </form>"#,
+            fm = FORM_JPEG_B64,
+        );
+        let (document, page_id) = document_with_form_packet(&template, &form_xml);
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let (_bbox, image) = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
+                _ => None,
+            })
+            .expect("image op");
+        let expected = decode_b64(FORM_JPEG_B64);
+        assert_eq!(image.width, 4, "the form packet's 4x4 JPEG wins");
+        assert_eq!(image.height, 4);
+        assert_eq!(image.filter, ImageFilter::Dct);
+        assert_eq!(expected.len(), 634);
+        assert_eq!(
+            image.data.as_slice(),
+            expected.as_slice(),
+            "painted bytes are the form JPEG"
+        );
+
+        // Rasterise: the centre of the image is the form's blue, not the
+        // template placeholder's red.
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&render.display_list, &viewport).expect("renders");
+        let data = pixmap.data();
+        let at = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * pixmap.width() as usize + x) * 4;
+            [data[i], data[i + 1], data[i + 2]]
+        };
+        let center = at(68, 68); // 100x100 image at pixels (18,18)-(117,117)
+        assert!(
+            center[2] > 150 && center[0] < 100,
+            "expected blue form pixel, got {center:?}"
+        );
+    }
 }
