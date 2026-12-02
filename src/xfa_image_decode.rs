@@ -219,6 +219,82 @@ fn ycbcr_to_rgb(values: &[u8], tables: &YcbcrTables) -> Vec<u8> {
     rgb
 }
 
+/// Tiled chroma-subsampled YCbCr: each tile contains whole MCUs, edge tiles
+/// are padded to the tile size, and the destination is clipped.
+#[cfg(feature = "image-tiff")]
+#[allow(clippy::too_many_arguments)]
+fn tiled_subsampled_ycbcr(
+    data: &[u8],
+    offsets: &[u64],
+    counts: &[u64],
+    tile_width: u32,
+    tile_length: u32,
+    width: u32,
+    height: u32,
+    horiz: u32,
+    vert: u32,
+    tables: &YcbcrTables,
+) -> Result<Vec<u8>, String> {
+    if tile_width == 0 || tile_length == 0 || horiz == 0 || vert == 0 {
+        return Err("TIFF tile or subsampling size is zero; image skipped".to_string());
+    }
+    if offsets.len() != counts.len() || offsets.is_empty() {
+        return Err("TIFF tile table is inconsistent; image skipped".to_string());
+    }
+    let tiles_across = width.div_ceil(tile_width) as usize;
+    let tiles_down = height.div_ceil(tile_length) as usize;
+    if offsets.len() < tiles_across * tiles_down {
+        return Err("TIFF tile table is truncated; image skipped".to_string());
+    }
+    let mcus_across = tile_width.div_ceil(horiz) as usize;
+    let mcus_down = tile_length.div_ceil(vert) as usize;
+    let block = (horiz as usize) * (vert as usize) + 2;
+    let tile_samples = mcus_across
+        .checked_mul(mcus_down)
+        .and_then(|value| value.checked_mul(block))
+        .ok_or_else(|| "TIFF tile size overflows; image skipped".to_string())?;
+    let mut rgb = vec![0u8; width as usize * height as usize * 3];
+    for tile in 0..tiles_across * tiles_down {
+        let start = usize::try_from(offsets[tile])
+            .map_err(|_| "TIFF tile offset is out of range; image skipped".to_string())?;
+        let len = usize::try_from(counts[tile])
+            .map_err(|_| "TIFF tile length is out of range; image skipped".to_string())?;
+        let end = start
+            .checked_add(len)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "TIFF tile is outside the file; image skipped".to_string())?;
+        let tile_data = &data[start..end];
+        if tile_data.len() < tile_samples {
+            return Err("TIFF tile data is truncated; image skipped".to_string());
+        }
+        let tile_x = (tile % tiles_across) as u32 * tile_width;
+        let tile_y = (tile / tiles_across) as u32 * tile_length;
+        let mut position = 0;
+        for mcu_y in 0..mcus_down {
+            for mcu_x in 0..mcus_across {
+                let samples = &tile_data[position..position + block];
+                position += block;
+                let chroma = (horiz as usize) * (vert as usize);
+                let cb = samples[chroma];
+                let cr = samples[chroma + 1];
+                for row in 0..vert as usize {
+                    for column in 0..horiz as usize {
+                        let x = tile_x as usize + mcu_x * horiz as usize + column;
+                        let y = tile_y as usize + mcu_y * vert as usize + row;
+                        if x >= width as usize || y >= height as usize {
+                            continue;
+                        }
+                        let pixel =
+                            ycbcr_pixel(samples[row * horiz as usize + column], cb, cr, tables);
+                        let target = (y * width as usize + x) * 3;
+                        rgb[target..target + 3].copy_from_slice(&pixel);
+                    }
+                }
+            }
+        }
+    }
+    Ok(rgb)
+}
 /// Expands uncompressed chroma-subsampled YCbCr strips (TIFF 6.0 section
 /// 21).  Each MCU stores horiz*vert Y samples row-major, then Cb and Cr;
 /// libtiff replicates that chroma pair across the block, which this does too.
@@ -831,30 +907,68 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                     "TIFF compressed subsampled YCbCr is not supported; image skipped".to_string(),
                 );
             }
-            let offsets = decoder
-                .get_tag_u64_vec(Tag::StripOffsets)
-                .map_err(|error| format!("TIFF strip offsets failed: {error}; image skipped"))?;
-            let counts = decoder
-                .get_tag_u64_vec(Tag::StripByteCounts)
-                .map_err(|error| {
-                    format!("TIFF strip byte counts failed: {error}; image skipped")
-                })?;
-            if offsets.is_empty() || offsets.len() != counts.len() {
-                return Err("TIFF subsampled YCbCr has no strip table; image skipped".to_string());
-            }
             let tables = ycbcr
                 .as_ref()
                 .expect("YCbCr tables are built for a YCbCr image");
-            let samples = subsampled_ycbcr(
-                data,
-                &offsets,
-                &counts,
-                width,
-                height,
-                u32::from(subsampling.0),
-                u32::from(subsampling.1),
-                tables,
-            )?;
+            let strip_offsets = decoder
+                .get_tag_u64_vec(Tag::StripOffsets)
+                .ok()
+                .filter(|values| !values.is_empty());
+            let samples = if let Some(offsets) = strip_offsets {
+                let counts = decoder
+                    .get_tag_u64_vec(Tag::StripByteCounts)
+                    .map_err(|error| {
+                        format!("TIFF strip byte counts failed: {error}; image skipped")
+                    })?;
+                if offsets.len() != counts.len() {
+                    return Err(
+                        "TIFF subsampled YCbCr has an inconsistent strip table; image skipped"
+                            .to_string(),
+                    );
+                }
+                subsampled_ycbcr(
+                    data,
+                    &offsets,
+                    &counts,
+                    width,
+                    height,
+                    u32::from(subsampling.0),
+                    u32::from(subsampling.1),
+                    tables,
+                )?
+            } else {
+                let offsets = decoder
+                    .get_tag_u64_vec(Tag::TileOffsets)
+                    .ok()
+                    .filter(|values| !values.is_empty())
+                    .ok_or_else(|| {
+                        "TIFF subsampled YCbCr has no strip or tile table; image skipped"
+                            .to_string()
+                    })?;
+                let counts = decoder
+                    .get_tag_u64_vec(Tag::TileByteCounts)
+                    .map_err(|error| {
+                        format!("TIFF tile byte counts failed: {error}; image skipped")
+                    })?;
+                let tile_width = decoder
+                    .get_tag_unsigned::<u32>(Tag::TileWidth)
+                    .map_err(|error| format!("TIFF tile width failed: {error}; image skipped"))?;
+                let tile_length = decoder
+                    .get_tag_unsigned::<u32>(Tag::TileLength)
+                    .map_err(|error| format!("TIFF tile length failed: {error}; image skipped"))?;
+                tiled_subsampled_ycbcr(
+                    data,
+                    &offsets,
+                    &counts,
+                    tile_width,
+                    tile_length,
+                    width,
+                    height,
+                    u32::from(subsampling.0),
+                    u32::from(subsampling.1),
+                    tables,
+                )?
+            };
             return Ok(DecodedImage {
                 width,
                 height,
@@ -1296,6 +1410,30 @@ mod tests {
             decoded.samples,
             vec![0u8, 255, 0, 0, 255, 1, 128, 127, 128, 255, 0, 254]
         );
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_tiled_subsampled_ycbcr_matches_libtiff() {
+        // 16x16, one 16x16 tile, 4:2:0 MCUs: red in the left half, blue on
+        // the right.  libtiff gives (254,0,0) and (0,0,254) for every pixel.
+        let decoded = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/ycbcr_tiled420.tif"),
+        )
+        .expect("tiled 4:2:0 TIFF");
+        assert_eq!(decoded.samples.len(), 16 * 16 * 3);
+        for y in 0..16 {
+            for x in 0..16 {
+                let index = (y * 16 + x) * 3;
+                let expected: [u8; 3] = if x < 8 { [254, 0, 0] } else { [0, 0, 254] };
+                assert_eq!(
+                    &decoded.samples[index..index + 3],
+                    &expected,
+                    "pixel ({x},{y})"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "image-tiff")]
