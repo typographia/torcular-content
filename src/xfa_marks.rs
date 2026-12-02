@@ -65,6 +65,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         }
         XfaBarcodeKind::Codabar => codabar_ops(item, barcode),
         XfaBarcodeKind::Interleaved2Of5 => itf_ops(item, barcode),
+        XfaBarcodeKind::Code93 => code93_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     };
@@ -414,6 +415,16 @@ impl OnedSymbol for crate::xfa_itf::ItfSymbol {
     }
 }
 
+impl OnedSymbol for crate::xfa_code93::Code93Symbol {
+    fn width(&self) -> usize {
+        crate::xfa_code93::Code93Symbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_code93::Code93Symbol::is_dark(self, index)
+    }
+}
+
 /// Paints a Code 128 (Code Set B) symbol inside its field box.
 fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     let code_set_c = barcode.symbology() == XfaBarcodeKind::Code128C;
@@ -485,6 +496,35 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
     )
 }
 
+/// Paints a Code 93 symbol; extended ASCII is converted by the encoder.
+fn code93_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Code93 barcode has no value", item.name)),
+        );
+    }
+    let symbol = match crate::xfa_code93::encode(&barcode.value) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Code93 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "Code93",
+        &symbol,
+        crate::xfa_code93::QUIET_ZONE_MODULES,
+        crate::xfa_code93::QUIET_ZONE_MODULES,
+    )
+}
 /// Paints an Interleaved 2 of 5 symbol.  Odd digit counts gain a leading
 /// zero; the 2:1 and 3:1 wide/narrow ratios are the ones ITF defines.
 fn itf_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
@@ -1305,6 +1345,12 @@ mod tests {
         barcode_item("code3Of9", value, width)
     }
 
+    #[test]
+    fn code93_symbol_is_emitted() {
+        let (ops, warning) = barcode_ops(&barcode_item("code93", "ABC-123", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty());
+    }
     #[test]
     fn interleaved_2of5_symbol_is_emitted() {
         let (ops, warning) = barcode_ops(&barcode_item("code2Of5Interleaved", "1234", 200.0));
