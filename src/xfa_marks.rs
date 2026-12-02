@@ -451,7 +451,11 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
         );
     }
     let ratio = crate::xfa_code39::wide_narrow_ratio(barcode.wide_narrow_ratio);
-    let symbol = match crate::xfa_code39::encode_with_ratio(&barcode.value, ratio) {
+    let symbol = match crate::xfa_code39::encode_with_options(
+        &barcode.value,
+        ratio,
+        barcode.checksum,
+    ) {
         Ok(symbol) => symbol,
         Err(error) => {
             return (
@@ -1039,6 +1043,7 @@ mod tests {
             wide_narrow_ratio: None,
             start_char: None,
             end_char: None,
+            checksum: false,
         });
         widget
     }
@@ -1301,6 +1306,25 @@ mod tests {
             .filter(|index| symbol.is_dark(*index))
             .count();
         assert_eq!(ops.matches(" re f Q").count(), dark);
+    }
+
+    #[test]
+    fn code39_checksum_paints_the_check_character() {
+        let mut widget = code39_item("123", 200.0);
+        widget.barcode.as_mut().expect("spec").checksum = true;
+        let (ops, warning) = barcode_ops(&widget);
+        assert!(warning.is_none(), "{warning:?}");
+        let checked = crate::xfa_code39::encode_with_options("123", 3, true)
+            .expect("encode");
+        let dark = (0..checked.width())
+            .filter(|index| checked.is_dark(*index))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark);
+        let plain = crate::xfa_code39::encode("123").expect("encode");
+        let plain_dark = (0..plain.width())
+            .filter(|index| plain.is_dark(*index))
+            .count();
+        assert_ne!(dark, plain_dark);
     }
 
     #[test]

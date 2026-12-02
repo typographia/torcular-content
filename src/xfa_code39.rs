@@ -24,9 +24,11 @@
 //!   (BC_OnedCode39Writer.h:35, BC_OnedCode39Writer.cpp:147-155); other
 //!   values are rejected by pdfium and leave the default in place.
 //! - `CalcCheckSum` refuses values longer than 80 characters
-//!   (BC_OnedCode39Writer.cpp:62-64).  The XFA path never enables
-//!   `calc_checksum_` (only `print_checksum_` is set for Code 39,
-//!   xfa/fxfa/cxfa_ffbarcode.cpp:250-253), so no check character is appended.
+//!   (BC_OnedCode39Writer.cpp:62-64).  XFA `checksum="auto"` enables
+//!   `calc_checksum_` (CXFA_FFBarcode::UpdateWidget calls SetCalChecksum,
+//!   cxfa_ffbarcode.cpp:196), and Code 39 always forces `print_checksum_`
+//!   on (cxfa_ffbarcode.cpp:252), so the mod-43 character is appended to
+//!   both the symbol and the label.
 //!
 //! The ISO 16388 ten-module quiet zone is applied by the painter; pdfium's
 //! 1D writer stretches the symbol across the widget with no quiet zone
@@ -38,6 +40,9 @@ const ALPHABET: [char; 44] = [
     'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '-', '.',
     ' ', '*', '$', '/', '+', '%',
 ];
+
+/// Check-character table: the encoding alphabet without the `*` delimiter.
+const CHECKSUM: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%";
 
 /// Nine-element width masks: bit set means a wide element, clear means narrow.
 const ENCODING: [u16; 44] = [
@@ -115,27 +120,52 @@ pub fn encode(value: &str) -> Result<Code39Symbol, Code39Error> {
 }
 
 /// Encodes `value` with a wide/narrow ratio of 2 or 3.  Lowercase ASCII is
-/// upper-cased, as pdfium's `FilterContents` does; every other character must
-/// be in the Code 39 alphabet.
+/// upper-cased and one leading/trailing `*` is dropped, as pdfium
+/// `FilterContents` does; every other character must be in the Code 39
+/// alphabet.
 pub fn encode_with_ratio(value: &str, ratio: u8) -> Result<Code39Symbol, Code39Error> {
-    if value.is_empty() {
-        return Err(Code39Error::Empty);
-    }
-    if value.chars().count() > MAX_VALUE_CHARS {
-        return Err(Code39Error::TooLong {
-            length: value.chars().count(),
-            limit: MAX_VALUE_CHARS,
-        });
-    }
+    encode_with_options(value, ratio, false)
+}
+
+/// Code 39 check character (mod 43), computed over the filtered value.
+///
+/// Mirrors pdfium CalcCheckSum (BC_OnedCode39Writer.cpp:63-84): characters
+/// are upper-cased, a leading and a trailing `*` are dropped by
+/// FilterContents, an interior `*` contributes nothing to the sum, and the
+/// table has the 43 characters without `*`.  None when the value is not
+/// encodable.
+pub fn check_character(value: &str) -> Option<char> {
+    let chars = normalized(value).ok()?;
+    Some(checksum_char(&chars))
+}
+
+/// Encodes `value` with a wide/narrow ratio of 2 or 3, optionally appending
+/// the mod-43 check character to the symbol.  Lowercase ASCII is upper-cased
+/// and a leading/trailing `*` is dropped, as pdfium FilterContents does;
+/// every other character must be in the Code 39 alphabet.
+pub fn encode_with_options(
+    value: &str,
+    ratio: u8,
+    checksum: bool,
+) -> Result<Code39Symbol, Code39Error> {
+    let chars = normalized(value)?;
     let ratio = if ratio == 2 { 2 } else { 3 };
-    let mut indices = Vec::with_capacity(value.chars().count());
-    for ch in value.chars() {
-        let upper = ch.to_ascii_uppercase();
+    let mut indices = Vec::with_capacity(chars.len() + 1);
+    for ch in &chars {
         let index = ALPHABET
             .iter()
-            .position(|candidate| *candidate == upper)
-            .ok_or(Code39Error::NotCode39(ch))?;
+            .position(|candidate| candidate == ch)
+            .expect("normalized character is in the alphabet");
         indices.push(index);
+    }
+    if checksum {
+        let check = checksum_char(&chars);
+        indices.push(
+            ALPHABET
+                .iter()
+                .position(|candidate| *candidate == check)
+                .expect("check character is in the alphabet"),
+        );
     }
 
     // pdfium builds start, a narrow space, the characters in reverse order,
@@ -151,6 +181,54 @@ pub fn encode_with_ratio(value: &str, ratio: u8) -> Result<Code39Symbol, Code39E
     push_character(&mut modules, START_STOP, ratio);
     modules.reverse();
     Ok(Code39Symbol { modules })
+}
+
+/// FilterContents normalization: length limit on the input, one leading and
+/// one trailing `*` removed, ASCII upper-case, every character in the
+/// alphabet.
+fn normalized(value: &str) -> Result<Vec<char>, Code39Error> {
+    if value.is_empty() {
+        return Err(Code39Error::Empty);
+    }
+    if value.chars().count() > MAX_VALUE_CHARS {
+        return Err(Code39Error::TooLong {
+            length: value.chars().count(),
+            limit: MAX_VALUE_CHARS,
+        });
+    }
+    let mut chars: Vec<char> = value.chars().collect();
+    if chars.first() == Some(&'*') {
+        chars.remove(0);
+    }
+    if chars.last() == Some(&'*') {
+        chars.pop();
+    }
+    let mut out = Vec::with_capacity(chars.len());
+    for ch in chars {
+        let upper = ch.to_ascii_uppercase();
+        if !ALPHABET.contains(&upper) {
+            return Err(Code39Error::NotCode39(ch));
+        }
+        out.push(upper);
+    }
+    Ok(out)
+}
+
+fn checksum_char(chars: &[char]) -> char {
+    let mut sum = 0usize;
+    for ch in chars {
+        if *ch == '*' {
+            continue;
+        }
+        sum += ALPHABET
+            .iter()
+            .position(|candidate| candidate == ch)
+            .expect("normalized character is in the alphabet");
+    }
+    CHECKSUM
+        .chars()
+        .nth(sum % CHECKSUM.chars().count())
+        .expect("43 characters")
 }
 
 fn push_character(modules: &mut Vec<bool>, index: usize, ratio: u8) {
@@ -254,6 +332,40 @@ mod tests {
         assert_eq!(wide_narrow_ratio(Some(3)), 3);
         assert_eq!(wide_narrow_ratio(Some(1)), 3);
         assert_eq!(wide_narrow_ratio(Some(4)), 3);
+    }
+
+    #[test]
+    fn check_character_matches_pdfium_mod_43() {
+        assert_eq!(check_character("123"), Some('6'));
+        assert_eq!(check_character("ABC123"), Some('$'));
+        assert_eq!(check_character("PDFIUM"), Some('.'));
+        // FilterContents drops the outer stars; an interior star is encoded
+        // but contributes nothing to the sum.
+        assert_eq!(check_character("*ABC*"), Some('X'));
+        assert_eq!(check_character("A*B"), Some('L'));
+        assert_eq!(check_character("ab!"), None);
+        assert_eq!(check_character(""), None);
+    }
+
+    #[test]
+    fn checksum_appends_one_character_to_the_symbol() {
+        let plain = encode_with_ratio("123", 3).expect("encode");
+        let checked = encode_with_options("123", 3, true).expect("encode");
+        // The check character occupies the same 16 modules as any other
+        // Code 39 character at ratio 3.
+        assert_eq!(checked.width(), plain.width() + 16);
+        // Appending the check character is the same as encoding it as data.
+        assert_eq!(
+            checked,
+            encode_with_options("1236", 3, false).expect("encode")
+        );
+    }
+
+    #[test]
+    fn outer_stars_are_filtered_like_pdfium() {
+        assert_eq!(encode("*ABC*").expect("encode"), encode("ABC").expect("encode"));
+        assert_ne!(encode("A*B").expect("encode"), encode("AB").expect("encode"));
+        assert_eq!(encode("abc").expect("encode"), encode("ABC").expect("encode"));
     }
 
     #[test]
