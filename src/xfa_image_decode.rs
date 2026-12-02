@@ -20,10 +20,13 @@ use std::io::Cursor;
 
 use torcular_xfa::layout::XfaImageFormat;
 
-/// Largest decoded raster kept for one XFA image.  pdfium's BMP path caps the
-/// uncompressed size at 1 GiB; a quarter of that is already far beyond any
-/// template image and keeps a wasm build from being pinned.
+/// Largest decoded raster kept for one XFA image.  Native builds follow
+/// pdfium's 1 GiB BMP guard; wasm keeps a 256 MiB cap to protect the single
+/// linear memory.
+#[cfg(target_arch = "wasm32")]
 const MAX_RASTER_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RASTER_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// One decoded container: 8-bit RGB or Gray samples plus an optional 8-bit
 /// alpha plane.  Callers never see 16-bit samples; TIFF's high bytes are kept.
