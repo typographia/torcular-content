@@ -9,7 +9,7 @@
 //! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
 //! `TIFFReadRGBAImageOriented` path: 1/2/4/8/16-bit palette, gray 1/2/4/8/16,
 //! GrayA, RGB(A), CMYK/CMYKA, YCbCr (including uncompressed chroma
-//! subsampling), CIELab, ICCLab and 8-bit ITULAB, with JPEG compression
+//! subsampling), CIELab, ICCLab and ITULAB 8/12, with JPEG compression
 //! enabled.
 //!
 //! Every format is behind its own content feature.  A disabled format returns
@@ -294,7 +294,10 @@ enum LabEncoding {
     Cielab,
     Icclab,
     /// ITU-T T.42: unsigned samples plus the Decode tag's six min/max values.
-    Itulab([f32; 6]),
+    Itulab {
+        decode: [f32; 6],
+        bits: u8,
+    },
 }
 /// libtiff's CIE L*a*b* to sRGB state (TIFFCIELabToRGBInit with display_sRGB).
 /// The matrix, gamma and table range are copied from tif_getimage.c and
@@ -406,6 +409,83 @@ fn itulab_components(samples: [u8; 3], decode: [f32; 6]) -> (u32, i32, i32) {
         (a * 256.0).round() as i32,
         (b * 256.0).round() as i32,
     )
+}
+/// 12-bit ITU-T T.42 samples through the Decode tag (0..4095).
+#[cfg(feature = "image-tiff")]
+fn itulab_components12(samples: [u16; 3], decode: [f32; 6]) -> (u32, i32, i32) {
+    fn map(sample: u16, min: f32, max: f32) -> f32 {
+        min + f32::from(sample) * (max - min) / 4095.0
+    }
+    let l = map(samples[0], decode[0], decode[1]).max(0.0);
+    let a = map(samples[1], decode[2], decode[3]);
+    let b = map(samples[2], decode[4], decode[5]);
+    (
+        (l * 65535.0 / 100.0).round() as u32,
+        (a * 256.0).round() as i32,
+        (b * 256.0).round() as i32,
+    )
+}
+
+#[cfg(feature = "image-tiff")]
+fn read_packed12(row: &[u8], bit: usize) -> u16 {
+    let byte = bit / 8;
+    let shift = bit % 8;
+    let b0 = u32::from(row.get(byte).copied().unwrap_or(0));
+    let b1 = u32::from(row.get(byte + 1).copied().unwrap_or(0));
+    let b2 = u32::from(row.get(byte + 2).copied().unwrap_or(0));
+    let window = (b0 << 16) | (b1 << 8) | b2;
+    ((window >> (12 - shift)) & 0x0FFF) as u16
+}
+
+/// Uncompressed 12-bit ITULAB strips: packed MSB-first, rows byte-aligned.
+#[cfg(feature = "image-tiff")]
+#[allow(clippy::too_many_arguments)]
+fn itulab12_to_rgb(
+    data: &[u8],
+    offsets: &[u64],
+    counts: &[u64],
+    width: u32,
+    height: u32,
+    fill_order: u16,
+    decode: [f32; 6],
+    tables: &LabTables,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = (width as usize * 36).div_ceil(8);
+    let mut packed = Vec::new();
+    for (&offset, &count) in offsets.iter().zip(counts) {
+        let start = usize::try_from(offset)
+            .map_err(|_| "TIFF strip offset is out of range; image skipped".to_string())?;
+        let len = usize::try_from(count)
+            .map_err(|_| "TIFF strip length is out of range; image skipped".to_string())?;
+        let end = start
+            .checked_add(len)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "TIFF strip is outside the file; image skipped".to_string())?;
+        packed.extend_from_slice(&data[start..end]);
+    }
+    if packed.len() < row_bytes * height as usize {
+        return Err("TIFF 12-bit strip data is truncated; image skipped".to_string());
+    }
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for row in packed.chunks_exact(row_bytes).take(height as usize) {
+        let row: Vec<u8> = if fill_order == 2 {
+            row.iter().map(|byte| byte.reverse_bits()).collect()
+        } else {
+            row.to_vec()
+        };
+        let mut bit = 0;
+        for _ in 0..width {
+            let samples = [
+                read_packed12(&row, bit),
+                read_packed12(&row, bit + 12),
+                read_packed12(&row, bit + 24),
+            ];
+            bit += 36;
+            let (l, a, b) = itulab_components12(samples, decode);
+            rgb.extend_from_slice(&lab_to_rgb(l, a, b, tables));
+        }
+    }
+    Ok(rgb)
 }
 /// Widens packed 1/2/4-bit TIFF samples to one byte per sample.  The `tiff`
 /// crate reports sub-byte rows exactly as stored (a 4x4 bilevel strip is four
@@ -644,20 +724,31 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                     tiff::ColorType::Lab(bits) => bits,
                     _ => 8,
                 };
-                if bits != 8 {
+                if bits != 8 && bits != 12 {
                     return Err(format!(
                         "TIFF {bits}-bit ITULAB is not supported; image skipped"
                     ));
                 }
-                // RFC 2301 section 6.2.3 default Decode for 8-bit ITULAB.
-                let default = [
-                    0.0,
-                    100.0,
-                    -21760.0 / 255.0,
-                    21590.0 / 255.0,
-                    -19200.0 / 255.0,
-                    31800.0 / 255.0,
-                ];
+                // RFC 2301 section 6.2.3 defaults for 8- and 12-bit ITULAB.
+                let default = if bits == 8 {
+                    [
+                        0.0,
+                        100.0,
+                        -21760.0 / 255.0,
+                        21590.0 / 255.0,
+                        -19200.0 / 255.0,
+                        31800.0 / 255.0,
+                    ]
+                } else {
+                    [
+                        0.0,
+                        100.0,
+                        -348160.0 / 4095.0,
+                        347990.0 / 4095.0,
+                        -307200.0 / 4095.0,
+                        511800.0 / 4095.0,
+                    ]
+                };
                 let decode = decoder
                     .get_tag(Tag::Unknown(433))
                     .ok()
@@ -670,7 +761,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                     })
                     .filter(|values| values.iter().all(|value| value.is_finite()))
                     .unwrap_or(default);
-                LabEncoding::Itulab(decode)
+                LabEncoding::Itulab { decode, bits }
             }
             other => {
                 return Err(format!(
@@ -773,6 +864,43 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                 alpha: None,
             });
         }
+    }
+    if let Some((tables, LabEncoding::Itulab { decode, bits: 12 })) = lab.as_ref() {
+        let compression = decoder
+            .get_tag_unsigned::<u16>(Tag::Compression)
+            .unwrap_or(1);
+        let planar = decoder
+            .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+            .unwrap_or(1);
+        let fill_order = decoder.get_tag_unsigned::<u16>(Tag::FillOrder).unwrap_or(1);
+        if compression != 1 || planar != 1 {
+            return Err("compressed 12-bit ITULAB is not supported; image skipped".to_string());
+        }
+        if fill_order != 1 && fill_order != 2 {
+            return Err(format!(
+                "TIFF FillOrder {fill_order} is not supported; image skipped"
+            ));
+        }
+        let offsets = decoder
+            .get_tag_u64_vec(Tag::StripOffsets)
+            .map_err(|error| format!("TIFF strip offsets failed: {error}; image skipped"))?;
+        let counts = decoder
+            .get_tag_u64_vec(Tag::StripByteCounts)
+            .map_err(|error| format!("TIFF strip byte counts failed: {error}; image skipped"))?;
+        if offsets.is_empty() || offsets.len() != counts.len() {
+            return Err("TIFF 12-bit ITULAB has no strip table; image skipped".to_string());
+        }
+        let samples = itulab12_to_rgb(
+            data, &offsets, &counts, width, height, fill_order, *decode, tables,
+        )?;
+        return Ok(DecodedImage {
+            width,
+            height,
+            dpi,
+            gray: false,
+            samples,
+            alpha: None,
+        });
     }
     let result = decoder
         .read_image()
@@ -913,7 +1041,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                         (i32::from(pixel[1]) - 128) * 256,
                         (i32::from(pixel[2]) - 128) * 256,
                     ),
-                    LabEncoding::Itulab(decode) => {
+                    LabEncoding::Itulab { decode, .. } => {
                         itulab_components([pixel[0], pixel[1], pixel[2]], decode)
                     }
                 };
@@ -940,7 +1068,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                         i32::from(pixel[1]) - 32768,
                         i32::from(pixel[2]) - 32768,
                     ),
-                    LabEncoding::Itulab(_) => {
+                    LabEncoding::Itulab { .. } => {
                         return Err("16-bit ITULAB is not supported; image skipped".to_string())
                     }
                 };
@@ -1259,23 +1387,7 @@ mod tests {
 
     #[cfg(feature = "image-tiff")]
     #[test]
-    fn tiff_12bit_itulab_and_transparency_mask_are_rejected() {
-        // A 12-bit T.42 image is valid TIFF-FX but the tiff crate cannot read
-        // packed 12-bit Lab rows; it must warn, not misdecode.
-        let twelve = patch_tag(
-            include_bytes!("../tests/fixtures/xfa_image/itulab8.tif"),
-            258,
-            |data, entry| {
-                let offset = u32::from_le_bytes(data[entry + 8..entry + 12].try_into().unwrap());
-                for index in 0..3 {
-                    let at = offset as usize + index * 2;
-                    data[at..at + 2].copy_from_slice(&12u16.to_le_bytes());
-                }
-            },
-        );
-        let error = decode_image(F::Tiff, &twelve).expect_err("12-bit ITULAB must warn");
-        assert!(error.contains("12-bit ITULAB"), "{error}");
-
+    fn tiff_transparency_mask_is_rejected() {
         // TransparencyMask (4) describes a mask for another image, not a
         // displayable image; the tiff crate rejects the colour type.
         let mask = patch_tag(
@@ -1284,6 +1396,28 @@ mod tests {
             |data, entry| data[entry + 8..entry + 10].copy_from_slice(&4u16.to_le_bytes()),
         );
         assert!(decode_image(F::Tiff, &mask).is_err());
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_itulab12_maps_decode_to_lab() {
+        let decoded = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/itulab12.tif"),
+        )
+        .expect("12-bit ITULAB TIFF");
+        let expected = [
+            253u8, 0, 0, 0, 255, 0, 0, 0, 255, 250, 255, 0, 250, 0, 255, 0, 255, 255, 127, 133,
+            135, 248, 255, 255, 0, 0, 0, 66, 26, 0, 0, 27, 70, 199, 105, 54, 0, 0, 26, 29, 52, 66,
+            69, 85, 97, 99, 115, 128,
+        ];
+        assert_eq!(decoded.samples.len(), expected.len());
+        for (actual, expected) in decoded.samples.iter().zip(expected) {
+            assert!(
+                i16::from(*actual).abs_diff(i16::from(expected)) <= 3,
+                "12-bit ITULAB differs: {actual} vs {expected}"
+            );
+        }
     }
 
     #[cfg(feature = "image-tiff")]
