@@ -2294,7 +2294,7 @@ mod tests {
 
     /// Base64 encoder for the BMP/GIF/TIFF fixtures; the template path only
     /// accepts `transferEncoding="base64"`.
-    #[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+    #[cfg(any(feature = "image-bmp", feature = "image-gif"))]
     fn base64(data: &[u8]) -> String {
         const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -2321,13 +2321,13 @@ mod tests {
         out
     }
 
-    #[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+    #[cfg(any(feature = "image-bmp", feature = "image-gif"))]
     fn raster_image_template(content_type: &str, data: &[u8]) -> String {
         png_image_template(&base64(data)).replace("image/png", content_type)
     }
 
     /// The 4x4 RGB sample order shared by the BMP and palette TIFF fixtures.
-    #[cfg(any(feature = "image-bmp", feature = "image-tiff"))]
+    #[cfg(feature = "image-bmp")]
     const RGB_4X4_SAMPLES: [u8; 48] = [
         255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 128, 128, 128, 255,
         255, 255, 0, 0, 0, 64, 32, 16, 16, 32, 64, 200, 100, 50, 10, 20, 30, 40, 50, 60, 70, 80,

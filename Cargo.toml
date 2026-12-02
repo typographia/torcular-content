@@ -61,7 +61,7 @@ torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
 png = { version = "0.18", optional = true }
 image = { path = "../../vendor/image", default-features = false, features = ["bmp"], optional = true }
 gif = { path = "../../vendor/gif", default-features = false, features = ["std", "raii_no_panic"], optional = true }
-tiff = { path = "../../vendor/tiff", default-features = false, features = ["deflate", "fax", "lzw"], optional = true }
+tiff = { path = "../../vendor/tiff", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"], optional = true }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
 # so the face is needed even when outline hinting is off.  FreeType is a C

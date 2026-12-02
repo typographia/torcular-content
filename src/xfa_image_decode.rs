@@ -6,7 +6,9 @@
 //! (`image::codecs::bmp::BmpDecoder`, the decoder pdfium's own Rust BMP
 //! path uses); GIF uses the image-rs `gif` crate; TIFF uses the image-rs
 //! `tiff` crate directly so palette and bilevel files do not go through
-//! image's narrower TIFF wrapper.
+//! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
+//! `TIFFReadRGBAImageOriented` path: 1/2/4/8-bit palette, gray 1/2/4/8/16,
+//! GrayA, RGB(A), CMYK/CMYKA and YCbCr, with JPEG compression enabled.
 //!
 //! Every format is behind its own content feature.  A disabled format returns
 //! an error string instead of panicking, and the callers turn that into the
@@ -88,6 +90,100 @@ fn split_gray_alpha(gray_alpha: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
 
 fn high_bytes(samples: &[u16]) -> Vec<u8> {
     samples.iter().map(|sample| (sample >> 8) as u8).collect()
+}
+
+/// libtiff's `putRGBcontig8bitCMYKtile`: floor division, no rounding, and
+/// only the first four samples are read, so a CMYKA fifth sample is ignored
+/// exactly as `TIFFReadRGBAImageOriented` ignores it.
+#[cfg(feature = "image-tiff")]
+fn cmyk_to_rgb(values: &[u8], channels: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(values.len() / channels * 3);
+    for pixel in values.chunks_exact(channels) {
+        let k = 255 - u16::from(pixel[3]);
+        for channel in &pixel[..3] {
+            let c = 255 - u16::from(*channel);
+            rgb.push((c * k / 255) as u8);
+        }
+    }
+    rgb
+}
+
+/// The fixed-point tables `TIFFYCbCrToRGBInit` builds in `tif_color.c`.
+#[cfg(feature = "image-tiff")]
+struct YcbcrTables {
+    y: [i32; 256],
+    cr_r: [i32; 256],
+    cb_b: [i32; 256],
+    cr_g: [i32; 256],
+    cb_g: [i32; 256],
+}
+
+#[cfg(feature = "image-tiff")]
+fn ycbcr_tables(luma: [f32; 3], rbw: [f32; 6]) -> YcbcrTables {
+    const SHIFT: i32 = 16;
+    const ONE_HALF: i32 = 1 << 15;
+
+    fn fix(value: f32) -> i32 {
+        (f64::from(value) * f64::from(1 << 16) + 0.5) as i32
+    }
+
+    // Code2V in tif_color.c: a float range shift, with a degenerate range
+    // mapping everything to 1.0.
+    fn code2v(c: i32, rb: f32, rw: f32, cr: f32) -> f32 {
+        let range = if (rw - rb).abs() > f32::EPSILON {
+            rw - rb
+        } else {
+            1.0
+        };
+        (c as f32 - rb) * cr / range
+    }
+
+    let luma_red = luma[0];
+    let luma_green = luma[1];
+    let luma_blue = luma[2];
+    let d1 = fix((2.0 - 2.0 * luma_red).clamp(0.0, 2.0));
+    let d2 = -fix((luma_red * (2.0 - 2.0 * luma_red) / luma_green).clamp(0.0, 2.0));
+    let d3 = fix((2.0 - 2.0 * luma_blue).clamp(0.0, 2.0));
+    let d4 = -fix((luma_blue * (2.0 - 2.0 * luma_blue) / luma_green).clamp(0.0, 2.0));
+
+    let mut tables = YcbcrTables {
+        y: [0; 256],
+        cr_r: [0; 256],
+        cb_b: [0; 256],
+        cr_g: [0; 256],
+        cb_g: [0; 256],
+    };
+    for (i, x) in (-128i32..128).enumerate() {
+        let cr = code2v(x, rbw[4] - 128.0, rbw[5] - 128.0, 127.0).clamp(-4096.0, 4096.0) as i32;
+        let cb = code2v(x, rbw[2] - 128.0, rbw[3] - 128.0, 127.0).clamp(-4096.0, 4096.0) as i32;
+        tables.cr_r[i] = (d1 * cr + ONE_HALF) >> SHIFT;
+        tables.cb_b[i] = (d3 * cb + ONE_HALF) >> SHIFT;
+        tables.cr_g[i] = d2 * cr;
+        tables.cb_g[i] = d4 * cb + ONE_HALF;
+        tables.y[i] = code2v(x + 128, rbw[0], rbw[1], 255.0).clamp(-4096.0, 4096.0) as i32;
+    }
+    tables
+}
+
+/// `TIFFYCbCrtoRGB`: tables are indexed by the raw u8 samples, then the
+/// three channels are clamped to 0..255.
+#[cfg(feature = "image-tiff")]
+fn ycbcr_to_rgb(values: &[u8], tables: &YcbcrTables) -> Vec<u8> {
+    fn clamp(value: i32) -> u8 {
+        value.clamp(0, 255) as u8
+    }
+    let mut rgb = Vec::with_capacity(values.len() / 3 * 3);
+    for pixel in values.chunks_exact(3) {
+        let y = usize::from(pixel[0]);
+        let cb = usize::from(pixel[1]);
+        let cr = usize::from(pixel[2]);
+        rgb.push(clamp(tables.y[y] + tables.cr_r[cr]));
+        rgb.push(clamp(
+            tables.y[y] + ((tables.cb_g[cb] + tables.cr_g[cr]) >> 16),
+        ));
+        rgb.push(clamp(tables.y[y] + tables.cb_b[cb]));
+    }
+    rgb
 }
 
 /// Widens packed 1/2/4-bit TIFF samples to one byte per sample.  The `tiff`
@@ -309,6 +405,33 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
     } else {
         None
     };
+    // TIFFTAG_YCBCRCOEFFICIENTS and TIFFTAG_REFERENCEBLACKWHITE are not in
+    // the crate's named tag set; libtiff's defaults are used when absent.
+    let ycbcr = if matches!(color, tiff::ColorType::YCbCr(_)) {
+        let luma = decoder
+            .get_tag_f32_vec(Tag::Unknown(529))
+            .ok()
+            .filter(|values| values.len() >= 3)
+            .map(|values| [values[0], values[1], values[2]])
+            .filter(|values| {
+                values.iter().all(|value| value.is_finite()) && values[1].abs() > f32::EPSILON
+            })
+            .unwrap_or([0.299, 0.587, 0.114]);
+        let rbw = decoder
+            .get_tag_f32_vec(Tag::Unknown(532))
+            .ok()
+            .filter(|values| values.len() >= 6)
+            .map(|values| {
+                [
+                    values[0], values[1], values[2], values[3], values[4], values[5],
+                ]
+            })
+            .filter(|values| values.iter().all(|value| value.is_finite()))
+            .unwrap_or([0.0, 255.0, 128.0, 255.0, 128.0, 255.0]);
+        Some(ycbcr_tables(luma, rbw))
+    } else {
+        None
+    };
     let result = decoder
         .read_image()
         .map_err(|error| format!("TIFF decode failed: {error}; image skipped"))?;
@@ -318,6 +441,15 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             let samples = expand_packed(1, width, height, &values)?
                 .into_iter()
                 .map(|sample| if sample == 0 { 0 } else { 255 })
+                .collect();
+            (true, samples, None)
+        }
+        (tiff::ColorType::Gray(bits @ (2 | 4)), DecodingResult::U8(values)) => {
+            checked_pixels(width, height, 1)?;
+            let scale = 255 / ((1u16 << bits) - 1) as u16;
+            let samples = expand_packed(bits, width, height, &values)?
+                .into_iter()
+                .map(|sample| sample * scale as u8)
                 .collect();
             (true, samples, None)
         }
@@ -384,15 +516,22 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
         }
         (tiff::ColorType::CMYK(8), DecodingResult::U8(values)) => {
             checked_pixels(width, height, 3)?;
-            let mut rgb = Vec::with_capacity(values.len() / 4 * 3);
-            for pixel in values.chunks_exact(4) {
-                let k = 255 - u16::from(pixel[3]);
-                for channel in &pixel[..3] {
-                    let c = 255 - u16::from(*channel);
-                    rgb.push(((c * k + 127) / 255) as u8);
-                }
+            (false, cmyk_to_rgb(&values, 4), None)
+        }
+        (tiff::ColorType::CMYKA(8), DecodingResult::U8(values)) => {
+            checked_pixels(width, height, 3)?;
+            (false, cmyk_to_rgb(&values, 5), None)
+        }
+        (tiff::ColorType::YCbCr(8), DecodingResult::U8(values)) => {
+            checked_pixels(width, height, 3)?;
+            if values.len() != width as usize * height as usize * 3 {
+                return Err(format!(
+                    "TIFF YCbCr buffer is {} bytes for {width}x{height};                      subsampled YCbCr is not supported; image skipped",
+                    values.len()
+                ));
             }
-            (false, rgb, None)
+            let tables = ycbcr.expect("YCbCr tables are built for a YCbCr image");
+            (false, ycbcr_to_rgb(&values, &tables), None)
         }
         (color, _) => {
             return Err(format!(
@@ -477,6 +616,99 @@ mod tests {
             assert_eq!((decoded.width, decoded.height), (4, 4));
             assert_eq!(decoded.samples, rgb_samples());
             assert!(decoded.alpha.is_none());
+        }
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_gray4_expands_to_8_bit() {
+        let decoded = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/gray4.tif"),
+        )
+        .expect("4-bit gray TIFF");
+        assert!(decoded.gray);
+        assert_eq!(
+            decoded.samples,
+            vec![51u8, 170, 17, 221, 68, 187, 119, 255, 0, 34, 17, 102, 17, 34, 68, 102]
+        );
+    }
+
+    /// Values match libtiff's `TIFFReadRGBAImageOriented` output for the same
+    /// fixtures (floor CMYK arithmetic; the CMYKA alpha sample is ignored,
+    /// because libtiff only installs a CMYK put routine).
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_cmyk_and_cmyka_convert_to_rgb() {
+        let expected = vec![
+            255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 128, 128,
+            128, 255, 255, 255, 0, 0, 0, 64, 31, 16, 16, 31, 64, 200, 99, 50, 10, 20, 30, 40, 49,
+            60, 69, 80, 90, 99, 110, 120,
+        ];
+        for bytes in [
+            &include_bytes!("../tests/fixtures/xfa_image/cmyk.tif")[..],
+            &include_bytes!("../tests/fixtures/xfa_image/cmyka.tif")[..],
+        ] {
+            let decoded = decode_image(F::Tiff, bytes).expect("CMYK TIFF");
+            assert!(!decoded.gray);
+            assert!(decoded.alpha.is_none());
+            assert_eq!(decoded.samples, expected);
+        }
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_ycbcr_matches_libtiff_rgba() {
+        let decoded = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/ycbcr.tif"),
+        )
+        .expect("YCbCr TIFF");
+        assert!(!decoded.gray);
+        assert_eq!(
+            decoded.samples,
+            vec![
+                254u8, 0, 0, 0, 255, 0, 0, 0, 254, 254, 255, 0, 254, 0, 254, 0, 255, 255, 128, 128,
+                126, 255, 255, 253, 0, 0, 0, 64, 33, 15, 16, 33, 63, 200, 100, 50, 10, 20, 29, 40,
+                50, 59, 70, 80, 89, 100, 110, 119,
+            ]
+        );
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_jpeg_decodes_rgb_and_ycbcr() {
+        // zune-jpeg's IDCT reproduced libtiff's output exactly for the RGB
+        // file; the YCbCr file differs by at most one level on a few pixels.
+        let rgb = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/jpeg_rgb.tif"),
+        )
+        .expect("JPEG RGB TIFF");
+        assert_eq!(
+            rgb.samples,
+            vec![
+                255u8, 2, 0, 6, 250, 20, 0, 1, 231, 255, 236, 4, 254, 5, 251, 0, 253, 255, 144,
+                142, 135, 247, 254, 255, 1, 0, 0, 79, 42, 6, 0, 24, 75, 198, 115, 39, 3, 36, 26,
+                49, 36, 67, 68, 76, 78, 98, 107, 124,
+            ]
+        );
+
+        let ycbcr = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/ycbcr_jpeg.tif"),
+        )
+        .expect("JPEG YCbCr TIFF");
+        let expected = [
+            249u8, 6, 0, 0, 249, 14, 42, 11, 255, 244, 247, 0, 255, 11, 249, 13, 240, 255, 139,
+            112, 93, 247, 252, 255, 3, 3, 0, 70, 43, 36, 0, 70, 19, 170, 111, 31, 12, 8, 9, 39, 59,
+            60, 70, 57, 111, 111, 119, 72,
+        ];
+        for (actual, expected) in ycbcr.samples.iter().zip(expected) {
+            assert!(
+                i16::from(*actual).abs_diff(i16::from(expected)) <= 1,
+                "YCbCr JPEG differs: {actual} vs {expected}"
+            );
         }
     }
 
