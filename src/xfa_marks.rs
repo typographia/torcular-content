@@ -69,6 +69,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::Interleaved2Of5 => itf_ops(item, barcode),
         XfaBarcodeKind::Code93 => code93_ops(item, barcode),
         XfaBarcodeKind::Code11 => code11_ops(item, barcode),
+        XfaBarcodeKind::Code49 => code49_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     };
@@ -552,6 +553,85 @@ fn itf_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     )
 }
 
+/// Paints a Code 49 stacked symbol: 70 modules per row, each row filling an
+/// equal share of the field height, with a 10X quiet zone either side.
+fn code49_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Code49 barcode has no value", item.name)),
+        );
+    }
+    let symbol = match crate::xfa_code49::encode(&barcode.value) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Code49 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    let box_w = item.rect.width();
+    let box_h = item.rect.height();
+    if box_w <= 0.0 || box_h <= 0.0 {
+        return (
+            String::new(),
+            Some(format!("{}: Code49 field has no area", item.name)),
+        );
+    }
+    let total_modules = crate::xfa_code49::ROW_MODULES + 2 * crate::xfa_code49::QUIET_ZONE_MODULES;
+    let fit = (box_w / total_modules as f64).floor();
+    let module = f64::from(barcode_module(barcode)).min(fit);
+    if module < 1.0 {
+        return (
+            String::new(),
+            Some(format!(
+                "{}: Code49 field is too small for a {total_modules}-module symbol; no symbol painted",
+                item.name
+            )),
+        );
+    }
+    let row_height = box_h / symbol.rows() as f64;
+    if row_height < 1.0 {
+        return (
+            String::new(),
+            Some(format!(
+                "{}: Code49 field is shorter than one point; no symbol painted",
+                item.name
+            )),
+        );
+    }
+    let width = module * total_modules as f64;
+    let pad_x = ((box_w - width) / 2.0).floor().max(0.0);
+    let left = item.rect.left + pad_x + crate::xfa_code49::QUIET_ZONE_MODULES as f64 * module;
+    let mut ops = String::new();
+    if let Some(fill) = item.fill {
+        push_fill(&mut ops, item.rect, fill);
+    }
+    for row in 0..symbol.rows() {
+        let top = item.rect.top - row as f64 * row_height;
+        for column in 0..crate::xfa_code49::ROW_MODULES {
+            if !symbol.is_dark(row, column) {
+                continue;
+            }
+            let x0 = left + column as f64 * module;
+            push_fill(
+                &mut ops,
+                XfaBox {
+                    left: x0,
+                    bottom: top - row_height,
+                    right: x0 + module,
+                    top,
+                },
+                [0, 0, 0, 0xFF],
+            );
+        }
+    }
+    (ops, None)
+}
 /// Paints a Code 11 symbol; the encoder appends the C (and long-data K) check.
 fn code11_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     if barcode.value.is_empty() {
@@ -1393,6 +1473,12 @@ mod tests {
         barcode_item("code3Of9", value, width)
     }
 
+    #[test]
+    fn code49_symbol_is_emitted() {
+        let (ops, warning) = barcode_ops(&barcode_item("code49", "12345", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty());
+    }
     #[test]
     fn code39_extended_symbol_is_emitted() {
         let (ops, warning) = barcode_ops(&barcode_item("code3Of9extended", "abc", 200.0));
