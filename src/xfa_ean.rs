@@ -19,15 +19,18 @@
 //!   exact module strings.  The XFA types `"ean13"`, `"ean8"` and `"upcA"`
 //!   map to `BC_TYPE::kEAN13`, `kEAN8` and `kUPCA`
 //!   (xfa/fxfa/cxfa_ffbarcode.cpp:33,56,75).
-//! - `Encode` accepts exactly the family's digit count and does not verify
-//!   the check digit; [check_digit] exposes the same `EANCalcChecksum`
-//!   (BC_OnedEANChecksum.cpp:9-22) for callers that need to build one.
+//! - CBC_EANCode::Preprocess (cbc_eancode.cpp:47-72) pads a value of at most
+//!   the family data length with leading zeros and appends EANCalcChecksum
+//!   (BC_OnedEANChecksum.cpp:9-22); a longer value is cut to the first
+//!   full length and its supplied check digit is not verified.  [check_digit]
+//!   exposes the same checksum for callers that need to build one.
 //!
 //! The ISO 15420 quiet zones (11 modules left, 7 right) are applied by the
 //! painter; pdfium's 1D writer pads 7/7 and stretches the symbol across the
 //! widget (BC_OneDimWriter.cpp:255-289), the same deliberate difference as
-//! Code 128 and Code 39.  Human-readable digits are not painted yet, so only
-//! the bar pattern is modelled.
+//! Code 128 and Code 39.  The layout paints the processed digits as the
+//! human-readable label, so the label shows the padded value and its check
+//! digit rather than the raw input.
 
 /// Start/end guard: bar, space, bar.
 const GUARD: [u8; 3] = [1, 1, 1];
@@ -95,7 +98,6 @@ impl EanSymbol {
 pub enum EanError {
     Empty,
     NotDigits(char),
-    WrongLength { length: usize, expected: usize },
 }
 
 impl std::fmt::Display for EanError {
@@ -103,31 +105,35 @@ impl std::fmt::Display for EanError {
         match self {
             Self::Empty => write!(f, "has no value"),
             Self::NotDigits(ch) => write!(f, "character {ch:?} is not an ASCII digit"),
-            Self::WrongLength { length, expected } => {
-                write!(f, "is {length} digits, needs exactly {expected}")
-            }
         }
     }
 }
 
-/// Encodes a 13-digit EAN-13 value.  The check digit is not verified, as in
-/// pdfium's `Encode`.
+/// Encodes EAN-13, padding a short value and computing its check digit.
+///
+/// Mirrors CBC_EANCode::Preprocess (cbc_eancode.cpp:47-72): a value of at
+/// most 12 digits is left-padded with zeros to 12 and gains the check digit
+/// from EANCalcChecksum; a longer value is cut to its first 13 digits and the
+/// supplied check digit is used as-is.  A non-digit character fails the whole
+/// encode through CheckContentValidity, before FilterContents would drop it.
 pub fn encode(value: &str) -> Result<EanSymbol, EanError> {
-    let digits = parse(value, 13)?;
+    let digits = preprocess(value, 12)?;
     let parity = FIRST_DIGIT_ENCODINGS[usize::from(digits[0])];
     Ok(build(Some(parity), &digits[1..7], &digits[7..13]))
 }
 
-/// Encodes an 8-digit EAN-8 value.
+/// Encodes EAN-8 with the same padding and check-digit completion (7 data
+/// digits).
 pub fn encode_ean8(value: &str) -> Result<EanSymbol, EanError> {
-    let digits = parse(value, 8)?;
+    let digits = preprocess(value, 7)?;
     Ok(build(None, &digits[..4], &digits[4..8]))
 }
 
-/// Encodes a 12-digit UPC-A value.  UPC-A is EAN-13 with an implicit leading
-/// zero, so every left-hand digit uses L parity.
+/// Encodes UPC-A with the same padding and check-digit completion (11 data
+/// digits).  UPC-A is EAN-13 with an implicit leading zero, so every
+/// left-hand digit uses L parity.
 pub fn encode_upca(value: &str) -> Result<EanSymbol, EanError> {
-    let digits = parse(value, 12)?;
+    let digits = preprocess(value, 11)?;
     Ok(build(Some(0), &digits[..6], &digits[6..12]))
 }
 
@@ -138,20 +144,28 @@ pub fn check_digit(data: &str) -> Option<u8> {
     if data.is_empty() || !data.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let digits: Vec<u8> = data.bytes().map(|byte| byte - b'0').collect();
+    Some(check_digits(&digits))
+}
+
+/// EANCalcChecksum (BC_OnedEANChecksum.cpp:9-22) over data digits.
+fn check_digits(data: &[u8]) -> u8 {
     let mut odd = 0u32;
     let mut even = 0u32;
-    for (position, byte) in data.bytes().rev().enumerate() {
-        let value = u32::from(byte - b'0');
+    for (position, digit) in data.iter().rev().enumerate() {
+        let value = u32::from(*digit);
         if position % 2 == 0 {
             odd += value;
         } else {
             even += value;
         }
     }
-    Some(((10 - (odd * 3 + even) % 10) % 10) as u8)
+    ((10 - (odd * 3 + even) % 10) % 10) as u8
 }
 
-fn parse(value: &str, expected: usize) -> Result<Vec<u8>, EanError> {
+/// The digits CBC_EANCode::Preprocess produces for one family: exactly
+/// `max_data + 1` digits, ready for the module tables.
+fn preprocess(value: &str, max_data: usize) -> Result<Vec<u8>, EanError> {
     if value.is_empty() {
         return Err(EanError::Empty);
     }
@@ -162,13 +176,16 @@ fn parse(value: &str, expected: usize) -> Result<Vec<u8>, EanError> {
         }
         digits.push(ch as u8 - b'0');
     }
-    if digits.len() != expected {
-        return Err(EanError::WrongLength {
-            length: digits.len(),
-            expected,
-        });
+    if digits.len() <= max_data {
+        let mut padded = vec![0u8; max_data - digits.len()];
+        padded.extend_from_slice(&digits);
+        let check = check_digits(&padded);
+        padded.push(check);
+        Ok(padded)
+    } else {
+        digits.truncate(max_data + 1);
+        Ok(digits)
     }
-    Ok(digits)
 }
 
 fn build(parity: Option<u8>, left: &[u8], right: &[u8]) -> EanSymbol {
@@ -344,37 +361,48 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_lengths_and_non_digits() {
+    fn short_values_gain_zeros_and_a_check_digit() {
+        // Preprocess pads to 12 data digits, then appends EANCalcChecksum.
+        assert_eq!(
+            encode("123").expect("encode"),
+            encode("0000000001236").expect("encode")
+        );
+        assert_eq!(
+            encode("123456789012").expect("encode"),
+            encode("1234567890128").expect("encode")
+        );
+        assert_eq!(
+            encode_ean8("1234567").expect("encode"),
+            encode_ean8("12345670").expect("encode")
+        );
+        assert_eq!(
+            encode_upca("12345678901").expect("encode"),
+            encode_upca("123456789012").expect("encode")
+        );
+    }
+
+    #[test]
+    fn long_values_keep_the_first_family_length() {
+        assert_eq!(
+            encode("1234567890123").expect("encode"),
+            encode("12345678901234").expect("encode")
+        );
+        assert_eq!(
+            encode_ean8("123456701").expect("encode"),
+            encode_ean8("12345670").expect("encode")
+        );
+        assert_eq!(
+            encode_upca("1234567890123").expect("encode"),
+            encode_upca("123456789012").expect("encode")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_and_non_digits() {
         assert_eq!(encode(""), Err(EanError::Empty));
-        assert_eq!(
-            encode("123"),
-            Err(EanError::WrongLength {
-                length: 3,
-                expected: 13
-            })
-        );
-        assert_eq!(
-            encode("123456789012"),
-            Err(EanError::WrongLength {
-                length: 12,
-                expected: 13
-            })
-        );
         assert_eq!(encode("123456789012a"), Err(EanError::NotDigits('a')));
-        assert_eq!(
-            encode_ean8("1234567"),
-            Err(EanError::WrongLength {
-                length: 7,
-                expected: 8
-            })
-        );
-        assert_eq!(
-            encode_upca("12345678901"),
-            Err(EanError::WrongLength {
-                length: 11,
-                expected: 12
-            })
-        );
+        assert_eq!(encode_ean8("12a"), Err(EanError::NotDigits('a')));
+        assert_eq!(encode_upca(""), Err(EanError::Empty));
     }
 
     #[test]

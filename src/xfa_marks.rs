@@ -1384,11 +1384,19 @@ mod tests {
     }
 
     #[test]
-    fn ean13_requires_thirteen_digits() {
+    fn ean13_pads_short_values_and_rejects_non_digits() {
         let (ops, warning) = barcode_ops(&barcode_item("ean13", "123", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        let symbol = crate::xfa_ean::encode("123").expect("encode");
+        let dark = (0..symbol.width())
+            .filter(|index| symbol.is_dark(*index))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark);
+
+        let (ops, warning) = barcode_ops(&barcode_item("ean13", "12a", 200.0));
         assert!(ops.is_empty());
-        let warning = warning.expect("wrong length");
-        assert!(warning.contains("needs exactly 13"), "{warning}");
+        let warning = warning.expect("non-digit");
+        assert!(warning.contains("not an ASCII digit"), "{warning}");
         assert!(warning.contains("no symbol painted"), "{warning}");
 
         let (ops, warning) = barcode_ops(&barcode_item("ean13", "", 200.0));
