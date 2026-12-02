@@ -1067,6 +1067,13 @@ impl Interpreter {
         self.core.set_paint_glyphs(enabled);
     }
 
+    /// Number of glyphs recorded so far.  The CLI uses this to fall back to
+    /// the page content stream when a dynamic XFA template lays out no text
+    /// (for example a script-only form).
+    pub fn glyph_count(&self) -> usize {
+        self.core.page.glyphs.len()
+    }
+
     /// Selects which /F bits suppress annotation painting; see
     /// AnnotationVisibility.  Defaults to the specification's screen rule.
     pub fn set_annotation_visibility(&mut self, visibility: AnnotationVisibility) {
