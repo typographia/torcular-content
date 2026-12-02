@@ -8,7 +8,8 @@
 //! `tiff` crate directly so palette and bilevel files do not go through
 //! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
 //! `TIFFReadRGBAImageOriented` path: 1/2/4/8-bit palette, gray 1/2/4/8/16,
-//! GrayA, RGB(A), CMYK/CMYKA and YCbCr, with JPEG compression enabled.
+//! GrayA, RGB(A), CMYK/CMYKA, YCbCr and CIELab, with JPEG compression
+//! enabled.
 //!
 //! Every format is behind its own content feature.  A disabled format returns
 //! an error string instead of panicking, and the callers turn that into the
@@ -108,6 +109,29 @@ fn cmyk_to_rgb(values: &[u8], channels: usize) -> Vec<u8> {
     rgb
 }
 
+/// Reads a FLOAT/RATIONAL tag as `f32`s.  The crate's `get_tag_f32_vec`
+/// only accepts the FLOAT type, so RATIONAL tags (WhitePoint, YCbCr
+/// coefficients, ReferenceBlackWhite) need this conversion.
+#[cfg(feature = "image-tiff")]
+fn tag_floats(value: tiff::decoder::ifd::Value) -> Option<Vec<f32>> {
+    use tiff::decoder::ifd::Value;
+    fn one(value: Value) -> Option<f32> {
+        match value {
+            Value::Float(value) => Some(value),
+            Value::Double(value) => Some(value as f32),
+            Value::Rational(numerator, denominator) if denominator != 0 => {
+                Some(numerator as f32 / denominator as f32)
+            }
+            Value::Unsigned(value) => Some(value as f32),
+            Value::Short(value) => Some(value as f32),
+            _ => None,
+        }
+    }
+    match value {
+        Value::List(items) => items.into_iter().map(one).collect(),
+        other => one(other).map(|value| vec![value]),
+    }
+}
 /// The fixed-point tables `TIFFYCbCrToRGBInit` builds in `tif_color.c`.
 #[cfg(feature = "image-tiff")]
 struct YcbcrTables {
@@ -182,6 +206,100 @@ fn ycbcr_to_rgb(values: &[u8], tables: &YcbcrTables) -> Vec<u8> {
             tables.y[y] + ((tables.cb_g[cb] + tables.cr_g[cr]) >> 16),
         ));
         rgb.push(clamp(tables.y[y] + tables.cb_b[cb]));
+    }
+    rgb
+}
+
+/// libtiff's CIE L*a*b* to sRGB state (TIFFCIELabToRGBInit with display_sRGB).
+/// The matrix, gamma and table range are copied from tif_getimage.c and
+/// tif_color.c.
+#[cfg(feature = "image-tiff")]
+struct LabTables {
+    matrix: [[f32; 3]; 3],
+    range: usize,
+    step: f32,
+    black: f32,
+    white: f32,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    yr2r: Vec<f32>,
+    yg2g: Vec<f32>,
+    yb2b: Vec<f32>,
+}
+
+#[cfg(feature = "image-tiff")]
+fn lab_tables(wx: f32, wy: f32) -> Result<LabTables, String> {
+    if !wx.is_finite() || !wy.is_finite() || wy.abs() <= f32::EPSILON {
+        return Err("TIFF WhitePoint is invalid; image skipped".to_string());
+    }
+    const RANGE: usize = 1500;
+    let white = 100.0f32;
+    let black = 1.0f32;
+    let step = (white - black) / RANGE as f32;
+    let mut tables = LabTables {
+        matrix: [
+            [3.2410, -1.5374, -0.4986],
+            [-0.9692, 1.8760, 0.0416],
+            [0.0556, -0.2040, 1.0570],
+        ],
+        range: RANGE,
+        step,
+        black,
+        white,
+        x0: wx / wy * white,
+        y0: white,
+        z0: (1.0 - wx - wy) / wy * white,
+        yr2r: vec![0.0; RANGE + 1],
+        yg2g: vec![0.0; RANGE + 1],
+        yb2b: vec![0.0; RANGE + 1],
+    };
+    let gamma = 1.0f64 / 2.4;
+    for i in 0..=RANGE {
+        let value = (i as f64 / RANGE as f64).powf(gamma) as f32 * 255.0;
+        tables.yr2r[i] = value;
+        tables.yg2g[i] = value;
+        tables.yb2b[i] = value;
+    }
+    Ok(tables)
+}
+
+/// TIFFCIELab16ToXYZ plus TIFFXYZToRGB: L is 0..100; a*/b* are signed and
+/// 256 times the 1976 values when the input is 8-bit.
+#[cfg(feature = "image-tiff")]
+fn lab_to_rgb(l: u32, a: i32, b: i32, tables: &LabTables) -> [u8; 3] {
+    let l = l as f32 * 100.0 / 65535.0;
+    let (y, cby) = if l < 8.856 {
+        let y = l * tables.y0 / 903.292;
+        (y, 7.787 * (y / tables.y0) + 16.0 / 116.0)
+    } else {
+        let cby = (l + 16.0) / 116.0;
+        (tables.y0 * cby * cby * cby, cby)
+    };
+    let mut tmp = a as f32 / 256.0 / 500.0 + cby;
+    let x = if tmp < 0.2069 {
+        tables.x0 * (tmp - 0.13793) / 7.787
+    } else {
+        tables.x0 * tmp * tmp * tmp
+    };
+    tmp = cby - b as f32 / 256.0 / 200.0;
+    let z = if tmp < 0.2069 {
+        tables.z0 * (tmp - 0.13793) / 7.787
+    } else {
+        tables.z0 * tmp * tmp * tmp
+    };
+    let mut rgb = [0u8; 3];
+    for (channel, row) in tables.matrix.iter().enumerate() {
+        let value = (row[0] * x + row[1] * y + row[2] * z)
+            .max(tables.black)
+            .min(tables.white);
+        let index = (((value - tables.black) / tables.step) as usize).min(tables.range);
+        let table = match channel {
+            0 => &tables.yr2r,
+            1 => &tables.yg2g,
+            _ => &tables.yb2b,
+        };
+        rgb[channel] = (table[index] + 0.5).min(255.0) as u8;
     }
     rgb
 }
@@ -405,12 +523,40 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
     } else {
         None
     };
+    // TIFFTAG_WHITEPOINT is also not in the crate's named tag set; libtiff
+    // falls back to the D50 white point that Adobe technical note 1 defines.
+    let lab = if matches!(color, tiff::ColorType::Lab(_)) {
+        // ColorType::Lab covers both CIELab (8) and ICCLab (9).  Only the
+        // TIFF 6.0 CIELab encoding is converted here; ICCLab uses the
+        // Technote 4 sample encoding and is left to the unsupported arm.
+        if decoder
+            .get_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+            .ok()
+            != Some(8)
+        {
+            return Err("TIFF ICCLab is not supported; image skipped".to_string());
+        }
+        let (wx, wy) = decoder
+            .get_tag(Tag::Unknown(318))
+            .ok()
+            .and_then(tag_floats)
+            .filter(|values| values.len() >= 2)
+            .map(|values| (values[0], values[1]))
+            .unwrap_or_else(|| {
+                let sum = 96.4250f32 + 100.0 + 82.4680;
+                (96.4250 / sum, 100.0 / sum)
+            });
+        Some(lab_tables(wx, wy)?)
+    } else {
+        None
+    };
     // TIFFTAG_YCBCRCOEFFICIENTS and TIFFTAG_REFERENCEBLACKWHITE are not in
     // the crate's named tag set; libtiff's defaults are used when absent.
     let ycbcr = if matches!(color, tiff::ColorType::YCbCr(_)) {
         let luma = decoder
-            .get_tag_f32_vec(Tag::Unknown(529))
+            .get_tag(Tag::Unknown(529))
             .ok()
+            .and_then(tag_floats)
             .filter(|values| values.len() >= 3)
             .map(|values| [values[0], values[1], values[2]])
             .filter(|values| {
@@ -418,8 +564,9 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             })
             .unwrap_or([0.299, 0.587, 0.114]);
         let rbw = decoder
-            .get_tag_f32_vec(Tag::Unknown(532))
+            .get_tag(Tag::Unknown(532))
             .ok()
+            .and_then(tag_floats)
             .filter(|values| values.len() >= 6)
             .map(|values| {
                 [
@@ -526,12 +673,46 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             checked_pixels(width, height, 3)?;
             if values.len() != width as usize * height as usize * 3 {
                 return Err(format!(
-                    "TIFF YCbCr buffer is {} bytes for {width}x{height};                      subsampled YCbCr is not supported; image skipped",
+                    "TIFF YCbCr buffer is {} bytes for {width}x{height}; subsampled YCbCr is not supported; image skipped",
                     values.len()
                 ));
             }
             let tables = ycbcr.expect("YCbCr tables are built for a YCbCr image");
             (false, ycbcr_to_rgb(&values, &tables), None)
+        }
+        (tiff::ColorType::Lab(8), DecodingResult::U8(values)) => {
+            checked_pixels(width, height, 3)?;
+            if values.len() != width as usize * height as usize * 3 {
+                return Err("TIFF Lab sample buffer is truncated; image skipped".to_string());
+            }
+            let tables = lab.expect("Lab tables are built for a Lab image");
+            let mut rgb = Vec::with_capacity(values.len());
+            for pixel in values.chunks_exact(3) {
+                rgb.extend_from_slice(&lab_to_rgb(
+                    u32::from(pixel[0]) * 257,
+                    i32::from(pixel[1] as i8) * 256,
+                    i32::from(pixel[2] as i8) * 256,
+                    &tables,
+                ));
+            }
+            (false, rgb, None)
+        }
+        (tiff::ColorType::Lab(16), DecodingResult::U16(values)) => {
+            checked_pixels(width, height, 6)?;
+            if values.len() != width as usize * height as usize * 3 {
+                return Err("TIFF Lab sample buffer is truncated; image skipped".to_string());
+            }
+            let tables = lab.expect("Lab tables are built for a Lab image");
+            let mut rgb = Vec::with_capacity(values.len());
+            for pixel in values.chunks_exact(3) {
+                rgb.extend_from_slice(&lab_to_rgb(
+                    u32::from(pixel[0]),
+                    i32::from(pixel[1] as i16),
+                    i32::from(pixel[2] as i16),
+                    &tables,
+                ));
+            }
+            (false, rgb, None)
         }
         (color, _) => {
             return Err(format!(
@@ -673,6 +854,41 @@ mod tests {
                 50, 59, 70, 80, 89, 100, 110, 119,
             ]
         );
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_cielab_8_and_16_convert_to_srgb() {
+        // libtiff TIFFReadRGBAImageOriented output for the same files.
+        let cases: [(&[u8], &[u8]); 2] = [
+            (
+                include_bytes!("../tests/fixtures/xfa_image/lab8.tif"),
+                &[
+                    253u8, 0, 0, 0, 255, 0, 0, 0, 255, 250, 255, 0, 250, 0, 255, 0, 255, 255, 127,
+                    133, 135, 248, 255, 255, 0, 0, 0, 66, 26, 0, 0, 27, 70, 199, 105, 54, 0, 0, 26,
+                    29, 52, 66, 69, 85, 97, 99, 115, 128,
+                ],
+            ),
+            (
+                include_bytes!("../tests/fixtures/xfa_image/lab16.tif"),
+                &[
+                    255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 132,
+                    132, 132, 255, 255, 255, 0, 0, 0, 68, 26, 0, 0, 26, 68, 202, 105, 51, 0, 0, 22,
+                    38, 52, 63, 74, 85, 95, 105, 115, 125,
+                ],
+            ),
+        ];
+        for (bytes, expected) in cases {
+            let decoded = decode_image(F::Tiff, bytes).expect("Lab TIFF");
+            assert!(!decoded.gray);
+            assert_eq!(decoded.samples.len(), expected.len());
+            for (actual, expected) in decoded.samples.iter().zip(expected) {
+                assert!(
+                    i16::from(*actual).abs_diff(i16::from(*expected)) <= 1,
+                    "Lab differs: {actual} vs {expected}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "image-tiff")]
