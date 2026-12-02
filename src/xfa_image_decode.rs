@@ -8,8 +8,8 @@
 //! `tiff` crate directly so palette and bilevel files do not go through
 //! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
 //! `TIFFReadRGBAImageOriented` path: 1/2/4/8-bit palette, gray 1/2/4/8/16,
-//! GrayA, RGB(A), CMYK/CMYKA, YCbCr and CIELab, with JPEG compression
-//! enabled.
+//! GrayA, RGB(A), CMYK/CMYKA, YCbCr, CIELab and ICCLab, with JPEG
+//! compression enabled.
 //!
 //! Every format is behind its own content feature.  A disabled format returns
 //! an error string instead of panicking, and the callers turn that into the
@@ -526,16 +526,22 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
     // TIFFTAG_WHITEPOINT is also not in the crate's named tag set; libtiff
     // falls back to the D50 white point that Adobe technical note 1 defines.
     let lab = if matches!(color, tiff::ColorType::Lab(_)) {
-        // ColorType::Lab covers both CIELab (8) and ICCLab (9).  Only the
-        // TIFF 6.0 CIELab encoding is converted here; ICCLab uses the
-        // Technote 4 sample encoding and is left to the unsupported arm.
-        if decoder
+        // ColorType::Lab covers both CIELab (8) and ICCLab (9).  CIELab
+        // stores a*/b* as signed samples; ICCLab uses the ICC PCS Lab
+        // encoding where they carry a 128 (or 32768) offset (Adobe TIFF
+        // Technote 4).
+        let icclab = match decoder
             .get_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
             .ok()
-            != Some(8)
         {
-            return Err("TIFF ICCLab is not supported; image skipped".to_string());
-        }
+            Some(8) => false,
+            Some(9) => true,
+            other => {
+                return Err(format!(
+                    "TIFF photometric {other:?} is not supported; image skipped"
+                ))
+            }
+        };
         let (wx, wy) = decoder
             .get_tag(Tag::Unknown(318))
             .ok()
@@ -546,7 +552,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                 let sum = 96.4250f32 + 100.0 + 82.4680;
                 (96.4250 / sum, 100.0 / sum)
             });
-        Some(lab_tables(wx, wy)?)
+        Some((lab_tables(wx, wy)?, icclab))
     } else {
         None
     };
@@ -685,13 +691,23 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             if values.len() != width as usize * height as usize * 3 {
                 return Err("TIFF Lab sample buffer is truncated; image skipped".to_string());
             }
-            let tables = lab.expect("Lab tables are built for a Lab image");
+            let (tables, icclab) = lab.expect("Lab tables are built for a Lab image");
             let mut rgb = Vec::with_capacity(values.len());
             for pixel in values.chunks_exact(3) {
+                let a = if icclab {
+                    i32::from(pixel[1]) - 128
+                } else {
+                    i32::from(pixel[1] as i8)
+                };
+                let b = if icclab {
+                    i32::from(pixel[2]) - 128
+                } else {
+                    i32::from(pixel[2] as i8)
+                };
                 rgb.extend_from_slice(&lab_to_rgb(
                     u32::from(pixel[0]) * 257,
-                    i32::from(pixel[1] as i8) * 256,
-                    i32::from(pixel[2] as i8) * 256,
+                    a * 256,
+                    b * 256,
                     &tables,
                 ));
             }
@@ -702,15 +718,20 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             if values.len() != width as usize * height as usize * 3 {
                 return Err("TIFF Lab sample buffer is truncated; image skipped".to_string());
             }
-            let tables = lab.expect("Lab tables are built for a Lab image");
+            let (tables, icclab) = lab.expect("Lab tables are built for a Lab image");
             let mut rgb = Vec::with_capacity(values.len());
             for pixel in values.chunks_exact(3) {
-                rgb.extend_from_slice(&lab_to_rgb(
-                    u32::from(pixel[0]),
-                    i32::from(pixel[1] as i16),
-                    i32::from(pixel[2] as i16),
-                    &tables,
-                ));
+                let a = if icclab {
+                    i32::from(pixel[1]) - 32768
+                } else {
+                    i32::from(pixel[1] as i16)
+                };
+                let b = if icclab {
+                    i32::from(pixel[2]) - 32768
+                } else {
+                    i32::from(pixel[2] as i16)
+                };
+                rgb.extend_from_slice(&lab_to_rgb(u32::from(pixel[0]), a, b, &tables));
             }
             (false, rgb, None)
         }
@@ -858,24 +879,35 @@ mod tests {
 
     #[cfg(feature = "image-tiff")]
     #[test]
-    fn tiff_cielab_8_and_16_convert_to_srgb() {
-        // libtiff TIFFReadRGBAImageOriented output for the same files.
-        let cases: [(&[u8], &[u8]); 2] = [
+    fn tiff_lab_and_icclab_convert_to_srgb() {
+        // libtiff TIFFReadRGBAImageOriented output for the CIELab files; the
+        // ICCLab files encode the same colours with the PCS 128/32768 offset.
+        const LAB8: [u8; 48] = [
+            253, 0, 0, 0, 255, 0, 0, 0, 255, 250, 255, 0, 250, 0, 255, 0, 255, 255, 127, 133, 135,
+            248, 255, 255, 0, 0, 0, 66, 26, 0, 0, 27, 70, 199, 105, 54, 0, 0, 26, 29, 52, 66, 69,
+            85, 97, 99, 115, 128,
+        ];
+        const LAB16: [u8; 48] = [
+            255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 132, 132, 132,
+            255, 255, 255, 0, 0, 0, 68, 26, 0, 0, 26, 68, 202, 105, 51, 0, 0, 22, 38, 52, 63, 74,
+            85, 95, 105, 115, 125,
+        ];
+        let cases: [(&[u8], &[u8]); 4] = [
             (
                 include_bytes!("../tests/fixtures/xfa_image/lab8.tif"),
-                &[
-                    253u8, 0, 0, 0, 255, 0, 0, 0, 255, 250, 255, 0, 250, 0, 255, 0, 255, 255, 127,
-                    133, 135, 248, 255, 255, 0, 0, 0, 66, 26, 0, 0, 27, 70, 199, 105, 54, 0, 0, 26,
-                    29, 52, 66, 69, 85, 97, 99, 115, 128,
-                ],
+                &LAB8,
+            ),
+            (
+                include_bytes!("../tests/fixtures/xfa_image/icclab8.tif"),
+                &LAB8,
             ),
             (
                 include_bytes!("../tests/fixtures/xfa_image/lab16.tif"),
-                &[
-                    255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 132,
-                    132, 132, 255, 255, 255, 0, 0, 0, 68, 26, 0, 0, 26, 68, 202, 105, 51, 0, 0, 22,
-                    38, 52, 63, 74, 85, 95, 105, 115, 125,
-                ],
+                &LAB16,
+            ),
+            (
+                include_bytes!("../tests/fixtures/xfa_image/icclab16.tif"),
+                &LAB16,
             ),
         ];
         for (bytes, expected) in cases {
