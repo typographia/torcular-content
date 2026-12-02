@@ -97,9 +97,10 @@ impl std::fmt::Display for CodabarError {
     }
 }
 
-/// Longest value accepted, matching pdfium's 8192-byte `HasValidContentSize`
-/// while staying below the painter's practical module count.
-pub const MAX_VALUE_CHARS: usize = 80;
+/// Longest value accepted.  Codabar has no lower per-writer limit (unlike
+/// Code 128/Code 39, which cap at 80), so this is pdfium's
+/// `CBC_OneDimWriter::HasValidContentSize` guard: 8192 UTF-16 units.
+pub const MAX_VALUE_CHARS: usize = 8192;
 
 /// Normalises a delimiter: case folds, then maps T/N/*/E to A/B/C/D.  Returns
 /// `None` for anything outside pdfium's delimiter set.
@@ -202,8 +203,8 @@ mod tests {
             "# ##  #  # ", // A start
             "# # ##  # ",  // 1
             "# #  # ## ",  // 2
-            "##  # # # ",   // 3
-            "#  #  # ##",   // B end
+            "##  # # # ",  // 3
+            "#  #  # ##",  // B end
         );
         assert_eq!(render(&encode("123").expect("encode")), digits);
 
@@ -215,7 +216,7 @@ mod tests {
             "## ## # ## ", // /
             "## # ## ## ", // :
             "# ## ## ## ", // +
-            "#  #  # ##",   // B end
+            "#  #  # ##",  // B end
         );
         assert_eq!(render(&encode("-$./:+").expect("encode")), symbols);
 
@@ -225,7 +226,7 @@ mod tests {
             "## #  # # ",  // 9
             "#  ## # # ",  // 8
             "#  # ## # ",  // 7
-            "# #  #  ##",   // * (= C) end
+            "# #  #  ##",  // * (= C) end
         );
         assert_eq!(
             render(&encode_with("987", 'B', 'C', 2).expect("encode")),
@@ -277,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_the_eighty_character_limit() {
+    fn enforces_the_content_size_limit() {
         let value = "1".repeat(MAX_VALUE_CHARS);
         assert!(encode(&value).is_ok());
         assert_eq!(
