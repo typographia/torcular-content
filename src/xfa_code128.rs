@@ -35,6 +35,8 @@
 //! (BC_OnedCode128Writer.cpp:99-101); the same limit applies here so an
 //! oversized field value only warns on the painter side.
 
+/// Start symbol for Code Set A.
+pub const START_A: u8 = 103;
 /// Start symbol for Code Set B.
 pub const START_B: u8 = 104;
 /// Start symbol for Code Set C.
@@ -165,6 +167,8 @@ const PATTERNS: [[u8; 7]; 107] = [
 pub enum Code128Error {
     /// The field has no value; nothing should be painted.
     Empty,
+    /// A character is outside Code Set A (ASCII 0..=95).
+    NotCodeA(char),
     /// A character is outside Code Set B (ASCII 32..=126).
     NotCodeB(char),
     /// A character is not a decimal digit, so it cannot be encoded in Code
@@ -178,6 +182,9 @@ impl core::fmt::Display for Code128Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Empty => write!(f, "value is empty"),
+            Self::NotCodeA(ch) => {
+                write!(f, "character {ch:?} is not in Code Set A (ASCII 0..95)")
+            }
             Self::NotCodeB(ch) => {
                 write!(f, "character {ch:?} is not in Code Set B (ASCII 32..126)")
             }
@@ -226,6 +233,34 @@ impl Code128Symbol {
     pub fn dark_modules(&self) -> usize {
         self.modules.iter().filter(|dark| **dark).count()
     }
+}
+
+/// Encodes `value` as a Code Set A symbol.  Code Set A covers ASCII 0..=95:
+/// control characters map to 64..=95 and printable characters to 0..=63
+/// (ISO/IEC 15417 7.3.4).
+pub fn encode_a(value: &str) -> Result<Code128Symbol, Code128Error> {
+    if value.is_empty() {
+        return Err(Code128Error::Empty);
+    }
+    let mut chars = Vec::new();
+    for ch in value.chars() {
+        let code = ch as u32;
+        if code > 95 {
+            return Err(Code128Error::NotCodeA(ch));
+        }
+        chars.push(if code < 32 {
+            (code + 64) as u8
+        } else {
+            (code - 32) as u8
+        });
+    }
+    if chars.len() > MAX_VALUE_CHARS {
+        return Err(Code128Error::TooLong {
+            length: chars.len(),
+            limit: MAX_VALUE_CHARS,
+        });
+    }
+    Ok(finish(START_A, chars))
 }
 
 /// Encodes `value` as a Code Set B symbol.
@@ -325,6 +360,18 @@ mod tests {
         assert_eq!(symbol.width(), 101);
         // 4 (start) + 6*6 (data and check) + 8 (stop).
         assert_eq!(symbol.dark_modules(), 54);
+    }
+
+    #[test]
+    fn code_set_a_maps_control_and_printable_characters() {
+        let symbol = encode_a("AB").expect("encode");
+        // 103 + 33*1 + 34*2 = 204; 204 % 103 = 101.
+        assert_eq!(symbol.values(), &[103, 33, 34, 101, 106]);
+        assert_eq!(symbol.width(), 4 * 11 + 13);
+        let tab = encode_a("\tA").expect("encode");
+        // TAB is value 73 (9 + 64); (103 + 73 + 33*2) % 103 = 36.
+        assert_eq!(tab.values(), &[103, 73, 33, 36, 106]);
+        assert!(matches!(encode_a("a"), Err(Code128Error::NotCodeA('a'))));
     }
 
     #[test]

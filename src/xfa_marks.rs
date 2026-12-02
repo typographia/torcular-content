@@ -58,7 +58,9 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::QrCode => qr_ops(item, barcode),
         XfaBarcodeKind::Pdf417 => pdf417_ops(item, barcode),
         XfaBarcodeKind::DataMatrix => datamatrix_ops(item, barcode),
-        XfaBarcodeKind::Code128 | XfaBarcodeKind::Code128C => code128_ops(item, barcode),
+        XfaBarcodeKind::Code128 | XfaBarcodeKind::Code128C | XfaBarcodeKind::Code128A => {
+            code128_ops(item, barcode)
+        }
         XfaBarcodeKind::Code39 => code39_ops(item, barcode),
         XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
             ean_ops(item, barcode)
@@ -425,21 +427,20 @@ impl OnedSymbol for crate::xfa_code93::Code93Symbol {
     }
 }
 
-/// Paints a Code 128 (Code Set B) symbol inside its field box.
+/// Paints a Code 128 symbol inside its field box, selecting Code Set A, B or
+/// C from the XFA type.
 fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
-    let code_set_c = barcode.symbology() == XfaBarcodeKind::Code128C;
-    let label = if code_set_c { "Code128C" } else { "Code128" };
+    let (label, encoded) = match barcode.symbology() {
+        XfaBarcodeKind::Code128C => ("Code128C", crate::xfa_code128::encode_c(&barcode.value)),
+        XfaBarcodeKind::Code128A => ("Code128A", crate::xfa_code128::encode_a(&barcode.value)),
+        _ => ("Code128", crate::xfa_code128::encode(&barcode.value)),
+    };
     if barcode.value.is_empty() {
         return (
             String::new(),
             Some(format!("{}: {label} barcode has no value", item.name)),
         );
     }
-    let encoded = if code_set_c {
-        crate::xfa_code128::encode_c(&barcode.value)
-    } else {
-        crate::xfa_code128::encode(&barcode.value)
-    };
     let symbol = match encoded {
         Ok(symbol) => symbol,
         Err(error) => {
@@ -1345,6 +1346,12 @@ mod tests {
         barcode_item("code3Of9", value, width)
     }
 
+    #[test]
+    fn code128a_symbol_is_emitted() {
+        let (ops, warning) = barcode_ops(&barcode_item("code128A", "ABC-123", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty());
+    }
     #[test]
     fn code93_symbol_is_emitted() {
         let (ops, warning) = barcode_ops(&barcode_item("code93", "ABC-123", 200.0));
