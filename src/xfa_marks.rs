@@ -63,6 +63,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
             ean_ops(item, barcode)
         }
+        XfaBarcodeKind::Codabar => codabar_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     }
@@ -361,6 +362,16 @@ impl OnedSymbol for crate::xfa_code128::Code128Symbol {
     }
 }
 
+impl OnedSymbol for crate::xfa_codabar::CodabarSymbol {
+    fn width(&self) -> usize {
+        crate::xfa_codabar::CodabarSymbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_codabar::CodabarSymbol::is_dark(self, index)
+    }
+}
+
 impl OnedSymbol for crate::xfa_ean::EanSymbol {
     fn width(&self) -> usize {
         crate::xfa_ean::EanSymbol::width(self)
@@ -441,6 +452,50 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
         &symbol,
         crate::xfa_code39::QUIET_ZONE_MODULES,
         crate::xfa_code39::QUIET_ZONE_MODULES,
+    )
+}
+
+/// Paints a Codabar symbol inside its field box.  Start/end default to A/B
+/// and `startChar`/`endChar` override them (T/N/*/E alias A/B/C/D); an
+/// invalid delimiter keeps the default, as pdfium's `SetStartChar` does.
+fn codabar_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Codabar barcode has no value", item.name)),
+        );
+    }
+    let start = barcode
+        .start_char
+        .and_then(crate::xfa_codabar::delimiter)
+        .unwrap_or(crate::xfa_codabar::DEFAULT_START);
+    let end = barcode
+        .end_char
+        .and_then(crate::xfa_codabar::delimiter)
+        .unwrap_or(crate::xfa_codabar::DEFAULT_END);
+    let ratio = match barcode.wide_narrow_ratio {
+        Some(3) => 3,
+        _ => crate::xfa_codabar::DEFAULT_WIDE_NARROW_RATIO,
+    };
+    let symbol = match crate::xfa_codabar::encode_with(&barcode.value, start, end, ratio) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Codabar barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "Codabar",
+        &symbol,
+        crate::xfa_codabar::QUIET_ZONE_MODULES,
+        crate::xfa_codabar::QUIET_ZONE_MODULES,
     )
 }
 
@@ -964,6 +1019,8 @@ mod tests {
             module_width: Some(1.2),
             module_height: Some(1.2),
             wide_narrow_ratio: None,
+            start_char: None,
+            end_char: None,
         });
         widget
     }
@@ -1265,6 +1322,67 @@ mod tests {
         assert!(warning
             .expect("empty")
             .contains("EAN-13 barcode has no value"));
+    }
+
+    #[test]
+    fn codabar_paints_bars_between_its_default_delimiters() {
+        // A + "123" + B at ratio 2 is 51 modules; with two ten-module quiet
+        // zones the 200pt field centres it with 64pt of padding.
+        let symbol = crate::xfa_codabar::encode("123").expect("encode");
+        assert_eq!(symbol.width(), 51);
+        let (ops, warning) = barcode_ops(&barcode_item("codabar", "123", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        let dark = (0..symbol.width())
+            .filter(|index| symbol.is_dark(*index))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark);
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 84.0000 20.0000 1.0000 72.0000 re f Q"),
+            "start bar at 84pt: {ops}"
+        );
+        // The end delimiter's last bar is module 50: 74 + 10 + 50 = 134pt.
+        assert!(symbol.is_dark(50));
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 134.0000 20.0000 1.0000 72.0000 re f Q"),
+            "end bar at 134pt: {ops}"
+        );
+    }
+
+    #[test]
+    fn codabar_uses_start_and_end_char_attributes() {
+        let mut widget = barcode_item("codabar", "987", 200.0);
+        {
+            let barcode = widget.barcode.as_mut().expect("spec");
+            barcode.start_char = Some('N');
+            barcode.end_char = Some('*');
+        }
+        let (ops, warning) = barcode_ops(&widget);
+        assert!(warning.is_none(), "{warning:?}");
+        let symbol = crate::xfa_codabar::encode_with("987", 'B', 'C', 2).expect("encode");
+        let dark = (0..symbol.width())
+            .filter(|index| symbol.is_dark(*index))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark);
+
+        // An unknown delimiter falls back to the default instead of failing.
+        widget.barcode.as_mut().expect("spec").start_char = Some('V');
+        let (ops, warning) = barcode_ops(&widget);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty(), "the default delimiter still paints");
+    }
+
+    #[test]
+    fn codabar_rejects_bad_values_with_a_warning() {
+        let (ops, warning) = barcode_ops(&barcode_item("codabar", "", 200.0));
+        assert!(ops.is_empty());
+        assert!(warning
+            .expect("empty")
+            .contains("Codabar barcode has no value"));
+
+        let (ops, warning) = barcode_ops(&barcode_item("codabar", "12A", 200.0));
+        assert!(ops.is_empty());
+        let warning = warning.expect("bad character");
+        assert!(warning.contains("outside the Codabar alphabet"), "{warning}");
     }
 
     #[test]

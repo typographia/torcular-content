@@ -35,6 +35,7 @@ pub mod xfa_page;
 pub mod xfa_pdf417;
 pub mod xfa_code128;
 pub mod xfa_code39;
+pub mod xfa_codabar;
 pub mod xfa_ean;
 pub mod xfa_datamatrix;
 
