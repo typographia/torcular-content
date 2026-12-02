@@ -60,7 +60,9 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::DataMatrix => datamatrix_ops(item, barcode),
         XfaBarcodeKind::Code128 => code128_ops(item, barcode),
         XfaBarcodeKind::Code39 => code39_ops(item, barcode),
-        XfaBarcodeKind::Ean13 => ean13_ops(item, barcode),
+        XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
+            ean_ops(item, barcode)
+        }
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     }
@@ -359,13 +361,13 @@ impl OnedSymbol for crate::xfa_code128::Code128Symbol {
     }
 }
 
-impl OnedSymbol for crate::xfa_ean13::Ean13Symbol {
+impl OnedSymbol for crate::xfa_ean::EanSymbol {
     fn width(&self) -> usize {
-        crate::xfa_ean13::Ean13Symbol::width(self)
+        crate::xfa_ean::EanSymbol::width(self)
     }
 
     fn is_dark(&self, index: usize) -> bool {
-        crate::xfa_ean13::Ean13Symbol::is_dark(self, index)
+        crate::xfa_ean::EanSymbol::is_dark(self, index)
     }
 }
 
@@ -442,23 +444,29 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
     )
 }
 
-/// Paints an EAN-13 symbol inside its field box.  EAN-13 needs exactly 13
-/// digits (the last is the check digit); the symbol uses the ISO 15420
+/// Paints an EAN-13, EAN-8 or UPC-A symbol inside its field box.  The value
+/// must already carry the check digit; the symbol uses the ISO 15420
 /// 11-module left and 7-module right quiet zones.
-fn ean13_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+fn ean_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    let (label, encoded) = match barcode.symbology() {
+        XfaBarcodeKind::Ean13 => ("EAN-13", crate::xfa_ean::encode(&barcode.value)),
+        XfaBarcodeKind::Ean8 => ("EAN-8", crate::xfa_ean::encode_ean8(&barcode.value)),
+        XfaBarcodeKind::UpcA => ("UPC-A", crate::xfa_ean::encode_upca(&barcode.value)),
+        _ => return (String::new(), None),
+    };
     if barcode.value.is_empty() {
         return (
             String::new(),
-            Some(format!("{}: EAN-13 barcode has no value", item.name)),
+            Some(format!("{}: {label} barcode has no value", item.name)),
         );
     }
-    let symbol = match crate::xfa_ean13::encode(&barcode.value) {
+    let symbol = match encoded {
         Ok(symbol) => symbol,
         Err(error) => {
             return (
                 String::new(),
                 Some(format!(
-                    "{}: EAN-13 barcode {error}; no symbol painted",
+                    "{}: {label} barcode {error}; no symbol painted",
                     item.name
                 )),
             );
@@ -467,10 +475,10 @@ fn ean13_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     oned_ops(
         item,
         barcode,
-        "EAN-13",
+        label,
         &symbol,
-        crate::xfa_ean13::QUIET_ZONE_LEFT_MODULES,
-        crate::xfa_ean13::QUIET_ZONE_RIGHT_MODULES,
+        crate::xfa_ean::QUIET_ZONE_LEFT_MODULES,
+        crate::xfa_ean::QUIET_ZONE_RIGHT_MODULES,
     )
 }
 
@@ -1207,7 +1215,7 @@ mod tests {
     fn ean13_paints_bars_with_asymmetric_quiet_zones() {
         // 95 symbol modules + 11 left + 7 right = 113; 200pt centres it with
         // 43pt of padding, so the start guard begins at 10 + 43 + 11 = 64.
-        let symbol = crate::xfa_ean13::encode("1234567890128").expect("encode");
+        let symbol = crate::xfa_ean::encode("1234567890128").expect("encode");
         assert_eq!(symbol.width(), 95);
         let (ops, warning) = barcode_ops(&barcode_item("ean13", "1234567890128", 200.0));
         assert!(warning.is_none(), "{warning:?}");
@@ -1228,11 +1236,28 @@ mod tests {
     }
 
     #[test]
+    fn ean8_and_upca_share_the_ean_geometry() {
+        let cases = [
+            ("ean8", "12345670", crate::xfa_ean::encode_ean8("12345670")),
+            ("upcA", "123456789012", crate::xfa_ean::encode_upca("123456789012")),
+        ];
+        for (kind, value, symbol) in cases {
+            let symbol = symbol.expect("encode");
+            let (ops, warning) = barcode_ops(&barcode_item(kind, value, 200.0));
+            assert!(warning.is_none(), "{kind}: {warning:?}");
+            let dark = (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .count();
+            assert_eq!(ops.matches(" re f Q").count(), dark, "{kind}");
+        }
+    }
+
+    #[test]
     fn ean13_requires_thirteen_digits() {
         let (ops, warning) = barcode_ops(&barcode_item("ean13", "123", 200.0));
         assert!(ops.is_empty());
         let warning = warning.expect("wrong length");
-        assert!(warning.contains("EAN-13 needs exactly 13"), "{warning}");
+        assert!(warning.contains("needs exactly 13"), "{warning}");
         assert!(warning.contains("no symbol painted"), "{warning}");
 
         let (ops, warning) = barcode_ops(&barcode_item("ean13", "", 200.0));
