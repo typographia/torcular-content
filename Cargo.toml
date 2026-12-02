@@ -28,7 +28,7 @@ image-png = ["dep:png"]
 # codecs.  Each format is independent and off by default.
 image-bmp = ["dep:image"]
 image-gif = ["dep:gif"]
-image-tiff = ["dep:tiff"]
+image-tiff = ["dep:tiff", "dep:flate2", "dep:weezl"]
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
@@ -62,6 +62,8 @@ png = { version = "0.18", optional = true }
 image = { path = "../../vendor/image", default-features = false, features = ["bmp"], optional = true }
 gif = { path = "../../vendor/gif", default-features = false, features = ["std", "raii_no_panic"], optional = true }
 tiff = { path = "../../vendor/tiff", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"], optional = true }
+flate2 = { version = "1.1", optional = true }
+weezl = { version = "0.1", optional = true }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
 # so the face is needed even when outline hinting is off.  FreeType is a C

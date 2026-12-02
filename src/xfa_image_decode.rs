@@ -233,6 +233,7 @@ fn tiled_subsampled_ycbcr(
     height: u32,
     horiz: u32,
     vert: u32,
+    compression: u16,
     tables: &YcbcrTables,
 ) -> Result<Vec<u8>, String> {
     if tile_width == 0 || tile_length == 0 || horiz == 0 || vert == 0 {
@@ -255,15 +256,7 @@ fn tiled_subsampled_ycbcr(
         .ok_or_else(|| "TIFF tile size overflows; image skipped".to_string())?;
     let mut rgb = vec![0u8; width as usize * height as usize * 3];
     for tile in 0..tiles_across * tiles_down {
-        let start = usize::try_from(offsets[tile])
-            .map_err(|_| "TIFF tile offset is out of range; image skipped".to_string())?;
-        let len = usize::try_from(counts[tile])
-            .map_err(|_| "TIFF tile length is out of range; image skipped".to_string())?;
-        let end = start
-            .checked_add(len)
-            .filter(|end| *end <= data.len())
-            .ok_or_else(|| "TIFF tile is outside the file; image skipped".to_string())?;
-        let tile_data = &data[start..end];
+        let tile_data = tiff_chunk(data, offsets[tile], counts[tile], compression)?;
         if tile_data.len() < tile_samples {
             return Err("TIFF tile data is truncated; image skipped".to_string());
         }
@@ -295,6 +288,65 @@ fn tiled_subsampled_ycbcr(
     }
     Ok(rgb)
 }
+/// Reads one strip/tile and applies its TIFF compression.
+#[cfg(feature = "image-tiff")]
+fn tiff_chunk(data: &[u8], offset: u64, count: u64, compression: u16) -> Result<Vec<u8>, String> {
+    let start = usize::try_from(offset)
+        .map_err(|_| "TIFF chunk offset is out of range; image skipped".to_string())?;
+    let len = usize::try_from(count)
+        .map_err(|_| "TIFF chunk length is out of range; image skipped".to_string())?;
+    let end = start
+        .checked_add(len)
+        .filter(|end| *end <= data.len())
+        .ok_or_else(|| "TIFF chunk is outside the file; image skipped".to_string())?;
+    let input = &data[start..end];
+    match compression {
+        1 => Ok(input.to_vec()),
+        32773 => packbits_decode(input),
+        8 | 32946 => {
+            use std::io::Read;
+            let mut output = Vec::new();
+            flate2::read::ZlibDecoder::new(input)
+                .read_to_end(&mut output)
+                .map_err(|error| format!("TIFF Deflate decode failed: {error}; image skipped"))?;
+            Ok(output)
+        }
+        5 => weezl::decode::Configuration::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+            .build()
+            .decode(input)
+            .map_err(|error| format!("TIFF LZW decode failed: {error}; image skipped")),
+        other => Err(format!(
+            "TIFF compression {other} is not supported here; image skipped"
+        )),
+    }
+}
+
+#[cfg(feature = "image-tiff")]
+fn packbits_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < input.len() {
+        let control = input[index] as i8;
+        index += 1;
+        if control >= 0 {
+            let count = control as usize + 1;
+            let end = index + count;
+            if end > input.len() {
+                return Err("TIFF PackBits run is truncated; image skipped".to_string());
+            }
+            output.extend_from_slice(&input[index..end]);
+            index = end;
+        } else if control != -128 {
+            let count = (1 - i32::from(control)) as usize;
+            let Some(&byte) = input.get(index) else {
+                return Err("TIFF PackBits run is truncated; image skipped".to_string());
+            };
+            index += 1;
+            output.extend(std::iter::repeat_n(byte, count));
+        }
+    }
+    Ok(output)
+}
 /// Expands uncompressed chroma-subsampled YCbCr strips (TIFF 6.0 section
 /// 21).  Each MCU stores horiz*vert Y samples row-major, then Cb and Cr;
 /// libtiff replicates that chroma pair across the block, which this does too.
@@ -307,6 +359,7 @@ fn subsampled_ycbcr(
     height: u32,
     horiz: u32,
     vert: u32,
+    compression: u16,
     tables: &YcbcrTables,
 ) -> Result<Vec<u8>, String> {
     if horiz == 0 || vert == 0 {
@@ -314,15 +367,7 @@ fn subsampled_ycbcr(
     }
     let mut mcu = Vec::new();
     for (&offset, &count) in offsets.iter().zip(counts) {
-        let start = usize::try_from(offset)
-            .map_err(|_| "TIFF strip offset is out of range; image skipped".to_string())?;
-        let len = usize::try_from(count)
-            .map_err(|_| "TIFF strip length is out of range; image skipped".to_string())?;
-        let end = start
-            .checked_add(len)
-            .filter(|end| *end <= data.len())
-            .ok_or_else(|| "TIFF strip is outside the file; image skipped".to_string())?;
-        mcu.extend_from_slice(&data[start..end]);
+        mcu.extend_from_slice(&tiff_chunk(data, offset, count, compression)?);
     }
     let block = (horiz as usize)
         .checked_mul(vert as usize)
@@ -895,16 +940,24 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             .filter(|values| values.len() >= 2)
             .map(|values| (values[0], values[1]))
             .unwrap_or((2, 2));
-        if subsampling != (1, 1) {
-            let compression = decoder
-                .get_tag_unsigned::<u16>(Tag::Compression)
-                .unwrap_or(1);
+        let compression = decoder
+            .get_tag_unsigned::<u16>(Tag::Compression)
+            .unwrap_or(1);
+        // JPEG-in-TIFF is decompressed and upsampled by the tiff crate; every
+        // other compression takes the MCU path below.
+        if subsampling != (1, 1) && compression != 7 {
             let planar = decoder
                 .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
                 .unwrap_or(1);
-            if compression != 1 || planar != 1 {
+            let predictor = decoder.get_tag_unsigned::<u16>(Tag::Predictor).unwrap_or(1);
+            if planar != 1 {
                 return Err(
-                    "TIFF compressed subsampled YCbCr is not supported; image skipped".to_string(),
+                    "TIFF planar subsampled YCbCr is not supported; image skipped".to_string(),
+                );
+            }
+            if predictor != 1 {
+                return Err(
+                    "TIFF predicted subsampled YCbCr is not supported; image skipped".to_string(),
                 );
             }
             let tables = ycbcr
@@ -934,6 +987,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                     height,
                     u32::from(subsampling.0),
                     u32::from(subsampling.1),
+                    compression,
                     tables,
                 )?
             } else {
@@ -966,6 +1020,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                     height,
                     u32::from(subsampling.0),
                     u32::from(subsampling.1),
+                    compression,
                     tables,
                 )?
             };
@@ -1433,6 +1488,30 @@ mod tests {
                     "pixel ({x},{y})"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_compressed_subsampled_ycbcr_matches_libtiff() {
+        let mut expected = Vec::new();
+        for [left, right] in [[[254u8, 0, 0], [0, 255, 1]], [[0, 0, 254], [255, 255, 255]]] {
+            for _ in 0..2 {
+                for _ in 0..2 {
+                    expected.extend_from_slice(&left);
+                }
+                for _ in 0..2 {
+                    expected.extend_from_slice(&right);
+                }
+            }
+        }
+        for bytes in [
+            &include_bytes!("../tests/fixtures/xfa_image/ycbcr_lzw.tif")[..],
+            &include_bytes!("../tests/fixtures/xfa_image/ycbcr_packbits.tif")[..],
+            &include_bytes!("../tests/fixtures/xfa_image/ycbcr_deflate.tif")[..],
+        ] {
+            let decoded = decode_image(F::Tiff, bytes).expect("compressed 4:2:0 TIFF");
+            assert_eq!(decoded.samples, expected);
         }
     }
 
