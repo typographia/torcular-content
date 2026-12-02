@@ -8,8 +8,8 @@
 //! `tiff` crate directly so palette and bilevel files do not go through
 //! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
 //! `TIFFReadRGBAImageOriented` path: 1/2/4/8-bit palette, gray 1/2/4/8/16,
-//! GrayA, RGB(A), CMYK/CMYKA, YCbCr, CIELab and ICCLab, with JPEG
-//! compression enabled.
+//! GrayA, RGB(A), CMYK/CMYKA, YCbCr (including uncompressed chroma
+//! subsampling), CIELab and ICCLab, with JPEG compression enabled.
 //!
 //! Every format is behind its own content feature.  A disabled format returns
 //! an error string instead of panicking, and the callers turn that into the
@@ -192,22 +192,95 @@ fn ycbcr_tables(luma: [f32; 3], rbw: [f32; 6]) -> YcbcrTables {
 /// `TIFFYCbCrtoRGB`: tables are indexed by the raw u8 samples, then the
 /// three channels are clamped to 0..255.
 #[cfg(feature = "image-tiff")]
-fn ycbcr_to_rgb(values: &[u8], tables: &YcbcrTables) -> Vec<u8> {
+fn ycbcr_pixel(y: u8, cb: u8, cr: u8, tables: &YcbcrTables) -> [u8; 3] {
     fn clamp(value: i32) -> u8 {
         value.clamp(0, 255) as u8
     }
+    let y = usize::from(y);
+    let cb = usize::from(cb);
+    let cr = usize::from(cr);
+    [
+        clamp(tables.y[y] + tables.cr_r[cr]),
+        clamp(tables.y[y] + ((tables.cb_g[cb] + tables.cr_g[cr]) >> 16)),
+        clamp(tables.y[y] + tables.cb_b[cb]),
+    ]
+}
+
+#[cfg(feature = "image-tiff")]
+fn ycbcr_to_rgb(values: &[u8], tables: &YcbcrTables) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(values.len() / 3 * 3);
     for pixel in values.chunks_exact(3) {
-        let y = usize::from(pixel[0]);
-        let cb = usize::from(pixel[1]);
-        let cr = usize::from(pixel[2]);
-        rgb.push(clamp(tables.y[y] + tables.cr_r[cr]));
-        rgb.push(clamp(
-            tables.y[y] + ((tables.cb_g[cb] + tables.cr_g[cr]) >> 16),
-        ));
-        rgb.push(clamp(tables.y[y] + tables.cb_b[cb]));
+        rgb.extend_from_slice(&ycbcr_pixel(pixel[0], pixel[1], pixel[2], tables));
     }
     rgb
+}
+
+/// Expands uncompressed chroma-subsampled YCbCr strips (TIFF 6.0 section
+/// 21).  Each MCU stores horiz*vert Y samples row-major, then Cb and Cr;
+/// libtiff replicates that chroma pair across the block, which this does too.
+#[cfg(feature = "image-tiff")]
+fn subsampled_ycbcr(
+    data: &[u8],
+    offsets: &[u64],
+    counts: &[u64],
+    width: u32,
+    height: u32,
+    horiz: u32,
+    vert: u32,
+    tables: &YcbcrTables,
+) -> Result<Vec<u8>, String> {
+    if horiz == 0 || vert == 0 {
+        return Err("TIFF YCbCr subsampling is zero; image skipped".to_string());
+    }
+    let mut mcu = Vec::new();
+    for (&offset, &count) in offsets.iter().zip(counts) {
+        let start = usize::try_from(offset)
+            .map_err(|_| "TIFF strip offset is out of range; image skipped".to_string())?;
+        let len = usize::try_from(count)
+            .map_err(|_| "TIFF strip length is out of range; image skipped".to_string())?;
+        let end = start
+            .checked_add(len)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "TIFF strip is outside the file; image skipped".to_string())?;
+        mcu.extend_from_slice(&data[start..end]);
+    }
+    let block = (horiz as usize)
+        .checked_mul(vert as usize)
+        .and_then(|value| value.checked_add(2))
+        .ok_or_else(|| "TIFF YCbCr block size overflows; image skipped".to_string())?;
+    let mcus_across = width.div_ceil(horiz) as usize;
+    let mcus_down = height.div_ceil(vert) as usize;
+    let needed = mcus_across
+        .checked_mul(mcus_down)
+        .and_then(|value| value.checked_mul(block))
+        .ok_or_else(|| "TIFF YCbCr data size overflows; image skipped".to_string())?;
+    if mcu.len() < needed {
+        return Err("TIFF YCbCr strip data is truncated; image skipped".to_string());
+    }
+    let mut rgb = vec![0u8; width as usize * height as usize * 3];
+    let mut position = 0;
+    for mcu_y in 0..mcus_down {
+        for mcu_x in 0..mcus_across {
+            let samples = &mcu[position..position + block];
+            position += block;
+            let chroma_start = (horiz as usize) * (vert as usize);
+            let cb = samples[chroma_start];
+            let cr = samples[chroma_start + 1];
+            for row in 0..vert as usize {
+                for column in 0..horiz as usize {
+                    let x = mcu_x * horiz as usize + column;
+                    let y = mcu_y * vert as usize + row;
+                    if x >= width as usize || y >= height as usize {
+                        continue;
+                    }
+                    let pixel = ycbcr_pixel(samples[row * horiz as usize + column], cb, cr, tables);
+                    let target = (y * width as usize + x) * 3;
+                    rgb[target..target + 3].copy_from_slice(&pixel);
+                }
+            }
+        }
+    }
+    Ok(rgb)
 }
 
 /// libtiff's CIE L*a*b* to sRGB state (TIFFCIELabToRGBInit with display_sRGB).
@@ -585,6 +658,59 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
     } else {
         None
     };
+    if matches!(color, tiff::ColorType::YCbCr(_)) {
+        let subsampling = decoder
+            .get_tag_u16_vec(Tag::ChromaSubsampling)
+            .ok()
+            .filter(|values| values.len() >= 2)
+            .map(|values| (values[0], values[1]))
+            .unwrap_or((2, 2));
+        if subsampling != (1, 1) {
+            let compression = decoder
+                .get_tag_unsigned::<u16>(Tag::Compression)
+                .unwrap_or(1);
+            let planar = decoder
+                .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+                .unwrap_or(1);
+            if compression != 1 || planar != 1 {
+                return Err(
+                    "TIFF compressed subsampled YCbCr is not supported; image skipped".to_string(),
+                );
+            }
+            let offsets = decoder
+                .get_tag_u64_vec(Tag::StripOffsets)
+                .map_err(|error| format!("TIFF strip offsets failed: {error}; image skipped"))?;
+            let counts = decoder
+                .get_tag_u64_vec(Tag::StripByteCounts)
+                .map_err(|error| {
+                    format!("TIFF strip byte counts failed: {error}; image skipped")
+                })?;
+            if offsets.is_empty() || offsets.len() != counts.len() {
+                return Err("TIFF subsampled YCbCr has no strip table; image skipped".to_string());
+            }
+            let tables = ycbcr
+                .as_ref()
+                .expect("YCbCr tables are built for a YCbCr image");
+            let samples = subsampled_ycbcr(
+                data,
+                &offsets,
+                &counts,
+                width,
+                height,
+                u32::from(subsampling.0),
+                u32::from(subsampling.1),
+                tables,
+            )?;
+            return Ok(DecodedImage {
+                width,
+                height,
+                dpi,
+                gray: false,
+                samples,
+                alpha: None,
+            });
+        }
+    }
     let result = decoder
         .read_image()
         .map_err(|error| format!("TIFF decode failed: {error}; image skipped"))?;
@@ -875,6 +1001,30 @@ mod tests {
                 50, 59, 70, 80, 89, 100, 110, 119,
             ]
         );
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_uncompressed_subsampled_ycbcr_matches_libtiff() {
+        // 4x4, 4:2:0 MCUs: red/green on the first MCU row, blue/white on
+        // the second; libtiff replicates each chroma pair across its block.
+        let decoded = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/ycbcr420.tif"),
+        )
+        .expect("4:2:0 TIFF");
+        let mut expected = Vec::new();
+        for [left, right] in [[[254u8, 0, 0], [0, 255, 1]], [[0, 0, 254], [255, 255, 255]]] {
+            for _ in 0..2 {
+                for _ in 0..2 {
+                    expected.extend_from_slice(&left);
+                }
+                for _ in 0..2 {
+                    expected.extend_from_slice(&right);
+                }
+            }
+        }
+        assert_eq!(decoded.samples, expected);
     }
 
     #[cfg(feature = "image-tiff")]
