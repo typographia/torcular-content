@@ -1,4 +1,5 @@
-//! Code 128 (Code Set B) symbol encoder for XFA barcode widgets (XFA-2d).
+//! Code 128 (Code Set B and C) symbol encoder for XFA barcode widgets
+//! (XFA-2d).
 //!
 //! The layout IR carries the barcode spec and the bound value; this module
 //! turns a value into the module string (start, data, check symbol and stop),
@@ -17,7 +18,10 @@
 //!   `BC_TYPE::kCode128` (xfa/fxfa/cxfa_ffbarcode.cpp:50) and
 //!   `CFX_Barcode` builds that as a Code Set B writer
 //!   (fxbarcode/cfx_barcode.cpp:35-39), so the plain type and `"code128B"`
-//!   are the same encoding.
+//!   are the same encoding; `"code128C"` selects Code Set C
+//!   (cfx_barcode.cpp:36-37).  Code Set C carries pairs of decimal digits,
+//!   and pdfium pads a trailing odd digit with `'0'` before encoding
+//!   (cbc_code128.cpp:40-43).
 //! - Two pdfium behaviours are deliberately not copied because they are
 //!   input-filter quirks rather than rendering rules: its alphabet check
 //!   rejects `'"'` (0x22, BC_OnedCode128Writer.cpp:158-161) even though Code
@@ -33,6 +37,8 @@
 
 /// Start symbol for Code Set B.
 pub const START_B: u8 = 104;
+/// Start symbol for Code Set C.
+pub const START_C: u8 = 105;
 /// Stop symbol; the only 13-module pattern.
 pub const STOP: u8 = 106;
 /// The check symbol is computed modulo this value.
@@ -161,6 +167,9 @@ pub enum Code128Error {
     Empty,
     /// A character is outside Code Set B (ASCII 32..=126).
     NotCodeB(char),
+    /// A character is not a decimal digit, so it cannot be encoded in Code
+    /// Set C.
+    NotCodeC(char),
     /// The value has more characters than [MAX_VALUE_CHARS].
     TooLong { length: usize, limit: usize },
 }
@@ -172,6 +181,9 @@ impl core::fmt::Display for Code128Error {
             Self::NotCodeB(ch) => {
                 write!(f, "character {ch:?} is not in Code Set B (ASCII 32..126)")
             }
+            Self::NotCodeC(ch) => {
+                write!(f, "character {ch:?} is not a decimal digit for Code Set C")
+            }
             Self::TooLong { length, limit } => {
                 write!(f, "value is {length} characters, limit is {limit}")
             }
@@ -182,8 +194,8 @@ impl core::fmt::Display for Code128Error {
 /// A Code 128 module string: start, data, check and stop symbols.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Code128Symbol {
-    /// Symbol values in order, including [START_B], the check value and
-    /// [STOP].
+    /// Symbol values in order, including the start symbol, the check value
+    /// and [STOP].
     values: Vec<u8>,
     /// One entry per module; `true` is a dark (bar) module.
     modules: Vec<bool>,
@@ -227,7 +239,7 @@ pub fn encode(value: &str) -> Result<Code128Symbol, Code128Error> {
         if !(32..=126).contains(&code) {
             return Err(Code128Error::NotCodeB(ch));
         }
-        chars.push(code - 32);
+        chars.push((code - 32) as u8);
     }
     if chars.len() > MAX_VALUE_CHARS {
         return Err(Code128Error::TooLong {
@@ -236,24 +248,65 @@ pub fn encode(value: &str) -> Result<Code128Symbol, Code128Error> {
         });
     }
 
-    let mut values = Vec::with_capacity(chars.len() + 3);
-    values.push(START_B);
-    let mut sum = u32::from(START_B);
-    for (position, value) in chars.into_iter().enumerate() {
-        values.push(value as u8);
-        sum += value * (position as u32 + 1);
+    Ok(finish(START_B, chars))
+}
+
+/// Encodes `value` as a Code Set C symbol.  Code Set C carries pairs of
+/// decimal digits (ISO/IEC 15417 7.3.5); a trailing odd digit is padded with
+/// `'0'`, as pdfium does in `CBC_Code128::Encode` (cbc_code128.cpp:40-43).
+/// Non-digit characters are rejected rather than copied as raw character
+/// codes the way pdfium's `Encode128C` does
+/// (BC_OnedCode128Writer.cpp:170-195): those values are not valid Set C
+/// symbols.
+pub fn encode_c(value: &str) -> Result<Code128Symbol, Code128Error> {
+    if value.is_empty() {
+        return Err(Code128Error::Empty);
     }
-    values.push((sum % CHECK_MODULUS) as u8);
-    values.push(STOP);
+    let mut chars: Vec<char> = value.chars().collect();
+    if chars.len() > MAX_VALUE_CHARS {
+        return Err(Code128Error::TooLong {
+            length: chars.len(),
+            limit: MAX_VALUE_CHARS,
+        });
+    }
+    for ch in &chars {
+        if !ch.is_ascii_digit() {
+            return Err(Code128Error::NotCodeC(*ch));
+        }
+    }
+    if chars.len() % 2 == 1 {
+        chars.push('0');
+    }
+    let values = chars
+        .chunks(2)
+        .map(|pair| (pair[0] as u8 - b'0') * 10 + (pair[1] as u8 - b'0'))
+        .collect::<Vec<u8>>();
+    Ok(finish(START_C, values))
+}
+
+/// Appends the check symbol and stop, then expands every value to modules.
+fn finish(start: u8, values: Vec<u8>) -> Code128Symbol {
+    let mut symbol = Vec::with_capacity(values.len() + 3);
+    symbol.push(start);
+    let mut sum = u32::from(start);
+    for (position, value) in values.into_iter().enumerate() {
+        symbol.push(value);
+        sum += u32::from(value) * (position as u32 + 1);
+    }
+    symbol.push((sum % CHECK_MODULUS) as u8);
+    symbol.push(STOP);
 
     let mut modules = Vec::new();
-    for &value in &values {
+    for &value in &symbol {
         for (element, &width) in PATTERNS[usize::from(value)].iter().enumerate() {
             let dark = element % 2 == 0;
             modules.extend(std::iter::repeat(dark).take(usize::from(width)));
         }
     }
-    Ok(Code128Symbol { values, modules })
+    Code128Symbol {
+        values: symbol,
+        modules,
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +325,31 @@ mod tests {
         assert_eq!(symbol.width(), 101);
         // 4 (start) + 6*6 (data and check) + 8 (stop).
         assert_eq!(symbol.dark_modules(), 54);
+    }
+
+    #[test]
+    fn code_set_c_pairs_digits_and_pads_a_trailing_odd_digit() {
+        let symbol = encode_c("123456").expect("encode");
+        // (105 + 12*1 + 34*2 + 56*3) % 103 = 44.
+        assert_eq!(symbol.values(), &[105, 12, 34, 56, 44, 106]);
+        assert_eq!(symbol.checksum(), 44);
+        // Five 11-module symbols plus the 13-module stop.
+        assert_eq!(symbol.width(), 5 * 11 + 13);
+
+        // CBC_Code128 pads an odd digit count with `'0'`
+        // (cbc_code128.cpp:40-43), so "123" encodes as 12, 30.
+        let padded = encode_c("123").expect("encode");
+        assert_eq!(padded.values(), &[105, 12, 30, (105 + 12 + 60) % 103, 106]);
+        // The raw Encode128C vector for the same input is 12, 3
+        // (BC_OnedCode128Writer_unittest.cpp:61-72); the XFA path pads first.
+        assert_eq!(padded.values()[1..3], [12, 30]);
+    }
+
+    #[test]
+    fn code_set_c_rejects_non_digits() {
+        assert_eq!(encode_c("").unwrap_err(), Code128Error::Empty);
+        assert_eq!(encode_c("12a").unwrap_err(), Code128Error::NotCodeC('a'));
+        assert_eq!(encode_c("a").unwrap_err(), Code128Error::NotCodeC('a'));
     }
 
     #[test]

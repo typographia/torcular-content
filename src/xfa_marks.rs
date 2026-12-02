@@ -58,7 +58,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::QrCode => qr_ops(item, barcode),
         XfaBarcodeKind::Pdf417 => pdf417_ops(item, barcode),
         XfaBarcodeKind::DataMatrix => datamatrix_ops(item, barcode),
-        XfaBarcodeKind::Code128 => code128_ops(item, barcode),
+        XfaBarcodeKind::Code128 | XfaBarcodeKind::Code128C => code128_ops(item, barcode),
         XfaBarcodeKind::Code39 => code39_ops(item, barcode),
         XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
             ean_ops(item, barcode)
@@ -394,19 +394,26 @@ impl OnedSymbol for crate::xfa_code39::Code39Symbol {
 
 /// Paints a Code 128 (Code Set B) symbol inside its field box.
 fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    let code_set_c = barcode.symbology() == XfaBarcodeKind::Code128C;
+    let label = if code_set_c { "Code128C" } else { "Code128" };
     if barcode.value.is_empty() {
         return (
             String::new(),
-            Some(format!("{}: Code128 barcode has no value", item.name)),
+            Some(format!("{}: {label} barcode has no value", item.name)),
         );
     }
-    let symbol = match crate::xfa_code128::encode(&barcode.value) {
+    let encoded = if code_set_c {
+        crate::xfa_code128::encode_c(&barcode.value)
+    } else {
+        crate::xfa_code128::encode(&barcode.value)
+    };
+    let symbol = match encoded {
         Ok(symbol) => symbol,
         Err(error) => {
             return (
                 String::new(),
                 Some(format!(
-                    "{}: Code128 barcode {error}; no symbol painted",
+                    "{}: {label} barcode {error}; no symbol painted",
                     item.name
                 )),
             );
@@ -415,7 +422,7 @@ fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>)
     oned_ops(
         item,
         barcode,
-        "Code128",
+        label,
         &symbol,
         crate::xfa_code128::QUIET_ZONE_MODULES,
         crate::xfa_code128::QUIET_ZONE_MODULES,
@@ -1178,6 +1185,38 @@ mod tests {
             assert!(warning.is_none(), "{name}: {warning:?}");
             assert!(!ops.is_empty(), "{name} must paint");
         }
+    }
+
+    #[test]
+    fn code128c_encodes_digit_pairs() {
+        // "123456" is three pairs (12, 34, 56): 5 * 11 + 13 = 68 modules,
+        // plus two ten-module quiet zones.  200 - 88 = 112, so 56pt of
+        // padding and the first bar at 10 + 56 + 10 = 76pt.
+        let symbol = crate::xfa_code128::encode_c("123456").expect("encode");
+        let (ops, warning) = barcode_ops(&barcode_item("code128C", "123456", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(ops.matches(" re f Q").count(), symbol.dark_modules());
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 76.0000 20.0000 1.0000 72.0000 re f Q"),
+            "first bar at 76pt: {ops}"
+        );
+        // The last module is 67 modules after the first: 76 + 67 = 143pt.
+        let last = symbol.width() - 1;
+        assert!(symbol.is_dark(last));
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 143.0000 20.0000 1.0000 72.0000 re f Q"),
+            "last bar at 143pt: {ops}"
+        );
+    }
+
+    #[test]
+    fn code128c_warns_on_non_digits() {
+        let (ops, warning) = barcode_ops(&barcode_item("code128C", "12a", 200.0));
+        assert!(ops.is_empty());
+        let warning = warning.expect("non-digit");
+        assert!(warning.contains("Code128C barcode"), "{warning}");
+        assert!(warning.contains("not a decimal digit"), "{warning}");
+        assert!(warning.contains("no symbol painted"), "{warning}");
     }
 
     #[test]
