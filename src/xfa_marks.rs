@@ -64,6 +64,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
             ean_ops(item, barcode)
         }
         XfaBarcodeKind::Codabar => codabar_ops(item, barcode),
+        XfaBarcodeKind::Interleaved2Of5 => itf_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     };
@@ -403,6 +404,16 @@ impl OnedSymbol for crate::xfa_code39::Code39Symbol {
     }
 }
 
+impl OnedSymbol for crate::xfa_itf::ItfSymbol {
+    fn width(&self) -> usize {
+        crate::xfa_itf::ItfSymbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_itf::ItfSymbol::is_dark(self, index)
+    }
+}
+
 /// Paints a Code 128 (Code Set B) symbol inside its field box.
 fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     let code_set_c = barcode.symbology() == XfaBarcodeKind::Code128C;
@@ -451,17 +462,52 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
         );
     }
     let ratio = crate::xfa_code39::wide_narrow_ratio(barcode.wide_narrow_ratio);
-    let symbol = match crate::xfa_code39::encode_with_options(
-        &barcode.value,
-        ratio,
-        barcode.checksum,
-    ) {
+    let symbol =
+        match crate::xfa_code39::encode_with_options(&barcode.value, ratio, barcode.checksum) {
+            Ok(symbol) => symbol,
+            Err(error) => {
+                return (
+                    String::new(),
+                    Some(format!(
+                        "{}: Code39 barcode {error}; no symbol painted",
+                        item.name
+                    )),
+                );
+            }
+        };
+    oned_ops(
+        item,
+        barcode,
+        "Code39",
+        &symbol,
+        crate::xfa_code39::QUIET_ZONE_MODULES,
+        crate::xfa_code39::QUIET_ZONE_MODULES,
+    )
+}
+
+/// Paints an Interleaved 2 of 5 symbol.  Odd digit counts gain a leading
+/// zero; the 2:1 and 3:1 wide/narrow ratios are the ones ITF defines.
+fn itf_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!(
+                "{}: Interleaved 2 of 5 barcode has no value",
+                item.name
+            )),
+        );
+    }
+    let ratio = match barcode.wide_narrow_ratio {
+        Some(2) => 2,
+        _ => 3,
+    };
+    let symbol = match crate::xfa_itf::encode_with_ratio(&barcode.value, ratio) {
         Ok(symbol) => symbol,
         Err(error) => {
             return (
                 String::new(),
                 Some(format!(
-                    "{}: Code39 barcode {error}; no symbol painted",
+                    "{}: Interleaved 2 of 5 barcode {error}; no symbol painted",
                     item.name
                 )),
             );
@@ -470,10 +516,10 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
     oned_ops(
         item,
         barcode,
-        "Code39",
+        "Interleaved 2 of 5",
         &symbol,
-        crate::xfa_code39::QUIET_ZONE_MODULES,
-        crate::xfa_code39::QUIET_ZONE_MODULES,
+        crate::xfa_itf::QUIET_ZONE_MODULES,
+        crate::xfa_itf::QUIET_ZONE_MODULES,
     )
 }
 
@@ -1260,6 +1306,12 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_2of5_symbol_is_emitted() {
+        let (ops, warning) = barcode_ops(&barcode_item("code2Of5Interleaved", "1234", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty());
+    }
+    #[test]
     fn code39_paints_one_bar_per_dark_module_inside_its_quiet_zone() {
         // "123" at ratio 3 is 79 modules; with two ten-module quiet zones the
         // field needs 99 modules, so 200pt centres it with 50pt of padding.
@@ -1314,8 +1366,7 @@ mod tests {
         widget.barcode.as_mut().expect("spec").checksum = true;
         let (ops, warning) = barcode_ops(&widget);
         assert!(warning.is_none(), "{warning:?}");
-        let checked = crate::xfa_code39::encode_with_options("123", 3, true)
-            .expect("encode");
+        let checked = crate::xfa_code39::encode_with_options("123", 3, true).expect("encode");
         let dark = (0..checked.width())
             .filter(|index| checked.is_dark(*index))
             .count();
@@ -1338,7 +1389,10 @@ mod tests {
         let (ops, warning) = barcode_ops(&code39_item("ab!", 200.0));
         assert!(ops.is_empty());
         let warning = warning.expect("bad character");
-        assert!(warning.contains("outside the Code 39 alphabet"), "{warning}");
+        assert!(
+            warning.contains("outside the Code 39 alphabet"),
+            "{warning}"
+        );
         assert!(warning.contains("no symbol painted"), "{warning}");
     }
 
@@ -1370,7 +1424,11 @@ mod tests {
     fn ean8_and_upca_share_the_ean_geometry() {
         let cases = [
             ("ean8", "12345670", crate::xfa_ean::encode_ean8("12345670")),
-            ("upcA", "123456789012", crate::xfa_ean::encode_upca("123456789012")),
+            (
+                "upcA",
+                "123456789012",
+                crate::xfa_ean::encode_upca("123456789012"),
+            ),
         ];
         for (kind, value, symbol) in cases {
             let symbol = symbol.expect("encode");
@@ -1464,7 +1522,10 @@ mod tests {
         let (ops, warning) = barcode_ops(&barcode_item("codabar", "12A", 200.0));
         assert!(ops.is_empty());
         let warning = warning.expect("bad character");
-        assert!(warning.contains("outside the Codabar alphabet"), "{warning}");
+        assert!(
+            warning.contains("outside the Codabar alphabet"),
+            "{warning}"
+        );
     }
 
     #[test]
