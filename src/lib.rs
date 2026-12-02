@@ -30,6 +30,7 @@ pub mod structure;
 pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
+pub mod xfa_image_decode;
 pub mod xfa_marks;
 pub mod xfa_page;
 pub mod xfa_pdf417;

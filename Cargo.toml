@@ -24,6 +24,11 @@ harfbuzz = ["dep:torcular-harfbuzz"]
 # Decode inline PNG template images (RGB/Gray plus RGBA/GrayAlpha alpha as a
 # /SMask equivalent).  Off by default: no PNG decoder is compiled or linked.
 image-png = ["dep:png"]
+# Decode BMP / GIF / TIFF template images through the vendored image-rs
+# codecs.  Each format is independent and off by default.
+image-bmp = ["dep:image"]
+image-gif = ["dep:gif"]
+image-tiff = ["dep:tiff"]
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
@@ -54,6 +59,9 @@ torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
 # PNG template images are opt-in through the `image-png` feature; tests
 # always get the decoder through [dev-dependencies] below.
 png = { version = "0.18", optional = true }
+image = { path = "../../vendor/image", default-features = false, features = ["bmp"], optional = true }
+gif = { path = "../../vendor/gif", default-features = false, features = ["std", "raii_no_panic"], optional = true }
+tiff = { path = "../../vendor/tiff", default-features = false, features = ["deflate", "fax", "lzw"], optional = true }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
 # so the face is needed even when outline hinting is off.  FreeType is a C

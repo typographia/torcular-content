@@ -775,6 +775,50 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
             Ok(painted) => painted,
             Err(message) => return Some(format!("{}: {message}", item.name)),
         },
+        XfaImageFormat::Bmp | XfaImageFormat::Gif | XfaImageFormat::Tiff => {
+            match crate::xfa_image_decode::decode_image(image.format, &data) {
+                Ok(decoded) => {
+                    let smask = decoded.alpha.map(|mask| {
+                        Arc::new(ImageData {
+                            lab: false,
+                            width: decoded.width,
+                            height: decoded.height,
+                            bits_per_component: 8,
+                            color_space: ImageColorSpace::Gray,
+                            filter: ImageFilter::Raw,
+                            data: Arc::new(mask),
+                            palette: None,
+                            cmyk_palette: None,
+                            cmyk_palette_icc: None,
+                            palette_icc: None,
+                            palette_src: None,
+                            mask_ranges: None,
+                            decode: None,
+                            image_mask: false,
+                            smask: None,
+                            mask_image: None,
+                            matte: None,
+                            icc: None,
+                            interpolate: false,
+                        })
+                    });
+                    PaintedImage {
+                        width: decoded.width,
+                        height: decoded.height,
+                        dpi: decoded.dpi,
+                        color_space: if decoded.gray {
+                            ImageColorSpace::Gray
+                        } else {
+                            ImageColorSpace::Rgb
+                        },
+                        filter: ImageFilter::Raw,
+                        data: Arc::new(decoded.samples),
+                        smask,
+                    }
+                }
+                Err(message) => return Some(format!("{}: {message}", item.name)),
+            }
+        }
         other => {
             return Some(format!(
                 "{}: image format {:?} is not implemented; image skipped",
@@ -2246,6 +2290,119 @@ mod tests {
         near(sample(xl, yb), [127, 255, 127]);
         // The second transparent source pixel also leaves the page white.
         near(sample(xr, yb), [255, 255, 255]);
+    }
+
+    /// Base64 encoder for the BMP/GIF/TIFF fixtures; the template path only
+    /// accepts `transferEncoding="base64"`.
+    #[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+    fn base64(data: &[u8]) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            out.push(TABLE[(n >> 18) as usize & 63] as char);
+            out.push(TABLE[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+    fn raster_image_template(content_type: &str, data: &[u8]) -> String {
+        png_image_template(&base64(data)).replace("image/png", content_type)
+    }
+
+    /// The 4x4 RGB sample order shared by the BMP and palette TIFF fixtures.
+    #[cfg(any(feature = "image-bmp", feature = "image-tiff"))]
+    const RGB_4X4_SAMPLES: [u8; 48] = [
+        255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 128, 128, 128, 255,
+        255, 255, 0, 0, 0, 64, 32, 16, 16, 32, 64, 200, 100, 50, 10, 20, 30, 40, 50, 60, 70, 80,
+        90, 100, 110, 120,
+    ];
+
+    #[cfg(feature = "image-bmp")]
+    #[test]
+    fn paints_bmp_as_raw_rgb() {
+        let data = include_bytes!("../tests/fixtures/xfa_image/rgb24.bmp");
+        let (document, page_id) = document_with_template(
+            &raster_image_template("image/bmp", data),
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.filter, ImageFilter::Raw);
+        assert_eq!((image.width, image.height), (4, 4));
+        assert_eq!(image.data.as_slice(), &RGB_4X4_SAMPLES[..]);
+        assert!(image.smask.is_none(), "an opaque BMP needs no /SMask");
+    }
+
+    #[cfg(feature = "image-gif")]
+    #[test]
+    fn paints_gif_with_a_gray_smask() {
+        let data = include_bytes!("../tests/fixtures/xfa_image/rgb.gif");
+        let (document, page_id) = document_with_template(
+            &raster_image_template("image/gif", data),
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!((image.width, image.height), (4, 4));
+        let smask = image.smask.as_ref().expect("GIF transparency smask");
+        assert_eq!(smask.color_space, ImageColorSpace::Gray);
+        assert_eq!(
+            smask.data.as_slice(),
+            &[255u8, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255]
+        );
     }
 
     // A 2x2 8-bit indexed PNG: palette red/green, indices 0,1 per row, with
