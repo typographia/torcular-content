@@ -7,7 +7,7 @@
 //! path uses); GIF uses the image-rs `gif` crate; TIFF uses the image-rs
 //! `tiff` crate directly so palette and bilevel files do not go through
 //! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
-//! `TIFFReadRGBAImageOriented` path: 1/2/4/8-bit palette, gray 1/2/4/8/16,
+//! `TIFFReadRGBAImageOriented` path: 1/2/4/8/16-bit palette, gray 1/2/4/8/16,
 //! GrayA, RGB(A), CMYK/CMYKA, YCbCr (including uncompressed chroma
 //! subsampling), CIELab and ICCLab, with JPEG compression enabled.
 //!
@@ -763,6 +763,25 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             let (samples, alpha) = split_rgba(high_bytes(&values));
             (false, samples, alpha)
         }
+        (tiff::ColorType::Palette(16), DecodingResult::U16(values)) => {
+            let Some(map) = colormap else {
+                return Err("TIFF palette has no colour map; image skipped".to_string());
+            };
+            checked_pixels(width, height, 3)?;
+            if values.len() != width as usize * height as usize {
+                return Err("TIFF palette table is truncated; image skipped".to_string());
+            }
+            if map.len() < 65536 * 3 {
+                return Err("TIFF palette table is truncated; image skipped".to_string());
+            }
+            let mut rgb = Vec::with_capacity(values.len() * 3);
+            for index in values {
+                for channel in 0..3usize {
+                    rgb.push((map[channel * 65536 + usize::from(index)] >> 8) as u8);
+                }
+            }
+            (false, rgb, None)
+        }
         (tiff::ColorType::Palette(bits), DecodingResult::U8(values)) => {
             let Some(map) = colormap else {
                 return Err("TIFF palette has no colour map; image skipped".to_string());
@@ -895,6 +914,51 @@ mod tests {
         ]
     }
 
+    /// Builds a little-endian classic TIFF with a 16-bit palette and a full
+    /// 2^16-entry ColorMap (TIFF 6.0 permits it; libtiff's RGBA path does not).
+    #[cfg(feature = "image-tiff")]
+    fn tiff_with_16bit_palette(indices: &[u16], width: u32, height: u32) -> Vec<u8> {
+        fn entry(out: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: [u8; 4]) {
+            out.extend(tag.to_le_bytes());
+            out.extend(typ.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value);
+        }
+        let data: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ifd_off = 8 + data.len() as u32;
+        let entry_count = 11u32;
+        let ifd_size = 2 + 12 * entry_count + 4;
+        let cmap_off = ifd_off + ifd_size;
+        let mut out = Vec::new();
+        out.extend(b"II");
+        out.extend(42u16.to_le_bytes());
+        out.extend(ifd_off.to_le_bytes());
+        out.extend(&data);
+        out.extend((entry_count as u16).to_le_bytes());
+        entry(&mut out, 256, 4, 1, width.to_le_bytes());
+        entry(&mut out, 257, 4, 1, height.to_le_bytes());
+        entry(&mut out, 258, 3, 1, [16, 0, 0, 0]);
+        entry(&mut out, 259, 3, 1, [1, 0, 0, 0]);
+        entry(&mut out, 262, 3, 1, [3, 0, 0, 0]);
+        entry(&mut out, 273, 4, 1, 8u32.to_le_bytes());
+        entry(&mut out, 277, 3, 1, [1, 0, 0, 0]);
+        entry(&mut out, 278, 4, 1, height.to_le_bytes());
+        entry(&mut out, 279, 4, 1, (data.len() as u32).to_le_bytes());
+        entry(&mut out, 284, 3, 1, [1, 0, 0, 0]);
+        entry(&mut out, 320, 3, 65536 * 3, cmap_off.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for channel in 0..3u32 {
+            for index in 0..65536u32 {
+                let value = match channel {
+                    0 => index as u16,
+                    1 => !(index as u16),
+                    _ => index.wrapping_mul(257) as u16,
+                };
+                out.extend(value.to_le_bytes());
+            }
+        }
+        out
+    }
     #[cfg(feature = "image-bmp")]
     #[test]
     fn bmp_decodes_24bit_rgb() {
@@ -1025,6 +1089,17 @@ mod tests {
             }
         }
         assert_eq!(decoded.samples, expected);
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_16bit_palette_expands_through_colormap() {
+        let data = tiff_with_16bit_palette(&[0, 1, 32768, 65535], 2, 2);
+        let decoded = decode_image(F::Tiff, &data).expect("16-bit palette TIFF");
+        assert_eq!(
+            decoded.samples,
+            vec![0u8, 255, 0, 0, 255, 1, 128, 127, 128, 255, 0, 254]
+        );
     }
 
     #[cfg(feature = "image-tiff")]
