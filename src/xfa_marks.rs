@@ -61,7 +61,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::Code128 | XfaBarcodeKind::Code128C | XfaBarcodeKind::Code128A => {
             code128_ops(item, barcode)
         }
-        XfaBarcodeKind::Code39 => code39_ops(item, barcode),
+        XfaBarcodeKind::Code39 | XfaBarcodeKind::Code39Extended => code39_ops(item, barcode),
         XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
             ean_ops(item, barcode)
         }
@@ -478,94 +478,42 @@ fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>)
 /// 2 or 3 (default 3), and the symbol uses the same ISO quiet zone and
 /// whole-module geometry as Code 128.
 fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    let extended = barcode.symbology() == XfaBarcodeKind::Code39Extended;
+    let label = if extended { "Code39Extended" } else { "Code39" };
     if barcode.value.is_empty() {
         return (
             String::new(),
-            Some(format!("{}: Code39 barcode has no value", item.name)),
+            Some(format!("{}: {label} barcode has no value", item.name)),
         );
     }
     let ratio = crate::xfa_code39::wide_narrow_ratio(barcode.wide_narrow_ratio);
-    let symbol =
-        match crate::xfa_code39::encode_with_options(&barcode.value, ratio, barcode.checksum) {
-            Ok(symbol) => symbol,
-            Err(error) => {
-                return (
-                    String::new(),
-                    Some(format!(
-                        "{}: Code39 barcode {error}; no symbol painted",
-                        item.name
-                    )),
-                );
-            }
-        };
+    let encoded = if extended {
+        crate::xfa_code39::encode_extended(&barcode.value, ratio, barcode.checksum)
+    } else {
+        crate::xfa_code39::encode_with_options(&barcode.value, ratio, barcode.checksum)
+    };
+    let symbol = match encoded {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: {label} barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
     oned_ops(
         item,
         barcode,
-        "Code39",
+        label,
         &symbol,
         crate::xfa_code39::QUIET_ZONE_MODULES,
         crate::xfa_code39::QUIET_ZONE_MODULES,
     )
 }
 
-/// Paints a Code 11 symbol; the encoder appends the C (and long-data K) check.
-fn code11_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
-    if barcode.value.is_empty() {
-        return (
-            String::new(),
-            Some(format!("{}: Code11 barcode has no value", item.name)),
-        );
-    }
-    let symbol = match crate::xfa_code11::encode(&barcode.value) {
-        Ok(symbol) => symbol,
-        Err(error) => {
-            return (
-                String::new(),
-                Some(format!(
-                    "{}: Code11 barcode {error}; no symbol painted",
-                    item.name
-                )),
-            );
-        }
-    };
-    oned_ops(
-        item,
-        barcode,
-        "Code11",
-        &symbol,
-        crate::xfa_code11::QUIET_ZONE_MODULES,
-        crate::xfa_code11::QUIET_ZONE_MODULES,
-    )
-}
-/// Paints a Code 93 symbol; extended ASCII is converted by the encoder.
-fn code93_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
-    if barcode.value.is_empty() {
-        return (
-            String::new(),
-            Some(format!("{}: Code93 barcode has no value", item.name)),
-        );
-    }
-    let symbol = match crate::xfa_code93::encode(&barcode.value) {
-        Ok(symbol) => symbol,
-        Err(error) => {
-            return (
-                String::new(),
-                Some(format!(
-                    "{}: Code93 barcode {error}; no symbol painted",
-                    item.name
-                )),
-            );
-        }
-    };
-    oned_ops(
-        item,
-        barcode,
-        "Code93",
-        &symbol,
-        crate::xfa_code93::QUIET_ZONE_MODULES,
-        crate::xfa_code93::QUIET_ZONE_MODULES,
-    )
-}
 /// Paints an Interleaved 2 of 5 symbol.  Odd digit counts gain a leading
 /// zero; the 2:1 and 3:1 wide/narrow ratios are the ones ITF defines.
 fn itf_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
@@ -604,6 +552,65 @@ fn itf_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     )
 }
 
+/// Paints a Code 11 symbol; the encoder appends the C (and long-data K) check.
+fn code11_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Code11 barcode has no value", item.name)),
+        );
+    }
+    let symbol = match crate::xfa_code11::encode(&barcode.value) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Code11 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "Code11",
+        &symbol,
+        crate::xfa_code11::QUIET_ZONE_MODULES,
+        crate::xfa_code11::QUIET_ZONE_MODULES,
+    )
+}
+
+/// Paints a Code 93 symbol; extended ASCII is converted by the encoder.
+fn code93_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Code93 barcode has no value", item.name)),
+        );
+    }
+    let symbol = match crate::xfa_code93::encode(&barcode.value) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Code93 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "Code93",
+        &symbol,
+        crate::xfa_code93::QUIET_ZONE_MODULES,
+        crate::xfa_code93::QUIET_ZONE_MODULES,
+    )
+}
 /// Paints a Codabar symbol inside its field box.  Start/end default to A/B
 /// and `startChar`/`endChar` override them (T/N/*/E alias A/B/C/D); an
 /// invalid delimiter keeps the default, as pdfium's `SetStartChar` does.
@@ -1386,6 +1393,12 @@ mod tests {
         barcode_item("code3Of9", value, width)
     }
 
+    #[test]
+    fn code39_extended_symbol_is_emitted() {
+        let (ops, warning) = barcode_ops(&barcode_item("code3Of9extended", "abc", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty());
+    }
     #[test]
     fn code11_symbol_is_emitted() {
         let (ops, warning) = barcode_ops(&barcode_item("code11", "123-45", 200.0));

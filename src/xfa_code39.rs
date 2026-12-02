@@ -127,6 +127,65 @@ pub fn encode_with_ratio(value: &str, ratio: u8) -> Result<Code39Symbol, Code39E
     encode_with_options(value, ratio, false)
 }
 
+/// Converts ASCII to the extended Code 39 shift pairs, following ZXing's
+/// Code39Writer.tryToConvertToExtendedMode.  Characters already in the base
+/// alphabet pass through unchanged.
+pub fn to_extended(value: &str) -> Result<String, Code39Error> {
+    let mut extended = String::with_capacity(value.len() * 2);
+    for ch in value.chars() {
+        let code = ch as u32;
+        match code {
+            0 => extended.push_str("%U"),
+            32 | 45 | 46 => extended.push(ch),
+            64 => extended.push_str("%V"),
+            96 => extended.push_str("%W"),
+            1..=26 => {
+                extended.push('$');
+                extended.push((b'A' + (code as u8 - 1)) as char);
+            }
+            27..=31 => {
+                extended.push('%');
+                extended.push((b'A' + (code as u8 - 27)) as char);
+            }
+            33..=44 | 47 | 58 => {
+                extended.push('/');
+                extended.push((b'A' + (code as u8 - 33)) as char);
+            }
+            48..=57 => extended.push(ch),
+            59..=63 => {
+                extended.push('%');
+                extended.push((b'F' + (code as u8 - 59)) as char);
+            }
+            65..=90 => extended.push(ch),
+            91..=95 => {
+                extended.push('%');
+                extended.push((b'K' + (code as u8 - 91)) as char);
+            }
+            97..=122 => {
+                extended.push('+');
+                extended.push((b'A' + (code as u8 - 97)) as char);
+            }
+            123..=127 => {
+                extended.push('%');
+                extended.push((b'P' + (code as u8 - 123)) as char);
+            }
+            _ => return Err(Code39Error::NotCode39(ch)),
+        }
+    }
+    Ok(extended)
+}
+
+/// Encodes ASCII through the extended shift pairs, then the usual Code 39
+/// serializer (the 80-character limit applies to the converted string).
+pub fn encode_extended(
+    value: &str,
+    ratio: u8,
+    checksum: bool,
+) -> Result<Code39Symbol, Code39Error> {
+    let extended = to_extended(value)?;
+    encode_with_options(&extended, ratio, checksum)
+}
+
 /// Code 39 check character (mod 43), computed over the filtered value.
 ///
 /// Mirrors pdfium CalcCheckSum (BC_OnedCode39Writer.cpp:63-84): characters
@@ -335,6 +394,23 @@ mod tests {
     }
 
     #[test]
+    fn extended_ascii_uses_the_shift_pairs() {
+        assert_eq!(to_extended("abc").unwrap(), "+A+B+C");
+        assert_eq!(to_extended("\0").unwrap(), "%U");
+        assert_eq!(to_extended("@").unwrap(), "%V");
+        assert_eq!(to_extended("~").unwrap(), "%S");
+        assert_eq!(
+            encode_extended("abc", 3, false).unwrap(),
+            encode_with_options("+A+B+C", 3, false).unwrap()
+        );
+        assert_eq!(
+            encode_extended("abc", 3, true).unwrap(),
+            encode_with_options("+A+B+C", 3, true).unwrap()
+        );
+        assert!(matches!(to_extended("é"), Err(Code39Error::NotCode39('é'))));
+    }
+
+    #[test]
     fn check_character_matches_pdfium_mod_43() {
         assert_eq!(check_character("123"), Some('6'));
         assert_eq!(check_character("ABC123"), Some('$'));
@@ -363,9 +439,18 @@ mod tests {
 
     #[test]
     fn outer_stars_are_filtered_like_pdfium() {
-        assert_eq!(encode("*ABC*").expect("encode"), encode("ABC").expect("encode"));
-        assert_ne!(encode("A*B").expect("encode"), encode("AB").expect("encode"));
-        assert_eq!(encode("abc").expect("encode"), encode("ABC").expect("encode"));
+        assert_eq!(
+            encode("*ABC*").expect("encode"),
+            encode("ABC").expect("encode")
+        );
+        assert_ne!(
+            encode("A*B").expect("encode"),
+            encode("AB").expect("encode")
+        );
+        assert_eq!(
+            encode("abc").expect("encode"),
+            encode("ABC").expect("encode")
+        );
     }
 
     #[test]
