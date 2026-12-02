@@ -39,6 +39,7 @@ pub mod xfa_code39;
 pub mod xfa_codabar;
 pub mod xfa_itf;
 pub mod xfa_code93;
+pub mod xfa_code11;
 pub mod xfa_ean;
 pub mod xfa_datamatrix;
 

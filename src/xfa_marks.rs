@@ -68,6 +68,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::Codabar => codabar_ops(item, barcode),
         XfaBarcodeKind::Interleaved2Of5 => itf_ops(item, barcode),
         XfaBarcodeKind::Code93 => code93_ops(item, barcode),
+        XfaBarcodeKind::Code11 => code11_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     };
@@ -427,6 +428,16 @@ impl OnedSymbol for crate::xfa_code93::Code93Symbol {
     }
 }
 
+impl OnedSymbol for crate::xfa_code11::Code11Symbol {
+    fn width(&self) -> usize {
+        crate::xfa_code11::Code11Symbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_code11::Code11Symbol::is_dark(self, index)
+    }
+}
+
 /// Paints a Code 128 symbol inside its field box, selecting Code Set A, B or
 /// C from the XFA type.
 fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
@@ -497,6 +508,35 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
     )
 }
 
+/// Paints a Code 11 symbol; the encoder appends the C (and long-data K) check.
+fn code11_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Code11 barcode has no value", item.name)),
+        );
+    }
+    let symbol = match crate::xfa_code11::encode(&barcode.value) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Code11 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "Code11",
+        &symbol,
+        crate::xfa_code11::QUIET_ZONE_MODULES,
+        crate::xfa_code11::QUIET_ZONE_MODULES,
+    )
+}
 /// Paints a Code 93 symbol; extended ASCII is converted by the encoder.
 fn code93_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     if barcode.value.is_empty() {
@@ -1346,6 +1386,12 @@ mod tests {
         barcode_item("code3Of9", value, width)
     }
 
+    #[test]
+    fn code11_symbol_is_emitted() {
+        let (ops, warning) = barcode_ops(&barcode_item("code11", "123-45", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(!ops.is_empty());
+    }
     #[test]
     fn code128a_symbol_is_emitted() {
         let (ops, warning) = barcode_ops(&barcode_item("code128A", "ABC-123", 200.0));
