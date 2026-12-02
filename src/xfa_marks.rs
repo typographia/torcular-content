@@ -60,6 +60,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::DataMatrix => datamatrix_ops(item, barcode),
         XfaBarcodeKind::Code128 => code128_ops(item, barcode),
         XfaBarcodeKind::Code39 => code39_ops(item, barcode),
+        XfaBarcodeKind::Ean13 => ean13_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     }
@@ -358,6 +359,16 @@ impl OnedSymbol for crate::xfa_code128::Code128Symbol {
     }
 }
 
+impl OnedSymbol for crate::xfa_ean13::Ean13Symbol {
+    fn width(&self) -> usize {
+        crate::xfa_ean13::Ean13Symbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_ean13::Ean13Symbol::is_dark(self, index)
+    }
+}
+
 impl OnedSymbol for crate::xfa_code39::Code39Symbol {
     fn width(&self) -> usize {
         crate::xfa_code39::Code39Symbol::width(self)
@@ -394,6 +405,7 @@ fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>)
         "Code128",
         &symbol,
         crate::xfa_code128::QUIET_ZONE_MODULES,
+        crate::xfa_code128::QUIET_ZONE_MODULES,
     )
 }
 
@@ -426,6 +438,39 @@ fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) 
         "Code39",
         &symbol,
         crate::xfa_code39::QUIET_ZONE_MODULES,
+        crate::xfa_code39::QUIET_ZONE_MODULES,
+    )
+}
+
+/// Paints an EAN-13 symbol inside its field box.  EAN-13 needs exactly 13
+/// digits (the last is the check digit); the symbol uses the ISO 15420
+/// 11-module left and 7-module right quiet zones.
+fn ean13_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: EAN-13 barcode has no value", item.name)),
+        );
+    }
+    let symbol = match crate::xfa_ean13::encode(&barcode.value) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: EAN-13 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "EAN-13",
+        &symbol,
+        crate::xfa_ean13::QUIET_ZONE_LEFT_MODULES,
+        crate::xfa_ean13::QUIET_ZONE_RIGHT_MODULES,
     )
 }
 
@@ -443,9 +488,10 @@ fn oned_ops(
     barcode: &XfaBarcode,
     label: &str,
     symbol: &impl OnedSymbol,
-    quiet: usize,
+    quiet_left: usize,
+    quiet_right: usize,
 ) -> (String, Option<String>) {
-    let modules = symbol.width() + 2 * quiet;
+    let modules = symbol.width() + quiet_left + quiet_right;
     let box_w = item.rect.width();
     let box_h = item.rect.height();
     let fit = (box_w / modules as f64).floor();
@@ -485,7 +531,7 @@ fn oned_ops(
         if !symbol.is_dark(index) {
             continue;
         }
-        let x0 = left + (index + quiet) as f64 * module;
+        let x0 = left + (index + quiet_left) as f64 * module;
         push_fill(
             &mut ops,
             XfaBox {
@@ -1155,6 +1201,45 @@ mod tests {
         let warning = warning.expect("bad character");
         assert!(warning.contains("outside the Code 39 alphabet"), "{warning}");
         assert!(warning.contains("no symbol painted"), "{warning}");
+    }
+
+    #[test]
+    fn ean13_paints_bars_with_asymmetric_quiet_zones() {
+        // 95 symbol modules + 11 left + 7 right = 113; 200pt centres it with
+        // 43pt of padding, so the start guard begins at 10 + 43 + 11 = 64.
+        let symbol = crate::xfa_ean13::encode("1234567890128").expect("encode");
+        assert_eq!(symbol.width(), 95);
+        let (ops, warning) = barcode_ops(&barcode_item("ean13", "1234567890128", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        let dark = (0..symbol.width())
+            .filter(|index| symbol.is_dark(*index))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark);
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 64.0000 20.0000 1.0000 72.0000 re f Q"),
+            "start guard at 64pt: {ops}"
+        );
+        // The end guard's last bar is module 94: 53 + 11 + 94 = 158pt.
+        assert!(symbol.is_dark(94));
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 158.0000 20.0000 1.0000 72.0000 re f Q"),
+            "end bar at 158pt: {ops}"
+        );
+    }
+
+    #[test]
+    fn ean13_requires_thirteen_digits() {
+        let (ops, warning) = barcode_ops(&barcode_item("ean13", "123", 200.0));
+        assert!(ops.is_empty());
+        let warning = warning.expect("wrong length");
+        assert!(warning.contains("EAN-13 needs exactly 13"), "{warning}");
+        assert!(warning.contains("no symbol painted"), "{warning}");
+
+        let (ops, warning) = barcode_ops(&barcode_item("ean13", "", 200.0));
+        assert!(ops.is_empty());
+        assert!(warning
+            .expect("empty")
+            .contains("EAN-13 barcode has no value"));
     }
 
     #[test]

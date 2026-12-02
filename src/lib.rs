@@ -35,6 +35,7 @@ pub mod xfa_page;
 pub mod xfa_pdf417;
 pub mod xfa_code128;
 pub mod xfa_code39;
+pub mod xfa_ean13;
 pub mod xfa_datamatrix;
 
 pub use annotations::{document_annotations, Annotation};
