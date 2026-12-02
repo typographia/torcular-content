@@ -586,7 +586,7 @@ fn paint_item(
                 paint_text(interpreter, fonts, run);
             }
         }
-        XfaItemKind::Barcode => return paint_barcode(interpreter, item),
+        XfaItemKind::Barcode => return paint_barcode(interpreter, fonts, item),
         XfaItemKind::Image => return paint_image(interpreter, item),
     }
     None
@@ -595,10 +595,17 @@ fn paint_item(
 /// Paints a barcode widget.  QR, PDF417, Data Matrix and Code 128 are
 /// implemented; other symbologies are left unpainted and reported by the
 /// layout as unsupported.
-fn paint_barcode(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
+fn paint_barcode(
+    interpreter: &mut Interpreter,
+    fonts: &XfaFonts<'_>,
+    item: &XfaItem,
+) -> Option<String> {
     let (ops, warning) = barcode_ops(item);
     if !ops.is_empty() {
         let _ = interpreter.run(ops.as_bytes());
+        if let Some(run) = &item.text {
+            paint_text(interpreter, fonts, run);
+        }
     }
     warning
 }
@@ -932,7 +939,11 @@ fn paint_text(interpreter: &mut Interpreter, fonts: &XfaFonts<'_>, run: &XfaText
     } else {
         ASCENT_FACTOR
     };
-    let baseline = run.rect.top - ascent * run.font.size;
+    let baseline = if run.role == "barcode" {
+        run.baseline
+    } else {
+        run.rect.top - ascent * run.font.size
+    };
     // A line with tabs paints each tab-separated segment at its own x
     // (origin_x + dx), so a tab jumps to the next stop instead of taking a
     // space width.  A line without tabs is one segment at dx 0.
@@ -1615,7 +1626,12 @@ mod tests {
         );
 
         let symbol = crate::xfa_code128::encode("123456").expect("encode");
-        let paths = path_ops(&page);
+        // The human-readable label adds a white strip and one glyph path
+        // per character; bars are the only full-height 40pt paths.
+        let paths: Vec<(i64, i64, i64, i64)> = path_ops(&page)
+            .into_iter()
+            .filter(|(_, y0, _, y1)| y1 - y0 == 40_000_000)
+            .collect();
         assert_eq!(
             paths.len(),
             symbol.dark_modules(),

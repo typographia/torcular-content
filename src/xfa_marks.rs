@@ -54,7 +54,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
     let Some(barcode) = item.barcode.as_ref() else {
         return (String::new(), None);
     };
-    match barcode.symbology() {
+    let (mut ops, warning) = match barcode.symbology() {
         XfaBarcodeKind::QrCode => qr_ops(item, barcode),
         XfaBarcodeKind::Pdf417 => pdf417_ops(item, barcode),
         XfaBarcodeKind::DataMatrix => datamatrix_ops(item, barcode),
@@ -66,7 +66,18 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::Codabar => codabar_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
+    };
+    // A 1D label paints on an opaque white strip: pdfium ShowDeviceChars
+    // fills kBackgroundColor before drawing the text (BC_OneDimWriter.cpp:
+    // 153-171).  The strip follows the bars, like pdfium RenderDeviceResult.
+    // Only paint it when the symbol itself was produced, so a failed encode
+    // or an undersized field leaves no orphan label.
+    if !ops.is_empty() {
+        if let Some(run) = &item.text {
+            push_fill(&mut ops, run.rect, [0xFF, 0xFF, 0xFF, 0xFF]);
+        }
     }
+    (ops, warning)
 }
 
 /// Border operators for a standard (non-special-UI) item: optional fill plus
