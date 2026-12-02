@@ -59,6 +59,7 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         XfaBarcodeKind::Pdf417 => pdf417_ops(item, barcode),
         XfaBarcodeKind::DataMatrix => datamatrix_ops(item, barcode),
         XfaBarcodeKind::Code128 => code128_ops(item, barcode),
+        XfaBarcodeKind::Code39 => code39_ops(item, barcode),
         // Unknown symbologies are already reported by the layout.
         XfaBarcodeKind::Other => (String::new(), None),
     }
@@ -341,17 +342,33 @@ fn datamatrix_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<Strin
     (ops, None)
 }
 
+/// A one-dimensional module string: `true` is a bar module.
+trait OnedSymbol {
+    fn width(&self) -> usize;
+    fn is_dark(&self, index: usize) -> bool;
+}
+
+impl OnedSymbol for crate::xfa_code128::Code128Symbol {
+    fn width(&self) -> usize {
+        crate::xfa_code128::Code128Symbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_code128::Code128Symbol::is_dark(self, index)
+    }
+}
+
+impl OnedSymbol for crate::xfa_code39::Code39Symbol {
+    fn width(&self) -> usize {
+        crate::xfa_code39::Code39Symbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_code39::Code39Symbol::is_dark(self, index)
+    }
+}
+
 /// Paints a Code 128 (Code Set B) symbol inside its field box.
-///
-/// The module string comes from crate::xfa_code128; this function owns the
-/// geometry.  pdfium's `CBC_OnedCode128Writer` is a one-dimensional writer
-/// that stretches its module string over the whole widget width
-/// (BC_OneDimWriter.cpp:255-289) with a fractional module and no quiet zone.
-/// Here the symbol keeps whole modules and integer centring (the QR rule) and
-/// adds the ISO/IEC 15417 ten-module quiet zone on both sides; the bars run
-/// the full field height, as in the stretched image pdfium draws.  A field
-/// narrower than the symbol at a one-point module, or shorter than one point,
-/// only warns.
 fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
     if barcode.value.is_empty() {
         return (
@@ -371,8 +388,63 @@ fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>)
             );
         }
     };
+    oned_ops(
+        item,
+        barcode,
+        "Code128",
+        &symbol,
+        crate::xfa_code128::QUIET_ZONE_MODULES,
+    )
+}
 
-    let quiet = crate::xfa_code128::QUIET_ZONE_MODULES;
+/// Paints a Code 39 symbol inside its field box.  The wide/narrow ratio is
+/// 2 or 3 (default 3), and the symbol uses the same ISO quiet zone and
+/// whole-module geometry as Code 128.
+fn code39_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: Code39 barcode has no value", item.name)),
+        );
+    }
+    let ratio = crate::xfa_code39::wide_narrow_ratio(barcode.wide_narrow_ratio);
+    let symbol = match crate::xfa_code39::encode_with_ratio(&barcode.value, ratio) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: Code39 barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        "Code39",
+        &symbol,
+        crate::xfa_code39::QUIET_ZONE_MODULES,
+    )
+}
+
+/// Shared geometry for one-dimensional symbols.
+///
+/// pdfium's `CBC_OneDimWriter` stretches its module string over the whole
+/// widget width (BC_OneDimWriter.cpp:255-289) with a fractional module and no
+/// quiet zone.  Here the symbol keeps whole modules and integer centring (the
+/// QR rule) and adds the ISO ten-module quiet zone on both sides; the bars
+/// run the full field height, as in the stretched image pdfium draws.  A
+/// field narrower than the symbol at a one-point module, or shorter than one
+/// point, only warns.
+fn oned_ops(
+    item: &XfaItem,
+    barcode: &XfaBarcode,
+    label: &str,
+    symbol: &impl OnedSymbol,
+    quiet: usize,
+) -> (String, Option<String>) {
     let modules = symbol.width() + 2 * quiet;
     let box_w = item.rect.width();
     let box_h = item.rect.height();
@@ -381,7 +453,7 @@ fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>)
         return (
             String::new(),
             Some(format!(
-                "{}: Code128 field is too small for a {modules}-module symbol; no symbol painted",
+                "{}: {label} field is too small for a {modules}-module symbol; no symbol painted",
                 item.name
             )),
         );
@@ -390,7 +462,7 @@ fn code128_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>)
         return (
             String::new(),
             Some(format!(
-                "{}: Code128 field is shorter than one point; no symbol painted",
+                "{}: {label} field is shorter than one point; no symbol painted",
                 item.name
             )),
         );
@@ -837,6 +909,7 @@ mod tests {
             error_correction: Some(1),
             module_width: Some(1.2),
             module_height: Some(1.2),
+            wide_narrow_ratio: None,
         });
         widget
     }
@@ -1014,6 +1087,74 @@ mod tests {
         let (ops, warning) = barcode_ops(&barcode_item("Code128", &long, 1000.0));
         assert!(ops.is_empty());
         assert!(warning.expect("too long").contains("limit is 80"));
+    }
+
+    fn code39_item(value: &str, width: f64) -> XfaItem {
+        barcode_item("code3Of9", value, width)
+    }
+
+    #[test]
+    fn code39_paints_one_bar_per_dark_module_inside_its_quiet_zone() {
+        // "123" at ratio 3 is 79 modules; with two ten-module quiet zones the
+        // field needs 99 modules, so 200pt centres it with 50pt of padding.
+        let symbol = crate::xfa_code39::encode("123").expect("encode");
+        assert_eq!(symbol.width(), 79);
+        let (ops, warning) = barcode_ops(&code39_item("123", 200.0));
+        assert!(warning.is_none(), "{warning:?}");
+        let dark = (0..symbol.width())
+            .filter(|index| symbol.is_dark(*index))
+            .count();
+        assert_eq!(
+            ops.matches(" re f Q").count(),
+            dark,
+            "one rect per dark module"
+        );
+        assert_eq!(
+            ops.matches(" 1.0000 72.0000 re f Q").count(),
+            dark,
+            "every module is one point wide and fills the field height"
+        );
+        // left = 10 + 50, quiet zone = 10: the start bar begins at 70pt.
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 70.0000 20.0000 1.0000 72.0000 re f Q"),
+            "start bar at the quiet zone: {ops}"
+        );
+        // The stop bar is the last module at 60 + 88 = 148pt.
+        assert!(symbol.is_dark(78));
+        assert!(
+            ops.contains("q 0.0000 0.0000 0.0000 rg 148.0000 20.0000 1.0000 72.0000 re f Q"),
+            "stop bar at 148pt: {ops}"
+        );
+    }
+
+    #[test]
+    fn code39_wide_narrow_ratio_two_paints_a_narrower_symbol() {
+        let mut widget = code39_item("123", 200.0);
+        widget.barcode.as_mut().expect("spec").wide_narrow_ratio = Some(2);
+        let (ops, warning) = barcode_ops(&widget);
+        assert!(warning.is_none(), "{warning:?}");
+        let symbol = crate::xfa_code39::encode_with_ratio("123", 2).expect("encode");
+        // 25 + 13 * 3 = 64 symbol modules, 84 with quiet zones.
+        assert_eq!(symbol.width(), 64);
+        let dark = (0..symbol.width())
+            .filter(|index| symbol.is_dark(*index))
+            .count();
+        assert_eq!(ops.matches(" re f Q").count(), dark);
+    }
+
+    #[test]
+    fn code39_rejects_bad_values_with_a_warning_instead_of_panicking() {
+        let (ops, warning) = barcode_ops(&code39_item("", 200.0));
+        assert!(ops.is_empty());
+        assert!(warning
+            .expect("empty")
+            .contains("Code39 barcode has no value"));
+
+        let (ops, warning) = barcode_ops(&code39_item("ab!", 200.0));
+        assert!(ops.is_empty());
+        let warning = warning.expect("bad character");
+        assert!(warning.contains("outside the Code 39 alphabet"), "{warning}");
+        assert!(warning.contains("no symbol painted"), "{warning}");
     }
 
     #[test]
