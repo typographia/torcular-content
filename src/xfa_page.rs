@@ -22,7 +22,7 @@ use torcular_layout::{LayoutPage, PageBox, Rect};
 use torcular_render::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
-use torcular_xfa::image::{image_placement, jpeg_dpi};
+use torcular_xfa::image::{image_placement, jpeg_dpi, png_dpi};
 use torcular_xfa::layout::{
     self, TextMeasure, XfaBox, XfaFont, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
     XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
@@ -615,25 +615,18 @@ struct PaintedImage {
     smask: Option<Arc<ImageData>>,
 }
 
-/// Decodes an inline PNG (8-bit RGB/Gray/RGBA/GrayAlpha) into raw samples.
-/// An alpha channel becomes a Gray [ImageData] the renderer composites like a
-/// PDF /SMask; a fully opaque channel is dropped.  Indexed PNGs still need a
-/// palette path, so they warn and skip.
+/// Decodes an inline PNG into raw samples.  Every input is normalised to
+/// 8-bit RGB or Gray: palettes expand to RGB (and a palette tRNS chunk to
+/// alpha), sub-8-bit samples expand, and 16-bit samples drop to their high
+/// byte.  An alpha channel becomes a Gray [ImageData] the renderer
+/// composites like a PDF /SMask; a fully opaque channel is dropped.
 #[cfg(feature = "image-png")]
 fn decode_png_image(data: &[u8]) -> Result<PaintedImage, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
-    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|error| format!("PNG header parse failed: {error}; image skipped"))?;
-    if reader.info().bit_depth != png::BitDepth::Eight {
-        return Err("PNG is not 8 bits per channel; image skipped".to_string());
-    }
-    if reader.info().color_type == png::ColorType::Indexed {
-        return Err(
-            "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
-        );
-    }
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
@@ -665,10 +658,10 @@ fn decode_png_image(data: &[u8]) -> Result<PaintedImage, String> {
                 }
                 (ImageColorSpace::Gray, gray, Some(mask))
             }
+            // `normalize_to_color8` expands a palette to RGB/RGBA, so this
+            // is unreachable unless the decoder changes that contract.
             png::ColorType::Indexed => {
-                return Err(
-                    "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
-                )
+                return Err("PNG palette expansion failed; image skipped".to_string())
             }
         };
     let smask = alpha
@@ -700,7 +693,7 @@ fn decode_png_image(data: &[u8]) -> Result<PaintedImage, String> {
     Ok(PaintedImage {
         width: output.width,
         height: output.height,
-        dpi: 96.0,
+        dpi: png_dpi(data).unwrap_or(96.0),
         color_space,
         filter: ImageFilter::Raw,
         data: Arc::new(base),
@@ -2237,6 +2230,87 @@ mod tests {
         near(sample(xl, yb), [127, 255, 127]);
         // The second transparent source pixel also leaves the page white.
         near(sample(xr, yb), [255, 255, 255]);
+    }
+
+    // A 2x2 8-bit indexed PNG: palette red/green, indices 0,1 per row, with
+    // a tRNS chunk making palette entry 0 transparent.
+    #[cfg(feature = "image-png")]
+    const PNG_INDEXED_TRNS_2X2: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAMAAABFaP0WAAAABlBMVEX/AAAA/wDSh+9xAAAAAnRSTlMA/1uRIrUAAAAOSURBVHicY2BgZGBgBAAACwADUil4jwAAAABJRU5ErkJggg==";
+
+    // A 2x2 4-bit grayscale PNG: 0 and 255 on the top row, 136 on the bottom.
+    #[cfg(feature = "image-png")]
+    const PNG_GRAY4_2X2: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACBAAAAACSLb/5AAAADElEQVR4nGPgZ+gAAAC5AJhlK9M1AAAAAElFTkSuQmCC";
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn paints_indexed_png_by_expanding_its_palette() {
+        let (document, page_id) = document_with_template(
+            &png_image_template(PNG_INDEXED_TRNS_2X2),
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(
+            image.data.as_slice(),
+            &[255u8, 0, 0, 0, 255, 0, 255, 0, 0, 0, 255, 0]
+        );
+        // The tRNS entry for index 0 becomes an alpha channel; index 1 is
+        // opaque.  The mask is kept because it is not fully opaque.
+        let smask = image.smask.as_ref().expect("tRNS alpha smask");
+        assert_eq!(smask.color_space, ImageColorSpace::Gray);
+        assert_eq!(smask.data.as_slice(), &[0u8, 255, 0, 255]);
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn paints_four_bit_grayscale_png_at_eight_bits() {
+        let (document, page_id) = document_with_template(
+            &png_image_template(PNG_GRAY4_2X2),
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert_eq!(image.bits_per_component, 8);
+        assert_eq!(image.color_space, ImageColorSpace::Gray);
+        assert_eq!(image.data.as_slice(), &[0u8, 255, 136, 136]);
+        assert!(image.smask.is_none(), "no alpha channel in the source");
     }
 
     #[cfg(not(feature = "image-png"))]
