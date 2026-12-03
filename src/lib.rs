@@ -55,7 +55,7 @@ pub use forms::{
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
 pub use signature::{
-    signer_fingerprint, FingerprintTrust, NoTrust, SignatureTrustProvider,
+    signer_fingerprint, ChainTrust, FingerprintTrust, NoTrust, SignatureTrustProvider,
     SignatureVerification, TrustDecision,
 };
 pub use interp::{

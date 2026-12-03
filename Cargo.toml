@@ -69,7 +69,7 @@ weezl = { version = "0.1", optional = true }
 # certificate-chain evaluation is a separate policy step.
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
-x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"] }
 signature = "3"
 sha1 = "0.11"

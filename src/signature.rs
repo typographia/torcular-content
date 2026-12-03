@@ -1,5 +1,6 @@
 use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
+use const_oid::AssociatedOid as _;
 use der::asn1::{ObjectIdentifier, OctetString};
 use der::{Any, Decode, Encode, EncodingRules, SliceReader};
 use rsa::pkcs1::DecodeRsaPublicKey;
@@ -529,5 +530,256 @@ mod tests {
         let result = ecdsa_field().verify(&tampered);
         assert!(!result.verified);
         assert_eq!(result.status, "failed");
+    }
+}
+
+/// Chain-of-trust policy anchored at an explicit root set.  This is a
+/// deliberately small RFC 5280 subset: issuer/subject path construction,
+/// certificate signature verification, validity windows and BasicConstraints
+/// CA on intermediates.  KeyUsage, name constraints, CRL/OCSP and timestamps
+/// are policy extensions left to a later provider.
+#[derive(Clone, Debug, Default)]
+pub struct ChainTrust {
+    roots: Vec<Certificate>,
+}
+
+impl ChainTrust {
+    pub fn new(roots: Vec<Certificate>) -> Self {
+        Self { roots }
+    }
+
+    pub fn from_der(roots: impl IntoIterator<Item = Vec<u8>>) -> Result<Self, String> {
+        let roots = roots
+            .into_iter()
+            .map(|der| Certificate::from_der(&der).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { roots })
+    }
+
+    /// Parse one or more PEM CERTIFICATE blocks.
+    pub fn from_pem(text: &str) -> Result<Self, String> {
+        use x509_cert::der::DecodePem;
+        let mut roots = Vec::new();
+        let mut rest = text;
+        while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
+            let block = &rest[begin..];
+            let Some(end) = block.find("-----END CERTIFICATE-----") else {
+                return Err("unterminated PEM certificate".to_string());
+            };
+            let end = end + "-----END CERTIFICATE-----".len();
+            let certificate = Certificate::from_pem(block[..end].as_bytes())
+                .map_err(|error| error.to_string())?;
+            roots.push(certificate);
+            rest = &block[end..];
+        }
+        if roots.is_empty() {
+            return Err("no PEM certificates found".to_string());
+        }
+        Ok(Self { roots })
+    }
+
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+}
+
+impl SignatureTrustProvider for ChainTrust {
+    fn evaluate(&self, signer: &Certificate, chain: &[Certificate]) -> TrustDecision {
+        if self.roots.is_empty() {
+            return TrustDecision::untrusted("trust store is empty");
+        }
+        match chain_to_root(signer, chain, &self.roots) {
+            Ok(()) => TrustDecision::trusted(),
+            Err(error) => TrustDecision::untrusted(error),
+        }
+    }
+}
+
+fn chain_to_root(
+    signer: &Certificate,
+    chain: &[Certificate],
+    roots: &[Certificate],
+) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    check_validity(signer, now)?;
+    if is_root(signer, roots) {
+        return Ok(());
+    }
+    let mut current = signer.clone();
+    for _ in 0..8 {
+        let Some(issuer) = chain.iter().chain(roots).find(|candidate| {
+            candidate.tbs_certificate().subject() == current.tbs_certificate().issuer()
+                && !same_certificate(candidate, &current)
+        }) else {
+            return Err("issuer certificate not found".to_string());
+        };
+        verify_certificate_signature(&current, issuer)?;
+        check_validity(issuer, now)?;
+        if is_root(issuer, roots) {
+            return Ok(());
+        }
+        check_ca(issuer)?;
+        current = issuer.clone();
+    }
+    Err("certificate chain exceeds eight issuers".to_string())
+}
+
+fn same_certificate(left: &Certificate, right: &Certificate) -> bool {
+    left.to_der().ok() == right.to_der().ok()
+}
+
+fn is_root(certificate: &Certificate, roots: &[Certificate]) -> bool {
+    roots.iter().any(|root| same_certificate(certificate, root))
+}
+
+fn check_validity(certificate: &Certificate, now: std::time::Duration) -> Result<(), String> {
+    let validity = certificate.tbs_certificate().validity();
+    let not_before = validity.not_before.to_unix_duration();
+    let not_after = validity.not_after.to_unix_duration();
+    if now < not_before {
+        return Err("certificate is not yet valid".to_string());
+    }
+    if now > not_after {
+        return Err("certificate has expired".to_string());
+    }
+    Ok(())
+}
+
+fn check_ca(certificate: &Certificate) -> Result<(), String> {
+    let Some(extensions) = certificate.tbs_certificate().extensions() else {
+        return Err("intermediate has no BasicConstraints".to_string());
+    };
+    for extension in extensions {
+        if extension.extn_id != x509_cert::ext::pkix::BasicConstraints::OID {
+            continue;
+        }
+        let constraints =
+            x509_cert::ext::pkix::BasicConstraints::from_der(extension.extn_value.as_bytes())
+                .map_err(|error| error.to_string())?;
+        return if constraints.ca {
+            Ok(())
+        } else {
+            Err("issuer is not a CA".to_string())
+        };
+    }
+    Err("intermediate has no BasicConstraints".to_string())
+}
+
+fn certificate_digest_kind(oid: &str) -> Option<DigestKind> {
+    match oid {
+        "1.2.840.113549.1.1.5" | "1.2.840.10045.4.1" | "1.3.14.3.2.26" => Some(DigestKind::Sha1),
+        "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" | "2.16.840.1.101.3.4.2.1" => {
+            Some(DigestKind::Sha256)
+        }
+        "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" | "2.16.840.1.101.3.4.2.2" => {
+            Some(DigestKind::Sha384)
+        }
+        "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" | "2.16.840.1.101.3.4.2.3" => {
+            Some(DigestKind::Sha512)
+        }
+        _ => None,
+    }
+}
+
+fn verify_certificate_signature(
+    certificate: &Certificate,
+    issuer: &Certificate,
+) -> Result<(), String> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+    use p256::pkcs8::DecodePublicKey as _;
+
+    let algorithm = certificate.signature_algorithm().oid.to_string();
+    let Some(kind) = certificate_digest_kind(&algorithm) else {
+        return Err(format!(
+            "unsupported certificate signature algorithm {algorithm}"
+        ));
+    };
+    let tbs = certificate
+        .tbs_certificate()
+        .to_der()
+        .map_err(|error| error.to_string())?;
+    let signature = certificate.signature().raw_bytes();
+    let spki = issuer
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .map_err(|error| error.to_string())?;
+    if rsa_signature_algorithm(&algorithm) {
+        let Some(key) = spki_key(&spki) else {
+            return Err("issuer public key is not RSA".to_string());
+        };
+        let signature = RsaSignature::try_from(signature).map_err(|error| error.to_string())?;
+        let result = match kind {
+            DigestKind::Sha1 => VerifyingKey::<Sha1>::new(key).verify(&tbs, &signature),
+            DigestKind::Sha256 => VerifyingKey::<Sha256>::new(key).verify(&tbs, &signature),
+            DigestKind::Sha384 => VerifyingKey::<Sha384>::new(key).verify(&tbs, &signature),
+            DigestKind::Sha512 => VerifyingKey::<Sha512>::new(key).verify(&tbs, &signature),
+        };
+        return result.map_err(|_| "certificate signature does not verify".to_string());
+    }
+    if ecdsa_signature_algorithm(&algorithm) {
+        let digest = digest_bytes(kind, &tbs);
+        if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki) {
+            if let Ok(signature) = p256::ecdsa::Signature::from_der(signature) {
+                return key
+                    .verify_prehash(&digest, &signature)
+                    .map_err(|_| "certificate ECDSA signature does not verify".to_string());
+            }
+        }
+        if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki) {
+            if let Ok(signature) = p384::ecdsa::Signature::from_der(signature) {
+                return key
+                    .verify_prehash(&digest, &signature)
+                    .map_err(|_| "certificate ECDSA signature does not verify".to_string());
+            }
+        }
+        return Err("unsupported ECDSA certificate curve".to_string());
+    }
+    Err(format!(
+        "unsupported certificate signature algorithm {algorithm}"
+    ))
+}
+
+fn spki_key(spki: &[u8]) -> Option<rsa::RsaPublicKey> {
+    let parsed = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(spki).ok()?;
+    rsa::RsaPublicKey::from_pkcs1_der(parsed.subject_public_key.raw_bytes()).ok()
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use crate::forms::SignatureField;
+
+    const DATA: &[u8] = b"torcular chain test";
+
+    fn field() -> SignatureField {
+        SignatureField {
+            name: "Chain".to_string(),
+            signed: true,
+            sub_filter: Some("adbe.pkcs7.detached".to_string()),
+            byte_range: vec![0, DATA.len() as i64, DATA.len() as i64, 0],
+            contents: include_bytes!("../tests/fixtures/chain.der").to_vec(),
+            ..SignatureField::default()
+        }
+    }
+
+    #[test]
+    fn trusts_a_chain_anchored_at_a_configured_root() {
+        let root = ChainTrust::from_pem(include_str!("../tests/fixtures/root.pem")).unwrap();
+        let result = field().verify_with_trust(DATA, &root);
+        assert!(result.verified, "{:?}", result.error);
+        assert!(result.certificate_trusted, "{:?}", result.trust_error);
+
+        let other = ChainTrust::from_pem(include_str!("../tests/fixtures/other.pem")).unwrap();
+        let result = field().verify_with_trust(DATA, &other);
+        assert!(result.verified);
+        assert!(!result.certificate_trusted);
+        assert!(result.trust_error.is_some());
     }
 }
