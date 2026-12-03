@@ -165,6 +165,8 @@ pub struct SignatureField {
     pub contact_info: Option<String>,
     /// Raw byte length of /Contents (the PKCS#7 blob).
     pub contents_len: usize,
+    /// Raw /Contents bytes (DER/BER or ASCII hex as stored by the producer).
+    pub contents: Vec<u8>,
 }
 
 /// True when byte_range is a well-formed pair list covering 0..file_len
@@ -234,11 +236,14 @@ pub fn document_signatures(document: &Document) -> Vec<SignatureField> {
                     info.reason = signature_text(document, signature, b"Reason");
                     info.location = signature_text(document, signature, b"Location");
                     info.contact_info = signature_text(document, signature, b"ContactInfo");
-                    info.contents_len = signature
+                    if let Some(contents) = signature
                         .get(b"Contents")
                         .ok()
                         .and_then(|object| object.as_str().ok())
-                        .map_or(0, <[u8]>::len);
+                    {
+                        info.contents_len = contents.len();
+                        info.contents = contents.to_vec();
+                    }
                 }
             }
         }

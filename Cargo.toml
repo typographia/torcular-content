@@ -64,6 +64,17 @@ gif = { path = "../../vendor/gif", default-features = false, features = ["std", 
 tiff = { path = "../../vendor/tiff", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"], optional = true }
 flate2 = { version = "1.1", optional = true }
 weezl = { version = "0.1", optional = true }
+# CMS/PKCS#7 signature parsing and RSA PKCS#1 v1.5 verification.  These are
+# pure-Rust RustCrypto crates; parsing alone never creates a trust claim, and
+# certificate-chain evaluation is a separate policy step.
+cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
+der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"] }
+signature = "3"
+sha1 = "0.11"
+sha2 = "0.11"
+const-oid = { version = "0.10", features = ["db"] }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
 # so the face is needed even when outline hinting is off.  FreeType is a C

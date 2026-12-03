@@ -1,0 +1,320 @@
+use cms::content_info::ContentInfo;
+use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
+use der::asn1::{ObjectIdentifier, OctetString};
+use der::{Decode, Encode};
+use rsa::pkcs1::DecodeRsaPublicKey;
+use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
+use rsa::signature::Verifier;
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use x509_cert::certificate::Certificate;
+use x509_cert::der::asn1::SetOfVec;
+
+use crate::forms::SignatureField;
+
+/// Result of checking one CMS signature.  'verified' means the digest over
+/// /ByteRange matched and the signer's public key verified the CMS
+/// signature.  It does **not** mean the certificate chains to a trusted root;
+/// trust policy is deliberately a separate decision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureVerification {
+    pub verified: bool,
+    /// verified, unsigned, failed or unsupported.
+    pub status: String,
+    pub error: Option<String>,
+    pub signer_subject: Option<String>,
+    pub signer_issuer: Option<String>,
+    pub digest_algorithm: Option<String>,
+    pub signed_attributes: bool,
+    /// Always false today: only the signer signature is checked, not a
+    /// certificate chain to a configured trust anchor.
+    pub certificate_trusted: bool,
+}
+
+impl SignatureField {
+    fn signer_identifier_kind(&self) -> &'static str {
+        // Parsing is repeated cheaply; this keeps the pre-check independent of
+        // the trust decision below.
+        let Ok(contents) = normalize_contents(&self.contents) else {
+            return "unknown";
+        };
+        let Ok(info) = ContentInfo::from_ber(&contents) else {
+            return "unknown";
+        };
+        let Ok(data) = info.content.decode_as::<SignedData>() else {
+            return "unknown";
+        };
+        let Some(signer) = data.signer_infos.0.iter().next() else {
+            return "unknown";
+        };
+        match signer.sid {
+            SignerIdentifier::SubjectKeyIdentifier(_) => "subject-key-identifier",
+            SignerIdentifier::IssuerAndSerialNumber(_) => "issuer-and-serial",
+        }
+    }
+
+    /// Verify the detached CMS/PKCS#7 blob against 'file'.  Only RSA
+    /// PKCS#1 v1.5 signatures are supported; other algorithms return
+    /// unsupported rather than a false positive.
+    pub fn verify(&self, file: &[u8]) -> SignatureVerification {
+        let mut out = SignatureVerification::default();
+        if !self.signed {
+            out.status = "unsigned".to_string();
+            return out;
+        }
+        if matches!(
+            self.sub_filter.as_deref(),
+            Some("adbe.x509.rsa_sha1") | Some("adbe.pkcs7.sha1")
+        ) {
+            return unsupported(format!(
+                "SubFilter {}",
+                self.sub_filter.as_deref().unwrap_or_default()
+            ));
+        }
+        if matches!(self.signer_identifier_kind(), "subject-key-identifier") {
+            return unsupported("subjectKeyIdentifier signer".to_string());
+        }
+        let contents = match normalize_contents(&self.contents) {
+            Ok(contents) => contents,
+            Err(error) => return failed(error),
+        };
+        let info = match ContentInfo::from_ber(&contents) {
+            Ok(info) => info,
+            Err(error) => return failed(format!("CMS parse: {error}")),
+        };
+        if info.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
+            return failed(format!("CMS content type {}", info.content_type));
+        }
+        let signed_data = match info.content.decode_as::<SignedData>() {
+            Ok(data) => data,
+            Err(error) => return failed(format!("SignedData parse: {error}")),
+        };
+        if signed_data.encap_content_info.econtent.is_some() {
+            return unsupported("attached CMS content".to_string());
+        }
+        let content = match byte_range_content(&self.byte_range, file) {
+            Ok(content) => content,
+            Err(error) => return failed(error),
+        };
+        let signer = match signed_data.signer_infos.0.iter().next() {
+            Some(signer) => signer,
+            None => return failed("SignedData has no SignerInfo".to_string()),
+        };
+        out.signed_attributes = signer.signed_attrs.is_some();
+        out.digest_algorithm = Some(signer.digest_alg.oid.to_string());
+        let (kind, digest) = match digest_kind(&signer.digest_alg.oid) {
+            Some(kind) => (kind, digest_bytes(kind, &content)),
+            None => return unsupported(format!("digest algorithm {}", signer.digest_alg.oid)),
+        };
+        let message = match &signer.signed_attrs {
+            Some(attributes) => {
+                if let Some(expected) = message_digest(attributes) {
+                    if expected.as_slice() != digest.as_slice() {
+                        return failed("messageDigest does not match /ByteRange".to_string());
+                    }
+                } else {
+                    return failed("signed attributes have no messageDigest".to_string());
+                }
+                match attributes.to_der() {
+                    Ok(encoded) => encoded,
+                    Err(error) => return failed(format!("signed attributes DER: {error}")),
+                }
+            }
+            None => content,
+        };
+        let certificate = match find_certificate(&signed_data, signer) {
+            Some(certificate) => certificate,
+            None => return failed("signer certificate not found".to_string()),
+        };
+        out.signer_subject = Some(certificate.tbs_certificate().subject().to_string());
+        out.signer_issuer = Some(certificate.tbs_certificate().issuer().to_string());
+        if !rsa_signature_algorithm(&signer.signature_algorithm.oid) {
+            return unsupported(format!(
+                "signature algorithm {}",
+                signer.signature_algorithm.oid
+            ));
+        }
+        let key_bytes = certificate
+            .tbs_certificate()
+            .subject_public_key_info()
+            .subject_public_key
+            .raw_bytes()
+            .to_vec();
+        let Some(public_key) = rsa::RsaPublicKey::from_pkcs1_der(&key_bytes).ok() else {
+            return failed("signer public key is not RSA".to_string());
+        };
+        let signature = match RsaSignature::try_from(signer.signature.as_bytes()) {
+            Ok(signature) => signature,
+            Err(error) => return failed(format!("RSA signature encoding: {error}")),
+        };
+        let verified = match kind {
+            DigestKind::Sha1 => VerifyingKey::<Sha1>::new(public_key).verify(&message, &signature),
+            DigestKind::Sha256 => {
+                VerifyingKey::<Sha256>::new(public_key).verify(&message, &signature)
+            }
+            DigestKind::Sha384 => {
+                VerifyingKey::<Sha384>::new(public_key).verify(&message, &signature)
+            }
+            DigestKind::Sha512 => {
+                VerifyingKey::<Sha512>::new(public_key).verify(&message, &signature)
+            }
+        };
+        if verified.is_err() {
+            return failed("signer signature does not verify".to_string());
+        }
+        out.verified = true;
+        out.status = "verified".to_string();
+        out
+    }
+}
+
+fn failed(error: String) -> SignatureVerification {
+    SignatureVerification {
+        status: "failed".to_string(),
+        error: Some(error),
+        ..SignatureVerification::default()
+    }
+}
+
+fn unsupported(error: String) -> SignatureVerification {
+    SignatureVerification {
+        status: "unsupported".to_string(),
+        error: Some(error),
+        ..SignatureVerification::default()
+    }
+}
+
+fn normalize_contents(contents: &[u8]) -> Result<Vec<u8>, String> {
+    let mut bytes = contents.to_vec();
+    if bytes.iter().all(|byte| byte.is_ascii_hexdigit()) && bytes.len() % 2 == 0 {
+        let mut decoded = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let text = std::str::from_utf8(pair).map_err(|error| error.to_string())?;
+            decoded.push(u8::from_str_radix(text, 16).map_err(|error| error.to_string())?);
+        }
+        bytes = decoded;
+    }
+    // A definite-length DER blob is padded to the signature dictionary's
+    // fixed width.  Indefinite-length BER keeps its EOC and is not trimmed.
+    if bytes.len() >= 2 && bytes[0] == 0x30 && bytes[1] != 0x80 {
+        if let Some(total) = der_total_len(&bytes) {
+            if total <= bytes.len() {
+                bytes.truncate(total);
+            }
+        }
+    }
+    if bytes.is_empty() {
+        return Err("empty /Contents".to_string());
+    }
+    Ok(bytes)
+}
+
+fn der_total_len(bytes: &[u8]) -> Option<usize> {
+    let first = *bytes.get(1)?;
+    let (length, header) = if first < 0x80 {
+        (first as usize, 2)
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let mut length = 0usize;
+        for byte in bytes.get(2..2 + count)? {
+            length = length.checked_mul(256)?.checked_add(*byte as usize)?;
+        }
+        (length, 2 + count)
+    };
+    header.checked_add(length)
+}
+
+fn byte_range_content(byte_range: &[i64], file: &[u8]) -> Result<Vec<u8>, String> {
+    if byte_range.len() < 4 || byte_range.len() % 2 != 0 {
+        return Err("invalid /ByteRange".to_string());
+    }
+    let mut content = Vec::new();
+    for pair in byte_range.chunks_exact(2) {
+        let (offset, length) = (pair[0], pair[1]);
+        if offset < 0 || length < 0 {
+            return Err("negative /ByteRange".to_string());
+        }
+        let start = offset as usize;
+        let end = start
+            .checked_add(length as usize)
+            .ok_or_else(|| "byte range overflow".to_string())?;
+        let slice = file
+            .get(start..end)
+            .ok_or_else(|| "byte range outside file".to_string())?;
+        content.extend_from_slice(slice);
+    }
+    Ok(content)
+}
+
+#[derive(Clone, Copy)]
+enum DigestKind {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+fn digest_kind(oid: &ObjectIdentifier) -> Option<DigestKind> {
+    match oid.to_string().as_str() {
+        "1.3.14.3.2.26" => Some(DigestKind::Sha1),
+        "2.16.840.1.101.3.4.2.1" => Some(DigestKind::Sha256),
+        "2.16.840.1.101.3.4.2.2" => Some(DigestKind::Sha384),
+        "2.16.840.1.101.3.4.2.3" => Some(DigestKind::Sha512),
+        _ => None,
+    }
+}
+
+fn digest_bytes(kind: DigestKind, content: &[u8]) -> Vec<u8> {
+    match kind {
+        DigestKind::Sha1 => Sha1::digest(content).to_vec(),
+        DigestKind::Sha256 => Sha256::digest(content).to_vec(),
+        DigestKind::Sha384 => Sha384::digest(content).to_vec(),
+        DigestKind::Sha512 => Sha512::digest(content).to_vec(),
+    }
+}
+
+fn message_digest(attributes: &SetOfVec<x509_cert::attr::Attribute>) -> Option<Vec<u8>> {
+    let attribute = attributes
+        .iter()
+        .find(|attribute| attribute.oid == const_oid::db::rfc5911::ID_MESSAGE_DIGEST)?;
+    let value = attribute.values.iter().next()?;
+    let digest: OctetString = value.decode_as().ok()?;
+    Some(digest.as_bytes().to_vec())
+}
+
+fn rsa_signature_algorithm(oid: &ObjectIdentifier) -> bool {
+    matches!(
+        oid.to_string().as_str(),
+        "1.2.840.113549.1.1.1"
+            | "1.2.840.113549.1.1.5"
+            | "1.2.840.113549.1.1.11"
+            | "1.2.840.113549.1.1.12"
+            | "1.2.840.113549.1.1.13"
+    )
+}
+
+fn find_certificate<'a>(
+    signed_data: &'a SignedData,
+    signer: &SignerInfo,
+) -> Option<&'a Certificate> {
+    let certificates = signed_data.certificates.as_ref()?;
+    for choice in certificates.0.iter() {
+        let cms::cert::CertificateChoices::Certificate(certificate) = choice else {
+            continue;
+        };
+        let matches = match &signer.sid {
+            SignerIdentifier::IssuerAndSerialNumber(id) => {
+                certificate.tbs_certificate().issuer() == &id.issuer
+                    && certificate.tbs_certificate().serial_number() == &id.serial_number
+            }
+            SignerIdentifier::SubjectKeyIdentifier(_) => false,
+        };
+        if matches {
+            return Some(certificate);
+        }
+    }
+    None
+}
