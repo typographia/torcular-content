@@ -49,6 +49,7 @@ pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};
 pub mod ocsp;
+pub mod pubsec;
 pub mod signature;
 
 pub use forms::{
@@ -56,6 +57,7 @@ pub use forms::{
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
 pub use ocsp::{OcspCertStatus, OcspResponse};
+pub use pubsec::{EnvelopedContent, PubSecRecipient};
 pub use signature::{
     signer_fingerprint, ChainTrust, FingerprintTrust, NoTrust, SignatureTrustProvider,
     SignatureVerification, TrustDecision,
