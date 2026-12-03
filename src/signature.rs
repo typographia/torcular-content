@@ -544,6 +544,7 @@ mod tests {
 pub struct ChainTrust {
     roots: Vec<Certificate>,
     crls: Vec<CertificateList>,
+    ocsp: Vec<crate::ocsp::OcspResponse>,
     require_crl: bool,
 }
 
@@ -552,6 +553,7 @@ impl ChainTrust {
         Self {
             roots,
             crls: Vec::new(),
+            ocsp: Vec::new(),
             require_crl: false,
         }
     }
@@ -565,6 +567,14 @@ impl ChainTrust {
 
     pub fn require_crl(mut self, require: bool) -> Self {
         self.require_crl = require;
+        self
+    }
+
+    /// Attach parsed OCSP responses.  A good response that matches a
+    /// certificate satisfies the revocation check without a CRL; a revoked or
+    /// unknown response rejects the chain.
+    pub fn with_ocsp(mut self, responses: Vec<crate::ocsp::OcspResponse>) -> Self {
+        self.ocsp = responses;
         self
     }
 
@@ -636,7 +646,14 @@ impl SignatureTrustProvider for ChainTrust {
         if self.roots.is_empty() {
             return TrustDecision::untrusted("trust store is empty");
         }
-        match chain_to_root(signer, chain, &self.roots, &self.crls, self.require_crl) {
+        match chain_to_root(
+            signer,
+            chain,
+            &self.roots,
+            &self.crls,
+            &self.ocsp,
+            self.require_crl,
+        ) {
             Ok(()) => TrustDecision::trusted(),
             Err(error) => TrustDecision::untrusted(error),
         }
@@ -648,6 +665,7 @@ fn chain_to_root(
     chain: &[Certificate],
     roots: &[Certificate],
     crls: &[CertificateList],
+    ocsp: &[crate::ocsp::OcspResponse],
     require_crl: bool,
 ) -> Result<(), String> {
     let now = std::time::SystemTime::now()
@@ -666,7 +684,7 @@ fn chain_to_root(
             return Err("issuer certificate not found".to_string());
         };
         verify_certificate_signature(&current, issuer)?;
-        check_revocation(&current, issuer, crls, require_crl, now)?;
+        check_revocation(&current, issuer, crls, ocsp, require_crl, now)?;
         check_validity(issuer, now)?;
         if is_root(issuer, roots) {
             return Ok(());
@@ -752,7 +770,7 @@ fn verify_certificate_signature(
     )
 }
 
-fn verify_signed_data(
+pub(crate) fn verify_signed_data(
     tbs: &[u8],
     algorithm: &str,
     signature: &[u8],
@@ -807,9 +825,23 @@ fn check_revocation(
     certificate: &Certificate,
     issuer: &Certificate,
     crls: &[CertificateList],
+    ocsp: &[crate::ocsp::OcspResponse],
     require_crl: bool,
     now: std::time::Duration,
 ) -> Result<(), String> {
+    // OCSP is authoritative when a response applies to this certificate; a
+    // good response replaces the CRL check entirely.
+    let mut ocsp_applied = false;
+    for response in ocsp {
+        if !response.applies_to(certificate, issuer) {
+            continue;
+        }
+        ocsp_applied = true;
+        response.check(certificate, issuer, now.as_secs() as i64)?;
+    }
+    if ocsp_applied {
+        return Ok(());
+    }
     let mut found = false;
     for crl in crls {
         if crl.tbs_cert_list.issuer != *issuer.tbs_certificate().subject() {
@@ -941,6 +973,66 @@ mod chain_tests {
                 .contains("no CRL"),
             "{:?}",
             result.trust_error
+        );
+    }
+
+    fn ocsp_trust(response: crate::ocsp::OcspResponse) -> ChainTrust {
+        use x509_cert::der::DecodePem;
+        let ca = Certificate::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem")).expect("CA");
+        ChainTrust::new(vec![ca]).with_ocsp(vec![response])
+    }
+
+    fn ocsp_leaf() -> Certificate {
+        use x509_cert::der::DecodePem;
+        Certificate::from_pem(include_str!("../tests/fixtures/ocsp_leaf.pem")).expect("leaf")
+    }
+
+    #[test]
+    fn a_good_ocsp_response_trusts_the_chain() {
+        let response =
+            crate::ocsp::OcspResponse::from_der(include_bytes!("../tests/fixtures/ocsp_good.der"))
+                .expect("good response");
+        let decision = ocsp_trust(response).evaluate(&ocsp_leaf(), &[]);
+        assert!(decision.trusted, "{:?}", decision.error);
+    }
+
+    #[test]
+    fn a_revoked_ocsp_response_rejects_the_chain() {
+        let response = crate::ocsp::OcspResponse::from_der(include_bytes!(
+            "../tests/fixtures/ocsp_revoked.der"
+        ))
+        .expect("revoked response");
+        let decision = ocsp_trust(response).evaluate(&ocsp_leaf(), &[]);
+        assert!(!decision.trusted);
+        assert!(
+            decision
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("revoked"),
+            "{:?}",
+            decision.error
+        );
+    }
+
+    #[test]
+    fn a_tampered_ocsp_response_fails_signature_verification() {
+        let mut der = include_bytes!("../tests/fixtures/ocsp_good.der").to_vec();
+        // Byte 300 sits inside the ECDSA signature value: the DER layout is
+        // OCSPResponse / BasicOCSPResponse (30 82 02DD) / tbsResponseData
+        // (214 bytes) / AlgorithmIdentifier / BIT STRING.
+        der[300] ^= 0x01;
+        let response = crate::ocsp::OcspResponse::from_der(&der).expect("parsed response");
+        let decision = ocsp_trust(response).evaluate(&ocsp_leaf(), &[]);
+        assert!(!decision.trusted);
+        assert!(
+            decision
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("does not verify"),
+            "{:?}",
+            decision.error
         );
     }
 
