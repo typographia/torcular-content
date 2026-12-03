@@ -19,6 +19,7 @@ pub mod forms;
 pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
 pub mod labels;
+pub mod manifest;
 pub mod links;
 pub mod metadata;
 pub mod outline;
@@ -68,6 +69,7 @@ pub use interp::{
     InterpretError, Interpreter,
 };
 pub use labels::{document_page_labels, PageLabel};
+pub use manifest::{document_manifest, Manifest, ManifestPage};
 pub use links::{document_links, Link, LinkTarget};
 pub use metadata::{document_metadata, DocumentMetadata};
 pub use outline::{document_outlines, OutlineItem};
