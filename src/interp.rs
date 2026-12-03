@@ -10954,8 +10954,8 @@ fn generated_annotation_appearance_with(
     // A widget inherits /FT, /Ff, /V, /DA, /MK and /BS from its field
     // through the /Parent chain (ISO 32000-1 12.7.3.1).
     let mut current = Some(annotation);
-    let (mut field_type, mut flags, mut value, mut da, mut mk) =
-        (None, 0i64, value_override.map(str::to_string), None, None);
+    let (mut field_type, mut flags, mut value, mut da, mut mk, mut rv) =
+        (None, 0i64, value_override.map(str::to_string), None, None, None);
     let mut depth = 0;
     while let Some(dict) = current {
         if depth > 32 {
@@ -10976,6 +10976,13 @@ fn generated_annotation_appearance_with(
         if value.is_none() {
             value = dict
                 .get_deref(b"V", doc)
+                .ok()
+                .and_then(|object| object.as_str().ok())
+                .map(crate::metadata::decode_pdf_string);
+        }
+        if rv.is_none() {
+            rv = dict
+                .get_deref(b"RV", doc)
                 .ok()
                 .and_then(|object| object.as_str().ok())
                 .map(crate::metadata::decode_pdf_string);
@@ -11078,6 +11085,77 @@ fn generated_annotation_appearance_with(
         .colour
         .clone()
         .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    // A styled text field without /AP paints its /RV markup: Acrobat
+    // regenerates the appearance from the rich value, and the plain /V would
+    // drop every run style.
+    if field_type == b"Tx" {
+        if let Some(markup) = rv.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            let body_left = left + 2.0 * width;
+            let body_bottom = bottom + width;
+            let body_width = (right - left) - 4.0 * width;
+            let body_height = (top - bottom) - 2.0 * width;
+            if body_width > 2.0 && body_height > 2.0 {
+                let base_colour = [
+                    text_colour.first().copied().unwrap_or(0.0) as f32,
+                    text_colour.get(1).copied().unwrap_or(0.0) as f32,
+                    text_colour.get(2).copied().unwrap_or(0.0) as f32,
+                ];
+                let runs = crate::rich_text::parse_rich_text(markup, size as f32, base_colour);
+                if !runs.is_empty() {
+                    let align = annotation
+                        .get(b"Q")
+                        .and_then(Object::as_i64)
+                        .unwrap_or(0)
+                        .clamp(0, 2) as u8;
+                    let body_content = crate::rich_text::generate_content(
+                        &runs,
+                        body_width as f32,
+                        body_height as f32,
+                        align,
+                    );
+                    for (name, base) in [
+                        ("F1", "Helvetica"),
+                        ("F2", "Helvetica-Bold"),
+                        ("F3", "Helvetica-Oblique"),
+                        ("F4", "Helvetica-BoldOblique"),
+                    ] {
+                        let dict = dictionary! {
+                            "Type" => "Font",
+                            "Subtype" => "Type1",
+                            "BaseFont" => base,
+                            "Encoding" => "WinAnsiEncoding",
+                        };
+                        maps.fonts.insert(
+                            name.as_bytes().to_vec(),
+                            Arc::new(Font::from_dict_with_search(doc, &dict, search)),
+                        );
+                    }
+                    content.push_str(&format!(
+                        "q 1 0 0 1 {body_left:.3} {body_bottom:.3} cm
+"
+                    ));
+                    content.push_str(&String::from_utf8_lossy(&body_content));
+                    content.push_str("Q
+");
+                    return Some(GeneratedAppearance {
+                        form: FormData {
+                            object_id: None,
+                            content: Arc::new(content.into_bytes()),
+                            matrix: Matrix::IDENTITY,
+                            bbox: Some(rect),
+                            group: None,
+                            resources: Arc::new(maps),
+                            own_resources: true,
+                            page_fallback: false,
+                        },
+                        bbox: rect,
+                        font_name: b"F1".to_vec(),
+                    });
+                }
+            }
+        }
+    }
+
 
     // The symbol a widget shows when on, named by /MK /CA
     // (CheckStyleFromCaption, forms.cpp:525-542).
@@ -21295,6 +21373,37 @@ end
         let first = cache.intern(&dict, ResourceMaps::default());
         let second = cache.get(&dict).expect("interned");
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn rich_text_widget_appearance_uses_rv_styles() {
+        let doc = Document::with_version("1.7");
+        let widget = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("r"),
+            "Rect" => Object::Array(vec![10.into(), 10.into(), 210.into(), 80.into()]),
+            "RV" => Object::string_literal("<body><p><b>Bold</b> plain</p></body>"),
+            "DA" => Object::string_literal("/Helv 14 Tf 0 g"),
+        };
+        let rect = Rect::new(
+            to_micro(10.0),
+            to_micro(10.0),
+            to_micro(210.0),
+            to_micro(80.0),
+        );
+        let (form, _) = generated_annotation_appearance(
+            &doc,
+            &widget,
+            rect,
+            None,
+            &crate::substitute::FontSearch::default(),
+        )
+        .expect("rich appearance");
+        let content = String::from_utf8_lossy(&form.content);
+        assert!(content.contains("/F2 14.00 Tf"), "{content}");
+        assert!(content.contains("(Bold) Tj"), "{content}");
     }
 
     #[test]
