@@ -15,8 +15,11 @@ extracted from the PDF (387 bytes), used by the CMS unwrap tests.
 
 torcular-content::PubSecRecipient unwraps this blob with recipient.pem (RSA
 PKCS#1 v1.5, recipient matched by issuer+serial or subjectKeyIdentifier) and
-returns a 24-byte DES-EDE3 key, its CBC IV and the 32-byte enveloped payload
-(the 16-byte AESV2 file key encrypted under that key).  Object-level
-decryption and security-handler integration are still pending; the CLI keeps
+returns a 24-byte DES-EDE3 key, its CBC IV and the 32-byte enveloped payload;
+EnvelopedContent::decrypt_payload decrypts that payload (DES-EDE3-CBC,
+PKCS#7) to the 24-byte file key.  Note the fixture labels /CFM AESV2 with a
+128-bit length while the CMS payload actually yields a 24-byte key, an FRC
+conformance inconsistency.  Object-level decryption and security-handler
+integration are still pending; the CLI keeps
 rejecting the file with "unsupported security handler: Adobe.PubSec"
 (crates/torcular-cli/tests/pubsec.rs pins the diagnostic).

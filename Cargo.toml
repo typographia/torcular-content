@@ -76,6 +76,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 const-oid = { version = "0.10", features = ["db"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+des = "0.8"
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 
 # A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,

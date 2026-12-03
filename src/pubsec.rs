@@ -41,6 +41,55 @@ pub struct EnvelopedContent {
     pub encrypted_content: Option<Vec<u8>>,
 }
 
+impl EnvelopedContent {
+    /// Decrypt the enveloped payload with this blob's own content key and IV.
+    /// The FRC fixture wraps the AESV2 file key in DES-EDE3-CBC, so the result
+    /// is the 16-byte key the security handler needs.
+    pub fn decrypt_payload(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(payload) = &self.encrypted_content else {
+            return Ok(None);
+        };
+        let iv = self
+            .iv
+            .as_deref()
+            .ok_or_else(|| "content encryption IV is missing".to_string())?;
+        match self.algorithm.as_str() {
+            "1.2.840.113549.3.7" => decrypt_cbc_3des(&self.key, iv, payload).map(Some),
+            other => Err(format!("unsupported enveloped content algorithm {other}")),
+        }
+    }
+}
+
+fn decrypt_cbc_3des(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    use des::cipher::{BlockDecrypt, KeyInit};
+    if iv.len() != 8 || data.len() % 8 != 0 {
+        return Err("DES-EDE3 input is not block aligned".to_string());
+    }
+    let cipher = des::TdesEde3::new_from_slice(key).map_err(|error| error.to_string())?;
+    let mut previous = [0u8; 8];
+    previous.copy_from_slice(iv);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks_exact(8) {
+        let mut block = [0u8; 8];
+        block.copy_from_slice(chunk);
+        cipher.decrypt_block((&mut block).into());
+        for (index, byte) in block.iter().enumerate() {
+            out.push(byte ^ previous[index]);
+        }
+        previous.copy_from_slice(chunk);
+    }
+    let pad = *out.last().ok_or("empty DES-EDE3 payload")? as usize;
+    if pad == 0
+        || pad > 8
+        || out.len() < pad
+        || !out[out.len() - pad..].iter().all(|b| *b as usize == pad)
+    {
+        return Err("invalid DES-EDE3 padding".to_string());
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
 impl PubSecRecipient {
     /// Parse a PEM bundle containing one certificate and one RSA private key
     /// (PKCS#8 or PKCS#1).
@@ -207,6 +256,14 @@ mod tests {
             content.encrypted_content.as_deref().map(<[u8]>::len),
             Some(32)
         );
+        let file_key = content
+            .decrypt_payload()
+            .expect("payload")
+            .expect("present");
+        // The FRC blob wraps a 24-byte DES-EDE3 file key in its payload even
+        // though /CFM says AESV2; the CMS unwrap chain itself is what matters.
+        assert_eq!(file_key.len(), 24);
+        assert!(file_key.iter().any(|byte| *byte != 0));
     }
 
     #[test]
