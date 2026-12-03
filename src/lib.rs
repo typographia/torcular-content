@@ -54,7 +54,10 @@ pub use forms::{
     build_submit_request, byte_range_covers_document, document_form_fields, document_signatures,
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
-pub use signature::SignatureVerification;
+pub use signature::{
+    signer_fingerprint, FingerprintTrust, NoTrust, SignatureTrustProvider,
+    SignatureVerification, TrustDecision,
+};
 pub use interp::{
     fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
     InterpretError, Interpreter,

@@ -26,9 +26,115 @@ pub struct SignatureVerification {
     pub signer_issuer: Option<String>,
     pub digest_algorithm: Option<String>,
     pub signed_attributes: bool,
-    /// Always false today: only the signer signature is checked, not a
-    /// certificate chain to a configured trust anchor.
+    /// Result of the host-supplied trust provider.  False with the default
+    /// `NoTrust` policy.
     pub certificate_trusted: bool,
+    /// Why the provider rejected the signer, when it did.
+    pub trust_error: Option<String>,
+    /// SHA-256 fingerprint of the signer certificate (hex).
+    pub signer_sha256: Option<String>,
+}
+
+/// Trust decision from an external policy provider.  The engine has already
+/// verified the CMS signature and digest at this point; this only answers
+/// whether the signer certificate is acceptable for the current host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustDecision {
+    pub trusted: bool,
+    pub error: Option<String>,
+}
+
+impl TrustDecision {
+    pub fn trusted() -> Self {
+        Self {
+            trusted: true,
+            error: None,
+        }
+    }
+
+    pub fn untrusted(reason: impl Into<String>) -> Self {
+        Self {
+            trusted: false,
+            error: Some(reason.into()),
+        }
+    }
+}
+
+/// Host-supplied trust policy.  Native CLIs can load a PEM store, browsers can
+/// pin signer SHA-256 fingerprints from their own settings, and an embedder
+/// can implement a private PKI policy.  The engine never assumes a root store.
+pub trait SignatureTrustProvider {
+    fn evaluate(&self, signer: &Certificate, chain: &[Certificate]) -> TrustDecision;
+}
+
+/// Default policy: signature cryptography may verify, but no certificate is
+/// trusted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoTrust;
+
+impl SignatureTrustProvider for NoTrust {
+    fn evaluate(&self, _signer: &Certificate, _chain: &[Certificate]) -> TrustDecision {
+        TrustDecision::untrusted("no trust provider configured")
+    }
+}
+
+/// A simple external policy: accept only certificates whose SHA-256
+/// fingerprint is in the supplied list.  Fingerprints are compared against
+/// the signer certificate; the chain is available to custom providers.
+#[derive(Clone, Debug, Default)]
+pub struct FingerprintTrust {
+    fingerprints: Vec<String>,
+}
+
+impl FingerprintTrust {
+    pub fn new(fingerprints: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            fingerprints: fingerprints
+                .into_iter()
+                .map(normalize_fingerprint)
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fingerprints.is_empty()
+    }
+}
+
+impl SignatureTrustProvider for FingerprintTrust {
+    fn evaluate(&self, signer: &Certificate, _chain: &[Certificate]) -> TrustDecision {
+        let Some(der) = signer.to_der().ok() else {
+            return TrustDecision::untrusted("cannot encode signer certificate");
+        };
+        let fingerprint = sha256_hex(&der);
+        if self.fingerprints.iter().any(|known| known == &fingerprint) {
+            TrustDecision::trusted()
+        } else {
+            TrustDecision::untrusted(format!("signer SHA-256 {fingerprint} is not pinned"))
+        }
+    }
+}
+
+pub fn signer_fingerprint(signer: &Certificate) -> Option<String> {
+    signer.to_der().ok().map(|der| sha256_hex(&der))
+}
+
+fn normalize_fingerprint(value: String) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 impl SignatureField {
@@ -57,6 +163,17 @@ impl SignatureField {
     /// PKCS#1 v1.5 signatures are supported; other algorithms return
     /// unsupported rather than a false positive.
     pub fn verify(&self, file: &[u8]) -> SignatureVerification {
+        self.verify_with_trust(file, &NoTrust)
+    }
+
+    /// Verify the CMS signature and then ask trust whether the signer
+    /// certificate is acceptable.  The trust provider is evaluated only after
+    /// the cryptographic checks pass.
+    pub fn verify_with_trust(
+        &self,
+        file: &[u8],
+        trust: &dyn SignatureTrustProvider,
+    ) -> SignatureVerification {
         let mut out = SignatureVerification::default();
         if !self.signed {
             out.status = "unsigned".to_string();
@@ -169,6 +286,10 @@ impl SignatureField {
         }
         out.verified = true;
         out.status = "verified".to_string();
+        out.signer_sha256 = signer_fingerprint(certificate);
+        let decision = trust.evaluate(certificate, &certificate_chain(&signed_data));
+        out.certificate_trusted = decision.trusted;
+        out.trust_error = decision.error;
         out
     }
 }
@@ -327,6 +448,25 @@ fn verify_ecdsa(
     Err("ECDSA curve or signature encoding is unsupported".to_string())
 }
 
+fn certificate_chain(signed_data: &SignedData) -> Vec<Certificate> {
+    signed_data
+        .certificates
+        .as_ref()
+        .map(|certificates| {
+            certificates
+                .0
+                .iter()
+                .filter_map(|choice| match choice {
+                    cms::cert::CertificateChoices::Certificate(certificate) => {
+                        Some(certificate.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn find_certificate<'a>(
     signed_data: &'a SignedData,
     signer: &SignerInfo,
@@ -375,6 +515,14 @@ mod tests {
         assert_eq!(result.status, "verified");
         assert_eq!(result.signer_subject.as_deref(), Some("CN=EC Test"));
         assert!(!result.certificate_trusted);
+        let fingerprint = result.signer_sha256.clone().unwrap();
+        let trusted =
+            ecdsa_field().verify_with_trust(DATA, &FingerprintTrust::new([fingerprint.clone()]));
+        assert!(trusted.certificate_trusted, "{:?}", trusted.trust_error);
+        let rejected =
+            ecdsa_field().verify_with_trust(DATA, &FingerprintTrust::new(["0000".to_string()]));
+        assert!(!rejected.certificate_trusted);
+        assert!(rejected.trust_error.is_some());
 
         let mut tampered = DATA.to_vec();
         tampered[0] ^= 1;
