@@ -1161,8 +1161,7 @@ impl Interpreter {
             .and_then(|object| object.as_dict().ok());
         let need_appearances = acroform.is_some_and(|acroform| {
             acroform
-                .get(b"NeedAppearances")
-                .ok()
+                .get_opt(b"NeedAppearances")
                 .and_then(|object| object.as_bool().ok())
                 .unwrap_or(false)
         });
@@ -1212,7 +1211,7 @@ impl Interpreter {
             // pdfium's GenerateTextAP enlarges a /Text annotation to 20x20
             // for its generated icon (cpdf_generateap.cpp:1239-1243); the
             // placement and the /Rect clip follow that box.
-            if annotation.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Text")
+            if annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok()) == Some(b"Text")
                 && !has_normal_appearance(doc, annotation)
             {
                 rect = Rect::new(
@@ -2064,9 +2063,7 @@ impl Interpreter {
         match item {
             Object::Reference(id) => Some(self.ocg_states.get(id).copied().unwrap_or(true)),
             Object::Dictionary(dict) => Some(
-                dict.get(b"Name")
-                    .and_then(Object::as_str)
-                    .ok()
+                dict.get_opt(b"Name").and_then(|object| object.as_str().ok())
                     .map(|name| !self.hidden_ocg_names.contains(name))
                     .unwrap_or(true),
             ),
@@ -2080,15 +2077,14 @@ impl Interpreter {
         dict: &torcular_syntax::Dictionary,
         id: Option<ObjectId>,
     ) -> bool {
-        let node_type = dict.get(b"Type").and_then(Object::as_name).ok();
+        let node_type = dict.get_opt(b"Type").and_then(|object| object.as_name().ok());
         if node_type == Some(b"OCMD") {
-            if let Ok(expression) = dict.get(b"VE").and_then(Object::as_array) {
+            if let Some(expression) = dict.get_opt(b"VE").and_then(|object| object.as_array().ok()) {
                 return !self.ve_visible(expression, 0).unwrap_or(false);
             }
-            let policy = dict.get(b"P").and_then(Object::as_name).unwrap_or(b"AnyOn");
+            let policy = dict.get_opt(b"P").and_then(|object| object.as_name().ok()).unwrap_or(b"AnyOn");
             let states = dict
-                .get(b"OCGs")
-                .ok()
+                .get_opt(b"OCGs")
                 .and_then(|object| object.as_array().ok())
                 .map(|array| {
                     array
@@ -2117,9 +2113,8 @@ impl Interpreter {
         if let Some(id) = id {
             return !self.ocg_states.get(&id).copied().unwrap_or(true);
         }
-        dict.get(b"Name")
-            .and_then(Object::as_str)
-            .is_ok_and(|name| self.hidden_ocg_names.contains(name))
+        dict.get_opt(b"Name").and_then(|object| object.as_str().ok())
+            .is_some_and(|name| self.hidden_ocg_names.contains(name))
     }
 
     /// Display-list op budget per page: a pathological content stream
@@ -5211,9 +5206,8 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
         return (states, BTreeSet::new());
     };
     if config
-        .get(b"BaseState")
-        .and_then(Object::as_name)
-        .is_ok_and(|state| state == b"OFF")
+        .get_opt(b"BaseState").and_then(|object| object.as_name().ok())
+        .is_some_and(|state| state == b"OFF")
     {
         for value in states.values_mut() {
             *value = false;
@@ -5253,8 +5247,7 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
             if let Some(dict) = dict {
                 index += 1;
                 let event = dict
-                    .get(b"Event")
-                    .and_then(Object::as_name)
+                    .get_opt(b"Event").and_then(|object| object.as_name().ok())
                     .unwrap_or(b"View");
                 if event != b"View" {
                     continue;
@@ -5318,8 +5311,7 @@ fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTreeSet<Vec<u8>
             None => true,
             Some(Object::Name(name)) => name == b"View" || name == b"All",
             Some(Object::Array(items)) => items.iter().any(|item| {
-                item.as_name()
-                    .is_ok_and(|name| name == b"View" || name == b"All")
+                item.as_name().is_ok_and(|name| name == b"View" || name == b"All")
             }),
             _ => true,
         };
@@ -5456,7 +5448,7 @@ fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_synta
                 _ => {}
             }
         }
-        current = page.get(b"Parent").and_then(Object::as_reference).ok();
+        current = page.get_opt(b"Parent").and_then(|object| object.as_reference().ok());
     }
     Vec::new()
 }
@@ -5700,9 +5692,8 @@ fn extend_xobjects(
         };
         let is_image = stream
             .dict
-            .get(b"Subtype")
-            .and_then(Object::as_name)
-            .is_ok_and(|subtype| subtype == b"Image");
+            .get_opt(b"Subtype").and_then(|object| object.as_name().ok())
+            .is_some_and(|subtype| subtype == b"Image");
         names.insert(name.to_vec(), is_image);
         if !is_image {
             continue;
@@ -5856,8 +5847,7 @@ fn extend_extgstates(
                         form
                     });
                 let transfer = mask
-                    .get(b"TR2")
-                    .ok()
+                    .get_opt(b"TR2")
                     .or_else(|| mask.get_opt(b"TR"))
                     .and_then(|object| parse_function(doc, object));
                 // An alpha mask clears to transparent; a luminosity mask is
@@ -6206,7 +6196,7 @@ fn extend_forms(
         let Some(stream) = stream else {
             continue;
         };
-        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+        if stream.dict.get_opt(b"Subtype").and_then(|object| object.as_name().ok()) != Some(b"Form") {
             continue;
         }
         if let Some(mut form) = form_data(doc, stream, depth, search, text_only, cache) {
@@ -6366,8 +6356,7 @@ fn form_data(
         .filter(|group| {
             group
                 .get_deref(b"S", doc)
-                .and_then(Object::as_name)
-                .is_ok_and(|subtype| subtype == b"Transparency")
+                .and_then(Object::as_name).is_ok_and(|subtype| subtype == b"Transparency")
         })
         .map(|group| {
             let isolated = group
@@ -6574,7 +6563,7 @@ fn annotation_dash_string(doc: &Document, annotation: &torcular_syntax::Dictiona
         text
     }
     if let Ok(bs) = annotation.get_deref(b"BS", doc).and_then(Object::as_dict) {
-        let style = bs.get(b"S").and_then(Object::as_name).unwrap_or(b"S");
+        let style = bs.get_opt(b"S").and_then(|object| object.as_name().ok()).unwrap_or(b"S");
         if style != b"D" {
             return String::new();
         }
@@ -6687,7 +6676,7 @@ fn generated_shape_appearance(
     fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
-    match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
+    match annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok())? {
         b"Text" => generated_text_note_appearance(annotation, rect),
         b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts, search),
         b"Ink" => generated_ink_appearance(doc, annotation),
@@ -6707,7 +6696,7 @@ fn generated_box_appearance(
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
 ) -> Option<(FormData, Rect)> {
-    let circle = match annotation.get(b"Subtype").and_then(Object::as_name).ok()? {
+    let circle = match annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok())? {
         b"Square" => false,
         b"Circle" => true,
         _ => return None,
@@ -7243,7 +7232,7 @@ fn free_text_border_style(
     if let Ok(width) = bs.get_deref(b"W", doc).and_then(Object::as_float) {
         style.width = f64::from(width);
     }
-    if let Ok(name) = bs.get(b"S").and_then(Object::as_name) {
+    if let Some(name) = bs.get_opt(b"S").and_then(|object| object.as_name().ok()) {
         match name.first() {
             Some(b'D') => style.style = FreeTextBorderStyle::Dash,
             Some(b'B') => {
@@ -9812,12 +9801,12 @@ fn recorded_rotation(
     annotation: &torcular_syntax::Dictionary,
 ) -> Option<(f64, [f64; 4])> {
     let metadata = embed_metadata(doc, annotation)?;
-    let degrees = metadata.get(b"Rotation").ok()?.as_float().ok()? as f64;
+    let degrees = metadata.get_opt(b"Rotation")?.as_float().ok()? as f64;
     let degrees = degrees.rem_euclid(360.0);
     if !(0.01..=359.99).contains(&degrees) {
         return None;
     }
-    let array = metadata.get(b"UnrotatedRect").ok()?.as_array().ok()?;
+    let array = metadata.get_opt(b"UnrotatedRect")?.as_array().ok()?;
     let values = array
         .iter()
         .filter_map(|value| {
@@ -9839,7 +9828,7 @@ fn recorded_rotation(
 
 fn recorded_vertical_alignment(doc: &Document, annotation: &torcular_syntax::Dictionary) -> i64 {
     embed_metadata(doc, annotation)
-        .and_then(|metadata| metadata.get(b"VerticalAlignment").ok())
+        .and_then(|metadata| metadata.get_opt(b"VerticalAlignment"))
         .and_then(|object| object.as_i64().ok())
         .filter(|value| (0..=2).contains(value))
         .unwrap_or(0)
@@ -10482,7 +10471,7 @@ fn generated_markup_appearance(
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
 ) -> Option<(FormData, Rect)> {
-    let subtype = annotation.get(b"Subtype").and_then(Object::as_name).ok()?;
+    let subtype = annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok())?;
     let highlight = subtype == b"Highlight";
     let default_colour = if highlight {
         vec![1.0, 1.0, 0.0]
@@ -10712,14 +10701,12 @@ fn generated_appearance_maps(
     default_blend: BlendMode,
 ) -> ResourceMaps {
     let opacity = annotation
-        .get(b"CA")
-        .and_then(Object::as_float)
+        .get_opt(b"CA").and_then(|object| object.as_float().ok())
         .map(f64::from)
         .unwrap_or(1.0)
         .clamp(0.0, 1.0) as f32;
     let blend = annotation
-        .get(b"BM")
-        .and_then(Object::as_name)
+        .get_opt(b"BM").and_then(|object| object.as_name().ok())
         .map(BlendMode::from_pdf_name)
         .unwrap_or(default_blend);
     let mut extgstates = ExtGStateMap::default();
@@ -10784,8 +10771,7 @@ fn stored_annotation_appearance(
                 .and_then(|value| dereference_stream(doc, value)),
             // No state at all: keep the historical Off/first fallback.
             None => states
-                .get(b"Off")
-                .ok()
+                .get_opt(b"Off")
                 .and_then(|value| dereference_stream(doc, value))
                 .or_else(|| {
                     states
@@ -10871,14 +10857,12 @@ fn generated_annotation_appearance_with(
         depth += 1;
         if field_type.is_none() {
             field_type = dict
-                .get(b"FT")
-                .ok()
+                .get_opt(b"FT")
                 .and_then(|object| object.as_name().ok());
         }
         if flags == 0 {
             flags = dict
-                .get(b"Ff")
-                .ok()
+                .get_opt(b"Ff")
                 .and_then(|object| object.as_i64().ok())
                 .unwrap_or(0);
         }
@@ -10904,8 +10888,7 @@ fn generated_annotation_appearance_with(
                 .cloned();
         }
         current = dict
-            .get(b"Parent")
-            .ok()
+            .get_opt(b"Parent")
             .and_then(|object| object.as_reference().ok())
             .and_then(|id| doc.get_dictionary(id).ok());
     }
@@ -10950,8 +10933,7 @@ fn generated_annotation_appearance_with(
         .and_then(|object| object.as_str().ok())
         .map(crate::metadata::decode_pdf_string);
     let max_len = annotation
-        .get(b"MaxLen")
-        .ok()
+        .get_opt(b"MaxLen")
         .and_then(|object| object.as_i64().ok())
         .unwrap_or(0)
         .max(0) as usize;
@@ -11430,14 +11412,12 @@ pub fn generate_text_field_appearance(
         };
         if flags == 0 {
             flags = dict
-                .get(b"Ff")
-                .ok()
+                .get_opt(b"Ff")
                 .and_then(|object| object.as_i64().ok())
                 .unwrap_or(0);
         }
         current = dict
-            .get(b"Parent")
-            .ok()
+            .get_opt(b"Parent")
             .and_then(|object| object.as_reference().ok())
             .and_then(|id| doc.get_dictionary(id).ok());
     }
@@ -11859,7 +11839,7 @@ fn write_check_symbol(
 /// `cpdf_annot.cpp:133-142`; pdf.js requires `/AS` and paints nothing without
 /// it (registered disagreement).
 fn appearance_state(doc: &Document, annotation: &Dictionary) -> Option<Vec<u8>> {
-    if let Ok(name) = annotation.get(b"AS").and_then(Object::as_name) {
+    if let Some(name) = annotation.get_opt(b"AS").and_then(|object| object.as_name().ok()) {
         if !name.is_empty() {
             return Some(name.to_vec());
         }
@@ -13515,8 +13495,7 @@ fn parse_shading(
     }
     let function = parse_function(doc, dict.get_opt(b"Function")?)?;
     let color_space = dict
-        .get(b"ColorSpace")
-        .ok()
+        .get_opt(b"ColorSpace")
         .and_then(|object| parse_color_space(doc, object))
         .unwrap_or(PdfColorSpace::Rgb { icc: None });
     let extend = dict
@@ -13589,8 +13568,7 @@ fn parse_shading(
         }
     };
     let background_components = dict
-        .get(b"Background")
-        .ok()
+        .get_opt(b"Background")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .map(|array| {
@@ -13632,8 +13610,7 @@ fn parse_shading(
         _ => None,
     };
     let bbox = dict
-        .get(b"BBox")
-        .ok()
+        .get_opt(b"BBox")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .and_then(|array| {
@@ -14366,14 +14343,12 @@ fn parse_mesh_shading(
         return None;
     }
     let color_space = dict
-        .get(b"ColorSpace")
-        .ok()
+        .get_opt(b"ColorSpace")
         .and_then(|object| parse_color_space(doc, object))
         .unwrap_or(PdfColorSpace::Rgb { icc: None });
     let cmyk = matches!(color_space, PdfColorSpace::Cmyk { .. });
     let function = dict
-        .get(b"Function")
-        .ok()
+        .get_opt(b"Function")
         .and_then(|object| parse_function(doc, object));
     let color_components = if function.is_some() {
         1
@@ -14661,8 +14636,7 @@ fn parse_mesh_shading(
         return None;
     }
     let bbox = dict
-        .get(b"BBox")
-        .ok()
+        .get_opt(b"BBox")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .and_then(|array| {
@@ -14727,8 +14701,7 @@ fn parse_mesh_shading(
         .clamp(1, 512);
     let mut pixels = vec![0u8; width * height * 4];
     let background_components = dict
-        .get(b"Background")
-        .ok()
+        .get_opt(b"Background")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .map(|array| {
@@ -14944,16 +14917,14 @@ fn parse_sampled_shading(
     dict: &torcular_syntax::Dictionary,
 ) -> Option<ShadingData> {
     let domain = dict
-        .get(b"Domain")
-        .ok()
+        .get_opt(b"Domain")
         .and_then(|object| numeric_array(doc, object))
         .unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
     if domain.len() < 4 {
         return None;
     }
     let matrix = dict
-        .get(b"Matrix")
-        .ok()
+        .get_opt(b"Matrix")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .and_then(|array| {
@@ -14985,8 +14956,7 @@ fn parse_sampled_shading(
         domain[3] as f64,
     );
     let clip = dict
-        .get(b"BBox")
-        .ok()
+        .get_opt(b"BBox")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .and_then(|array| {
@@ -15018,8 +14988,7 @@ fn parse_sampled_shading(
         return None;
     }
     let color_space = dict
-        .get(b"ColorSpace")
-        .ok()
+        .get_opt(b"ColorSpace")
         .and_then(|object| parse_color_space(doc, object))
         .unwrap_or(PdfColorSpace::Rgb { icc: None });
     let steps_x = ((bounds.width() as f64 / 1_000_000.0).ceil() as usize)
@@ -15093,8 +15062,7 @@ fn parse_sampled_shading(
         cmyk_pixels = None;
     }
     let background_components = dict
-        .get(b"Background")
-        .ok()
+        .get_opt(b"Background")
         .and_then(|object| doc.dereference(object).ok())
         .and_then(|(_, object)| object.as_array().ok())
         .map(|array| {
