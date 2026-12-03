@@ -21208,6 +21208,21 @@ end
     }
 
     #[test]
+    fn repeated_form_resources_are_shared_not_recopied() {
+        // PGF/TikZ repeats one huge /Resources dictionary on every glyph form.
+        // Interning must return the same Arc instead of rebuilding the maps.
+        let mut cache = ResourceCache::default();
+        let mut dict = torcular_syntax::Dictionary::new();
+        for index in 0..20 {
+            dict.set(format!("K{index}"), Object::Null);
+        }
+        assert!(cache.get(&dict).is_none());
+        let first = cache.intern(&dict, ResourceMaps::default());
+        let second = cache.get(&dict).expect("interned");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
     fn a_degenerate_matrix_space_still_breaks_words() {
         // The space glyph is dropped (zero horizontal scale) but it must still
         // separate the two words; pdf.js keeps that state page-wide
