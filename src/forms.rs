@@ -88,6 +88,8 @@ pub struct FormField {
     pub value: Option<String>,
     /// `/DV` (inherited).
     pub default_value: Option<String>,
+    /// /RV (inherited): the rich-text value as an XML fragment.
+    pub rich_text: Option<String>,
     /// Choice options from `/Opt`; the export values, one per entry.
     pub options: Vec<String>,
     /// Display labels parallel to [`Self::options`] (`/Opt` pairs).
@@ -359,6 +361,7 @@ struct Inherited {
     max_len: Option<usize>,
     value: Option<String>,
     default_value: Option<String>,
+    rich_text: Option<String>,
     options: Option<Vec<ChoiceOption>>,
 }
 
@@ -394,6 +397,9 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
     }
     if let Some(value) = field_value(document, dict.get_opt(b"DV")) {
         merged.default_value = Some(value);
+    }
+    if let Some(value) = field_value(document, dict.get_opt(b"RV")) {
+        merged.rich_text = Some(value);
     }
     if let Some(options) = choice_options(document, dict) {
         merged.options = Some(options);
@@ -627,6 +633,7 @@ fn walk_field(
         field_type: field_type.unwrap_or(FieldType::Unknown),
         value,
         default_value: merged.default_value.clone(),
+        rich_text: merged.rich_text.clone(),
         options: options.iter().map(|option| option.export.clone()).collect(),
         option_labels: options
             .iter()
@@ -778,6 +785,74 @@ fn read_actions(document: &Document, dict: &Dictionary) -> FieldActions {
         validate: action_script(document, actions.get_opt(b"V")),
         keystroke: action_script(document, actions.get_opt(b"K")),
     }
+}
+
+/// Plain text of a rich-text value: tags removed, XML entities decoded and
+/// paragraph/line breaks kept as newlines.  This is a display helper, not a
+/// full XML parser; the raw markup stays available on FormField::rich_text.
+pub fn rich_text_plain(markup: &str) -> String {
+
+
+
+    let mut out = String::new();
+    let mut chars = markup.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '<' => {
+                let Some(end) = markup[index..].find('>') else {
+                    break;
+                };
+                let tag = markup[index + 1..index + end].trim().to_ascii_lowercase();
+                if tag.starts_with("br") || tag == "/p" || tag == "/div" || tag == "/li" {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                for _ in 0..end {
+                    chars.next();
+                }
+            }
+            '&' => {
+                let mut entity = String::new();
+                while let Some(&(_, next)) = chars.peek() {
+                    if next == ';' || entity.len() > 10 {
+                        break;
+                    }
+                    entity.push(next);
+                    chars.next();
+                }
+                if let Some(&(_, next)) = chars.peek() {
+                    if next == ';' {
+                        chars.next();
+                    }
+                }
+                match entity.as_str() {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    other if other.starts_with("#x") || other.starts_with("#X") => {
+                        if let Ok(code) = u32::from_str_radix(&other[2..], 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    other if other.starts_with('#') => {
+                        if let Ok(code) = other[1..].parse::<u32>() {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(crate) fn action_script(document: &Document, entry: Option<&Object>) -> Option<String> {
@@ -1844,5 +1919,52 @@ mod signature_tests {
         assert!(!byte_range_covers_document(&[0, 20, 10, 90], 110));
         assert!(!byte_range_covers_document(&[0, 10, 20, 91], 110));
         assert!(!byte_range_covers_document(&[5, 10], 20));
+    }
+}
+
+#[cfg(test)]
+mod rich_text_tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Document, Object, StringFormat};
+
+    fn literal(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+
+    #[test]
+    fn reads_rv_and_flattens_markup() {
+        let mut document = Document::with_version("1.7");
+        let field = document.add_object(dictionary! {
+            "T" => literal("rt"),
+            "FT" => "Tx",
+            "V" => literal("Hello"),
+            "RV" => literal("<body><p>Hello <b>PubSec</b></p></body>"),
+        });
+        let acro = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field)],
+        });
+        let pages = document.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => Vec::<Object>::new(),
+            "Count" => 0,
+        });
+        let catalog = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages),
+            "AcroForm" => Object::Reference(acro),
+        });
+        document.trailer.set("Root", catalog);
+        let fields = document_form_fields(&document);
+        let rich = fields.iter().find(|field| field.name == "rt").expect("field");
+        assert_eq!(
+            rich.rich_text.as_deref(),
+            Some("<body><p>Hello <b>PubSec</b></p></body>")
+        );
+        assert_eq!(
+            rich_text_plain(rich.rich_text.as_deref().unwrap()),
+            "Hello PubSec\n"
+        );
+        assert_eq!(rich_text_plain("a &amp; b<br/>c"), "a & b\nc");
+        assert_eq!(rich_text_plain("&#65;&#x42;"), "AB");
     }
 }
