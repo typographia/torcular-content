@@ -6680,6 +6680,7 @@ fn generated_shape_appearance(
         b"Text" => generated_text_note_appearance(annotation, rect),
         b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts, search),
         b"Ink" => generated_ink_appearance(doc, annotation),
+        b"Redact" => generated_redact_appearance(doc, annotation, rect),
         b"Highlight" | b"Underline" | b"Squiggly" | b"StrikeOut" => {
             generated_markup_appearance(doc, annotation, rect)
         }
@@ -10684,6 +10685,112 @@ fn generated_markup_appearance(
 /// The `/GS` ExtGState and operator prefix pdfium writes at the head of every
 /// generated appearance (cpdf_appearancegenerator_common.cpp:569-586): constant
 /// alpha /CA for both fill and stroke, and the annotation's /BM.
+/// Marking-stage appearance for a /Redact annotation: a border-only outline
+/// in /C (default red), deflated by half the border width, per quad bbox or
+/// the annotation /Rect (cpdf_appearancegenerator_redaction.cpp
+/// GenerateRedactAP).  The opaque /IC fill belongs to the applied overlay,
+/// which is editing, not the mark.
+fn generated_redact_appearance(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Option<(FormData, Rect)> {
+    let colour =
+        annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![1.0, 0.0, 0.0]);
+    let (mut content, resources) = generated_appearance_state(annotation, BlendMode::Normal);
+    content.push_str(&appearance_colour_string(&colour, false));
+    let width = annotation_border_width(doc, annotation);
+    let mut regions = Vec::new();
+    if let Ok(array) = annotation
+        .get_deref(b"QuadPoints", doc)
+        .and_then(|object| object.as_array())
+    {
+        let values = array
+            .iter()
+            .filter_map(|value| {
+                doc.dereference(value)
+                    .ok()
+                    .and_then(|(_, value)| value.as_float().ok())
+            })
+            .map(f64::from)
+            .collect::<Vec<_>>();
+        let count = values.len() / 8;
+        for index in 0..count {
+            let offset = index * 8;
+            let value = |slot: usize| values.get(offset + slot).copied().unwrap_or(0.0);
+            let raw = MarkupQuad {
+                upper_start: (value(0), value(1)),
+                upper_end: (value(2), value(3)),
+                lower_start: (value(4), value(5)),
+                lower_end: (value(6), value(7)),
+            };
+            regions.push(markup_quad_rect(&raw));
+        }
+    }
+    if regions.is_empty() {
+        regions.push((
+            rect.left as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+            rect.right as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ));
+    }
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for region in &regions {
+        bounds = Some(match bounds {
+            None => *region,
+            Some((l, b, r, t)) => (
+                l.min(region.0),
+                b.min(region.1),
+                r.max(region.2),
+                t.max(region.3),
+            ),
+        });
+    }
+    if width > 0.0 {
+        content.push_str(&appearance_number(width));
+        content.push_str(" w ");
+        content.push_str(&annotation_dash_string(doc, annotation));
+        for (left, bottom, right, top) in &regions {
+            let (l, b) = (left + width / 2.0, bottom + width / 2.0);
+            let (w, h) = (right - left - width, top - bottom - width);
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            content.push_str(&appearance_number(l));
+            content.push(' ');
+            content.push_str(&appearance_number(b));
+            content.push(' ');
+            content.push_str(&appearance_number(w));
+            content.push(' ');
+            content.push_str(&appearance_number(h));
+            content.push_str(" re S\n");
+        }
+    }
+    let bbox = match bounds {
+        Some((left, bottom, right, top)) if right > left && top > bottom => Rect::new(
+            to_micro(left),
+            to_micro(bottom),
+            to_micro(right),
+            to_micro(top),
+        ),
+        _ => rect,
+    };
+    Some((
+        FormData {
+            object_id: None,
+            content: Arc::new(content.into_bytes()),
+            matrix: Matrix::IDENTITY,
+            bbox: Some(bbox),
+            group: None,
+            resources,
+            own_resources: true,
+            page_fallback: false,
+        },
+        bbox,
+    ))
+}
+
 fn generated_appearance_state(
     annotation: &torcular_syntax::Dictionary,
     default_blend: BlendMode,
@@ -21188,6 +21295,36 @@ end
         let first = cache.intern(&dict, ResourceMaps::default());
         let second = cache.get(&dict).expect("interned");
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn redact_mark_is_a_border_only_outline() {
+        let doc = Document::with_version("1.7");
+        let annotation = dictionary! {
+            "Subtype" => "Redact",
+            "Rect" => Object::Array(vec![0.into(), 0.into(), 100.into(), 50.into()]),
+            "QuadPoints" => Object::Array(vec![
+                10.into(), 40.into(), 60.into(), 40.into(),
+                10.into(), 10.into(), 60.into(), 10.into(),
+            ]),
+            "C" => Object::Array(vec![0.into(), 0.into(), 1.into()]),
+            "BS" => dictionary! { "W" => Object::Integer(2) },
+        };
+        let rect = Rect::new(
+            to_micro(0.0),
+            to_micro(0.0),
+            to_micro(100.0),
+            to_micro(50.0),
+        );
+        let (form, bbox) =
+            generated_redact_appearance(&doc, &annotation, rect).expect("redact appearance");
+        let content = String::from_utf8_lossy(&form.content);
+        assert!(content.contains("0 0 1 RG"), "{content}");
+        assert!(content.contains("2 w"), "{content}");
+        assert!(content.contains("re S"), "{content}");
+        assert!(!content.contains(" f"), "the mark must not fill: {content}");
+        assert_eq!(bbox.left, to_micro(10.0));
+        assert_eq!(bbox.top, to_micro(40.0));
     }
 
     #[test]
