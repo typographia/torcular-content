@@ -48,7 +48,10 @@ pub mod xfa_datamatrix;
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};
-pub use forms::{build_submit_request, document_form_fields, FieldActions, FieldType, FormField, SubmitRequest};
+pub use forms::{
+    build_submit_request, byte_range_covers_document, document_form_fields, document_signatures,
+    FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
+};
 pub use interp::{
     fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
     InterpretError, Interpreter,

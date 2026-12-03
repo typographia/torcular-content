@@ -139,6 +139,128 @@ impl FormField {
     }
 }
 
+/// One AcroForm signature field and, when signed, the metadata a reader can
+/// present without performing cryptographic verification.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureField {
+    /// Fully qualified field name.
+    pub name: String,
+    /// /V is a signature dictionary (not merely a blank signature field).
+    pub signed: bool,
+    /// /SubFilter, e.g. adbe.pkcs7.detached or ETSI.CAdES.detached.
+    pub sub_filter: Option<String>,
+    /// /Filter, e.g. Adobe.PPKLite.
+    pub filter: Option<String>,
+    /// /ByteRange in file order: [offset length offset length].
+    pub byte_range: Vec<i64>,
+    /// /Name from the signature dictionary.
+    pub signer_name: Option<String>,
+    /// /M, the signing time as written in the dictionary.
+    pub signing_time: Option<String>,
+    /// /Reason.
+    pub reason: Option<String>,
+    /// /Location.
+    pub location: Option<String>,
+    /// /ContactInfo.
+    pub contact_info: Option<String>,
+    /// Raw byte length of /Contents (the PKCS#7 blob).
+    pub contents_len: usize,
+}
+
+/// True when byte_range is a well-formed pair list covering 0..file_len
+/// without gaps or overlaps.  The signature bytes themselves are the one gap
+/// between the pairs; this checks only the declared range structure.
+pub fn byte_range_covers_document(byte_range: &[i64], file_len: u64) -> bool {
+    if byte_range.len() < 4 || byte_range.len() % 2 != 0 {
+        return false;
+    }
+    let mut cursor = 0i64;
+    for pair in byte_range.chunks_exact(2) {
+        let (offset, length) = (pair[0], pair[1]);
+        if offset < 0 || length <= 0 || offset < cursor {
+            return false;
+        }
+        cursor = match offset.checked_add(length) {
+            Some(next) => next,
+            None => return false,
+        };
+        if cursor as u64 > file_len {
+            return false;
+        }
+    }
+    cursor <= file_len as i64
+}
+
+/// Signature fields in document order.  Cryptographic verification is
+/// deliberately not attempted here; this is the reader-facing inventory
+/// (signed/unsigned, range, filter, signer metadata).
+pub fn document_signatures(document: &Document) -> Vec<SignatureField> {
+    let mut signatures = Vec::new();
+    for field in document_form_fields(document) {
+        if field.field_type != FieldType::Signature {
+            continue;
+        }
+        let mut info = SignatureField {
+            name: field.name.clone(),
+            ..SignatureField::default()
+        };
+        if let Some(dict) = field
+            .object_id
+            .and_then(|id| document.get_dictionary(id).ok())
+        {
+            if let Ok(value) = dict.get_deref(b"V", document) {
+                if let Some(signature) = value.as_dict().ok() {
+                    info.signed = true;
+                    info.sub_filter = name_string(signature, b"SubFilter");
+                    info.filter = name_string(signature, b"Filter");
+                    info.byte_range = signature
+                        .get_deref(b"ByteRange", document)
+                        .ok()
+                        .and_then(|object| object.as_array().ok())
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(|value| {
+                                    document
+                                        .dereference(value)
+                                        .ok()
+                                        .and_then(|(_, value)| value.as_i64().ok())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    info.signer_name = signature_text(document, signature, b"Name");
+                    info.signing_time = signature_text(document, signature, b"M");
+                    info.reason = signature_text(document, signature, b"Reason");
+                    info.location = signature_text(document, signature, b"Location");
+                    info.contact_info = signature_text(document, signature, b"ContactInfo");
+                    info.contents_len = signature
+                        .get(b"Contents")
+                        .ok()
+                        .and_then(|object| object.as_str().ok())
+                        .map_or(0, <[u8]>::len);
+                }
+            }
+        }
+        signatures.push(info);
+    }
+    signatures
+}
+
+fn name_string(dict: &Dictionary, key: &[u8]) -> Option<String> {
+    dict.get(key)
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+}
+
+fn signature_text(document: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
+    dict.get_deref(key, document)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(decode_pdf_string)
+}
+
 /// Document-wide AcroForm flags needed by appearance generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormInfo {
@@ -1633,5 +1755,89 @@ mod name_tree_regression_tests {
             destinations.contains_key(b"good".as_slice()),
             "valid sibling must resolve, got {destinations:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Document, Object};
+
+    fn document_with_signature(value: Option<Object>) -> Document {
+        let mut document = Document::new();
+        let mut field = dictionary! {
+            "FT" => "Sig",
+            "T" => Object::string_literal(b"Signature1".to_vec()),
+        };
+        if let Some(value) = value {
+            field.set("V", value);
+        }
+        let field_id = document.add_object(field);
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        document
+    }
+
+    #[test]
+    fn signed_field_reports_range_and_metadata() {
+        let mut document = Document::new();
+        let sig_id = document.add_object(dictionary! {
+            "Type" => "Sig",
+            "Filter" => "Adobe.PPKLite",
+            "SubFilter" => "adbe.pkcs7.detached",
+            "ByteRange" => vec![0.into(), 10.into(), 20.into(), 90.into()],
+            "Contents" => Object::string_literal(vec![0u8; 16]),
+            "Name" => Object::string_literal(b"Alice".to_vec()),
+            "M" => Object::string_literal(b"D:20260101000000Z".to_vec()),
+            "Reason" => Object::string_literal(b"approval".to_vec()),
+        });
+        let field_id = document.add_object(dictionary! {
+            "FT" => "Sig",
+            "T" => Object::string_literal(b"Signature1".to_vec()),
+            "V" => Object::Reference(sig_id),
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 1);
+        let signature = &signatures[0];
+        assert!(signature.signed);
+        assert_eq!(signature.sub_filter.as_deref(), Some("adbe.pkcs7.detached"));
+        assert_eq!(signature.filter.as_deref(), Some("Adobe.PPKLite"));
+        assert_eq!(signature.byte_range, [0, 10, 20, 90]);
+        assert_eq!(signature.signer_name.as_deref(), Some("Alice"));
+        assert_eq!(signature.signing_time.as_deref(), Some("D:20260101000000Z"));
+        assert_eq!(signature.reason.as_deref(), Some("approval"));
+        assert_eq!(signature.contents_len, 16);
+    }
+
+    #[test]
+    fn unsigned_signature_field_is_reported() {
+        let document = document_with_signature(None);
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 1);
+        assert!(!signatures[0].signed);
+        assert!(signatures[0].byte_range.is_empty());
+    }
+
+    #[test]
+    fn byte_range_must_cover_contiguously() {
+        assert!(byte_range_covers_document(&[0, 10, 20, 90], 110));
+        assert!(!byte_range_covers_document(&[0, 20, 10, 90], 110));
+        assert!(!byte_range_covers_document(&[0, 10, 20, 91], 110));
+        assert!(!byte_range_covers_document(&[5, 10], 20));
     }
 }
