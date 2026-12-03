@@ -21,6 +21,7 @@ pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
 pub mod labels;
 pub mod manifest;
+pub mod rich_text;
 pub mod links;
 pub mod metadata;
 pub mod outline;
