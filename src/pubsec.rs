@@ -290,6 +290,34 @@ mod tests {
     }
 
     #[test]
+    fn loads_and_extracts_text_from_the_compliant_fixture() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pubsec/pubsec_s5_compliant.pdf"
+        ))
+        .expect("fixture");
+        let cms = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pubsec/compliant.cms"
+        ))
+        .expect("cms");
+        let recipient = PubSecRecipient::from_pem(PEM).expect("recipient");
+        let content = recipient.unwrap(&cms).expect("unwrap");
+        // The compliant fixture wraps the 16-byte AESV2 key directly, so the
+        // unwrapped key is the file key (no second symmetric layer).
+        let key = content
+            .decrypt_payload()
+            .expect("payload")
+            .unwrap_or(content.key);
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = file.document_with_pubsec_key(key).expect("pubsec document");
+        let page = document.page_iter().next().expect("page");
+        let content = document.get_page_content(page);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("Hello PubSec"), "{text}");
+    }
+
+    #[test]
     fn rejects_an_unrelated_certificate() {
         let other = PubSecRecipient::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem",));
         assert!(other.is_err(), "EC-only PEM has no RSA key");
