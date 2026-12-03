@@ -2,7 +2,7 @@ use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
 use const_oid::AssociatedOid as _;
 use der::asn1::{ObjectIdentifier, OctetString};
-use der::{Any, Decode, Encode, EncodingRules, SliceReader};
+use der::{Any, Decode, Encode, EncodingRules, Sequence, SliceReader};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
 use rsa::signature::Verifier;
@@ -182,6 +182,9 @@ impl SignatureField {
             out.status = "unsigned".to_string();
             return out;
         }
+        if self.sub_filter.as_deref() == Some("ETSI.RFC3161") {
+            return self.verify_timestamp(file, trust);
+        }
         if matches!(
             self.sub_filter.as_deref(),
             Some("adbe.x509.rsa_sha1") | Some("adbe.pkcs7.sha1")
@@ -295,6 +298,183 @@ impl SignatureField {
         out.trust_error = decision.error;
         out
     }
+}
+
+impl SignatureField {
+    /// Verify an RFC 3161 document timestamp (SubFilter ETSI.RFC3161).  The
+    /// token is an attached CMS SignedData whose eContent is a TSTInfo; the
+    /// ByteRange digest is carried in messageImprint instead of a detached
+    /// messageDigest attribute.
+    fn verify_timestamp(
+        &self,
+        file: &[u8],
+        trust: &dyn SignatureTrustProvider,
+    ) -> SignatureVerification {
+        let mut out = SignatureVerification::default();
+        let contents = match normalize_contents(&self.contents) {
+            Ok(contents) => contents,
+            Err(error) => return failed(error),
+        };
+        let info = match parse_content_info(&contents) {
+            Ok(info) => info,
+            Err(error) => return failed(format!("CMS parse: {error}")),
+        };
+        if info.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
+            return failed(format!("CMS content type {}", info.content_type));
+        }
+        let signed_data = match parse_signed_data(&info.content) {
+            Ok(data) => data,
+            Err(error) => return failed(format!("SignedData parse: {error}")),
+        };
+        if signed_data.encap_content_info.econtent_type.to_string() != ID_CT_TSTINFO {
+            return failed(format!(
+                "timestamp eContent type {}",
+                signed_data.encap_content_info.econtent_type
+            ));
+        }
+        let Some(econtent) = signed_data.encap_content_info.econtent.as_ref() else {
+            return failed("timestamp token has no eContent".to_string());
+        };
+        let tst = match econtent_bytes(econtent) {
+            Ok(tst) => tst,
+            Err(error) => return failed(error),
+        };
+        let (imprint_oid, imprint, gen_time) = match parse_tst_info(&tst) {
+            Ok(parsed) => parsed,
+            Err(error) => return failed(format!("TSTInfo parse: {error}")),
+        };
+        let content = match byte_range_content(&self.byte_range, file) {
+            Ok(content) => content,
+            Err(error) => return failed(error),
+        };
+        let Some(imprint_kind) = digest_kind(&imprint_oid) else {
+            return unsupported(format!("timestamp hash algorithm {imprint_oid}"));
+        };
+        if digest_bytes(imprint_kind, &content).as_slice() != imprint.as_slice() {
+            return failed("timestamp messageImprint does not match /ByteRange".to_string());
+        }
+        let signer = match signed_data.signer_infos.0.iter().next() {
+            Some(signer) => signer,
+            None => return failed("SignedData has no SignerInfo".to_string()),
+        };
+        let Some(kind) = digest_kind(&signer.digest_alg.oid) else {
+            return unsupported(format!("digest algorithm {}", signer.digest_alg.oid));
+        };
+        out.signed_attributes = signer.signed_attrs.is_some();
+        out.digest_algorithm = Some(signer.digest_alg.oid.to_string());
+        let message = match &signer.signed_attrs {
+            Some(attributes) => {
+                let Some(expected) = message_digest(attributes) else {
+                    return failed("signed attributes have no messageDigest".to_string());
+                };
+                let digest = digest_bytes(kind, &tst);
+                if expected.as_slice() != digest.as_slice() {
+                    return failed("messageDigest does not match TSTInfo".to_string());
+                }
+                match attributes.to_der() {
+                    Ok(encoded) => encoded,
+                    Err(error) => return failed(format!("signed attributes DER: {error}")),
+                }
+            }
+            None => tst,
+        };
+        let certificate = match find_certificate(&signed_data, signer) {
+            Some(certificate) => certificate,
+            None => return failed("timestamp signer certificate not found".to_string()),
+        };
+        out.signer_subject = Some(certificate.tbs_certificate().subject().to_string());
+        out.signer_issuer = Some(certificate.tbs_certificate().issuer().to_string());
+        let signature_oid = signer.signature_algorithm.oid.to_string();
+        if rsa_signature_algorithm(&signature_oid) {
+            let key_bytes = certificate
+                .tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .raw_bytes()
+                .to_vec();
+            let Some(public_key) = rsa::RsaPublicKey::from_pkcs1_der(&key_bytes).ok() else {
+                return failed("timestamp signer public key is not RSA".to_string());
+            };
+            let signature = match RsaSignature::try_from(signer.signature.as_bytes()) {
+                Ok(signature) => signature,
+                Err(error) => return failed(format!("RSA signature encoding: {error}")),
+            };
+            let verified = match kind {
+                DigestKind::Sha1 => {
+                    VerifyingKey::<Sha1>::new(public_key).verify(&message, &signature)
+                }
+                DigestKind::Sha256 => {
+                    VerifyingKey::<Sha256>::new(public_key).verify(&message, &signature)
+                }
+                DigestKind::Sha384 => {
+                    VerifyingKey::<Sha384>::new(public_key).verify(&message, &signature)
+                }
+                DigestKind::Sha512 => {
+                    VerifyingKey::<Sha512>::new(public_key).verify(&message, &signature)
+                }
+            };
+            if verified.is_err() {
+                return failed("timestamp signature does not verify".to_string());
+            }
+        } else if ecdsa_signature_algorithm(&signature_oid) {
+            if let Err(error) = verify_ecdsa(certificate, &message, signer, kind) {
+                return failed(error);
+            }
+        } else {
+            return unsupported(format!("signature algorithm {signature_oid}"));
+        }
+        let validity = certificate.tbs_certificate().validity();
+        let not_before = validity.not_before.to_unix_duration().as_secs() as i64;
+        let not_after = validity.not_after.to_unix_duration().as_secs() as i64;
+        if gen_time < not_before || gen_time > not_after {
+            return failed("timestamp time is outside the signer certificate validity".to_string());
+        }
+        out.verified = true;
+        out.status = "verified".to_string();
+        out.signer_sha256 = signer_fingerprint(certificate);
+        let decision = trust.evaluate(certificate, &certificate_chain(&signed_data));
+        out.certificate_trusted = decision.trusted;
+        out.trust_error = decision.error;
+        out
+    }
+}
+
+const ID_CT_TSTINFO: &str = "1.2.840.113549.1.9.16.1.4";
+
+#[derive(Clone, Debug, Sequence)]
+struct MessageImprint {
+    hash_algorithm: x509_cert::spki::AlgorithmIdentifierOwned,
+    hashed_message: OctetString,
+}
+
+fn econtent_bytes(any: &Any) -> Result<Vec<u8>, String> {
+    if let Ok(octets) = any.decode_as::<OctetString>() {
+        return Ok(octets.as_bytes().to_vec());
+    }
+    let mut reader = SliceReader::new(any.value()).map_err(|error| error.to_string())?;
+    let inner = Any::decode(&mut reader).map_err(|error| error.to_string())?;
+    let octets = inner
+        .decode_as::<OctetString>()
+        .map_err(|error| error.to_string())?;
+    Ok(octets.as_bytes().to_vec())
+}
+
+fn parse_tst_info(der: &[u8]) -> Result<(ObjectIdentifier, Vec<u8>, i64), String> {
+    let mut reader = SliceReader::new(der).map_err(|error| error.to_string())?;
+    let outer = Any::decode(&mut reader).map_err(|error| error.to_string())?;
+    let mut inner = SliceReader::new(outer.value()).map_err(|error| error.to_string())?;
+    let _version = Any::decode(&mut inner).map_err(|error| error.to_string())?;
+    let _policy: ObjectIdentifier =
+        ObjectIdentifier::decode(&mut inner).map_err(|error| error.to_string())?;
+    let imprint = MessageImprint::decode(&mut inner).map_err(|error| error.to_string())?;
+    let _serial = Any::decode(&mut inner).map_err(|error| error.to_string())?;
+    let gen_time =
+        der::asn1::GeneralizedTime::decode(&mut inner).map_err(|error| error.to_string())?;
+    Ok((
+        imprint.hash_algorithm.oid,
+        imprint.hashed_message.as_bytes().to_vec(),
+        gen_time.to_unix_duration().as_secs() as i64,
+    ))
 }
 
 fn failed(error: String) -> SignatureVerification {
@@ -509,6 +689,47 @@ mod tests {
             contents: include_bytes!("../tests/fixtures/ecdsa.der").to_vec(),
             ..SignatureField::default()
         }
+    }
+
+    fn timestamp_field() -> SignatureField {
+        SignatureField {
+            name: "TS".to_string(),
+            signed: true,
+            sub_filter: Some("ETSI.RFC3161".to_string()),
+            byte_range: vec![0, DATA.len() as i64, DATA.len() as i64, 0],
+            contents: include_bytes!("../tests/fixtures/timestamp.tsr").to_vec(),
+            ..SignatureField::default()
+        }
+    }
+
+    #[test]
+    fn verifies_an_rfc3161_document_timestamp_and_rejects_tampering() {
+        let result = timestamp_field().verify(DATA);
+        assert!(result.verified, "{:?}", result.error);
+        assert_eq!(result.status, "verified");
+        assert_eq!(result.signer_subject.as_deref(), Some("CN=Torcular TSA"));
+        assert_eq!(
+            result.digest_algorithm.as_deref(),
+            Some("2.16.840.1.101.3.4.2.1")
+        );
+        assert!(!result.certificate_trusted);
+        let trust = ChainTrust::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem")).unwrap();
+        let trusted = timestamp_field().verify_with_trust(DATA, &trust);
+        assert!(trusted.certificate_trusted, "{:?}", trusted.trust_error);
+
+        let mut tampered = DATA.to_vec();
+        tampered[0] ^= 1;
+        let result = timestamp_field().verify(&tampered);
+        assert!(!result.verified);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("messageImprint"),
+            "{:?}",
+            result.error
+        );
     }
 
     #[test]
