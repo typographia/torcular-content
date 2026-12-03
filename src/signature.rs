@@ -893,6 +893,7 @@ fn chain_to_root(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?;
     check_validity(signer, now)?;
+    check_signer_usage(signer)?;
     if is_root(signer, roots) {
         return Ok(());
     }
@@ -1097,6 +1098,51 @@ fn check_revocation(
     Ok(())
 }
 
+/// RFC 5280 4.2.1.3/4.2.1.12 policy for a document signer: when KeyUsage is
+/// present it must allow digital signatures, and when ExtendedKeyUsage is
+/// present it must include a signing purpose.  A certificate with neither
+/// extension is accepted (legacy signers).
+fn check_signer_usage(certificate: &Certificate) -> Result<(), String> {
+    let Some(extensions) = certificate.tbs_certificate().extensions() else {
+        return Ok(());
+    };
+    for extension in extensions {
+        if extension.extn_id == KeyUsage::OID {
+            let usage = KeyUsage::from_der(extension.extn_value.as_bytes())
+                .map_err(|error| error.to_string())?;
+            if !usage.digital_signature() && !usage.non_repudiation() {
+                return Err(
+                    "signer certificate KeyUsage lacks digitalSignature/nonRepudiation".to_string(),
+                );
+            }
+        }
+        if extension.extn_id == x509_cert::ext::pkix::ExtendedKeyUsage::OID {
+            let usage =
+                x509_cert::ext::pkix::ExtendedKeyUsage::from_der(extension.extn_value.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            let allowed = usage.0.iter().any(|oid| {
+                matches!(
+                    oid.to_string().as_str(),
+                    // documentSigning, emailProtection, codeSigning,
+                    // timeStamping, anyExtendedKeyUsage
+                    "1.3.6.1.5.5.7.3.36"
+                        | "1.3.6.1.5.5.7.3.4"
+                        | "1.3.6.1.5.5.7.3.3"
+                        | "1.3.6.1.5.5.7.3.8"
+                        | "2.5.29.37.0"
+                )
+            });
+            if !allowed {
+                return Err(
+                    "signer certificate ExtendedKeyUsage does not allow document signing"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_key_usage(certificate: &Certificate, key_cert_sign: bool) -> Result<(), String> {
     let Some(extensions) = certificate.tbs_certificate().extensions() else {
         return Ok(());
@@ -1252,6 +1298,26 @@ mod chain_tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("does not verify"),
+            "{:?}",
+            decision.error
+        );
+    }
+
+    #[test]
+    fn rejects_a_signer_whose_extended_key_usage_excludes_signing() {
+        use x509_cert::der::DecodePem;
+
+        let ca = Certificate::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem")).unwrap();
+        let tls = Certificate::from_pem(include_str!("../tests/fixtures/usage_leaf.pem")).unwrap();
+        let trust = ChainTrust::new(vec![ca]);
+        let decision = trust.evaluate(&tls, &[]);
+        assert!(!decision.trusted);
+        assert!(
+            decision
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ExtendedKeyUsage"),
             "{:?}",
             decision.error
         );
