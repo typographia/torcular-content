@@ -21208,6 +21208,22 @@ end
     }
 
     #[test]
+    fn a_degenerate_matrix_space_still_breaks_words() {
+        // The space glyph is dropped (zero horizontal scale) but it must still
+        // separate the two words; pdf.js keeps that state page-wide
+        // (evaluator.js saveLastChar).
+        let (doc, page_id) = page_with_text(
+            "BT /F1 12 Tf 100 200 Td (A) Tj 0 0 0 1 0 0 Tm 100 200 Td ( ) Tj              1 0 0 1 0 0 Tm 120 200 Td (B) Tj ET",
+        );
+        let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+        interpreter.run_page(&doc, page_id).unwrap();
+        let page = interpreter.finish();
+        assert_eq!(page.glyphs.len(), 2);
+        assert!(!page.glyphs[0].flags.synthetic_space_before());
+        assert!(page.glyphs[1].flags.synthetic_space_before());
+    }
+
+    #[test]
     fn a_positive_tj_does_not_mark_a_generated_space() {
         let (doc, page_id) = page_with_text("BT /F1 12 Tf 100 200 Td [(A) 200 (A)] TJ ET");
         let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
