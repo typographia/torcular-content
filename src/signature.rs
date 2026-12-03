@@ -9,7 +9,9 @@ use rsa::signature::Verifier;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use x509_cert::certificate::Certificate;
+use x509_cert::crl::CertificateList;
 use x509_cert::der::asn1::SetOfVec;
+use x509_cert::ext::pkix::KeyUsage;
 
 use crate::forms::SignatureField;
 
@@ -541,11 +543,29 @@ mod tests {
 #[derive(Clone, Debug, Default)]
 pub struct ChainTrust {
     roots: Vec<Certificate>,
+    crls: Vec<CertificateList>,
+    require_crl: bool,
 }
 
 impl ChainTrust {
     pub fn new(roots: Vec<Certificate>) -> Self {
-        Self { roots }
+        Self {
+            roots,
+            crls: Vec::new(),
+            require_crl: false,
+        }
+    }
+
+    /// Attach CRLs.  A supplied CRL is checked for every non-root certificate;
+    /// with require_crl true a missing CRL rejects the chain.
+    pub fn with_crls(mut self, crls: Vec<CertificateList>) -> Self {
+        self.crls = crls;
+        self
+    }
+
+    pub fn require_crl(mut self, require: bool) -> Self {
+        self.require_crl = require;
+        self
     }
 
     pub fn from_der(roots: impl IntoIterator<Item = Vec<u8>>) -> Result<Self, String> {
@@ -553,29 +573,53 @@ impl ChainTrust {
             .into_iter()
             .map(|der| Certificate::from_der(&der).map_err(|error| error.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { roots })
+        Ok(Self::new(roots))
     }
 
-    /// Parse one or more PEM CERTIFICATE blocks.
+    /// Parse PEM CERTIFICATE and X509 CRL blocks from one bundle.
     pub fn from_pem(text: &str) -> Result<Self, String> {
         use x509_cert::der::DecodePem;
+
         let mut roots = Vec::new();
+        let mut crls = Vec::new();
         let mut rest = text;
-        while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
-            let block = &rest[begin..];
-            let Some(end) = block.find("-----END CERTIFICATE-----") else {
-                return Err("unterminated PEM certificate".to_string());
+        loop {
+            let cert = rest.find("-----BEGIN CERTIFICATE-----");
+            let crl = rest.find("-----BEGIN X509 CRL-----");
+            let (begin, is_crl) = match (cert, crl) {
+                (None, None) => break,
+                (Some(cert), None) => (cert, false),
+                (None, Some(crl)) => (crl, true),
+                (Some(cert), Some(crl)) if cert < crl => (cert, false),
+                (Some(_), Some(crl)) => (crl, true),
             };
-            let end = end + "-----END CERTIFICATE-----".len();
-            let certificate = Certificate::from_pem(block[..end].as_bytes())
-                .map_err(|error| error.to_string())?;
-            roots.push(certificate);
+            let block = &rest[begin..];
+            let (end_marker, label) = if is_crl {
+                ("-----END X509 CRL-----", "CRL")
+            } else {
+                ("-----END CERTIFICATE-----", "certificate")
+            };
+            let Some(end) = block.find(end_marker) else {
+                return Err(format!("unterminated PEM {label}"));
+            };
+            let end = end + end_marker.len();
+            if is_crl {
+                crls.push(
+                    CertificateList::from_pem(block[..end].as_bytes())
+                        .map_err(|error| error.to_string())?,
+                );
+            } else {
+                roots.push(
+                    Certificate::from_pem(block[..end].as_bytes())
+                        .map_err(|error| error.to_string())?,
+                );
+            }
             rest = &block[end..];
         }
         if roots.is_empty() {
             return Err("no PEM certificates found".to_string());
         }
-        Ok(Self { roots })
+        Ok(Self::new(roots).with_crls(crls))
     }
 
     pub fn len(&self) -> usize {
@@ -592,7 +636,7 @@ impl SignatureTrustProvider for ChainTrust {
         if self.roots.is_empty() {
             return TrustDecision::untrusted("trust store is empty");
         }
-        match chain_to_root(signer, chain, &self.roots) {
+        match chain_to_root(signer, chain, &self.roots, &self.crls, self.require_crl) {
             Ok(()) => TrustDecision::trusted(),
             Err(error) => TrustDecision::untrusted(error),
         }
@@ -603,6 +647,8 @@ fn chain_to_root(
     signer: &Certificate,
     chain: &[Certificate],
     roots: &[Certificate],
+    crls: &[CertificateList],
+    require_crl: bool,
 ) -> Result<(), String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -620,11 +666,13 @@ fn chain_to_root(
             return Err("issuer certificate not found".to_string());
         };
         verify_certificate_signature(&current, issuer)?;
+        check_revocation(&current, issuer, crls, require_crl, now)?;
         check_validity(issuer, now)?;
         if is_root(issuer, roots) {
             return Ok(());
         }
         check_ca(issuer)?;
+        check_key_usage(issuer, true)?;
         current = issuer.clone();
     }
     Err("certificate chain exceeds eight issuers".to_string())
@@ -691,59 +739,135 @@ fn verify_certificate_signature(
     certificate: &Certificate,
     issuer: &Certificate,
 ) -> Result<(), String> {
-    use p256::ecdsa::signature::hazmat::PrehashVerifier;
-    use p256::pkcs8::DecodePublicKey as _;
-
     let algorithm = certificate.signature_algorithm().oid.to_string();
-    let Some(kind) = certificate_digest_kind(&algorithm) else {
-        return Err(format!(
-            "unsupported certificate signature algorithm {algorithm}"
-        ));
-    };
     let tbs = certificate
         .tbs_certificate()
         .to_der()
         .map_err(|error| error.to_string())?;
-    let signature = certificate.signature().raw_bytes();
+    verify_signed_data(
+        &tbs,
+        &algorithm,
+        certificate.signature().raw_bytes(),
+        issuer,
+    )
+}
+
+fn verify_signed_data(
+    tbs: &[u8],
+    algorithm: &str,
+    signature: &[u8],
+    issuer: &Certificate,
+) -> Result<(), String> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+    use p256::pkcs8::DecodePublicKey as _;
+
+    let Some(kind) = certificate_digest_kind(algorithm) else {
+        return Err(format!("unsupported signature algorithm {algorithm}"));
+    };
     let spki = issuer
         .tbs_certificate()
         .subject_public_key_info()
         .to_der()
         .map_err(|error| error.to_string())?;
-    if rsa_signature_algorithm(&algorithm) {
+    if rsa_signature_algorithm(algorithm) {
         let Some(key) = spki_key(&spki) else {
             return Err("issuer public key is not RSA".to_string());
         };
         let signature = RsaSignature::try_from(signature).map_err(|error| error.to_string())?;
         let result = match kind {
-            DigestKind::Sha1 => VerifyingKey::<Sha1>::new(key).verify(&tbs, &signature),
-            DigestKind::Sha256 => VerifyingKey::<Sha256>::new(key).verify(&tbs, &signature),
-            DigestKind::Sha384 => VerifyingKey::<Sha384>::new(key).verify(&tbs, &signature),
-            DigestKind::Sha512 => VerifyingKey::<Sha512>::new(key).verify(&tbs, &signature),
+            DigestKind::Sha1 => VerifyingKey::<Sha1>::new(key).verify(tbs, &signature),
+            DigestKind::Sha256 => VerifyingKey::<Sha256>::new(key).verify(tbs, &signature),
+            DigestKind::Sha384 => VerifyingKey::<Sha384>::new(key).verify(tbs, &signature),
+            DigestKind::Sha512 => VerifyingKey::<Sha512>::new(key).verify(tbs, &signature),
         };
-        return result.map_err(|_| "certificate signature does not verify".to_string());
+        return result.map_err(|_| "signature does not verify".to_string());
     }
-    if ecdsa_signature_algorithm(&algorithm) {
-        let digest = digest_bytes(kind, &tbs);
+    if ecdsa_signature_algorithm(algorithm) {
+        let digest = digest_bytes(kind, tbs);
         if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki) {
             if let Ok(signature) = p256::ecdsa::Signature::from_der(signature) {
                 return key
                     .verify_prehash(&digest, &signature)
-                    .map_err(|_| "certificate ECDSA signature does not verify".to_string());
+                    .map_err(|_| "ECDSA signature does not verify".to_string());
             }
         }
         if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki) {
             if let Ok(signature) = p384::ecdsa::Signature::from_der(signature) {
                 return key
                     .verify_prehash(&digest, &signature)
-                    .map_err(|_| "certificate ECDSA signature does not verify".to_string());
+                    .map_err(|_| "ECDSA signature does not verify".to_string());
             }
         }
-        return Err("unsupported ECDSA certificate curve".to_string());
+        return Err("unsupported ECDSA curve".to_string());
     }
-    Err(format!(
-        "unsupported certificate signature algorithm {algorithm}"
-    ))
+    Err(format!("unsupported signature algorithm {algorithm}"))
+}
+
+fn check_revocation(
+    certificate: &Certificate,
+    issuer: &Certificate,
+    crls: &[CertificateList],
+    require_crl: bool,
+    now: std::time::Duration,
+) -> Result<(), String> {
+    let mut found = false;
+    for crl in crls {
+        if crl.tbs_cert_list.issuer != *issuer.tbs_certificate().subject() {
+            continue;
+        }
+        found = true;
+        let algorithm = crl.signature_algorithm.oid.to_string();
+        let tbs = crl
+            .tbs_cert_list
+            .to_der()
+            .map_err(|error| error.to_string())?;
+        verify_signed_data(&tbs, &algorithm, crl.signature.raw_bytes(), issuer)?;
+        if now < crl.tbs_cert_list.this_update.to_unix_duration() {
+            return Err("CRL is not yet valid".to_string());
+        }
+        if let Some(next) = crl.tbs_cert_list.next_update {
+            if now > next.to_unix_duration() {
+                return Err("CRL has expired".to_string());
+            }
+        }
+        if let Some(revoked) = &crl.tbs_cert_list.revoked_certificates {
+            for entry in revoked {
+                if entry.serial_number == *certificate.tbs_certificate().serial_number() {
+                    return Err("certificate is revoked".to_string());
+                }
+            }
+        }
+    }
+    if require_crl && !found {
+        return Err("no CRL for issuer".to_string());
+    }
+    Ok(())
+}
+
+fn check_key_usage(certificate: &Certificate, key_cert_sign: bool) -> Result<(), String> {
+    let Some(extensions) = certificate.tbs_certificate().extensions() else {
+        return Ok(());
+    };
+    for extension in extensions {
+        if extension.extn_id != KeyUsage::OID {
+            continue;
+        }
+        let usage = KeyUsage::from_der(extension.extn_value.as_bytes())
+            .map_err(|error| error.to_string())?;
+        if key_cert_sign {
+            return if usage.key_cert_sign() {
+                Ok(())
+            } else {
+                Err("CA certificate lacks keyCertSign".to_string())
+            };
+        }
+        return if usage.digital_signature() || usage.non_repudiation() {
+            Ok(())
+        } else {
+            Err("signer certificate lacks digitalSignature/nonRepudiation".to_string())
+        };
+    }
+    Ok(())
 }
 
 fn spki_key(spki: &[u8]) -> Option<rsa::RsaPublicKey> {
@@ -767,6 +891,57 @@ mod chain_tests {
             contents: include_bytes!("../tests/fixtures/chain.der").to_vec(),
             ..SignatureField::default()
         }
+    }
+
+    #[test]
+    fn a_crl_revokes_the_signer_and_require_crl_rejects_an_empty_store() {
+        use x509_cert::der::DecodePem;
+
+        let crl =
+            CertificateList::from_pem(include_str!("../tests/fixtures/revoked.pem")).expect("CRL");
+        let trust = ChainTrust::from_pem(include_str!("../tests/fixtures/root.pem"))
+            .unwrap()
+            .with_crls(vec![crl]);
+        let bundle = format!(
+            "{}{}",
+            include_str!("../tests/fixtures/root.pem"),
+            include_str!("../tests/fixtures/revoked.pem")
+        );
+        let bundled = ChainTrust::from_pem(&bundle).unwrap();
+        let bundled_result = field().verify_with_trust(DATA, &bundled);
+        assert!(!bundled_result.certificate_trusted);
+        assert!(bundled_result
+            .trust_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("revoked"));
+        let result = field().verify_with_trust(DATA, &trust);
+        assert!(result.verified, "{:?}", result.error);
+        assert!(!result.certificate_trusted);
+        assert!(
+            result
+                .trust_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("revoked"),
+            "{:?}",
+            result.trust_error
+        );
+
+        let required = ChainTrust::from_pem(include_str!("../tests/fixtures/root.pem"))
+            .unwrap()
+            .require_crl(true);
+        let result = field().verify_with_trust(DATA, &required);
+        assert!(!result.certificate_trusted);
+        assert!(
+            result
+                .trust_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no CRL"),
+            "{:?}",
+            result.trust_error
+        );
     }
 
     #[test]
