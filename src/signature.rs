@@ -898,6 +898,7 @@ fn chain_to_root(
         return Ok(());
     }
     let mut current = signer.clone();
+    let mut constraints = Vec::new();
     for _ in 0..8 {
         let Some(issuer) = chain.iter().chain(roots).find(|candidate| {
             candidate.tbs_certificate().subject() == current.tbs_certificate().issuer()
@@ -908,6 +909,12 @@ fn chain_to_root(
         verify_certificate_signature(&current, issuer)?;
         check_revocation(&current, issuer, crls, ocsp, require_crl, now)?;
         check_validity(issuer, now)?;
+        if let Some(constraint) = name_constraints(issuer)? {
+            constraints.push(constraint);
+            for constraint in &constraints {
+                check_name_constraints(constraint, &current)?;
+            }
+        }
         if is_root(issuer, roots) {
             return Ok(());
         }
@@ -1143,6 +1150,84 @@ fn check_signer_usage(certificate: &Certificate) -> Result<(), String> {
     Ok(())
 }
 
+fn name_constraints(
+    certificate: &Certificate,
+) -> Result<Option<x509_cert::ext::pkix::NameConstraints>, String> {
+    let Some(extensions) = certificate.tbs_certificate().extensions() else {
+        return Ok(None);
+    };
+    for extension in extensions {
+        if extension.extn_id == x509_cert::ext::pkix::NameConstraints::OID {
+            let constraints =
+                x509_cert::ext::pkix::NameConstraints::from_der(extension.extn_value.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            return Ok(Some(constraints));
+        }
+    }
+    Ok(None)
+}
+
+/// Enforce the directoryName subtrees of an RFC 5280 NameConstraints
+/// extension.  Only directoryName subtrees are checked; DNS/IP/email
+/// constraints are irrelevant for a document signer and are ignored.
+fn check_name_constraints(
+    constraints: &x509_cert::ext::pkix::NameConstraints,
+    certificate: &Certificate,
+) -> Result<(), String> {
+    use x509_cert::ext::pkix::name::GeneralName;
+
+    let subject = certificate.tbs_certificate().subject();
+    if let Some(excluded) = &constraints.excluded_subtrees {
+        for subtree in excluded {
+            if let GeneralName::DirectoryName(base) = &subtree.base {
+                if dn_within(subject, base) {
+                    return Err(
+                        "certificate subject is in an excluded name-constraint subtree".to_string(),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(permitted) = &constraints.permitted_subtrees {
+        let mut applies = false;
+        let mut inside = false;
+        for subtree in permitted {
+            if let GeneralName::DirectoryName(base) = &subtree.base {
+                applies = true;
+                if dn_within(subject, base) {
+                    inside = true;
+                }
+            }
+        }
+        if applies && !inside {
+            return Err(
+                "certificate subject is outside the permitted name-constraint subtrees".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn dn_within(subject: &x509_cert::name::Name, base: &x509_cert::name::Name) -> bool {
+    if base.len() > subject.len() {
+        return false;
+    }
+    base.iter()
+        .zip(subject.iter())
+        .all(|(base, subject)| ava_key(base) == ava_key(subject))
+}
+
+fn ava_key(attribute: &x509_cert::attr::AttributeTypeAndValue) -> (String, Vec<u8>) {
+    (
+        attribute.oid.to_string(),
+        attribute
+            .value
+            .to_der()
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    )
+}
+
 fn check_key_usage(certificate: &Certificate, key_cert_sign: bool) -> Result<(), String> {
     let Some(extensions) = certificate.tbs_certificate().extensions() else {
         return Ok(());
@@ -1320,6 +1405,33 @@ mod chain_tests {
                 .contains("ExtendedKeyUsage"),
             "{:?}",
             decision.error
+        );
+    }
+
+    #[test]
+    fn name_constraints_limit_the_subject_subtree() {
+        use x509_cert::der::DecodePem;
+
+        let ca = Certificate::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem")).unwrap();
+        let intermediate =
+            Certificate::from_pem(include_str!("../tests/fixtures/nm_inter.pem")).unwrap();
+        let inside =
+            Certificate::from_pem(include_str!("../tests/fixtures/nm_inside.pem")).unwrap();
+        let outside =
+            Certificate::from_pem(include_str!("../tests/fixtures/nm_outside.pem")).unwrap();
+        let trust = ChainTrust::new(vec![ca]);
+        let accepted = trust.evaluate(&inside, std::slice::from_ref(&intermediate));
+        assert!(accepted.trusted, "{:?}", accepted.error);
+        let rejected = trust.evaluate(&outside, std::slice::from_ref(&intermediate));
+        assert!(!rejected.trusted);
+        assert!(
+            rejected
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("name-constraint"),
+            "{:?}",
+            rejected.error
         );
     }
 
