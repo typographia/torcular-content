@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
+pub mod a11y;
 pub mod annotations;
 pub mod attachments;
 pub mod cmap;
