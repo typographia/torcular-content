@@ -267,6 +267,29 @@ mod tests {
     }
 
     #[test]
+    fn loads_the_fixture_with_the_unwrapped_key() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pubsec/pubsec_s5.pdf"
+        ))
+        .expect("fixture");
+        let recipient = PubSecRecipient::from_pem(PEM).expect("recipient");
+        let key = recipient
+            .unwrap(CMS)
+            .expect("unwrap")
+            .decrypt_payload()
+            .expect("payload")
+            .expect("present");
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = file.document_with_pubsec_key(key).expect("pubsec document");
+        // The handler accepts the key (no UnsupportedSecurityHandler).  The
+        // FRC file labels /CFM AESV2 but wraps a 24-byte DES-EDE3 key, so its
+        // object streams cannot be decoded; a compliant S4/S5 fixture is
+        // needed to assert page text end to end.
+        assert!(document.trailer.get(b"Root").is_ok());
+    }
+
+    #[test]
     fn rejects_an_unrelated_certificate() {
         let other = PubSecRecipient::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem",));
         assert!(other.is_err(), "EC-only PEM has no RSA key");
