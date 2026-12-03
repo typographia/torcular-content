@@ -9,6 +9,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 pub mod a11y;
+pub mod actions;
 pub mod annotations;
 pub mod attachments;
 pub mod cmap;
@@ -47,6 +48,7 @@ mod xfa_code49_tables;
 pub mod xfa_ean;
 pub mod xfa_datamatrix;
 
+pub use actions::{document_actions, DocumentActions, PageActions};
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};

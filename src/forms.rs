@@ -780,7 +780,7 @@ fn read_actions(document: &Document, dict: &Dictionary) -> FieldActions {
     }
 }
 
-fn action_script(document: &Document, entry: Option<&Object>) -> Option<String> {
+pub(crate) fn action_script(document: &Document, entry: Option<&Object>) -> Option<String> {
     let action = resolve(document, entry?)?;
     let dict = action.as_dict().ok()?;
     // Ignore non-JavaScript actions (sound, submit-form, …) rather than
@@ -809,7 +809,7 @@ fn javascript_text(document: &Document, object: &Object) -> Option<String> {
     }
 }
 
-fn resolve<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Object> {
+pub(crate) fn resolve<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Object> {
     let mut current = object;
     for _ in 0..8 {
         match current {
