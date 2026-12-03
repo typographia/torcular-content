@@ -90,6 +90,25 @@ fn decrypt_cbc_3des(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+/// Unwrap the file key of a PDF from its /Recipients blobs using the PEM
+/// bundle supplied by the host.
+pub fn unlock_pubsec(file: &torcular_syntax::PdfFile, pem: &str) -> Result<Vec<u8>, String> {
+    let recipient = PubSecRecipient::from_pem(pem)?;
+    let blobs = file
+        .pubsec_recipients()
+        .map_err(|error| error.to_string())?;
+    for blob in blobs {
+        let Ok(content) = recipient.unwrap(&blob) else {
+            continue;
+        };
+        return match content.decrypt_payload()? {
+            Some(key) => Ok(key),
+            None => Ok(content.key),
+        };
+    }
+    Err("no /Recipients entry matches the supplied key".to_string())
+}
+
 impl PubSecRecipient {
     /// Parse a PEM bundle containing one certificate and one RSA private key
     /// (PKCS#8 or PKCS#1).

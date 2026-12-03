@@ -57,7 +57,7 @@ pub use forms::{
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
 pub use ocsp::{OcspCertStatus, OcspResponse};
-pub use pubsec::{EnvelopedContent, PubSecRecipient};
+pub use pubsec::{unlock_pubsec, EnvelopedContent, PubSecRecipient};
 pub use signature::{
     signer_fingerprint, ChainTrust, FingerprintTrust, NoTrust, SignatureTrustProvider,
     SignatureVerification, TrustDecision,
