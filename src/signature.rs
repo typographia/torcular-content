@@ -1,7 +1,7 @@
 use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
 use der::asn1::{ObjectIdentifier, OctetString};
-use der::{Decode, Encode};
+use der::{Any, Decode, Encode, EncodingRules, SliceReader};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
 use rsa::signature::Verifier;
@@ -38,10 +38,10 @@ impl SignatureField {
         let Ok(contents) = normalize_contents(&self.contents) else {
             return "unknown";
         };
-        let Ok(info) = ContentInfo::from_ber(&contents) else {
+        let Ok(info) = parse_content_info(&contents) else {
             return "unknown";
         };
-        let Ok(data) = info.content.decode_as::<SignedData>() else {
+        let Ok(data) = parse_signed_data(&info.content) else {
             return "unknown";
         };
         let Some(signer) = data.signer_infos.0.iter().next() else {
@@ -78,14 +78,14 @@ impl SignatureField {
             Ok(contents) => contents,
             Err(error) => return failed(error),
         };
-        let info = match ContentInfo::from_ber(&contents) {
+        let info = match parse_content_info(&contents) {
             Ok(info) => info,
             Err(error) => return failed(format!("CMS parse: {error}")),
         };
         if info.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
             return failed(format!("CMS content type {}", info.content_type));
         }
-        let signed_data = match info.content.decode_as::<SignedData>() {
+        let signed_data = match parse_signed_data(&info.content) {
             Ok(data) => data,
             Err(error) => return failed(format!("SignedData parse: {error}")),
         };
@@ -128,39 +128,44 @@ impl SignatureField {
         };
         out.signer_subject = Some(certificate.tbs_certificate().subject().to_string());
         out.signer_issuer = Some(certificate.tbs_certificate().issuer().to_string());
-        if !rsa_signature_algorithm(&signer.signature_algorithm.oid) {
-            return unsupported(format!(
-                "signature algorithm {}",
-                signer.signature_algorithm.oid
-            ));
-        }
-        let key_bytes = certificate
-            .tbs_certificate()
-            .subject_public_key_info()
-            .subject_public_key
-            .raw_bytes()
-            .to_vec();
-        let Some(public_key) = rsa::RsaPublicKey::from_pkcs1_der(&key_bytes).ok() else {
-            return failed("signer public key is not RSA".to_string());
-        };
-        let signature = match RsaSignature::try_from(signer.signature.as_bytes()) {
-            Ok(signature) => signature,
-            Err(error) => return failed(format!("RSA signature encoding: {error}")),
-        };
-        let verified = match kind {
-            DigestKind::Sha1 => VerifyingKey::<Sha1>::new(public_key).verify(&message, &signature),
-            DigestKind::Sha256 => {
-                VerifyingKey::<Sha256>::new(public_key).verify(&message, &signature)
+        let signature_oid = signer.signature_algorithm.oid.to_string();
+        if rsa_signature_algorithm(&signature_oid) {
+            let key_bytes = certificate
+                .tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .raw_bytes()
+                .to_vec();
+            let Some(public_key) = rsa::RsaPublicKey::from_pkcs1_der(&key_bytes).ok() else {
+                return failed("signer public key is not RSA".to_string());
+            };
+            let signature = match RsaSignature::try_from(signer.signature.as_bytes()) {
+                Ok(signature) => signature,
+                Err(error) => return failed(format!("RSA signature encoding: {error}")),
+            };
+            let verified = match kind {
+                DigestKind::Sha1 => {
+                    VerifyingKey::<Sha1>::new(public_key).verify(&message, &signature)
+                }
+                DigestKind::Sha256 => {
+                    VerifyingKey::<Sha256>::new(public_key).verify(&message, &signature)
+                }
+                DigestKind::Sha384 => {
+                    VerifyingKey::<Sha384>::new(public_key).verify(&message, &signature)
+                }
+                DigestKind::Sha512 => {
+                    VerifyingKey::<Sha512>::new(public_key).verify(&message, &signature)
+                }
+            };
+            if verified.is_err() {
+                return failed("signer signature does not verify".to_string());
             }
-            DigestKind::Sha384 => {
-                VerifyingKey::<Sha384>::new(public_key).verify(&message, &signature)
+        } else if ecdsa_signature_algorithm(&signature_oid) {
+            if let Err(error) = verify_ecdsa(certificate, &message, signer, kind) {
+                return failed(error);
             }
-            DigestKind::Sha512 => {
-                VerifyingKey::<Sha512>::new(public_key).verify(&message, &signature)
-            }
-        };
-        if verified.is_err() {
-            return failed("signer signature does not verify".to_string());
+        } else {
+            return unsupported(format!("signature algorithm {}", signature_oid));
         }
         out.verified = true;
         out.status = "verified".to_string();
@@ -194,37 +199,23 @@ fn normalize_contents(contents: &[u8]) -> Result<Vec<u8>, String> {
         }
         bytes = decoded;
     }
-    // A definite-length DER blob is padded to the signature dictionary's
-    // fixed width.  Indefinite-length BER keeps its EOC and is not trimmed.
-    if bytes.len() >= 2 && bytes[0] == 0x30 && bytes[1] != 0x80 {
-        if let Some(total) = der_total_len(&bytes) {
-            if total <= bytes.len() {
-                bytes.truncate(total);
-            }
-        }
-    }
     if bytes.is_empty() {
         return Err("empty /Contents".to_string());
     }
     Ok(bytes)
 }
 
-fn der_total_len(bytes: &[u8]) -> Option<usize> {
-    let first = *bytes.get(1)?;
-    let (length, header) = if first < 0x80 {
-        (first as usize, 2)
-    } else {
-        let count = (first & 0x7f) as usize;
-        if count == 0 || count > 4 {
-            return None;
-        }
-        let mut length = 0usize;
-        for byte in bytes.get(2..2 + count)? {
-            length = length.checked_mul(256)?.checked_add(*byte as usize)?;
-        }
-        (length, 2 + count)
-    };
-    header.checked_add(length)
+fn parse_signed_data(any: &Any) -> Result<SignedData, String> {
+    let encoded = any.to_der().map_err(|error| error.to_string())?;
+    let mut reader = SliceReader::new_with_encoding_rules(&encoded, EncodingRules::Ber)
+        .map_err(|error| error.to_string())?;
+    SignedData::decode(&mut reader).map_err(|error| error.to_string())
+}
+
+fn parse_content_info(bytes: &[u8]) -> Result<ContentInfo, String> {
+    let mut reader = SliceReader::new_with_encoding_rules(bytes, EncodingRules::Ber)
+        .map_err(|error| error.to_string())?;
+    ContentInfo::decode(&mut reader).map_err(|error| error.to_string())
 }
 
 fn byte_range_content(byte_range: &[i64], file: &[u8]) -> Result<Vec<u8>, String> {
@@ -285,15 +276,55 @@ fn message_digest(attributes: &SetOfVec<x509_cert::attr::Attribute>) -> Option<V
     Some(digest.as_bytes().to_vec())
 }
 
-fn rsa_signature_algorithm(oid: &ObjectIdentifier) -> bool {
+fn rsa_signature_algorithm(oid: &str) -> bool {
     matches!(
-        oid.to_string().as_str(),
+        oid,
         "1.2.840.113549.1.1.1"
             | "1.2.840.113549.1.1.5"
             | "1.2.840.113549.1.1.11"
             | "1.2.840.113549.1.1.12"
             | "1.2.840.113549.1.1.13"
     )
+}
+
+fn ecdsa_signature_algorithm(oid: &str) -> bool {
+    matches!(
+        oid,
+        "1.2.840.10045.4.1" | "1.2.840.10045.4.3.2" | "1.2.840.10045.4.3.3" | "1.2.840.10045.4.3.4"
+    )
+}
+
+fn verify_ecdsa(
+    certificate: &Certificate,
+    message: &[u8],
+    signer: &SignerInfo,
+    kind: DigestKind,
+) -> Result<(), String> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+    use p256::pkcs8::DecodePublicKey as _;
+
+    let spki = certificate
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .map_err(|error| format!("SPKI DER: {error}"))?;
+    let digest = digest_bytes(kind, message);
+    let signature_bytes = signer.signature.as_bytes();
+    if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki) {
+        if let Ok(signature) = p256::ecdsa::Signature::from_der(signature_bytes) {
+            return key
+                .verify_prehash(&digest, &signature)
+                .map_err(|_| "ECDSA P-256 signature does not verify".to_string());
+        }
+    }
+    if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki) {
+        if let Ok(signature) = p384::ecdsa::Signature::from_der(signature_bytes) {
+            return key
+                .verify_prehash(&digest, &signature)
+                .map_err(|_| "ECDSA P-384 signature does not verify".to_string());
+        }
+    }
+    Err("ECDSA curve or signature encoding is unsupported".to_string())
 }
 
 fn find_certificate<'a>(
@@ -317,4 +348,38 @@ fn find_certificate<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forms::SignatureField;
+
+    const DATA: &[u8] = b"torcular ecdsa test";
+
+    fn ecdsa_field() -> SignatureField {
+        SignatureField {
+            name: "EC".to_string(),
+            signed: true,
+            sub_filter: Some("adbe.pkcs7.detached".to_string()),
+            byte_range: vec![0, DATA.len() as i64, DATA.len() as i64, 0],
+            contents: include_bytes!("../tests/fixtures/ecdsa.der").to_vec(),
+            ..SignatureField::default()
+        }
+    }
+
+    #[test]
+    fn verifies_ecdsa_cms_and_detects_tampering() {
+        let result = ecdsa_field().verify(DATA);
+        assert!(result.verified, "{:?}", result.error);
+        assert_eq!(result.status, "verified");
+        assert_eq!(result.signer_subject.as_deref(), Some("CN=EC Test"));
+        assert!(!result.certificate_trusted);
+
+        let mut tampered = DATA.to_vec();
+        tampered[0] ^= 1;
+        let result = ecdsa_field().verify(&tampered);
+        assert!(!result.verified);
+        assert_eq!(result.status, "failed");
+    }
 }
