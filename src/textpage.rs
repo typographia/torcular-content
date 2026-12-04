@@ -73,6 +73,8 @@ pub fn structure_text_page(
                     dir: None,
                     has_eol: false,
                     font_size: 0,
+                    char_boxes: Vec::new(),
+                    object_rects: Vec::new(),
                 });
             }
             ReadingItem::AltText { text, mcids } => {
@@ -100,6 +102,8 @@ pub fn structure_text_page(
                         dir: None,
                         has_eol: false,
                         font_size: 0,
+                        char_boxes: Vec::new(),
+                        object_rects: Vec::new(),
                     });
                 }
             }
