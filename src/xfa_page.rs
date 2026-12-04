@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use torcular_layout::{LayoutPage, PageBox, Rect};
-use torcular_render::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
+use torcular_display::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
 use torcular_xfa::image::{image_placement, jpeg_dpi, png_dpi};
@@ -1540,7 +1540,7 @@ mod tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                torcular_render::DrawOp::Path { bbox, .. } => {
+                torcular_display::DrawOp::Path { bbox, .. } => {
                     Some((bbox.left, bbox.bottom, bbox.right, bbox.top))
                 }
                 _ => None,
@@ -2021,7 +2021,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
+                torcular_display::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
                 _ => None,
             })
             .expect("image op");
@@ -2147,13 +2147,13 @@ mod tests {
         .expect("layout")
         .expect("xfa page");
         // The overflowing image is nested under its frame clip.
-        fn find_image(ops: &[torcular_render::DrawOp]) -> Option<(Rect, [f32; 6])> {
+        fn find_image(ops: &[torcular_display::DrawOp]) -> Option<(Rect, [f32; 6])> {
             for op in ops {
                 match op {
-                    torcular_render::DrawOp::Image { bbox, matrix, .. } => {
+                    torcular_display::DrawOp::Image { bbox, matrix, .. } => {
                         return Some((*bbox, *matrix))
                     }
-                    torcular_render::DrawOp::Clip { ops, .. } => {
+                    torcular_display::DrawOp::Clip { ops, .. } => {
                         if let Some(found) = find_image(ops) {
                             return Some(found);
                         }
@@ -2225,7 +2225,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
+                torcular_display::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
                 _ => None,
             })
             .expect("image op");
@@ -2357,7 +2357,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
                 _ => None,
             })
             .expect("image op");
@@ -2391,7 +2391,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
                 _ => None,
             })
             .expect("image op");
@@ -2438,7 +2438,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
                 _ => None,
             })
             .expect("image op");
@@ -2476,7 +2476,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { image, .. } => Some(image.clone()),
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
                 _ => None,
             })
             .expect("image op");
@@ -2508,7 +2508,7 @@ mod tests {
                 .display_list
                 .ops
                 .iter()
-                .any(|op| matches!(op, torcular_render::DrawOp::Image { .. })),
+                .any(|op| matches!(op, torcular_display::DrawOp::Image { .. })),
             "PNG without the feature must paint no image"
         );
         assert!(
@@ -2635,7 +2635,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                torcular_render::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
+                torcular_display::DrawOp::Image { bbox, image, .. } => Some((*bbox, image.clone())),
                 _ => None,
             })
             .expect("image op");

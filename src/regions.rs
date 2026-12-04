@@ -10,7 +10,7 @@
 //! text painted on top of an image, pattern or shading.
 
 use torcular_layout::{LayoutPage, Rect};
-use torcular_render::{DisplayList, DrawOp};
+use torcular_display::{DisplayList, DrawOp};
 
 use crate::PageInfo;
 

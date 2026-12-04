@@ -33,7 +33,7 @@ image-tiff = ["dep:tiff", "dep:flate2", "dep:weezl"]
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-layout = { path = "../torcular-layout" }
-torcular-render = { path = "../torcular-render" }
+torcular-display = { path = "../torcular-display" }
 # XFA datasets supply the last-resort field value (`/V` -> `/DV` -> datasets).
 # The parser already exists; reusing it keeps the XML rules in one place.
 torcular-xfa = { path = "../torcular-xfa" }
@@ -87,6 +87,8 @@ p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 torcular-freetype = { path = "../torcular-freetype" }
 
 [dev-dependencies]
+# The interp tests rasterise their display lists to check pixels.
+torcular-render = { path = "../torcular-render" }
 # Decode the checked-in pdfium AGG golden for the XFA image painter test.
 png = "0.18"
 

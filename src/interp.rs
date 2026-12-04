@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
-use torcular_render::{
+use torcular_display::{
     BlendMode, Bpc, ClipStroke, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace,
     ImageData, ImageFilter, InkPass, PathSegment, ShadingData, ShadingKind, ShadingSource,
     StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
@@ -353,7 +353,7 @@ fn shading_for_ink(
             return Some(components);
         };
         let sample = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_policy(
+        let mapped = torcular_display::cmyk_icc::CmykIccTransform::link_with_policy(
             source,
             destination,
             [
@@ -2254,7 +2254,7 @@ impl Interpreter {
         for (channel, slot) in cmyk.iter_mut().enumerate() {
             *slot = to_byte(components[channel]);
         }
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link_with_policy(
+        let mapped = torcular_display::cmyk_icc::CmykIccTransform::link_with_policy(
             source,
             dest,
             cmyk,
@@ -4557,7 +4557,7 @@ impl Interpreter {
         // The colour pipeline works in LINEAR sRGB; the probe/write path
         // re-emits `rg` in gamma-encoded sRGB, so encode here with the
         // same piecewise transfer the blitter uses.
-        let encode = torcular_render::icc::encode_srgb_value;
+        let encode = torcular_display::icc::encode_srgb_value;
         let fill_rgb = [
             (encode(self.fill[0]) * 255.0).round() as u8,
             (encode(self.fill[1]) * 255.0).round() as u8,
@@ -4855,7 +4855,7 @@ impl Interpreter {
             && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
         let glyph_text = font.decode_text(code, actual_len);
         let glyphs_before = self.core.page.glyphs.len();
-        let encode = torcular_render::icc::encode_srgb_value;
+        let encode = torcular_display::icc::encode_srgb_value;
         let fill_rgb = [
             (encode(self.fill[0]) * 255.0).round() as u8,
             (encode(self.fill[1]) * 255.0).round() as u8,
@@ -5997,7 +5997,7 @@ fn soft_mask_backdrop(doc: &Document, mask: &Dictionary) -> [f32; 4] {
         }
         3 => [component(0), component(1), component(2), 1.0],
         _ => {
-            let rgb = torcular_render::cmyk::to_rgb_f32(
+            let rgb = torcular_display::cmyk::to_rgb_f32(
                 component(0),
                 component(1),
                 component(2),
@@ -12867,7 +12867,7 @@ enum PdfColorSpace {
     /// CalRGB: the parametric CIE pipeline (Bradford to the D50 PCS), not
     /// plain sRGB components.
     CalRgb {
-        transform: Arc<torcular_render::icc::ParametricRgb>,
+        transform: Arc<torcular_display::icc::ParametricRgb>,
     },
     Indexed {
         base: Box<PdfColorSpace>,
@@ -12989,7 +12989,7 @@ impl PdfColorSpace {
 
     /// Parse-time conversion: intent 0 with BPC explicitly off.  A shading
     /// that depends on the state keeps its source behind
-    /// [torcular_render::ShadingSource] and re-converts at paint time.
+    /// [torcular_display::ShadingSource] and re-converts at paint time.
     fn to_rgba(&self, values: &[f32]) -> [f32; 4] {
         self.to_rgba_with_policy(values, 0, Bpc::Off)
     }
@@ -13061,7 +13061,7 @@ impl PdfColorSpace {
                         intent,
                         bpc,
                     ),
-                    _ => torcular_render::cmyk::to_rgb_f32(c, m, y, k),
+                    _ => torcular_display::cmyk::to_rgb_f32(c, m, y, k),
                 };
                 [
                     f32::from(rgb[0]) / 255.0,
@@ -13108,7 +13108,7 @@ impl PdfColorSpace {
 }
 
 fn lab_to_rgba(values: &[f32]) -> [f32; 4] {
-    let rgb = torcular_render::icc::lab_to_srgb(
+    let rgb = torcular_display::icc::lab_to_srgb(
         values.first().copied().unwrap_or(0.0),
         values.get(1).copied().unwrap_or(0.0),
         values.get(2).copied().unwrap_or(0.0),
@@ -13270,7 +13270,7 @@ fn parse_color_space_with_defaults(
                             [values[2], values[5], values[8]],
                         ]
                     });
-                    let transform = torcular_render::icc::ParametricRgb::cal_rgb(
+                    let transform = torcular_display::icc::ParametricRgb::cal_rgb(
                         white_point,
                         [gamma[0], gamma[1], gamma[2]],
                         matrix,
@@ -15801,24 +15801,24 @@ fn icc_profile(doc: &Document, space: &Object) -> Option<Arc<IccProfile>> {
         return Some(profile);
     }
     let profile = match components {
-        1 => torcular_render::icc::GrayTransform::parse(&data)
+        1 => torcular_display::icc::GrayTransform::parse(&data)
             .map(|transform| Arc::new(IccProfile::Gray(transform))),
         3 => {
             // lcms prefers a LUT over the matrix/TRC shaper when both exist.
-            if let Some(lut) = torcular_render::cmyk_icc::RgbLutTransform::parse(&data) {
+            if let Some(lut) = torcular_display::cmyk_icc::RgbLutTransform::parse(&data) {
                 if lut.has_forward() {
                     return Some(Arc::new(IccProfile::Rgb(
-                        torcular_render::RgbProfile::Lut(lut),
+                        torcular_display::RgbProfile::Lut(lut),
                     )));
                 }
             }
-            torcular_render::icc::IccTransform::parse(&data).map(|transform| {
-                Arc::new(IccProfile::Rgb(torcular_render::RgbProfile::Matrix(
+            torcular_display::icc::IccTransform::parse(&data).map(|transform| {
+                Arc::new(IccProfile::Rgb(torcular_display::RgbProfile::Matrix(
                     transform,
                 )))
             })
         }
-        4 => torcular_render::cmyk_icc::CmykIccTransform::parse(&data)
+        4 => torcular_display::cmyk_icc::CmykIccTransform::parse(&data)
             .map(|transform| Arc::new(IccProfile::Cmyk(transform))),
         _ => None,
     }?;
@@ -16154,7 +16154,7 @@ fn image_data_depth(
             // profile is the only colour definition such a repaired file
             // carries.  With a /ColorSpace present the PDF one wins.
             if color_object.is_none() && !image_mask {
-                torcular_render::embedded_icc(&filter, &data)
+                torcular_display::embedded_icc(&filter, &data)
             } else {
                 None
             }
@@ -16188,7 +16188,7 @@ fn image_data_depth(
             // neither that nor an ICC profile the component count decides
             // (ISO 32000-1 Table 89 leaves /ColorSpace optional for JPX).
             None if matches!(filter, ImageFilter::Jpx) => {
-                torcular_render::jpx_color_space(&data).unwrap_or(color_space)
+                torcular_display::jpx_color_space(&data).unwrap_or(color_space)
             }
             None => color_space,
         };
@@ -17610,7 +17610,7 @@ end
         assert!(
             matches!(
                 image.icc.as_deref(),
-                Some(torcular_render::IccProfile::Cmyk(_))
+                Some(torcular_display::IccProfile::Cmyk(_))
             ),
             "expected a CMYK ICC profile, got {:?}",
             image.icc
@@ -17885,7 +17885,7 @@ end
     #[test]
     fn bpc_darkens_an_iccbased_cmyk_fill_and_q_restores() {
         let profile = constant_grey_cmyk_profile();
-        let transform = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile)
+        let transform = torcular_display::cmyk_icc::CmykIccTransform::parse(&profile)
             .expect("parse synthetic bpc profile");
         let compensated = transform.apply_with_options([0, 0, 0, 0], 0, true);
         let plain = transform.apply_with_options([0, 0, 0, 0], 0, false);
@@ -18147,7 +18147,7 @@ end
             .collect::<Vec<_>>();
         assert_eq!(stops.len(), 2, "{:?}", list.ops);
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("parse v4 grey");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("parse v4 grey");
         let icc = IccProfile::Cmyk(transform);
         let want_default = icc
             .convert_components(&[0.0, 0.0, 0.0, 0.0], 0, Bpc::Default)
@@ -18172,7 +18172,7 @@ end
     #[test]
     fn a_form_cmyk_group_combines_with_bpc() {
         let profile = constant_grey_cmyk_profile();
-        let transform = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile)
+        let transform = torcular_display::cmyk_icc::CmykIccTransform::parse(&profile)
             .expect("parse synthetic bpc profile");
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -18411,7 +18411,7 @@ end
         else {
             return;
         };
-        let transform = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile)
+        let transform = torcular_display::cmyk_icc::CmykIccTransform::parse(&profile)
             .expect("parse default_cmyk");
         let (doc, page_id) = page_with_icc_space(
             profile,
@@ -18435,7 +18435,7 @@ end
         };
         let profile = crate::interp::tests::differing_relative(base);
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
@@ -18604,7 +18604,7 @@ end
             return;
         };
         let transform =
-            torcular_render::icc::GrayTransform::parse(&profile).expect("parse default_gray");
+            torcular_display::icc::GrayTransform::parse(&profile).expect("parse default_gray");
         let (doc, page_id) = page_with_icc_space(profile, 1, "/CS1 cs 0.5 scn 0 0 100 100 re f");
         let (fills, _strokes) = page_fills_and_strokes(&doc, page_id);
         let fill = *fills.last().expect("a filled path");
@@ -18652,7 +18652,7 @@ end
         };
         let profile = crate::interp::tests::differing_relative(base);
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let perceptual = transform.apply_with_intent([0, 255, 0, 0], 0);
         let relative = transform.apply_with_intent([0, 255, 0, 0], 1);
         assert_ne!(perceptual, relative, "the tampered A2B1 must differ");
@@ -18684,7 +18684,7 @@ end
             return;
         };
         let transform =
-            torcular_render::icc::IccTransform::parse(&profile).expect("parse default_rgb");
+            torcular_display::icc::IccTransform::parse(&profile).expect("parse default_rgb");
         let (doc, page_id) = page_with_icc_space(profile, 3, "/CS1 cs 1 0 0 scn 0 0 100 100 re f");
         let (fills, _strokes) = page_fills_and_strokes(&doc, page_id);
         let fill = *fills.last().expect("a filled path");
@@ -21270,7 +21270,7 @@ end
         let has_fill = display_list
             .ops
             .iter()
-            .any(|op| matches!(op, torcular_render::DrawOp::Path { fill: Some(_), .. }));
+            .any(|op| matches!(op, torcular_display::DrawOp::Path { fill: Some(_), .. }));
         assert!(!has_fill, "unexpected fill ops: {:?}", display_list.ops);
     }
 
@@ -22674,7 +22674,7 @@ end
         assert!(
             matches!(
                 image.icc.as_deref(),
-                Some(torcular_render::IccProfile::Cmyk(_))
+                Some(torcular_display::IccProfile::Cmyk(_))
             ),
             "expected a CMYK ICC profile, got {:?}",
             image.icc
@@ -23106,7 +23106,7 @@ end
         assert!(
             matches!(
                 image.icc.as_deref(),
-                Some(torcular_render::IccProfile::CalRgb(_))
+                Some(torcular_display::IccProfile::CalRgb(_))
             ),
             "expected a CalRGB transform, got {:?}",
             image.icc
@@ -23176,7 +23176,7 @@ end
         assert_eq!(image.color_space, ImageColorSpace::Cmyk);
         assert!(matches!(
             image.icc.as_deref(),
-            Some(torcular_render::IccProfile::Cmyk(_))
+            Some(torcular_display::IccProfile::Cmyk(_))
         ));
     }
 
@@ -25421,7 +25421,7 @@ mod icc_space_tests {
             return;
         };
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
@@ -25591,7 +25591,7 @@ mod icc_space_tests {
             return;
         };
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
         let profile_id = doc.add_object(Stream::new(
             dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
@@ -25972,7 +25972,7 @@ mod icc_space_tests {
             return;
         };
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
         let profile_id = doc.add_object(Stream::new(
             dictionary! { "N" => 4, "Alternate" => "DeviceCMYK" },
@@ -26129,7 +26129,7 @@ mod icc_space_tests {
         // The passes recover the palette tint, and a /DeviceCMYK group has no
         // ICC link, so the combine uses the same table conversion as a fill.
         let tint = cmyk[128];
-        let want = torcular_render::cmyk::to_rgb(tint[0], tint[1], tint[2], tint[3]);
+        let want = torcular_display::cmyk::to_rgb(tint[0], tint[1], tint[2], tint[3]);
         let pixel = rendered_pixel_at(&list, 200.0, 200.0, 50, 150);
         assert_eq!(&pixel[..3], &want[..], "{pixel:?}");
     }
@@ -26210,7 +26210,7 @@ mod icc_space_tests {
             return;
         };
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let profile_id = doc.add_object(Stream::new(
@@ -27140,9 +27140,9 @@ mod page_group_tests {
         };
         let image = crate::interp::tests::differing_relative(group.clone());
         let group_transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&group).expect("group");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&group).expect("group");
         let image_transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&image).expect("image");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&image).expect("image");
         let content: &[u8] = b"q 100 0 0 100 0 0 cm /Im1 Do Q /RelativeColorimetric ri q 100 0 0 100 100 0 cm /Im1 Do Q";
         let list = run_icc_image_page_parts(group, image, [0, 255, 0, 0], content);
         let [DrawOp::CmykGroup { cmy, intent, .. }] = list.ops.as_slice() else {
@@ -27158,7 +27158,7 @@ mod page_group_tests {
             .collect();
         assert_eq!(intents, vec![0, 1], "{cmy:?}");
         let mapped = |intent: u8| {
-            torcular_render::cmyk_icc::CmykIccTransform::link(
+            torcular_display::cmyk_icc::CmykIccTransform::link(
                 &image_transform,
                 &group_transform,
                 [0, 255, 0, 0],
@@ -27408,15 +27408,15 @@ mod page_group_tests {
             return;
         };
         let shading = tampered_cmyk(profile.clone());
-        let source = torcular_render::cmyk_icc::CmykIccTransform::parse(&shading).expect("source");
-        let group = torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("group");
+        let source = torcular_display::cmyk_icc::CmykIccTransform::parse(&shading).expect("source");
+        let group = torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("group");
         let list = run_icc_shading_page(profile, shading);
         let [DrawOp::CmykGroup { cmy, k, intent, .. }] = list.ops.as_slice() else {
             panic!("expected two ink passes, got {:?}", list.ops);
         };
         assert_eq!(*intent, 0);
         let mapped =
-            torcular_render::cmyk_icc::CmykIccTransform::link(&source, &group, [0, 255, 0, 0], 0)
+            torcular_display::cmyk_icc::CmykIccTransform::link(&source, &group, [0, 255, 0, 0], 0)
                 .expect("link");
         let want = |channel: usize| f32::from(mapped[channel]) / 255.0;
         let cmy_stop = shading_stop(cmy).expect("a CMY shading");
@@ -27464,9 +27464,9 @@ mod page_group_tests {
         };
         let fill_profile = tampered_cmyk(group.clone());
         let group_transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&group).expect("group");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&group).expect("group");
         let fill_transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&fill_profile).expect("fill");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&fill_profile).expect("fill");
 
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -27529,7 +27529,7 @@ mod page_group_tests {
                 })
                 .expect("a filled path")
         };
-        let mapped = torcular_render::cmyk_icc::CmykIccTransform::link(
+        let mapped = torcular_display::cmyk_icc::CmykIccTransform::link(
             &fill_transform,
             &group_transform,
             [0, 255, 0, 0],
@@ -27564,7 +27564,7 @@ mod page_group_tests {
         };
         let profile = crate::interp::tests::differing_relative(base);
         let transform =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("profile");
         let perceptual = transform.apply_with_intent([0, 255, 0, 0], 0);
         let relative = transform.apply_with_intent([0, 255, 0, 0], 1);
         assert_ne!(perceptual, relative, "the tampered A2B1 must differ");
@@ -27652,7 +27652,7 @@ mod page_group_tests {
         };
         let image = tampered_cmyk(group.clone());
         let expected =
-            torcular_render::cmyk_icc::CmykIccTransform::parse(&image).expect("image profile");
+            torcular_display::cmyk_icc::CmykIccTransform::parse(&image).expect("image profile");
         let list = run_icc_image_page(group, image);
         assert!(
             matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
