@@ -11,6 +11,7 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
+use skrifa::MetadataProvider;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_display::{
     BlendMode, Bpc, ClipStroke, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace,
@@ -4445,9 +4446,6 @@ impl Interpreter {
     /// adjustment wider than `CalculateSpaceThreshold` becomes a generated
     /// space before the next string's first code.
     fn tj_wants_space(&self, tj: f64, bytes: &[u8]) -> bool {
-        if tj >= 0.0 {
-            return false;
-        }
         let Some(font) = self.current_font.as_ref() else {
             return false;
         };
@@ -4482,7 +4480,7 @@ impl Interpreter {
         }
         let space_width = self
             .space_code(font)
-            .map(|space| font.width(space))
+            .map(|space| Self::char_width_units(font, space))
             .filter(|width| *width > 0.0);
         let mut threshold = space_width.map_or(0.0, |width| font_size_h * width / 1000.0);
         if threshold > font_size_h / 3.0 {
@@ -4491,14 +4489,48 @@ impl Interpreter {
             threshold /= 2.0;
         }
         if threshold == 0.0 {
-            threshold = normalize_width_threshold(font.width(code)) * font_size_h / 1000.0;
+            threshold =
+                normalize_width_threshold(Self::char_width_units(font, code)) * font_size_h / 1000.0;
         }
         threshold > 0.0 && spacing >= threshold
     }
 
+    /// `GetCharWidth` (cpdf_textpage.cpp:167-189): the declared width,
+    /// falling back to the embedded face's own advance when the /Widths or
+    /// /W table does not cover the code.
+    fn char_width_units(font: &Font, code: u32) -> f64 {
+        let declared = font.width(code);
+        if declared > 0.0 {
+            return declared;
+        }
+        let Some(data) = &font.font_data else {
+            return 0.0;
+        };
+        let Ok(face) = skrifa::FontRef::new(data.as_slice()) else {
+            return 0.0;
+        };
+        let Some(gid) = font.glyph_id(&face, code, font.code_len.max(1)) else {
+            return 0.0;
+        };
+        let metrics = face.glyph_metrics(
+            skrifa::instance::Size::new(1000.0),
+            skrifa::instance::LocationRef::default(),
+        );
+        metrics
+            .advance_width(skrifa::GlyphId::new(gid))
+            .map(f64::from)
+            .unwrap_or(0.0)
+    }
+
     fn space_code(&self, font: &Font) -> Option<u32> {
-        let code_len = font.code_len.max(1) as u8;
-        (font.decode(32, code_len) == " ").then_some(32)
+        let code_len = font.code_len.max(1);
+        if font.decode(32, code_len) == " " {
+            return Some(32);
+        }
+        // Composite fonts map the space through ToUnicode at an arbitrary
+        // code; pdfium's `CharCodeFromUnicode(' ')` reverse-looks it up.
+        let code = font.reverse_code_for_char(' ')?;
+        (font.decode(code, code_len) == " ").then_some(code)
     }
 
     fn show_string(&mut self, bytes: &[u8]) {

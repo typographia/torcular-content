@@ -2394,7 +2394,7 @@ impl Font {
         gid.map(u32::from)
     }
 
-    fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
+    pub(crate) fn glyph_id(&self, font: &FontRef<'_>, code: u32, code_len: u8) -> Option<u32> {
         if self.composite {
             if self.substitute.is_some() {
                 let text = self.decode(code, code_len);
@@ -2910,7 +2910,7 @@ impl Font {
     /// The character code whose extraction text is `ch`: the reverse
     /// ToUnicode entry first (it preserves the logical text), then the
     /// embedded face's own cmap with the Identity code = glyph-id identity.
-    fn reverse_code_for_char(&self, ch: char) -> Option<u32> {
+    pub(crate) fn reverse_code_for_char(&self, ch: char) -> Option<u32> {
         if let Some(map) = &self.to_unicode {
             let mut units = [0u16; 2];
             let units = ch.encode_utf16(&mut units);
