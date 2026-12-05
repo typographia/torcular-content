@@ -4735,8 +4735,8 @@ mod tests {
         // differs: "cpop Test" is in FreeType's hard-coded TRICKY list, the
         // other is not.  The TRICKY face must take the FreeType hinted
         // outline; the ordinary face keeps skrifa's unhinted one.
-        let tricky = include_bytes!("../../torcular-freetype/tests/data/tricky.ttf");
-        let plain = include_bytes!("../../torcular-freetype/tests/data/nontricky.ttf");
+        let tricky = include_bytes!("../tests/data/tricky.ttf");
+        let plain = include_bytes!("../tests/data/nontricky.ttf");
         let font = |data: &[u8]| Font {
             font_data: Some(Arc::new(data.to_vec())),
             code_len: 1,
