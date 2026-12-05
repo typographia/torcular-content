@@ -1,10 +1,11 @@
 [package]
 name = "torcular-content"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "PDF content interpreter: page tree, fonts, CMaps, images, XFA and signatures."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-content"
+rust-version = "1.88"
 
 [features]
 # Bundle the Noto Serif CJK SC faces (SimSun/STKaiti/NSimSun substitution
@@ -31,42 +32,28 @@ image-gif = ["dep:gif"]
 image-tiff = ["dep:tiff", "dep:flate2", "dep:weezl"]
 
 [dependencies]
-torcular-syntax = { path = "../torcular-syntax" }
-torcular-layout = { path = "../torcular-layout" }
-torcular-display = { path = "../torcular-display" }
+torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
+torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
+torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
 # XFA datasets supply the last-resort field value (`/V` -> `/DV` -> datasets).
-# The parser already exists; reusing it keeps the XML rules in one place.
-torcular-xfa = { path = "../torcular-xfa" }
+torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
 encoding_rs = "0.8"
 indexmap = "2"
-# Pure-Rust QR encoder for XFA barcode fields (XFA-2d).  Layout carries the
-# spec; the painter asks qrcodegen for the smallest error-corrected matrix.
 qrcodegen = "1.8"
-# Vendored no-std PDF417 encoder for XFA barcode fields (XFA-2d).  Upstream
-# panics on bad dimensions; `xfa_pdf417` validates the value/box first.
-pdf417 = { path = "../../vendor/pdf417" }
-# Vendored Data Matrix (ECC 200) encoder for XFA barcode fields (XFA-2d).
-# `xfa_datamatrix` owns the Latin-1 conversion, symbol selection and the
-# field-box fit check; the painter owns the module/quiet-zone geometry.
-datamatrix = { path = "../../vendor/datamatrix" }
+pdf417 = { git = "https://github.com/typographia/pdf417.git", rev = "d412693ee314812c73aee99e522448952ae68e68" }
+datamatrix = { git = "https://github.com/typographia/datamatrix.git", rev = "8654f2a22aaf708100baaca99fcdb7346058e9bf" }
 rustc-hash = "2.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"
-# General categories (Mn/Mc/Me) for the UAX #14 grapheme rule in rich_break.
 unicode-properties = "0.1"
 stet-fonts = "0.8"
-torcular-harfbuzz = { path = "../torcular-harfbuzz", optional = true }
-# PNG template images are opt-in through the `image-png` feature; tests
-# always get the decoder through [dev-dependencies] below.
+torcular-harfbuzz = { git = "https://github.com/typographia/torcular-harfbuzz.git", rev = "46c2c59fb83345ae9fb43f6310df9c58a179d877", optional = true }
 png = { version = "0.18", optional = true }
-image = { path = "../../vendor/image", default-features = false, features = ["bmp"], optional = true }
-gif = { path = "../../vendor/gif", default-features = false, features = ["std", "raii_no_panic"], optional = true }
-tiff = { path = "../../vendor/tiff", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"], optional = true }
+image = { git = "https://github.com/typographia/image.git", rev = "e2894e28513fad229851a931538266640175c49a", default-features = false, features = ["bmp"], optional = true }
+gif = { git = "https://github.com/typographia/gif.git", rev = "a365ab8bac15e7fdcf963d86e378ca8186c8e196", default-features = false, features = ["std", "raii_no_panic"], optional = true }
+tiff = { git = "https://github.com/typographia/tiff.git", rev = "b167fe16d1a075bdc84b86cd696509957aa3365f", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"], optional = true }
 flate2 = { version = "1.1", optional = true }
 weezl = { version = "0.1", optional = true }
-# CMS/PKCS#7 signature parsing and RSA PKCS#1 v1.5 verification.  These are
-# pure-Rust RustCrypto crates; parsing alone never creates a trust claim, and
-# certificate-chain evaluation is a separate policy step.
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
 x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
@@ -79,18 +66,15 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 des = "0.8"
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 
-# A Type 1 substitute resolves its glyphs by name through FT_Get_Name_Index,
-# so the face is needed even when outline hinting is off.  FreeType is a C
-# library: the wasm target keeps the pure-Rust path (and loses Type 1
-# substitutes, as it already loses the FreeType rasteriser).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-torcular-freetype = { path = "../torcular-freetype" }
+torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.git", rev = "d762b1b203e2952173fe9c5a2ccc0695a8d33e30" }
 
 [dev-dependencies]
-# The interp tests rasterise their display lists to check pixels.
-torcular-render = { path = "../torcular-render" }
-# Decode the checked-in pdfium AGG golden for the XFA image painter test.
+torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
 png = "0.18"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
