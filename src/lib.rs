@@ -406,6 +406,9 @@ impl From<Arc<str>> for DecodedText {
 #[derive(Clone, Debug)]
 pub struct GlyphInput {
     pub text: DecodedText,
+    /// Source character code before ToUnicode; the text page uses it to
+    /// identify redraws of the same glyph (pdfium's CharInfo char_code).
+    pub char_code: u32,
     pub gid: u32,
     /// Marked-content id of the enclosing marked-content span.
     pub mcid: Option<u32>,
@@ -733,6 +736,7 @@ impl ContentInterpreter {
                     }
                     self.page.glyphs.push(GlyphCompact {
                         text: $text,
+                        char_code: input.char_code,
                         origin: origin_compact,
                         advance: advance_id,
                         pen_delta,
@@ -852,6 +856,7 @@ mod tests {
         interp.ctm = Matrix::new(12.0, 0.0, 0.0, 12.0, 0.0, 0.0);
         interp.record_glyph(GlyphInput {
             text: "A".into(),
+            char_code: 36,
             gid: 36,
             font: Some("F1".into()),
             font_id: u32::MAX,
@@ -882,6 +887,7 @@ mod tests {
         interp.text_state.font_size = 12.0;
         interp.record_glyph(GlyphInput {
             text: "A".into(),
+            char_code: 36,
             gid: 36,
             font: Some("F1".into()),
             font_id: u32::MAX,

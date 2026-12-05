@@ -4896,6 +4896,7 @@ impl Interpreter {
         let (dx, dy) = self.core.record_glyph_prepared(
             GlyphInput {
                 text: glyph_text,
+                char_code: code,
                 gid: code,
                 rise: self.core.text_state.rise,
                 style_id,
