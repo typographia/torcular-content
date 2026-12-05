@@ -2417,8 +2417,14 @@ impl Font {
             }
             // An embedded TrueType CID font with a predefined non-Identity
             // CMap and no CIDToGIDMap selects through the face's charmap,
-            // not through CID=GID (cpdf_cidfont.cpp:817-846).
-            if self.cid_from_code.is_some()
+            // not through CID=GID (cpdf_cidfont.cpp:817-846).  An Identity
+            // CMap keeps CID=GID: looking the decoded Unicode up in the
+            // subset's cmap can return the ORIGINAL face's gid, which the
+            // subset no longer carries (the writer's TranslateOut face
+            // renumbers its glyphs, so every re-emitted glyph lost its
+            // outline while MuPDF's CID path rendered it).
+            if !self.identity_encoding
+                && self.cid_from_code.is_some()
                 && font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf)
             {
                 if let Some(ch) = self.decode_char(code, code_len) {
