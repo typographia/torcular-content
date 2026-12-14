@@ -234,7 +234,7 @@ pub fn generate_content(runs: &[RichRun], width: f32, height: f32, align: u8) ->
                 ));
                 current = (font, run.color);
             }
-            content.push_str(&format!("({}) Tj\n", escape_literal(chunk)));
+            content.push_str(&format!("({}) Tj\n", crate::appearance::escape_literal(chunk)));
         }
         content.push_str("ET\n");
         line.clear();
@@ -266,12 +266,6 @@ pub fn generate_content(runs: &[RichRun], width: f32, height: f32, align: u8) ->
 fn estimated_width(run: &RichRun, text: &str) -> f32 {
     let factor = if run.bold { 0.56 } else { 0.5 };
     text.chars().count() as f32 * run.size * factor
-}
-
-fn escape_literal(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
 }
 
 #[cfg(test)]
