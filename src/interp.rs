@@ -5732,51 +5732,60 @@ fn extend_xobjects(
             continue;
         }
         if let Some(images) = images.as_deref_mut() {
-            // A /ColorSpace that names a resource entry is resolved here so
-            // the image parser sees the array/name it stands for.  Device
-            // names and the abbreviations are stock spaces, not entries.
-            let color_override = match stream.dict.get(b"ColorSpace") {
-                Ok(Object::Name(cs_name))
-                    if !matches!(
-                        cs_name.as_slice(),
-                        b"DeviceGray"
-                            | b"DeviceRGB"
-                            | b"DeviceCMYK"
-                            | b"G"
-                            | b"RGB"
-                            | b"CMYK"
-                    ) =>
-                {
-                    resource
-                        .get_deref(b"ColorSpace", doc)
-                        .ok()
-                        .and_then(|object| object.as_dict().ok())
-                        .and_then(|spaces| spaces.get(cs_name.as_slice()).ok())
-                        .and_then(|object| {
-                            doc.dereference(object)
-                                .ok()
-                                .map(|(_, object)| object.clone())
-                        })
-                }
-                _ => None,
-            };
-            if let Some(mut image) = image_data(doc, stream, defaults, color_override.as_ref()) {
-                // A multi-component Separation/DeviceN image's samples are
-                // tints, not RGB components, and the renderer's one-byte
-                // index model cannot shade them per pixel.  Fold the tint
-                // transform into RGB at parse time instead (pdf.js bakes the
-                // same per-pixel conversion in PDFImage.createImageData).
-                if let Some(space) =
-                    multi_component_device_n_space(doc, stream, color_override.as_ref(), defaults)
-                {
-                    if let Err(note) = convert_device_n_image(&mut image, &space) {
-                        notes.push(format!("{name:?}: {note}"));
-                    }
+            if let Some((image, note)) = image_xobject_data(doc, resource, stream, defaults) {
+                if let Some(note) = note {
+                    notes.push(format!("{name:?}: {note}"));
                 }
                 images.insert(name.to_vec(), Arc::new(image));
             }
         }
     }
+}
+
+/// Builds the renderer's [ImageData] for one image XObject named from a
+/// resource scope: resolves a named `/ColorSpace` resource entry and folds a
+/// multi-component Separation/DeviceN tint transform into RGB.  The second
+/// value is a diagnostic when the DeviceN pixels cannot be converted.
+///
+/// Shared by the interpreter's `Do` resource map and the image extractor so
+/// both see identical parsed images.
+pub(crate) fn image_xobject_data(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    stream: &torcular_syntax::lopdf::Stream,
+    defaults: &DefaultColorSpaces,
+) -> Option<(ImageData, Option<String>)> {
+    // A /ColorSpace that names a resource entry is resolved here so the image
+    // parser sees the array/name it stands for.  Device names and the
+    // abbreviations are stock spaces, not entries.
+    let color_override = match stream.dict.get(b"ColorSpace") {
+        Ok(Object::Name(cs_name))
+            if !matches!(
+                cs_name.as_slice(),
+                b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK"
+            ) =>
+        {
+            resource
+                .get_deref(b"ColorSpace", doc)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|spaces| spaces.get(cs_name.as_slice()).ok())
+                .and_then(|object| {
+                    doc.dereference(object)
+                        .ok()
+                        .map(|(_, object)| object.clone())
+                })
+        }
+        _ => None,
+    };
+    let mut image = image_data(doc, stream, defaults, color_override.as_ref())?;
+    // A multi-component Separation/DeviceN image's samples are tints, not RGB
+    // components, and the renderer's one-byte index model cannot shade them
+    // per pixel.  Fold the tint transform into RGB at parse time instead
+    // (pdf.js bakes the same per-pixel conversion in PDFImage.createImageData).
+    let note = multi_component_device_n_space(doc, stream, color_override.as_ref(), defaults)
+        .and_then(|space| convert_device_n_image(&mut image, &space).err());
+    Some((image, note))
 }
 
 fn extend_extgstates(
@@ -13370,7 +13379,7 @@ fn parse_color_space_with_defaults(
 /// resource maps are built and only needs these, and a default that names a
 /// device space resolves to the device space itself (empty defaults), so the
 /// definitions never cascade.
-fn parse_default_color_spaces(
+pub(crate) fn parse_default_color_spaces(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
     defaults: &mut DefaultColorSpaces,

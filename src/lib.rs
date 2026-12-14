@@ -17,6 +17,7 @@ pub mod cmap;
 pub mod font;
 mod glyphnames_agl;
 pub mod forms;
+pub mod images;
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
@@ -72,6 +73,7 @@ pub use interp::{
     fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
     InterpretError, Interpreter,
 };
+pub use images::{page_images, ExtractedImage, ImageDecodeError, ImageError};
 pub use labels::{document_page_labels, PageLabel};
 pub use manifest::{document_manifest, Manifest, ManifestPage};
 pub use links::{document_links, Link, LinkTarget};

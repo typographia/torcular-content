@@ -35,6 +35,9 @@ image-tiff = ["dep:tiff", "dep:flate2", "dep:weezl"]
 torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
 torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
 torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
+# Image extraction decodes through the rasteriser's one RGBA8 path
+# (`decode_image_pixels`) rather than growing a second image decoder.
+torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
 # XFA datasets supply the last-resort field value (`/V` -> `/DV` -> datasets).
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
 encoding_rs = "0.8"
