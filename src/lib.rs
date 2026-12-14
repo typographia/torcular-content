@@ -75,7 +75,9 @@ pub use interp::{
 pub use labels::{document_page_labels, PageLabel};
 pub use manifest::{document_manifest, Manifest, ManifestPage};
 pub use links::{document_links, Link, LinkTarget};
-pub use metadata::{document_metadata, DocumentMetadata};
+pub use metadata::{
+    document_metadata, parse_xmp, xmp_packet, DocumentMetadata, XmpMetadata,
+};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use regions::{
