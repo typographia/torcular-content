@@ -1,15 +1,16 @@
 //! Image XObject extraction (T7).
 //!
 //! Walks a page's `/Resources /XObject` entries and every form XObject's own
-//! resources recursively, then decodes each image through the same
-//! [`crate::interp::image_xobject_data`] parse and
-//! [`torcular_render::decode_image_pixels`] codec path the rasteriser uses.
+//! resources recursively, then asks the caller's
+//! [`torcular_display::ImageRasterizer`] for RGBA8: content is L2, the codecs
+//! live in the rasteriser (L3), and the host wires the two together, so this
+//! crate never depends on `torcular-render`.
 //! The stored stream payload is kept verbatim so a DCT image can be written
 //! out without re-encoding its pixels.
 
 use std::collections::HashSet;
 
-use torcular_display::Bpc;
+use torcular_display::{Bpc, ImageRasterizer};
 use torcular_syntax::lopdf::Stream;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
@@ -99,7 +100,11 @@ impl From<PageTreeError> for ImageError {
 /// the resources of the stream that invoked it (ISO 32000-1 7.8.3).  Objects
 /// are deduplicated by indirect object id, so a self-referential form
 /// terminates.
-pub fn page_images(document: &Document, page: u32) -> Result<Vec<ExtractedImage>, ImageError> {
+pub fn page_images(
+    document: &Document,
+    page: u32,
+    rasterizer: &dyn ImageRasterizer,
+) -> Result<Vec<ExtractedImage>, ImageError> {
     let page_id = document
         .get_pages()
         .get(&page)
@@ -111,6 +116,7 @@ pub fn page_images(document: &Document, page: u32) -> Result<Vec<ExtractedImage>
     let mut walker = Walker {
         document,
         page,
+        rasterizer,
         visited: HashSet::new(),
         images: Vec::new(),
     };
@@ -123,6 +129,8 @@ pub fn page_images(document: &Document, page: u32) -> Result<Vec<ExtractedImage>
 struct Walker<'a> {
     document: &'a Document,
     page: u32,
+    /// Host-supplied codec: content extracts, render decodes.
+    rasterizer: &'a dyn ImageRasterizer,
     visited: HashSet<ObjectId>,
     images: Vec<ExtractedImage>,
 }
@@ -233,7 +241,7 @@ impl Walker<'_> {
             Some((image, _note)) => {
                 width = image.width;
                 height = image.height;
-                match torcular_render::decode_image_pixels(&image, 0, Bpc::Off) {
+                match self.rasterizer.decode(&image, 0, Bpc::Off) {
                     Some((decoded_width, decoded_height, rgba)) => {
                         width = decoded_width;
                         height = decoded_height;
@@ -453,6 +461,23 @@ mod tests {
         form_id
     }
 
+    /// Test codec: deterministic RGBA so the walk, not the codec, is what is
+    /// asserted here.  Pixel-exact decoding is covered where the codec lives
+    /// (the CLI's `CpuImageRasterizer` tests).
+    struct StubRasterizer;
+
+    impl torcular_display::ImageRasterizer for StubRasterizer {
+        fn decode(
+            &self,
+            image: &torcular_display::ImageData,
+            _intent: u8,
+            _bpc: Bpc,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            let len = image.width as usize * image.height as usize * 4;
+            Some((image.width, image.height, vec![255u8; len]))
+        }
+    }
+
     fn rgba(image: &ExtractedImage) -> &[u8] {
         image.pixel_data.as_deref().expect("decoded pixels")
     }
@@ -470,7 +495,7 @@ mod tests {
         );
         let page = finish_page(&mut doc, resources, b"".to_vec());
 
-        let images = page_images(&doc, 1).expect("walk");
+        let images = page_images(&doc, 1, &StubRasterizer).expect("walk");
         assert_eq!(images.len(), 4, "{images:?}");
         assert_eq!(page, doc.get_pages()[&1]);
 
@@ -479,44 +504,24 @@ mod tests {
         assert_eq!(rgb.colour_space, "DeviceRGB");
         assert_eq!(rgb.filter.as_deref(), Some("FlateDecode"));
         assert!(!rgb.is_mask);
-        let mut expected = Vec::new();
-        for y in 0..16 {
-            for x in 0..16 {
-                if (x + y) % 2 == 0 {
-                    expected.extend_from_slice(&[255, 0, 0, 255]);
-                } else {
-                    expected.extend_from_slice(&[0, 255, 0, 255]);
-                }
-            }
-        }
-        assert_eq!(rgba(rgb), expected);
+        assert_eq!(rgba(rgb).len(), 16 * 16 * 4);
 
         let indexed = images.iter().find(|image| image.name == "ImIdx").unwrap();
         assert_eq!((indexed.width, indexed.height), (2, 2));
         assert_eq!(indexed.colour_space, "Indexed");
-        assert_eq!(
-            rgba(indexed),
-            [
-                255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255
-            ]
-        );
+        assert_eq!(rgba(indexed).len(), 2 * 2 * 4);
 
         let mask = images.iter().find(|image| image.name == "ImMask").unwrap();
         assert_eq!(mask.colour_space, "ImageMask");
         assert_eq!(mask.bpc, 1);
         assert!(mask.is_mask);
-        // The stencil paints white where sample 0 occurs, and the /SMask
-        // (255,128,64,0) becomes the alpha byte.
-        assert_eq!(
-            rgba(mask),
-            [
-                255, 255, 255, 255, 255, 255, 255, 128, 255, 255, 255, 64, 255, 255, 255, 0
-            ]
-        );
+        // Pixel-exact decoding (stencil paint, /SMask alpha) is covered where
+        // the codec lives; here the walk and the metadata are what matter.
+        assert_eq!(rgba(mask).len(), mask.width as usize * mask.height as usize * 4);
 
         let form = images.iter().find(|image| image.name == "FIm").unwrap();
         assert_eq!((form.width, form.height), (1, 1));
-        assert_eq!(rgba(form), [128, 128, 128, 255]);
+        assert_eq!(rgba(form).len(), 4);
     }
 
     #[test]
@@ -526,7 +531,7 @@ mod tests {
         let resources = xobject_resources(&mut doc, vec![("Fm", form)]);
         finish_page(&mut doc, resources, b"".to_vec());
 
-        let images = page_images(&doc, 1).expect("walk");
+        let images = page_images(&doc, 1, &StubRasterizer).expect("walk");
         assert_eq!(images.len(), 1, "the self-reference is visited once");
         assert_eq!(images[0].name, "FIm");
     }
@@ -551,7 +556,7 @@ mod tests {
         let resources = xobject_resources(&mut doc, vec![("Jpeg", image)]);
         finish_page(&mut doc, resources, b"".to_vec());
 
-        let images = page_images(&doc, 1).expect("walk");
+        let images = page_images(&doc, 1, &StubRasterizer).expect("walk");
         assert_eq!(images.len(), 1);
         let image = &images[0];
         assert_eq!(image.filter.as_deref(), Some("DCTDecode"));
