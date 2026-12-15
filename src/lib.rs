@@ -56,6 +56,7 @@ pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};
 pub mod ocsp;
+mod errors;
 pub mod pubsec;
 pub mod signature;
 
