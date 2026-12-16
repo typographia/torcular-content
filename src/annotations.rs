@@ -5,13 +5,16 @@
 //! subtype, rectangle, contents, author, flags, colour, URI and quad points.
 
 use torcular_layout::Rect;
-use torcular_syntax::{Document, Object};
+use torcular_syntax::{Document, Object, ObjectId};
 
 use crate::metadata::decode_pdf_string;
 use crate::to_micro;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Annotation {
+    /// Object id `(object, generation)`; `None` for an inline dictionary.
+    /// Editing and deleting address the annotation by this id.
+    pub id: Option<(u32, u16)>,
     /// 1-based page carrying the annotation.
     pub page: u32,
     /// `/Subtype` (Text, Highlight, Stamp, Widget, Link, ...).
@@ -45,14 +48,14 @@ pub fn document_annotations(document: &Document) -> Vec<Annotation> {
             continue;
         };
         for annot in annots {
-            let object = match annot {
-                Object::Reference(id) => document.get_object(*id).ok(),
-                object => Some(object),
+            let (id, object) = match annot {
+                Object::Reference(id) => (Some(*id), document.get_object(*id).ok()),
+                object => (None, Some(object)),
             };
             let Some(Object::Dictionary(dict)) = object else {
                 continue;
             };
-            annotations.push(annotation_from_dict(document, page, dict));
+            annotations.push(annotation_from_dict(document, page, dict, id));
         }
     }
     annotations
@@ -62,6 +65,7 @@ fn annotation_from_dict(
     document: &Document,
     page: u32,
     dict: &torcular_syntax::Dictionary,
+    id: Option<ObjectId>,
 ) -> Annotation {
     let text = |key: &[u8]| {
         dict.get_deref(key, document)
@@ -158,6 +162,7 @@ fn annotation_from_dict(
         })
         .unwrap_or_default();
     Annotation {
+        id: id.map(|id| (id.0, id.1)),
         page,
         subtype,
         rect,
