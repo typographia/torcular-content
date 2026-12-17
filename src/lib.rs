@@ -36,6 +36,10 @@ pub mod structure;
 pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
+/// The XFA packet model, re-exported so hosts that already depend on
+/// content can read packets/datasets without a second dependency edge.
+pub use torcular_xfa;
+
 pub mod xfa_image_decode;
 pub mod xfa_marks;
 pub mod xfa_page;
