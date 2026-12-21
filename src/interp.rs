@@ -21350,8 +21350,8 @@ JUST<<{justified}>>");
             .filter_map(|op| match op {
                 DrawOp::Path {
                     glyph: Some(glyph), ..
-                }
-                | DrawOp::GlyphPath { glyph, .. } => Some(*glyph),
+                } => Some(**glyph),
+                DrawOp::GlyphPath { glyph, .. } => Some(*glyph),
                 _ => None,
             })
             .collect::<Vec<_>>();
