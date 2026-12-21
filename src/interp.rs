@@ -16885,72 +16885,113 @@ fn clip_path_is_bbox_rect(segments: &[PathSegment], bbox: Rect) -> bool {
         (bbox.right, bbox.top),
         (bbox.left, bbox.top),
     ];
-    let mut subpaths: Vec<&[PathSegment]> = Vec::new();
+    let mut rect_range: Option<(usize, usize, i8)> = None;
     let mut start = 0usize;
-    for (index, segment) in segments.iter().enumerate() {
-        if index > start && matches!(segment, PathSegment::MoveTo(_)) {
-            subpaths.push(&segments[start..index]);
+    let mut index = 0usize;
+    while index < segments.len() {
+        if index > start && matches!(segments[index], PathSegment::MoveTo(_)) {
+            if let Some(sign) = subpath_rect_sign(&segments[start..index], &corners) {
+                if rect_range.is_none() {
+                    rect_range = Some((start, index, sign));
+                }
+            }
             start = index;
         }
+        index += 1;
     }
-    subpaths.push(&segments[start..]);
-    let mut rect_sign = 0i8;
-    let mut others: Vec<&[PathSegment]> = Vec::new();
-    for subpath in subpaths {
-        if subpath_is_rect(subpath, &corners) {
-            let sign = f64::signum(subpath_area(subpath));
-            if sign != 0.0 {
-                rect_sign = if sign > 0.0 { 1 } else { -1 };
-                continue;
-            }
+    if let Some(sign) = subpath_rect_sign(&segments[start..], &corners) {
+        if rect_range.is_none() {
+            rect_range = Some((start, segments.len(), sign));
         }
-        others.push(subpath);
     }
-    if rect_sign == 0 {
+    let Some((rect_start, rect_end, rect_sign)) = rect_range else {
         return false;
-    }
-    for subpath in others {
-        let area = subpath_area(subpath);
-        if area != 0.0 {
-            let sign = if area > 0.0 { 1 } else { -1 };
-            if sign != rect_sign {
-                return false;
+    };
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index <= segments.len() {
+        if index == segments.len() || (index > start && matches!(segments[index], PathSegment::MoveTo(_))) {
+            if !(start == rect_start && index == rect_end) {
+                let area = subpath_signed_area(&segments[start..index]);
+                if area != 0.0 {
+                    let sign = if area > 0.0 { 1 } else { -1 };
+                    if sign != rect_sign {
+                        return false;
+                    }
+                }
             }
+            start = index;
         }
+        index += 1;
     }
     true
 }
 
-fn subpath_is_rect(subpath: &[PathSegment], corners: &[(i64, i64); 4]) -> bool {
-    let mut points: Vec<(i64, i64)> = Vec::new();
+fn subpath_rect_sign(subpath: &[PathSegment], corners: &[(i64, i64); 4]) -> Option<i8> {
+    let mut points = [(0i64, 0i64); 5];
+    let mut count = 0usize;
     for segment in subpath {
         match segment {
-            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => points.push((p.x, p.y)),
-            PathSegment::CubicTo { .. } => return false,
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => {
+                if count >= points.len() {
+                    return None;
+                }
+                points[count] = (point.x, point.y);
+                count += 1;
+            }
+            PathSegment::CubicTo { .. } => return None,
             PathSegment::Close => {}
         }
     }
-    if points.len() == 5 && points[0] == points[4] {
-        points.pop();
+    if count == 5 && points[4] == points[0] {
+        count = 4;
     }
-    if points.len() != 4 {
-        return false;
+    if count != 4 {
+        return None;
     }
-    corners.iter().all(|corner| points.contains(corner))
+    let mut seen = [false; 4];
+    for point in &points[..4] {
+        let corner = corners.iter().position(|candidate| candidate == point)?;
+        if seen[corner] {
+            return None;
+        }
+        seen[corner] = true;
+    }
+    let mut area = 0.0;
+    for index in 0..4 {
+        let (x0, y0) = points[index];
+        let (x1, y1) = points[(index + 1) % 4];
+        area += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
+    }
+    if area == 0.0 {
+        None
+    } else if area > 0.0 {
+        Some(1)
+    } else {
+        Some(-1)
+    }
 }
 
-fn subpath_area(subpath: &[PathSegment]) -> f64 {
-    let mut points: Vec<(f64, f64)> = Vec::new();
+fn subpath_signed_area(subpath: &[PathSegment]) -> f64 {
+    let mut area = 0.0f64;
+    let mut first = (0.0f64, 0.0f64);
+    let mut previous: Option<(f64, f64)> = None;
     let mut current = (0.0f64, 0.0f64);
+    let mut count = 0usize;
+    let mut add = |point: (f64, f64), area: &mut f64, first: &mut (f64, f64), previous: &mut Option<(f64, f64)>, count: &mut usize| {
+        if let Some((px, py)) = *previous {
+            *area += px * point.1 - point.0 * py;
+        } else {
+            *first = point;
+        }
+        *previous = Some(point);
+        *count += 1;
+    };
     for segment in subpath {
         match segment {
-            PathSegment::MoveTo(p) => {
-                current = (p.x as f64, p.y as f64);
-                points.push(current);
-            }
-            PathSegment::LineTo(p) => {
-                current = (p.x as f64, p.y as f64);
-                points.push(current);
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => {
+                current = (point.x as f64, point.y as f64);
+                add(current, &mut area, &mut first, &mut previous, &mut count);
             }
             PathSegment::CubicTo {
                 control1,
@@ -16972,56 +17013,62 @@ fn subpath_area(subpath: &[PathSegment]) -> f64 {
                         + 3.0 * u * u * t * c1.1
                         + 3.0 * u * t * t * c2.1
                         + t * t * t * end.1;
-                    points.push((x, y));
+                    add((x, y), &mut area, &mut first, &mut previous, &mut count);
                 }
                 current = end;
             }
             PathSegment::Close => {}
         }
     }
-    if points.len() < 3 {
+    if count < 3 {
         return 0.0;
     }
-    let mut area = 0.0;
-    for index in 0..points.len() {
-        let (x0, y0) = points[index];
-        let (x1, y1) = points[(index + 1) % points.len()];
-        area += x0 * y1 - x1 * y0;
+    if let Some((px, py)) = previous {
+        area += px * first.1 - first.0 * py;
     }
     area * 0.5
 }
 
 fn path_bbox(segments: &[PathSegment]) -> Rect {
-    let mut points = Vec::new();
+    let mut initialized = false;
+    let mut left = 0i64;
+    let mut bottom = 0i64;
+    let mut right = 0i64;
+    let mut top = 0i64;
+    let mut include = |point: Point| {
+        if initialized {
+            left = left.min(point.x);
+            right = right.max(point.x);
+            bottom = bottom.min(point.y);
+            top = top.max(point.y);
+        } else {
+            left = point.x;
+            right = point.x;
+            bottom = point.y;
+            top = point.y;
+            initialized = true;
+        }
+    };
     for segment in segments {
         match segment {
-            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => points.push(*point),
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => include(*point),
             PathSegment::CubicTo {
                 control1,
                 control2,
                 to,
             } => {
-                points.push(*control1);
-                points.push(*control2);
-                points.push(*to);
+                include(*control1);
+                include(*control2);
+                include(*to);
             }
             PathSegment::Close => {}
         }
     }
-    let Some(first) = points.first() else {
-        return Rect::ZERO;
-    };
-    let mut left = first.x;
-    let mut right = first.x;
-    let mut bottom = first.y;
-    let mut top = first.y;
-    for point in &points[1..] {
-        left = left.min(point.x);
-        right = right.max(point.x);
-        bottom = bottom.min(point.y);
-        top = top.max(point.y);
+    if initialized {
+        Rect::new(left, bottom, right, top)
+    } else {
+        Rect::ZERO
     }
-    Rect::new(left, bottom, right, top)
 }
 
 fn matrix_from_operands(operands: &[Object]) -> Option<Matrix> {
