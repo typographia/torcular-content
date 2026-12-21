@@ -2192,6 +2192,7 @@ impl Interpreter {
         }
         let outline = Arc::new(GlyphOutline {
             segments: normalized,
+            shape: glyph_shape_hash(segments, origin),
         });
         if self.glyph_outlines.len() < 8192 {
             self.glyph_outlines.insert(key, Arc::clone(&outline));
@@ -5079,21 +5080,8 @@ impl Interpreter {
             // pdfium only snaps bitmap glyph origins for fill-only
             // text (mode 0, DrawNormalText).  Stroke/fill+stroke and
             // Type3/pattern text take the outline path, which keeps
-            // the exact position.
-            let glyph_snap = glyph_index.and_then(|index| {
-                let glyph = self.core.page.glyphs.get(index)?;
-                (mode == 0 && !font.type3).then_some(GlyphSnap {
-                    origin: self.core.page.glyph_origin(index),
-                    advance: self.core.page.glyph_advance(index),
-                    run: self.core.text_object,
-                    size: self.core.page.styles[glyph.style as usize].font_size as f32
-                        / 1_000_000.0,
-                    shape: glyph_shape_hash(
-                        &pen.segments,
-                        self.core.page.glyph_origin(index),
-                    ),
-                })
-            });
+            // the exact position.  The outline and its shape hash are
+            // resolved lazily below, once per unique interned outline.
             // Fill-only text can hand the glyph to FreeType's rasteriser:
             // the op carries the face bytes and gid, and the renderer blits
             // the LCD/grayscale bitmap with pdfium's gamma table.
@@ -5193,25 +5181,45 @@ impl Interpreter {
                             bbox,
                             with_alpha(self.fill, self.fill_alpha),
                         );
-                    } else if let Some(snap) = glyph_snap {
-                        let key = GlyphOutlineKey {
-                            font: Arc::as_ptr(font) as *const () as usize,
-                            code,
-                            code_len: actual_len,
-                            linear: [
-                                glyph_to_user.a.to_bits(),
-                                glyph_to_user.b.to_bits(),
-                                glyph_to_user.c.to_bits(),
-                                glyph_to_user.d.to_bits(),
-                            ],
-                            font_size: self.core.text_state.font_size.to_bits(),
-                            h_scale: self.core.text_state.h_scale.to_bits(),
-                            rise: self.core.text_state.rise.to_bits(),
+                    } else if let Some(outline_snap) = (mode == 0)
+                        .then_some(glyph_index)
+                        .flatten()
+                        .map(|index| {
+                            let glyph = &self.core.page.glyphs[index];
+                            let origin = self.core.page.glyph_origin(index);
+                            let advance = self.core.page.glyph_advance(index);
+                            let size = self.core.page.styles[glyph.style as usize].font_size as f32
+                                / 1_000_000.0;
+                            let run = self.core.text_object;
+                            let key = GlyphOutlineKey {
+                                font: Arc::as_ptr(font) as *const () as usize,
+                                code,
+                                code_len: actual_len,
+                                linear: [
+                                    glyph_to_user.a.to_bits(),
+                                    glyph_to_user.b.to_bits(),
+                                    glyph_to_user.c.to_bits(),
+                                    glyph_to_user.d.to_bits(),
+                                ],
+                                font_size: self.core.text_state.font_size.to_bits(),
+                                h_scale: self.core.text_state.h_scale.to_bits(),
+                                rise: self.core.text_state.rise.to_bits(),
+                            };
+                            let outline = self.intern_glyph_outline(key, &pen.segments, origin);
+                            (origin, advance, size, run, outline)
+                        })
+                    {
+                        let (origin, advance, size, run, outline) = outline_snap;
+                        let snap = GlyphSnap {
+                            origin,
+                            advance,
+                            run,
+                            size,
+                            shape: outline.shape,
                         };
-                        let outline = self.intern_glyph_outline(key, &pen.segments, snap.origin);
                         self.push_op(DrawOp::GlyphPath {
                             outline,
-                            origin: snap.origin,
+                            origin,
                             bbox,
                             fill: Some(with_alpha(self.fill, self.fill_alpha)),
                             blend: self.blend,
