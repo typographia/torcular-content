@@ -4986,6 +4986,10 @@ impl Interpreter {
                     run: self.core.text_object,
                     size: self.core.page.styles[glyph.style as usize].font_size as f32
                         / 1_000_000.0,
+                    shape: glyph_shape_hash(
+                        &pen.segments,
+                        self.core.page.glyph_origin(index),
+                    ),
                 })
             });
             // Fill-only text can hand the glyph to FreeType's rasteriser:
@@ -28845,4 +28849,40 @@ mod page_group_tests {
         );
         assert!(matches!(list.ops.as_slice(), [DrawOp::Path { .. }]));
     }
+}
+
+
+/// Stable hash of a glyph outline normalised to its origin, for the
+/// renderer's glyph raster cache.  0 is reserved to mean "not cacheable".
+fn glyph_shape_hash(segments: &[PathSegment], origin: Point) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = rustc_hash::FxHasher::default();
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                hasher.write_u8(0);
+                hasher.write_i64(point.x.wrapping_sub(origin.x));
+                hasher.write_i64(point.y.wrapping_sub(origin.y));
+            }
+            PathSegment::LineTo(point) => {
+                hasher.write_u8(1);
+                hasher.write_i64(point.x.wrapping_sub(origin.x));
+                hasher.write_i64(point.y.wrapping_sub(origin.y));
+            }
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                hasher.write_u8(2);
+                for point in [control1, control2, to] {
+                    hasher.write_i64(point.x.wrapping_sub(origin.x));
+                    hasher.write_i64(point.y.wrapping_sub(origin.y));
+                }
+            }
+            PathSegment::Close => hasher.write_u8(3),
+        }
+    }
+    let value = hasher.finish();
+    if value == 0 { 1 } else { value }
 }
