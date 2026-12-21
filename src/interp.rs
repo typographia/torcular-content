@@ -2406,6 +2406,31 @@ impl Interpreter {
                 clip,
                 frame.clip_even_odd,
             );
+            if ops.is_empty() {
+                return;
+            }
+            // A rectangular clip around a single clip child whose whole path
+            // is inside the rectangle adds nothing: the inner clip already
+            // restricts every mark to its bbox.  Figure-heavy pages wrap each
+            // cell image in `re W n` around the silhouette clip.
+            if segments.is_empty() && ops.len() == 1 {
+                if let DrawOp::Clip {
+                    bbox: inner,
+                    stroke: None,
+                    ..
+                } = &ops[0]
+                {
+                    if clip.left <= inner.left
+                        && clip.bottom <= inner.bottom
+                        && clip.right >= inner.right
+                        && clip.top >= inner.top
+                    {
+                        let op = ops.pop().expect("checked one op");
+                        self.push_op(op);
+                        return;
+                    }
+                }
+            }
             DrawOp::Clip {
                 bbox: clip,
                 segments: segments.into(),
