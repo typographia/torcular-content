@@ -11,11 +11,13 @@ use rustc_hash::FxHashMap;
 pub mod a11y;
 pub mod actions;
 pub mod annotations;
+pub mod appearance;
 pub mod attachments;
 pub mod cmap;
 pub mod font;
 mod glyphnames_agl;
 pub mod forms;
+pub mod images;
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
@@ -34,6 +36,10 @@ pub mod structure;
 pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
+/// The XFA packet model, re-exported so hosts that already depend on
+/// content can read packets/datasets without a second dependency edge.
+pub use torcular_xfa;
+
 pub mod xfa_image_decode;
 pub mod xfa_marks;
 pub mod xfa_page;
@@ -54,6 +60,7 @@ pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};
 pub mod ocsp;
+mod errors;
 pub mod pubsec;
 pub mod signature;
 
@@ -72,10 +79,13 @@ pub use interp::{
     ImageCache,
     InterpretError, Interpreter,
 };
+pub use images::{page_images, ExtractedImage, ImageDecodeError, ImageError};
 pub use labels::{document_page_labels, PageLabel};
 pub use manifest::{document_manifest, Manifest, ManifestPage};
 pub use links::{document_links, Link, LinkTarget};
-pub use metadata::{document_metadata, DocumentMetadata};
+pub use metadata::{
+    document_metadata, parse_xmp, xmp_packet, DocumentMetadata, XmpMetadata,
+};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use regions::{
