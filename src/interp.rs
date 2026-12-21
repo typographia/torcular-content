@@ -14,7 +14,8 @@ use skrifa::outline::OutlinePen;
 use skrifa::MetadataProvider;
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_display::{
-    BlendMode, Bpc, ClipStroke, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace,
+    BlendMode, Bpc, ClipPoint, ClipStroke, DisplayList, DrawOp, GlyphOutline, GlyphSnap,
+    IccProfile, ImageColorSpace,
     ImageData, ImageFilter, InkPass, PathSegment, ShadingData, ShadingKind, ShadingSource,
     StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
 };
@@ -512,7 +513,7 @@ fn shading_ink_matches(icc: Option<&Arc<IccProfile>>, group: Option<&Arc<IccProf
 
 fn ink_pass_supported(ops: &[DrawOp], group: Option<&Arc<IccProfile>>) -> bool {
     ops.iter().all(|op| match op {
-        DrawOp::Path { .. } | DrawOp::Glyph { .. } => true,
+        DrawOp::Path { .. } | DrawOp::Glyph { .. } | DrawOp::GlyphPath { .. } => true,
         DrawOp::Clip { ops, .. } => ink_pass_supported(ops, group),
         DrawOp::Group { gray, ops, .. } => !*gray && ink_pass_supported(ops, group),
         DrawOp::Image { image, ink, .. } => ink.is_some() && image_ink_supported(image, group),
@@ -581,6 +582,20 @@ type PatternMaps = (
     BTreeMap<Vec<u8>, Arc<PatternData>>,
     BTreeMap<Vec<u8>, Arc<ShadingPatternData>>,
 );
+
+/// Cache key for a normalised glyph outline: same face, glyph code, text
+/// matrix linear part, font size, horizontal scale and rise produce the same
+/// page-relative outline.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphOutlineKey {
+    font: usize,
+    code: u32,
+    code_len: u8,
+    linear: [u64; 4],
+    font_size: u64,
+    h_scale: u64,
+    rise: u64,
+}
 
 struct Frame {
     clip: Option<Rect>,
@@ -796,6 +811,10 @@ pub struct Interpreter {
     /// `CPDF_StreamContentParser::SetCTMAtBeginningOfContent` and
     /// `CPDF_Pattern::pattern_to_form = /Matrix * parent_matrix`).
     pending_clip: Option<(Rect, Vec<PathSegment>, bool)>,
+    /// Shared normalised glyph outlines for this page, keyed by face/glyph/
+    /// transform.  Repeated characters point at one Arc instead of copying a
+    /// segment vector into every glyph op.
+    glyph_outlines: FxHashMap<GlyphOutlineKey, Arc<GlyphOutline>>,
     /// TJ adjustment accumulated since the last string item.  pdfium turns a
     /// sufficiently large positive gap into a generated space.
     pending_tj: Option<f64>,
@@ -1027,6 +1046,7 @@ impl Interpreter {
             page_content_ops: 0,
             soft_mask: None,
             pending_clip: None,
+            glyph_outlines: FxHashMap::default(),
             pending_tj: None,
             text_clip: Vec::new(),
             annotation_visibility: AnnotationVisibility::Screen,
@@ -2136,6 +2156,47 @@ impl Interpreter {
     /// form's operator list in beginGroup/endGroup, evaluator.js:567-582),
     /// so the wrapper goes here rather than around a span of the graphics
     /// state.
+    /// Returns the shared outline for `key`, normalising `segments`
+    /// (page-space micro-points) to `origin` and compact f32 page points.
+    fn intern_glyph_outline(
+        &mut self,
+        key: GlyphOutlineKey,
+        segments: &[PathSegment],
+        origin: Point,
+    ) -> Arc<GlyphOutline> {
+        if let Some(existing) = self.glyph_outlines.get(&key) {
+            return Arc::clone(existing);
+        }
+        let mut normalized = Vec::with_capacity(segments.len());
+        let point = |p: Point| ClipPoint {
+            x: (p.x.wrapping_sub(origin.x)) as f32 / 1_000_000.0,
+            y: (p.y.wrapping_sub(origin.y)) as f32 / 1_000_000.0,
+        };
+        for segment in segments {
+            normalized.push(match segment {
+                PathSegment::MoveTo(p) => PathSegment::MoveTo(point(*p)),
+                PathSegment::LineTo(p) => PathSegment::LineTo(point(*p)),
+                PathSegment::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } => PathSegment::CubicTo {
+                    control1: point(*control1),
+                    control2: point(*control2),
+                    to: point(*to),
+                },
+                PathSegment::Close => PathSegment::Close,
+            });
+        }
+        let outline = Arc::new(GlyphOutline {
+            segments: normalized,
+        });
+        if self.glyph_outlines.len() < 8192 {
+            self.glyph_outlines.insert(key, Arc::clone(&outline));
+        }
+        outline
+    }
+
     fn push_op(&mut self, op: DrawOp) {
         if self.hidden_depth > 0 || self.text_only {
             return;
@@ -2178,6 +2239,7 @@ impl Interpreter {
                 op,
                 DrawOp::Path { .. }
                     | DrawOp::Glyph { .. }
+                    | DrawOp::GlyphPath { .. }
                     | DrawOp::Clip { .. }
                     | DrawOp::Group { .. }
             )
@@ -5091,6 +5153,30 @@ impl Interpreter {
                             bbox,
                             with_alpha(self.fill, self.fill_alpha),
                         );
+                    } else if let Some(snap) = glyph_snap {
+                        let key = GlyphOutlineKey {
+                            font: Arc::as_ptr(font) as *const () as usize,
+                            code,
+                            code_len: actual_len,
+                            linear: [
+                                glyph_to_user.a.to_bits(),
+                                glyph_to_user.b.to_bits(),
+                                glyph_to_user.c.to_bits(),
+                                glyph_to_user.d.to_bits(),
+                            ],
+                            font_size: self.core.text_state.font_size.to_bits(),
+                            h_scale: self.core.text_state.h_scale.to_bits(),
+                            rise: self.core.text_state.rise.to_bits(),
+                        };
+                        let outline = self.intern_glyph_outline(key, &pen.segments, snap.origin);
+                        self.push_op(DrawOp::GlyphPath {
+                            outline,
+                            origin: snap.origin,
+                            bbox,
+                            fill: Some(with_alpha(self.fill, self.fill_alpha)),
+                            blend: self.blend,
+                            glyph: snap,
+                        });
                     } else {
                         self.push_op(DrawOp::Path {
                             segments: pen.segments.clone(),
@@ -5100,7 +5186,7 @@ impl Interpreter {
                             width: 0.0,
                             stroke_style: None,
                             even_odd: false,
-                            glyph: glyph_snap,
+                            glyph: None,
                             rect_aa: self.core.type3_char_depth > 0,
                             blend: self.blend,
                         });
@@ -5546,6 +5632,45 @@ pub fn page_rules(display: &DisplayList) -> torcular_layout::PageRules {
                                     push(from, *to, rules);
                                 }
                                 previous = Some(*to);
+                            }
+                            PathSegment::Close => previous = None,
+                        }
+                    }
+                }
+                DrawOp::GlyphPath {
+                    outline,
+                    origin,
+                    fill,
+                    ..
+                } => {
+                    if fill.is_none() {
+                        continue;
+                    }
+                    let map = |x: f32, y: f32| {
+                        Point::new(
+                            origin.x + (f64::from(x) * 1.0e6).round() as i64,
+                            origin.y + (f64::from(y) * 1.0e6).round() as i64,
+                        )
+                    };
+                    let mut previous: Option<torcular_layout::Point> = None;
+                    for segment in &outline.segments {
+                        match segment {
+                            PathSegment::MoveTo(point) => {
+                                previous = Some(map(point.x, point.y));
+                            }
+                            PathSegment::LineTo(point) => {
+                                let to = map(point.x, point.y);
+                                if let Some(from) = previous {
+                                    push(from, to, rules);
+                                }
+                                previous = Some(to);
+                            }
+                            PathSegment::CubicTo { to, .. } => {
+                                let to = map(to.x, to.y);
+                                if let Some(from) = previous {
+                                    push(from, to, rules);
+                                }
+                                previous = Some(to);
                             }
                             PathSegment::Close => previous = None,
                         }
@@ -20897,7 +21022,8 @@ JUST<<{justified}>>");
             .filter_map(|op| match op {
                 DrawOp::Path {
                     glyph: Some(glyph), ..
-                } => Some(*glyph),
+                }
+                | DrawOp::GlyphPath { glyph, .. } => Some(*glyph),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -24789,9 +24915,20 @@ end
             display_list.ops
         }
 
-        let segments_of = |ops: &[DrawOp]| match ops.first() {
-            Some(DrawOp::Path { segments, .. }) => segments.clone(),
-            _ => Vec::new(),
+        // Each entry is true for a Close segment, false otherwise.
+        let segments_of = |ops: &[DrawOp]| -> Vec<bool> {
+            match ops.first() {
+                Some(DrawOp::Path { segments, .. }) => segments
+                    .iter()
+                    .map(|segment| matches!(segment, PathSegment::Close))
+                    .collect(),
+                Some(DrawOp::GlyphPath { outline, .. }) => outline
+                    .segments
+                    .iter()
+                    .map(|segment| matches!(segment, PathSegment::Close))
+                    .collect(),
+                _ => Vec::new(),
+            }
         };
 
         // Droid's .notdef is a double box: two closed rectangles, ten segments.
@@ -24800,10 +24937,7 @@ end
         let segments = segments_of(&missing);
         assert_eq!(segments.len(), 10, "{segments:?}");
         assert_eq!(
-            segments
-                .iter()
-                .filter(|segment| matches!(segment, PathSegment::Close))
-                .count(),
+            segments.iter().filter(|is_close| **is_close).count(),
             2,
             "{segments:?}"
         );

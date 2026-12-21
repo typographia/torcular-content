@@ -318,7 +318,7 @@ fn collect_region_boxes(ops: &[DrawOp], page_area: f64, out: &mut Vec<RegionBox>
                 }
                 out.push(region);
             }
-            DrawOp::Glyph { .. } | DrawOp::GlyphRun { .. } => {}
+            DrawOp::Glyph { .. } | DrawOp::GlyphRun { .. } | DrawOp::GlyphPath { .. } => {}
         }
     }
 }
