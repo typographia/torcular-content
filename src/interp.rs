@@ -2407,9 +2407,6 @@ impl Interpreter {
                 clip,
                 frame.clip_even_odd,
             );
-            if ops.is_empty() {
-                return;
-            }
             // A rectangular clip around a single clip child whose whole path
             // is inside the rectangle adds nothing: the inner clip already
             // restricts every mark to its bbox.  Figure-heavy pages wrap each
