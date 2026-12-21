@@ -664,6 +664,173 @@ impl FontCache {
     }
 }
 
+/// Cross-page cache of parsed image XObjects.
+///
+/// An image XObject referenced from several pages is decompressed, colour
+/// resolved and parsed once; later pages reuse the `Arc<ImageData>`.  The key
+/// includes the page scope's default colour-space identities (pinned `Arc`s
+/// so their addresses cannot be reused) and the cache only accepts entries
+/// whose defaults are plain gray/RGB/CMYK/ICCBased spaces.  Bounded by entry
+/// count and total bytes (FIFO eviction); documents with an image carrying a
+/// resource-named colour space bypass the cache (its resolution depends on
+/// the resource dictionary).
+#[derive(Default)]
+pub struct ImageCache {
+    entries: Vec<ImageCacheEntry>,
+    bytes: usize,
+}
+
+const IMAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ENTRIES: usize = 256;
+const IMAGE_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone)]
+struct ImageCacheEntry {
+    key: ImageCacheKey,
+    image: Arc<ImageData>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct ProfileIdentity(Option<Arc<IccProfile>>);
+
+impl PartialEq for ProfileIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for ProfileIdentity {}
+impl std::hash::Hash for ProfileIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            None => 0usize.hash(state),
+            Some(profile) => (Arc::as_ptr(profile) as *const () as usize).hash(state),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DefaultSpaceIdentity {
+    tag: u8,
+    profile: ProfileIdentity,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImageCacheKey {
+    object: ObjectId,
+    gray: DefaultSpaceIdentity,
+    rgb: DefaultSpaceIdentity,
+    cmyk: DefaultSpaceIdentity,
+}
+
+fn default_space_identity(space: Option<&PdfColorSpace>, kind: u8) -> Option<DefaultSpaceIdentity> {
+    match space {
+        None => Some(DefaultSpaceIdentity {
+            tag: 0,
+            profile: ProfileIdentity(None),
+        }),
+        Some(PdfColorSpace::Gray { icc }) if kind == 1 => Some(DefaultSpaceIdentity {
+            tag: u8::from(icc.is_some()),
+            profile: ProfileIdentity(icc.clone()),
+        }),
+        Some(PdfColorSpace::Rgb { icc }) if kind == 3 => Some(DefaultSpaceIdentity {
+            tag: u8::from(icc.is_some()),
+            profile: ProfileIdentity(icc.clone()),
+        }),
+        Some(PdfColorSpace::Cmyk { icc }) if kind == 4 => Some(DefaultSpaceIdentity {
+            tag: u8::from(icc.is_some()),
+            profile: ProfileIdentity(icc.clone()),
+        }),
+        _ => None,
+    }
+}
+
+fn image_cache_key(object: ObjectId, defaults: &DefaultColorSpaces) -> Option<ImageCacheKey> {
+    Some(ImageCacheKey {
+        object,
+        gray: default_space_identity(defaults.gray.as_ref(), 1)?,
+        rgb: default_space_identity(defaults.rgb.as_ref(), 3)?,
+        cmyk: default_space_identity(defaults.cmyk.as_ref(), 4)?,
+    })
+}
+
+fn image_estimated_bytes(image: &ImageData) -> usize {
+    let mut bytes = std::mem::size_of::<ImageData>() + image.data.len();
+    if let Some(palette) = &image.palette {
+        bytes += palette.len() * 3;
+    }
+    if let Some(palette) = &image.cmyk_palette {
+        bytes += palette.len() * 4;
+    }
+    if let Some(palette) = &image.palette_src {
+        bytes += palette.len() * 4;
+    }
+    if let Some(ranges) = &image.mask_ranges {
+        bytes += ranges.len() * 8;
+    }
+    if let Some(decode) = &image.decode {
+        bytes += decode.len() * 4;
+    }
+    if let Some(matte) = &image.matte {
+        bytes += matte.len() * 4;
+    }
+    if let Some(smask) = &image.smask {
+        bytes += image_estimated_bytes(smask);
+    }
+    if let Some(mask) = &image.mask_image {
+        bytes += image_estimated_bytes(mask);
+    }
+    bytes
+}
+
+impl ImageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn get(&self, key: &ImageCacheKey) -> Option<Arc<ImageData>> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.key == key)
+            .map(|entry| Arc::clone(&entry.image))
+    }
+
+    fn insert(&mut self, key: ImageCacheKey, image: Arc<ImageData>) {
+        if self.entries.iter().any(|entry| entry.key == key) {
+            return;
+        }
+        let bytes = image_estimated_bytes(&image);
+        if bytes > IMAGE_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= IMAGE_CACHE_MAX_ENTRIES
+                || self.bytes.saturating_add(bytes) > IMAGE_CACHE_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes);
+        }
+        if self.bytes.saturating_add(bytes) > IMAGE_CACHE_BYTES {
+            return;
+        }
+        self.bytes += bytes;
+        self.entries.push(ImageCacheEntry {
+            key,
+            image,
+            bytes,
+        });
+    }
+}
+
 /// pdfium's `CalculateSpaceThreshold` width normalization.
 fn normalize_width_threshold(width: f64) -> f64 {
     if width < 300.0 {
@@ -881,7 +1048,38 @@ impl Interpreter {
         search: &crate::substitute::FontSearch,
         fonts: &mut FontCache,
     ) -> Self {
-        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, false, fonts)
+        Self::for_page_with_search_and_caches(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            search,
+            fonts,
+            &mut ImageCache::new(),
+        )
+    }
+
+    /// [`Interpreter::for_page_with_search_and_fonts`] with a bounded
+    /// cross-page image cache shared by the pages of one document.
+    pub fn for_page_with_search_and_caches(
+        doc: &Document,
+        page_id: ObjectId,
+        page_index: u32,
+        page_box: PageBox,
+        search: &crate::substitute::FontSearch,
+        fonts: &mut FontCache,
+        images: &mut ImageCache,
+    ) -> Self {
+        Self::for_page_in_mode(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            search,
+            false,
+            fonts,
+            images,
+        )
     }
 
     /// Builds a layout-only interpreter for text extraction.
@@ -934,7 +1132,16 @@ impl Interpreter {
         search: &crate::substitute::FontSearch,
         fonts: &mut FontCache,
     ) -> Self {
-        Self::for_page_in_mode(doc, page_id, page_index, page_box, search, true, fonts)
+        Self::for_page_in_mode(
+            doc,
+            page_id,
+            page_index,
+            page_box,
+            search,
+            true,
+            fonts,
+            &mut ImageCache::new(),
+        )
     }
 
     /// [`Interpreter::for_text_with_search_and_fonts`] that reuses a
@@ -947,7 +1154,15 @@ impl Interpreter {
         search: &crate::substitute::FontSearch,
         fonts: &mut FontCache,
     ) -> Self {
-        Self::for_page_in_mode_with_page(doc, page_id, page, search, true, fonts)
+        Self::for_page_in_mode_with_page(
+            doc,
+            page_id,
+            page,
+            search,
+            true,
+            fonts,
+            &mut ImageCache::new(),
+        )
     }
 
     fn for_page_in_mode(
@@ -958,6 +1173,7 @@ impl Interpreter {
         search: &crate::substitute::FontSearch,
         text_only: bool,
         font_cache: &mut FontCache,
+        image_cache: &mut ImageCache,
     ) -> Self {
         Self::for_page_in_mode_with_page(
             doc,
@@ -966,6 +1182,7 @@ impl Interpreter {
             search,
             text_only,
             font_cache,
+            image_cache,
         )
     }
 
@@ -976,8 +1193,10 @@ impl Interpreter {
         search: &crate::substitute::FontSearch,
         text_only: bool,
         font_cache: &mut FontCache,
+        image_cache: &mut ImageCache,
     ) -> Self {
-        let resources = page_resource_maps(doc, page_id, search, text_only, font_cache);
+        let resources =
+            page_resource_maps(doc, page_id, search, text_only, font_cache, image_cache);
         // Image-parse limits the page scope recorded while its XObjects were
         // decoded; form scopes add theirs when they are first entered.
         let image_notes = resources.notes.clone();
@@ -5545,6 +5764,7 @@ fn page_resource_maps(
     search: &crate::substitute::FontSearch,
     text_only: bool,
     font_cache: &mut FontCache,
+    image_cache: &mut ImageCache,
 ) -> ResourceMaps {
     let mut cache = ResourceCache::default();
     page_resource_dicts(doc, page_id)
@@ -5558,6 +5778,7 @@ fn page_resource_maps(
                 text_only,
                 &mut cache,
                 font_cache,
+                image_cache,
                 true,
             )
         })
@@ -5813,6 +6034,7 @@ fn extend_fonts_arc(
     search: &crate::substitute::FontSearch,
     fonts: &mut BTreeMap<Vec<u8>, Arc<Font>>,
     cache: &mut FontCache,
+    image_cache: &mut ImageCache,
     text_only: bool,
     build_type3_scopes: bool,
 ) {
@@ -5857,6 +6079,7 @@ fn extend_fonts_arc(
                     text_only,
                     &mut scope_cache,
                     cache,
+                    image_cache,
                     false,
                 );
                 let _ = font.type3_scope.set(Arc::new(maps));
@@ -5881,6 +6104,7 @@ fn extend_xobjects(
     names: &mut std::collections::BTreeMap<Vec<u8>, bool>,
     defaults: &DefaultColorSpaces,
     notes: &mut Vec<String>,
+    image_cache: &mut ImageCache,
 ) {
     let Ok(xobjects) = resource.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
         return;
@@ -5934,6 +6158,20 @@ fn extend_xobjects(
                 }
                 _ => None,
             };
+            let cache_key = if color_override.is_none() {
+                value
+                    .as_reference()
+                    .ok()
+                    .and_then(|id| image_cache_key(id, defaults))
+            } else {
+                None
+            };
+            if let Some(key) = cache_key.as_ref() {
+                if let Some(cached) = image_cache.get(key) {
+                    images.insert(name.to_vec(), cached);
+                    continue;
+                }
+            }
             if let Some(mut image) = image_data(doc, stream, defaults, color_override.as_ref()) {
                 // A multi-component Separation/DeviceN image's samples are
                 // tints, not RGB components, and the renderer's one-byte
@@ -5947,7 +6185,11 @@ fn extend_xobjects(
                         notes.push(format!("{name:?}: {note}"));
                     }
                 }
-                images.insert(name.to_vec(), Arc::new(image));
+                let image = Arc::new(image);
+                if let Some(key) = cache_key {
+                    image_cache.insert(key, Arc::clone(&image));
+                }
+                images.insert(name.to_vec(), image);
             }
         }
     }
@@ -6421,6 +6663,7 @@ fn build_resource_maps(
     text_only: bool,
     cache: &mut ResourceCache,
     font_cache: &mut FontCache,
+    image_cache: &mut ImageCache,
     build_type3_scopes: bool,
 ) -> ResourceMaps {
     let mut maps = ResourceMaps::default();
@@ -6430,6 +6673,7 @@ fn build_resource_maps(
         search,
         &mut maps.fonts,
         font_cache,
+        image_cache,
         text_only,
         build_type3_scopes,
     );
@@ -6458,6 +6702,7 @@ fn build_resource_maps(
             &mut xobject_names,
             &maps.default_color_spaces,
             &mut maps.notes,
+            image_cache,
         );
     } else {
         extend_xobjects(
@@ -6467,6 +6712,7 @@ fn build_resource_maps(
             &mut xobject_names,
             &maps.default_color_spaces,
             &mut maps.notes,
+            image_cache,
         );
     }
     maps.xobject_names = Arc::new(xobject_names);
@@ -6639,6 +6885,7 @@ fn form_data(
                     text_only,
                     cache,
                     &mut FontCache::default(),
+                    &mut ImageCache::new(),
                     true,
                 );
                 if intern {
@@ -20186,6 +20433,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 260_000_000, 630_000_000);
@@ -20234,6 +20482,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 260_000_000, 640_000_000);
@@ -20271,6 +20520,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -20311,6 +20561,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -20353,6 +20604,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -20537,6 +20789,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -20573,6 +20826,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 140_000_000, 640_000_000);
@@ -20679,6 +20933,7 @@ end
             &search,
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let metrics = Font::from_dict_with_search(
@@ -20724,6 +20979,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -20774,6 +21030,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -20917,6 +21174,7 @@ end
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 600_000_000, 300_000_000, 640_000_000);
@@ -21095,6 +21353,7 @@ JUST<<{justified}>>");
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
@@ -21140,6 +21399,7 @@ JUST<<{justified}>>");
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
@@ -21189,6 +21449,7 @@ JUST<<{justified}>>");
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
@@ -21231,6 +21492,7 @@ JUST<<{justified}>>");
             &crate::substitute::FontSearch::default(),
             false,
             &mut FontCache::new(),
+            &mut ImageCache::new(),
         )
         .fonts;
         let rect = Rect::new(100_000_000, 500_000_000, 220_000_000, 560_000_000);
@@ -24509,6 +24771,89 @@ end
         // The cm inside the hidden span still applies to later content.
         assert_eq!(bbox.left, 100_000_000);
         assert_eq!(bbox.right, 110_000_000);
+    }
+
+    #[test]
+    fn image_cache_reuses_an_xobject_across_pages() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![255, 0, 0],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im0" => image_id },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 10 0 0 10 10 10 cm /Im0 Do Q".to_vec(),
+        ));
+        let page1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let page2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page1), Object::Reference(page2)],
+                "Count" => 2,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let search = crate::substitute::FontSearch::default();
+        let mut fonts = FontCache::new();
+        let mut images = ImageCache::new();
+        let mut first = Interpreter::for_page_with_search_and_caches(
+            &doc,
+            page1,
+            1,
+            PageBox::default(),
+            &search,
+            &mut fonts,
+            &mut images,
+        );
+        first.run_page(&doc, page1).unwrap();
+        let (_layout, first_list) = first.finish_page();
+        let first_image = find_image(&first_list.ops).expect("page 1 image");
+
+        let mut second = Interpreter::for_page_with_search_and_caches(
+            &doc,
+            page2,
+            2,
+            PageBox::default(),
+            &search,
+            &mut fonts,
+            &mut images,
+        );
+        second.run_page(&doc, page2).unwrap();
+        let (_layout, second_list) = second.finish_page();
+        let second_image = find_image(&second_list.ops).expect("page 2 image");
+        assert!(
+            std::ptr::eq(first_image, second_image),
+            "cross-page image cache should reuse the parsed ImageData"
+        );
     }
 
     #[test]

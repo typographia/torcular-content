@@ -69,6 +69,7 @@ pub use signature::{
 };
 pub use interp::{
     fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
+    ImageCache,
     InterpretError, Interpreter,
 };
 pub use labels::{document_page_labels, PageLabel};
