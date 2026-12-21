@@ -2331,7 +2331,7 @@ impl Interpreter {
         } else if let Some(clip) = frame.clip {
             DrawOp::Clip {
                 bbox: clip,
-                segments: frame.clip_segments.unwrap_or_default(),
+                segments: frame.clip_segments.unwrap_or_default().into(),
                 even_odd: frame.clip_even_odd,
                 stroke: None,
                 ops: frame.ops,
@@ -4202,7 +4202,7 @@ impl Interpreter {
         }
         self.push_op(DrawOp::Clip {
             bbox: extent,
-            segments: segments.to_vec(),
+            segments: segments.to_vec().into(),
             even_odd: false,
             stroke: Some(Arc::new(ClipStroke {
                 width: self.stroke_width(),
