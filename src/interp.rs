@@ -2391,9 +2391,14 @@ impl Interpreter {
                 ops: frame.ops,
             }
         } else if let Some(clip) = frame.clip {
+            let segments = simplify_clip_segments(
+                frame.clip_segments.unwrap_or_default(),
+                clip,
+                frame.clip_even_odd,
+            );
             DrawOp::Clip {
                 bbox: clip,
-                segments: frame.clip_segments.unwrap_or_default().into(),
+                segments: segments.into(),
                 even_odd: frame.clip_even_odd,
                 stroke: None,
                 ops: frame.ops,
@@ -15914,6 +15919,67 @@ thread_local! {
     /// shadings) otherwise re-parses the LUT for every use.
     static ICC_MEMO: std::cell::RefCell<Vec<((u64, u64), Arc<IccProfile>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Weak store for image sample buffers.  Pages of one document re-read the
+    /// same image XObject into fresh `Arc<Vec<u8>>`s; the renderer's decoded
+    /// image cache keys on the buffer address, so sharing the `Arc` across
+    /// pages turns a re-decode into a cache hit and counts the bytes once.
+    static IMAGE_DATA_MEMO:
+        std::cell::RefCell<HashMap<(u64, u64), Vec<std::sync::Weak<Vec<u8>>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn image_data_key(data: &[u8]) -> (u64, u64) {
+    let mut first = 0xcbf2_9ce4_8422_2325u64;
+    let mut second = 0x9e37_79b9_7f4a_7c15u64;
+    let mut mix = |byte: u8| {
+        let value = u64::from(byte);
+        first = (first ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+        second = (second.rotate_left(7) ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for byte in data.iter().take(4096) {
+        mix(*byte);
+    }
+    if data.len() > 4096 {
+        for byte in &data[data.len() - 4096..] {
+            mix(*byte);
+        }
+    }
+    for byte in (data.len() as u64).to_le_bytes() {
+        mix(byte);
+    }
+    (first, second)
+}
+
+fn intern_image_data(data: Vec<u8>) -> Arc<Vec<u8>> {
+    if data.is_empty() {
+        return Arc::new(data);
+    }
+    let key = image_data_key(&data);
+    if let Some(existing) = IMAGE_DATA_MEMO.with(|memo| {
+        memo.borrow().get(&key).and_then(|entries| {
+            entries.iter().find_map(|weak| {
+                let arc = weak.upgrade()?;
+                (*arc == data).then_some(arc)
+            })
+        })
+    }) {
+        return existing;
+    }
+    let arc = Arc::new(data);
+    IMAGE_DATA_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= 2048 {
+            for entries in memo.values_mut() {
+                entries.retain(|weak| weak.strong_count() > 0);
+            }
+            memo.retain(|_, entries| !entries.is_empty());
+            if memo.len() >= 4096 {
+                memo.clear();
+            }
+        }
+        memo.entry(key).or_default().push(Arc::downgrade(&arc));
+    });
+    arc
 }
 
 fn icc_profile_key(data: &[u8], components: i64) -> (u64, u64) {
@@ -16400,7 +16466,7 @@ fn image_data_depth(
         bits_per_component,
         color_space,
         filter,
-        data: Arc::new(data),
+        data: intern_image_data(data),
         palette,
         palette_icc,
         palette_src,
@@ -16749,6 +16815,139 @@ fn transform_segments(segments: &mut [PathSegment], delta: Matrix) {
     }
 }
 
+/// A non-zero clip whose path contains an axis-aligned subpath covering the
+/// whole bounding box clips to that rectangle unless another subpath winds in
+/// the opposite direction and cuts a hole in it.  Content such as rounded
+/// image cells commonly writes `re` followed by the rounded outline in one
+/// path; the outline is redundant under the outer rectangle.
+fn simplify_clip_segments(
+    segments: Vec<PathSegment>,
+    bbox: Rect,
+    even_odd: bool,
+) -> Vec<PathSegment> {
+    if even_odd || segments.is_empty() || bbox.left >= bbox.right || bbox.bottom >= bbox.top {
+        return segments;
+    }
+    if clip_path_is_bbox_rect(&segments, bbox) {
+        Vec::new()
+    } else {
+        segments
+    }
+}
+
+fn clip_path_is_bbox_rect(segments: &[PathSegment], bbox: Rect) -> bool {
+    let corners = [
+        (bbox.left, bbox.bottom),
+        (bbox.right, bbox.bottom),
+        (bbox.right, bbox.top),
+        (bbox.left, bbox.top),
+    ];
+    let mut subpaths: Vec<&[PathSegment]> = Vec::new();
+    let mut start = 0usize;
+    for (index, segment) in segments.iter().enumerate() {
+        if index > start && matches!(segment, PathSegment::MoveTo(_)) {
+            subpaths.push(&segments[start..index]);
+            start = index;
+        }
+    }
+    subpaths.push(&segments[start..]);
+    let mut rect_sign = 0i8;
+    let mut others: Vec<&[PathSegment]> = Vec::new();
+    for subpath in subpaths {
+        if subpath_is_rect(subpath, &corners) {
+            let sign = f64::signum(subpath_area(subpath));
+            if sign != 0.0 {
+                rect_sign = if sign > 0.0 { 1 } else { -1 };
+                continue;
+            }
+        }
+        others.push(subpath);
+    }
+    if rect_sign == 0 {
+        return false;
+    }
+    for subpath in others {
+        let area = subpath_area(subpath);
+        if area != 0.0 {
+            let sign = if area > 0.0 { 1 } else { -1 };
+            if sign != rect_sign {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn subpath_is_rect(subpath: &[PathSegment], corners: &[(i64, i64); 4]) -> bool {
+    let mut points: Vec<(i64, i64)> = Vec::new();
+    for segment in subpath {
+        match segment {
+            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => points.push((p.x, p.y)),
+            PathSegment::CubicTo { .. } => return false,
+            PathSegment::Close => {}
+        }
+    }
+    if points.len() == 5 && points[0] == points[4] {
+        points.pop();
+    }
+    if points.len() != 4 {
+        return false;
+    }
+    corners.iter().all(|corner| points.contains(corner))
+}
+
+fn subpath_area(subpath: &[PathSegment]) -> f64 {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    let mut current = (0.0f64, 0.0f64);
+    for segment in subpath {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                current = (p.x as f64, p.y as f64);
+                points.push(current);
+            }
+            PathSegment::LineTo(p) => {
+                current = (p.x as f64, p.y as f64);
+                points.push(current);
+            }
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                let start = current;
+                let c1 = (control1.x as f64, control1.y as f64);
+                let c2 = (control2.x as f64, control2.y as f64);
+                let end = (to.x as f64, to.y as f64);
+                for step in 1..=8 {
+                    let t = step as f64 / 8.0;
+                    let u = 1.0 - t;
+                    let x = u * u * u * start.0
+                        + 3.0 * u * u * t * c1.0
+                        + 3.0 * u * t * t * c2.0
+                        + t * t * t * end.0;
+                    let y = u * u * u * start.1
+                        + 3.0 * u * u * t * c1.1
+                        + 3.0 * u * t * t * c2.1
+                        + t * t * t * end.1;
+                    points.push((x, y));
+                }
+                current = end;
+            }
+            PathSegment::Close => {}
+        }
+    }
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let mut area = 0.0;
+    for index in 0..points.len() {
+        let (x0, y0) = points[index];
+        let (x1, y1) = points[(index + 1) % points.len()];
+        area += x0 * y1 - x1 * y0;
+    }
+    area * 0.5
+}
+
 fn path_bbox(segments: &[PathSegment]) -> Rect {
     let mut points = Vec::new();
     for segment in segments {
@@ -16837,6 +17036,45 @@ fn transform_bbox(matrix: Matrix, left: f64, bottom: f64, right: f64, top: f64) 
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::{dictionary, Stream};
+
+    fn clip_rect_segments(left: i64, bottom: i64, right: i64, top: i64, clockwise: bool) -> Vec<PathSegment> {
+        let points = if clockwise {
+            [(left, bottom), (left, top), (right, top), (right, bottom)]
+        } else {
+            [(left, bottom), (right, bottom), (right, top), (left, top)]
+        };
+        let mut segments = vec![PathSegment::MoveTo(Point { x: points[0].0, y: points[0].1 })];
+        for point in &points[1..] {
+            segments.push(PathSegment::LineTo(Point { x: point.0, y: point.1 }));
+        }
+        segments.push(PathSegment::Close);
+        segments
+    }
+
+    #[test]
+    fn clip_rect_with_stray_point_simplifies_to_bbox_rect() {
+        let bbox = Rect { left: 0, bottom: 0, right: 100, top: 100 };
+        let mut segments = clip_rect_segments(0, 0, 100, 100, false);
+        segments.push(PathSegment::MoveTo(Point { x: 50, y: 50 }));
+        assert!(simplify_clip_segments(segments, bbox, false).is_empty());
+    }
+
+    #[test]
+    fn clip_rect_keeps_hole_with_opposite_winding() {
+        let bbox = Rect { left: 0, bottom: 0, right: 100, top: 100 };
+        let mut segments = clip_rect_segments(0, 0, 100, 100, false);
+        segments.extend(clip_rect_segments(25, 25, 75, 75, true));
+        let kept = simplify_clip_segments(segments, bbox, false);
+        assert!(!kept.is_empty());
+    }
+
+    #[test]
+    fn clip_rect_with_same_winding_inner_path_simplifies() {
+        let bbox = Rect { left: 0, bottom: 0, right: 100, top: 100 };
+        let mut segments = clip_rect_segments(0, 0, 100, 100, false);
+        segments.extend(clip_rect_segments(25, 25, 75, 75, false));
+        assert!(simplify_clip_segments(segments, bbox, false).is_empty());
+    }
 
     #[test]
     fn devicen_tint_transforms_reach_cmyk() {
