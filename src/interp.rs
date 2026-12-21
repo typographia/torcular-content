@@ -15972,24 +15972,32 @@ thread_local! {
 }
 
 fn image_data_key(data: &[u8]) -> (u64, u64) {
+    const PRIME1: u64 = 0x0000_0100_0000_01b3;
+    const PRIME2: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut first = 0xcbf2_9ce4_8422_2325u64;
     let mut second = 0x9e37_79b9_7f4a_7c15u64;
-    let mut mix = |byte: u8| {
-        let value = u64::from(byte);
-        first = (first ^ value).wrapping_mul(0x0000_0100_0000_01b3);
-        second = (second.rotate_left(7) ^ value).wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for byte in data.iter().take(4096) {
-        mix(*byte);
-    }
-    if data.len() > 4096 {
-        for byte in &data[data.len() - 4096..] {
-            mix(*byte);
+    let mut mix_block = |block: &[u8]| {
+        let (words, rest) = block.as_chunks::<8>();
+        for word in words {
+            let value = u64::from_ne_bytes(*word);
+            first = (first ^ value).wrapping_mul(PRIME1);
+            second = (second.rotate_left(13) ^ value).wrapping_mul(PRIME2);
         }
+        for &byte in rest {
+            let value = u64::from(byte);
+            first = (first ^ value).wrapping_mul(PRIME1);
+            second = (second.rotate_left(7) ^ value).wrapping_mul(PRIME2);
+        }
+    };
+    if data.len() <= 8192 {
+        mix_block(data);
+    } else {
+        mix_block(&data[..4096]);
+        mix_block(&data[data.len() - 4096..]);
     }
-    for byte in (data.len() as u64).to_le_bytes() {
-        mix(byte);
-    }
+    let length = data.len() as u64;
+    first = (first ^ length).wrapping_mul(PRIME1);
+    second = (second.rotate_left(17) ^ length).wrapping_mul(PRIME2);
     (first, second)
 }
 
