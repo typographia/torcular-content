@@ -1522,7 +1522,9 @@ impl Interpreter {
             self.push_frame_to_parent(frame);
         }
         let frame = self.frames.pop().expect("a base frame always exists");
-        DisplayList { ops: frame.ops }
+        let mut ops = frame.ops;
+        ops.shrink_to_fit();
+        DisplayList { ops }
     }
 
     fn build_form_display_list(&mut self, form: &FormData) -> Option<DisplayList> {
@@ -2264,6 +2266,12 @@ impl Interpreter {
             if frame.ops.len() >= Self::MAX_DISPLAY_LIST_OPS {
                 return;
             }
+            if frame.ops.is_empty() {
+                // Vec's first push allocates four elements (672 bytes for a
+                // DrawOp); a clip frame around a single mark is the common
+                // case on figure-heavy pages, so start with exact capacity.
+                frame.ops.reserve_exact(1);
+            }
             frame.ops.push(op);
         }
     }
@@ -2381,6 +2389,8 @@ impl Interpreter {
         if self.hidden_depth > 0 {
             return;
         }
+        let mut ops = frame.ops;
+        ops.shrink_to_fit();
         let op = if let Some(alpha) = frame.alpha {
             DrawOp::Group {
                 alpha,
@@ -2388,7 +2398,7 @@ impl Interpreter {
                 isolated: frame.isolated,
                 knockout: frame.knockout,
                 gray: frame.gray,
-                ops: frame.ops,
+                ops,
             }
         } else if let Some(clip) = frame.clip {
             let segments = simplify_clip_segments(
@@ -2401,11 +2411,11 @@ impl Interpreter {
                 segments: segments.into(),
                 even_odd: frame.clip_even_odd,
                 stroke: None,
-                ops: frame.ops,
+                ops,
             }
         } else {
             if let Some(parent) = self.frames.last_mut() {
-                parent.ops.extend(frame.ops);
+                parent.ops.extend(ops);
             }
             return;
         };
