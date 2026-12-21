@@ -1647,12 +1647,18 @@ impl Interpreter {
         let mut operations = Content::decode_iter_with_inline_colorspaces(content, &resolve);
         let mut drained = 0usize;
         let mut result = Ok(());
+        // No inline-image token means the resolver never records a space;
+        // skip its per-operation RefCell check on ordinary content streams.
+        let has_inline_images =
+            resolver.is_some() && content.windows(2).any(|window| window == b"BI");
         while let Some(item) = operations.next_into(&mut operands) {
-            if let Some(resolver) = resolver.as_ref() {
-                let spaces = resolver.spaces.borrow();
-                if spaces.len() > drained {
-                    self.inline_spaces.extend(spaces[drained..].iter().cloned());
-                    drained = spaces.len();
+            if has_inline_images {
+                if let Some(resolver) = resolver.as_ref() {
+                    let spaces = resolver.spaces.borrow();
+                    if spaces.len() > drained {
+                        self.inline_spaces.extend(spaces[drained..].iter().cloned());
+                        drained = spaces.len();
+                    }
                 }
             }
             match item {
@@ -3925,13 +3931,10 @@ impl Interpreter {
             (x + width, y + height),
             (x, y + height),
         ];
-        let mut transformed = Vec::with_capacity(4);
-        for (x, y) in points {
+        let mut transformed = [Point::new(0, 0); 4];
+        for (slot, (x, y)) in transformed.iter_mut().zip(points) {
             let (x, y) = self.core.ctm.apply_xy(x, y);
-            transformed.push(Point::new(
-                to_micro(x),
-                to_micro(y),
-            ));
+            *slot = Point::new(to_micro(x), to_micro(y));
         }
         self.path.push(PathSegment::MoveTo(transformed[0]));
         for point in &transformed[1..] {
@@ -3980,7 +3983,7 @@ impl Interpreter {
                     segments: segments.clone(),
                     bbox,
                     fill: None,
-                    stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                    stroke: Some(Box::new(with_alpha(self.stroke, self.stroke_alpha))),
                     width: self.stroke_width(),
                     stroke_style: self.stroke_style(),
                     even_odd,
@@ -3999,7 +4002,7 @@ impl Interpreter {
                     segments: segments.clone(),
                     bbox,
                     fill: None,
-                    stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                    stroke: Some(Box::new(with_alpha(self.stroke, self.stroke_alpha))),
                     width: self.stroke_width(),
                     stroke_style: self.stroke_style(),
                     even_odd,
@@ -4021,7 +4024,7 @@ impl Interpreter {
                     segments: segments.clone(),
                     bbox,
                     fill: None,
-                    stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                    stroke: Some(Box::new(with_alpha(self.stroke, self.stroke_alpha))),
                     width: self.stroke_width(),
                     stroke_style: self.stroke_style(),
                     even_odd,
@@ -4036,7 +4039,7 @@ impl Interpreter {
                 bbox,
                 fill: fill.then_some(with_alpha(self.fill, self.fill_alpha)),
                 stroke: (stroke && !stroke_patterned)
-                    .then(|| with_alpha(self.stroke, self.stroke_alpha)),
+                    .then(|| Box::new(with_alpha(self.stroke, self.stroke_alpha))),
                 width: self.stroke_width(),
                 stroke_style: self.stroke_style(),
                 even_odd,
@@ -5435,7 +5438,6 @@ impl Interpreter {
                         };
                         self.push_op(DrawOp::GlyphPath {
                             outline,
-                            origin,
                             bbox,
                             fill: Some(with_alpha(self.fill, self.fill_alpha)),
                             blend: self.blend,
@@ -5472,7 +5474,7 @@ impl Interpreter {
                         segments: pen.segments,
                         bbox,
                         fill: None,
-                        stroke: Some(with_alpha(self.stroke, self.stroke_alpha)),
+                        stroke: Some(Box::new(with_alpha(self.stroke, self.stroke_alpha))),
                         width: self.stroke_width(),
                         stroke_style: self.stroke_style(),
                         even_odd: false,
@@ -5905,13 +5907,14 @@ pub fn page_rules(display: &DisplayList) -> torcular_layout::PageRules {
                 }
                 DrawOp::GlyphPath {
                     outline,
-                    origin,
                     fill,
+                    glyph,
                     ..
                 } => {
                     if fill.is_none() {
                         continue;
                     }
+                    let origin = glyph.origin;
                     let map = |x: f32, y: f32| {
                         Point::new(
                             origin.x + (f64::from(x) * 1.0e6).round() as i64,
@@ -6100,8 +6103,8 @@ fn extend_fonts_arc(
 fn extend_xobjects(
     doc: &Document,
     resource: &torcular_syntax::Dictionary,
-    mut images: Option<&mut BTreeMap<Vec<u8>, Arc<ImageData>>>,
-    names: &mut std::collections::BTreeMap<Vec<u8>, bool>,
+    mut images: Option<&mut FxHashMap<Vec<u8>, Arc<ImageData>>>,
+    names: &mut FxHashMap<Vec<u8>, bool>,
     defaults: &DefaultColorSpaces,
     notes: &mut Vec<String>,
     image_cache: &mut ImageCache,
@@ -6693,7 +6696,7 @@ fn build_resource_maps(
             }
         }
     }
-    let mut xobject_names = std::collections::BTreeMap::new();
+    let mut xobject_names = FxHashMap::default();
     if text_only {
         extend_xobjects(
             doc,
@@ -12707,7 +12710,7 @@ pub(crate) struct ResourceMaps {
     color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     /// Device-space substitutions from this scope's `/ColorSpace` dictionary.
     default_color_spaces: DefaultColorSpaces,
-    images: BTreeMap<Vec<u8>, Arc<ImageData>>,
+    images: FxHashMap<Vec<u8>, Arc<ImageData>>,
     /// Every XObject entry of this scope with its classification (true =
     /// image), collected even in text-only mode where the image data itself
     /// is skipped.  Do uses the innermost scope that names the object: a
@@ -12715,7 +12718,7 @@ pub(crate) struct ResourceMaps {
     /// resources must not fall through to an unrelated outer form of the same
     /// name, while a page-level form name must not be mistaken for an image
     /// because some nested scope holds one.
-    xobject_names: Arc<std::collections::BTreeMap<Vec<u8>, bool>>,
+    xobject_names: Arc<FxHashMap<Vec<u8>, bool>>,
     extgstates: Arc<ExtGStateMap>,
     shadings: BTreeMap<Vec<u8>, Arc<ShadingData>>,
     patterns: BTreeMap<Vec<u8>, Arc<PatternData>>,
@@ -16008,14 +16011,11 @@ fn multi_component_device_n_space(
 ) -> Option<PdfColorSpace> {
     let object = color_space_override.or_else(|| stream.dict.get_deref(b"ColorSpace", doc).ok())?;
     let kind = match object {
-        Object::Name(name) => Some(name.clone()),
-        Object::Array(array) => array
-            .first()
-            .and_then(|first| first.as_name().ok())
-            .map(PdfName::from),
+        Object::Name(name) => Some(name.as_slice()),
+        Object::Array(array) => array.first().and_then(|first| first.as_name().ok()),
         _ => None,
     };
-    if !matches!(kind.as_deref(), Some(b"Separation" | b"DeviceN")) {
+    if !matches!(kind, Some(b"Separation" | b"DeviceN")) {
         return None;
     }
     let space = parse_color_space_with_defaults(doc, object, defaults)?;
@@ -16211,8 +16211,8 @@ thread_local! {
     /// image cache keys on the buffer address, so sharing the `Arc` across
     /// pages turns a re-decode into a cache hit and counts the bytes once.
     static IMAGE_DATA_MEMO:
-        std::cell::RefCell<HashMap<(u64, u64), Vec<std::sync::Weak<Vec<u8>>>>> =
-        std::cell::RefCell::new(HashMap::new());
+        std::cell::RefCell<FxHashMap<(u64, u64), Vec<std::sync::Weak<Vec<u8>>>>> =
+        std::cell::RefCell::new(FxHashMap::default());
 }
 
 fn image_data_key(data: &[u8]) -> (u64, u64) {
@@ -16263,12 +16263,16 @@ fn intern_image_data(data: Vec<u8>) -> Arc<Vec<u8>> {
     let arc = Arc::new(data);
     IMAGE_DATA_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if memo.len() >= 2048 {
+        // Only pay for dead-entry pruning when the map is actually full: a
+        // page with thousands of unique images hits this path once per clear,
+        // not on every insert.  16384 entries cover the largest image-dense
+        // page seen in the corpus without dropping live weak handles.
+        if memo.len() >= 16384 {
             for entries in memo.values_mut() {
                 entries.retain(|weak| weak.strong_count() > 0);
             }
             memo.retain(|_, entries| !entries.is_empty());
-            if memo.len() >= 4096 {
+            if memo.len() >= 16384 {
                 memo.clear();
             }
         }
@@ -16434,17 +16438,20 @@ fn image_data_depth(
             .and_then(|object| object.as_i64().ok())
             .unwrap_or(0)
             .clamp(0, 65535) as usize;
-        let lookup = array.get(3).and_then(|object| match object {
-            Object::String(data, _) => Some(data.to_vec()),
-            Object::Reference(id) => match doc.get_object(*id).ok()? {
-                Object::String(data, _) => Some(data.to_vec()),
-                Object::Stream(stream) => stream.get_plain_content().ok(),
-                _ => None,
-            },
-            Object::Stream(stream) => stream.get_plain_content().ok(),
+        let lookup_object = array
+            .get(3)
+            .and_then(|object| doc.dereference(object).ok())
+            .map(|(_, object)| object);
+        let lookup_storage;
+        let lookup: Option<&[u8]> = match lookup_object {
+            Some(Object::String(data, _)) => Some(data.as_slice()),
+            Some(Object::Stream(stream)) => {
+                lookup_storage = stream.get_plain_content().ok()?;
+                Some(lookup_storage.as_slice())
+            }
             _ => None,
-        });
-        if let Some(lookup) = lookup.as_deref() {
+        };
+        if let Some(lookup) = lookup {
             let entries = (high + 1).min(lookup.len() / base_components);
             // An ICC base space (RGB or a Separation/DeviceN/Indexed
             // alternate) converts the palette differently per intent/BPC, so
@@ -16453,45 +16460,56 @@ fn image_data_depth(
             let mut source_ok = policy_profile.is_some();
             let mut source_entries = policy_profile.as_ref().map(|_| Vec::with_capacity(entries));
             let mut colors = Vec::with_capacity(entries);
-            for index in 0..entries {
-                let offset = index * base_components;
-                // Palette bytes are sample values in the base space, so a
-                // Lab palette needs its L/a/b ranges (ISO 32000-1 Table 89)
-                // and a CalRGB palette its parametric transform.  Raw bytes
-                // are correct only for DeviceRGB.
-                let color = match &base_space {
-                    Some(base) => {
-                        let components = (0..base_components)
-                            .map(|component| {
-                                let (low, high) = base.decode_range(component);
-                                low + (high - low)
-                                    * (f32::from(lookup[offset + component]) / 255.0)
-                            })
-                            .collect::<Vec<_>>();
-                        if source_ok {
-                            match base.profile_components(&components) {
-                                Some(source) => {
-                                    if let Some(entries) = source_entries.as_mut() {
-                                        let mut entry = [0u8; 4];
-                                        for (slot, value) in entry.iter_mut().zip(source.iter()) {
-                                            *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if matches!(base_space, Some(PdfColorSpace::Rgb { icc: None })) {
+                for index in 0..entries {
+                    let offset = index * 3;
+                    colors.push([lookup[offset], lookup[offset + 1], lookup[offset + 2]]);
+                }
+            } else if matches!(base_space, Some(PdfColorSpace::Gray { icc: None })) {
+                for &value in lookup.iter().take(entries) {
+                    colors.push([value, value, value]);
+                }
+            } else {
+                for index in 0..entries {
+                    let offset = index * base_components;
+                    // Palette bytes are sample values in the base space, so a
+                    // Lab palette needs its L/a/b ranges (ISO 32000-1 Table 89)
+                    // and a CalRGB palette its parametric transform.  Raw bytes
+                    // are correct only for DeviceRGB.
+                    let color = match &base_space {
+                        Some(base) => {
+                            let components = (0..base_components)
+                                .map(|component| {
+                                    let (low, high) = base.decode_range(component);
+                                    low + (high - low)
+                                        * (f32::from(lookup[offset + component]) / 255.0)
+                                })
+                                .collect::<Vec<_>>();
+                            if source_ok {
+                                match base.profile_components(&components) {
+                                    Some(source) => {
+                                        if let Some(entries) = source_entries.as_mut() {
+                                            let mut entry = [0u8; 4];
+                                            for (slot, value) in entry.iter_mut().zip(source.iter()) {
+                                                *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                            }
+                                            entries.push(entry);
                                         }
-                                        entries.push(entry);
                                     }
+                                    None => source_ok = false,
                                 }
-                                None => source_ok = false,
                             }
+                            let rgba = base.to_rgba(&components);
+                            [
+                                (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                            ]
                         }
-                        let rgba = base.to_rgba(&components);
-                        [
-                            (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-                            (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-                            (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
-                        ]
-                    }
-                    None => [lookup[offset], lookup[offset + 1], lookup[offset + 2]],
-                };
-                colors.push(color);
+                        None => [lookup[offset], lookup[offset + 1], lookup[offset + 2]],
+                    };
+                    colors.push(color);
+                }
             }
             palette = Some(Arc::new(colors));
             // A CMYK base keeps its existing per-pass treatment
@@ -19131,7 +19149,7 @@ end
                     fills.push(*fill);
                 }
                 if let Some(stroke) = stroke {
-                    strokes.push(*stroke);
+                    strokes.push(**stroke);
                 }
             }
         }
@@ -19929,7 +19947,9 @@ end
         fn paths(ops: &[DrawOp], out: &mut Vec<(torcular_layout::Rect, Option<[f32; 4]>, Option<[f32; 4]>)>) {
             for op in ops {
                 match op {
-                    DrawOp::Path { bbox, fill, stroke, .. } => out.push((*bbox, *fill, *stroke)),
+                    DrawOp::Path { bbox, fill, stroke, .. } => {
+                        out.push((*bbox, *fill, stroke.as_deref().copied()))
+                    }
                     DrawOp::Group { ops, .. }
                     | DrawOp::CmykGroup { cmy: ops, .. }
                     | DrawOp::SoftMask { ops, .. }
@@ -20233,7 +20253,7 @@ end
                         segments,
                         ..
                     } if fill.is_some() => {
-                        return Some((*fill, *stroke, *width, path_bbox(segments)));
+                        return Some((*fill, stroke.as_deref().copied(), *width, path_bbox(segments)));
                     }
                     DrawOp::Clip { ops, .. } | DrawOp::Group { ops, .. } => {
                         if let Some(found) = find_filled(ops) {
