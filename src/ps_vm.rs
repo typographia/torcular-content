@@ -1105,8 +1105,14 @@ impl<G: Clone> Vm<G> {
     }
 
     /// Pushes an already compiled program without recompiling.
+    ///
+    /// The content digest is cached when the same shared program Arc is
+    /// pushed repeatedly (the Type 4 batch loop does this once per sample), so
+    /// batch shading does not re-hash the entire IR on every sample.
     pub fn push_compiled(&mut self, program: Arc<PsProgram>) {
-        self.program_digest = Some(program_digest(&program));
+        if self.program_digest.is_none() || !Arc::ptr_eq(&self.program, &program) {
+            self.program_digest = Some(program_digest(&program));
+        }
         self.program = program;
         let entry = self.program.entry();
         self.push_proc(entry, 1);
@@ -3774,5 +3780,17 @@ mod tests {
         cache.set_limits(1, 1 << 20);
         assert_eq!(cache.len(), 1);
         assert!(cache.bytes() > 0);
+    }
+
+    #[test]
+    fn type4_batch_reuses_digest_and_produces_values() {
+        let program = compile_program(&parse_ps_program("dup mul 1 add").expect("parse"));
+        let mut vm = Vm::new_type4();
+        let mut out = Vec::new();
+        for value in [2.0f32, -3.0, 0.5] {
+            vm.type4_sample_into(&program, &[value], 1, &mut out);
+        }
+        assert_eq!(out, vec![5.0, 10.0, 1.25]);
+        assert_eq!(vm.program_digest, Some(program_digest(&program)));
     }
 }

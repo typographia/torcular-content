@@ -24,6 +24,7 @@ pub struct OptimizeStats {
     pub windows_scanned: usize,
     pub windows_rewritten: usize,
     pub peephole_rewrites: usize,
+    pub constant_windows: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -798,6 +799,18 @@ fn fold_constant_peepholes(
 
 fn plan_peephole(slice: &[Inst], numbers: &NumberTable) -> Option<PeepholeAction> {
     let kind0 = slice.first()?.decode();
+    // Exch Dup Exch == Exch Dup (the trailing Exch swaps equal top values).
+    if slice.len() >= 3 {
+        if let (InstKind::Op(OpCode::Exch), InstKind::Op(OpCode::Dup), InstKind::Op(OpCode::Exch)) =
+            (kind0, slice[1].decode(), slice[2].decode())
+        {
+            return Some(PeepholeAction::Replace(
+                3,
+                [None, None],
+                [Some(OpCode::Exch), Some(OpCode::Dup)],
+            ));
+        }
+    }
     // Number a; Number b; Exch; Op(binary) -> folded constant.
     if slice.len() >= 4 {
         if let (
@@ -963,6 +976,13 @@ fn plan_peephole(slice: &[Inst], numbers: &NumberTable) -> Option<PeepholeAction
                 (OpCode::Dup, OpCode::Pop) | (OpCode::Exch, OpCode::Exch) => {
                     return Some(PeepholeAction::Remove(2));
                 }
+                (OpCode::Dup, OpCode::Exch) => {
+                    return Some(PeepholeAction::Replace(
+                        2,
+                        [None, None],
+                        [Some(OpCode::Dup), None],
+                    ));
+                }
                 (OpCode::Exch, OpCode::Add) | (OpCode::Exch, OpCode::Mul) => {
                     return Some(PeepholeAction::Replace(2, [None, None], [Some(b), None]));
                 }
@@ -971,6 +991,245 @@ fn plan_peephole(slice: &[Inst], numbers: &NumberTable) -> Option<PeepholeAction
         }
     }
     None
+}
+
+fn stack_int(value: f32) -> Option<i32> {
+    if value.is_finite() && value.fract() == 0.0 && (-1_000_000.0..=1_000_000.0).contains(&value) {
+        Some(value as i32)
+    } else {
+        None
+    }
+}
+
+/// Feeds one instruction into a purely-local constant stack.  Returns false
+/// when the instruction needs a value from the external operand stack or is
+/// not a foldable numeric/stack operator, leaving `stack` untouched.
+fn feed_constant_stack(kind: InstKind, stack: &mut Vec<f32>, numbers: &NumberTable) -> bool {
+    let snapshot = stack.clone();
+    let accepted = match kind {
+        InstKind::Number(id) => {
+            if let Some(value) = numbers.value(id) {
+                stack.push(value);
+                true
+            } else {
+                false
+            }
+        }
+        InstKind::Op(op) => match op {
+            OpCode::Dup => {
+                if let Some(&value) = stack.last() {
+                    stack.push(value);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpCode::Exch => {
+                if stack.len() >= 2 {
+                    let len = stack.len();
+                    stack.swap(len - 1, len - 2);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpCode::Pop => stack.pop().is_some(),
+            OpCode::Copy => {
+                if let Some(raw) = stack.pop() {
+                    if let Some(count) = stack_int(raw) {
+                        let count = count.max(0) as usize;
+                        if count == 0 {
+                            true
+                        } else if count <= stack.len() {
+                            let len = stack.len();
+                            stack.extend_from_within(len - count..);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            OpCode::Index => {
+                if let Some(raw) = stack.pop() {
+                    if let Some(index) = stack_int(raw) {
+                        let index = index.max(0) as usize;
+                        if index < stack.len() {
+                            let value = stack[stack.len() - 1 - index];
+                            stack.push(value);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            OpCode::Roll => {
+                if stack.len() >= 2 {
+                    let Some(shift) = stack_int(stack.pop().unwrap()) else {
+                        *stack = snapshot;
+                        return false;
+                    };
+                    let Some(count) = stack_int(stack.pop().unwrap()) else {
+                        *stack = snapshot;
+                        return false;
+                    };
+                    let count = count.max(0) as usize;
+                    if count == 0 {
+                        true
+                    } else if count <= stack.len() {
+                        let len = stack.len();
+                        stack[len - count..].rotate_right(shift.rem_euclid(count as i32) as usize);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ if is_foldable_unary(op) && !stack.is_empty() => {
+                let value = stack.pop().unwrap();
+                if let Some(result) = fold_unary(op, value) {
+                    stack.push(result);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ if is_foldable_binary(op) && stack.len() >= 2 => {
+                let rhs = stack.pop().unwrap();
+                let lhs = stack.pop().unwrap();
+                if let Some(result) = fold_binary(op, lhs, rhs) {
+                    stack.push(result);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !accepted {
+        *stack = snapshot;
+    }
+    accepted
+}
+
+fn flush_constant_window(
+    insts: &[Inst],
+    spans: &Option<Vec<SourceSpan>>,
+    keep_spans: bool,
+    numbers: &mut NumberTable,
+    stats: &mut OptimizeStats,
+    window_start: usize,
+    window_end: usize,
+    local: &mut Vec<f32>,
+    out_insts: &mut Vec<Inst>,
+    out_spans: &mut Vec<SourceSpan>,
+) {
+    let window_len = window_end - window_start;
+    if window_len == 0 {
+        return;
+    }
+    if local.len() < window_len {
+        let span = if keep_spans {
+            spans
+                .as_ref()
+                .and_then(|spans| spans.get(window_start).copied())
+                .unwrap_or(SourceSpan::UNKNOWN)
+        } else {
+            SourceSpan::UNKNOWN
+        };
+        for value in local.iter().copied() {
+            out_insts.push(Inst::number(numbers.intern(value)));
+            if keep_spans {
+                out_spans.push(span);
+            }
+        }
+        stats.constant_windows += 1;
+    } else {
+        for index in window_start..window_end {
+            out_insts.push(insts[index]);
+            if keep_spans {
+                out_spans.push(
+                    spans
+                        .as_ref()
+                        .and_then(|spans| spans.get(index).copied())
+                        .unwrap_or(SourceSpan::UNKNOWN),
+                );
+            }
+        }
+    }
+    local.clear();
+}
+
+fn fold_constant_windows(
+    insts: Vec<Inst>,
+    spans: Option<Vec<SourceSpan>>,
+    numbers: &mut NumberTable,
+    stats: &mut OptimizeStats,
+) -> (Vec<Inst>, Vec<SourceSpan>) {
+    let keep_spans = spans.is_some();
+    let mut out_insts = Vec::with_capacity(insts.len());
+    let mut out_spans = Vec::with_capacity(insts.len());
+    let mut local: Vec<f32> = Vec::new();
+    let mut window_start = 0usize;
+    let mut pc = 0usize;
+
+    while pc < insts.len() {
+        let mut candidate = local.clone();
+        if feed_constant_stack(insts[pc].decode(), &mut candidate, numbers) {
+            local = candidate;
+            pc += 1;
+            continue;
+        }
+        flush_constant_window(
+            &insts,
+            &spans,
+            keep_spans,
+            numbers,
+            stats,
+            window_start,
+            pc,
+            &mut local,
+            &mut out_insts,
+            &mut out_spans,
+        );
+        out_insts.push(insts[pc]);
+        if keep_spans {
+            out_spans.push(
+                spans
+                    .as_ref()
+                    .and_then(|spans| spans.get(pc).copied())
+                    .unwrap_or(SourceSpan::UNKNOWN),
+            );
+        }
+        pc += 1;
+        window_start = pc;
+    }
+    flush_constant_window(
+        &insts,
+        &spans,
+        keep_spans,
+        numbers,
+        stats,
+        window_start,
+        pc,
+        &mut local,
+        &mut out_insts,
+        &mut out_spans,
+    );
+    (out_insts, if keep_spans { out_spans } else { Vec::new() })
 }
 
 /// Runs equality saturation over every procedure and returns the optimized
@@ -1017,6 +1276,12 @@ pub fn optimize_program(program: &PsProgram) -> (PsProgram, OptimizeStats) {
             out_spans.push(orig_spans[pc]);
         }
         let (out_insts, out_spans) = fold_constant_peepholes(
+            out_insts,
+            if span_mode { Some(out_spans) } else { None },
+            &mut numbers,
+            &mut stats,
+        );
+        let (out_insts, out_spans) = fold_constant_windows(
             out_insts,
             if span_mode { Some(out_spans) } else { None },
             &mut numbers,
@@ -1247,6 +1512,70 @@ mod tests {
                     "source: {source} expected={left:?} actual={right:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn constant_stack_windows_fold_across_stack_operators() {
+        let cases: &[(&str, &[f32], usize)] = &[
+            ("2 dup dup mul mul", &[], 1),
+            ("2 dup mul dup mul", &[], 1),
+            ("1.5 cvi dup mul", &[], 1),
+            ("1 2 exch add", &[], 1),
+            ("5 4 3 2 1 roll", &[], 3),
+            ("5 4 3 2 -1 roll", &[], 3),
+            ("5 4 3 2 2 roll", &[], 3),
+            ("5 4 3 1 copy", &[], 4),
+            ("5 4 3 1 index", &[], 4),
+            ("5 4 3 5 1 roll", &[], 3),
+            ("2 pop 7", &[], 1),
+            ("2 pop", &[], 0),
+            ("1 dup 2 add mul", &[3.0], 1),
+            ("1 2 exch 3 add", &[], 2),
+        ];
+        for (source, inputs, outputs) in cases {
+            let original = program(source);
+            let (optimized, stats) = optimize_program(&original);
+            if source.contains("5 1 roll") {
+                assert_eq!(stats.constant_windows, 0, "source: {source}");
+                assert_eq!(optimized, original, "source: {source}");
+            } else {
+                assert!(
+                    stats.constant_windows + stats.peephole_rewrites + stats.windows_rewritten > 0,
+                    "source: {source}: {stats:?}"
+                );
+                assert!(
+                    optimized.instructions(optimized.entry()).count()
+                        < original.instructions(original.entry()).count(),
+                    "source: {source}"
+                );
+            }
+            let expected = eval_type4(&original, inputs, *outputs);
+            let actual = eval_type4(&optimized, inputs, *outputs);
+            assert_eq!(expected.len(), actual.len(), "source: {source}");
+            for (left, right) in expected.iter().zip(actual.iter()) {
+                assert!(
+                    same_float(*left, *right),
+                    "source: {source} expected={left:?} actual={right:?}"
+                );
+            }
+        }
+
+        for (source, inputs, outputs) in [
+            ("exch dup exch", &[1.0f32, 2.0f32][..], 2usize),
+            ("dup exch", &[3.0f32][..], 2usize),
+        ] {
+            let original = program(source);
+            let (optimized, stats) = optimize_program(&original);
+            assert!(stats.peephole_rewrites > 0, "source: {source}");
+            assert!(
+                optimized.instructions(optimized.entry()).count()
+                    < original.instructions(original.entry()).count(),
+                "source: {source}"
+            );
+            let expected = eval_type4(&original, inputs, outputs);
+            let actual = eval_type4(&optimized, inputs, outputs);
+            assert_eq!(expected, actual, "source: {source}");
         }
     }
 
