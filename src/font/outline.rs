@@ -181,15 +181,10 @@ impl Font {
         }
     }
 
-
     /// Face bytes, glyph id and hinting flag for the FreeType bitmap
     /// rasteriser.  Substitutes return their bundled/system face; embedded
     /// CFF faces without an sfnt wrapper return None.
-    pub fn render_face(
-        &self,
-        code: u32,
-        code_len: u8,
-    ) -> Option<(Arc<Vec<u8>>, u32, u32, bool)> {
+    pub fn render_face(&self, code: u32, code_len: u8) -> Option<(Arc<Vec<u8>>, u32, u32, bool)> {
         if self.type3 {
             return None;
         }
@@ -260,11 +255,7 @@ impl Font {
                 .filter(|name| !name.is_empty())
                 .cloned()
                 .or_else(|| substitute.type1_encoding_name(code))?;
-            let gid = torcular_freetype::glyph_index_by_name(
-                substitute.raw_data(),
-                index,
-                &name,
-            )?;
+            let gid = torcular_freetype::glyph_index_by_name(substitute.raw_data(), index, &name)?;
             return Some((substitute.face_data(), index, gid, false));
         }
         if let Some(font) = substitute.font_ref() {
@@ -608,5 +599,4 @@ impl Font {
             }
         }
     }
-
 }

@@ -41,10 +41,7 @@ impl Interpreter {
         let x = number(operands, index)?;
         let y = number(operands, index + 1)?;
         let (x, y) = self.core.ctm.apply_xy(x, y);
-        Some(Point::new(
-            to_micro(x),
-            to_micro(y),
-        ))
+        Some(Point::new(to_micro(x), to_micro(y)))
     }
 
     /// Remembers the user→page matrix in force when the path starts.  The
@@ -288,8 +285,14 @@ impl Interpreter {
                     full.f as f32,
                 ];
                 shading.kind = ShadingKind::Axial {
-                    start: [(f64::from(start[0]) * 1_000_000.0) as f32, (f64::from(start[1]) * 1_000_000.0) as f32],
-                    end: [(f64::from(end[0]) * 1_000_000.0) as f32, (f64::from(end[1]) * 1_000_000.0) as f32],
+                    start: [
+                        (f64::from(start[0]) * 1_000_000.0) as f32,
+                        (f64::from(start[1]) * 1_000_000.0) as f32,
+                    ],
+                    end: [
+                        (f64::from(end[0]) * 1_000_000.0) as f32,
+                        (f64::from(end[1]) * 1_000_000.0) as f32,
+                    ],
                 };
                 (Arc::new(shading), bbox, None, None)
             }
@@ -310,9 +313,15 @@ impl Interpreter {
                     full.f as f32,
                 ];
                 shading.kind = ShadingKind::Radial {
-                    start: [(f64::from(start[0]) * 1_000_000.0) as f32, (f64::from(start[1]) * 1_000_000.0) as f32],
+                    start: [
+                        (f64::from(start[0]) * 1_000_000.0) as f32,
+                        (f64::from(start[1]) * 1_000_000.0) as f32,
+                    ],
                     start_radius: (f64::from(*start_radius) * 1_000_000.0) as f32,
-                    end: [(f64::from(end[0]) * 1_000_000.0) as f32, (f64::from(end[1]) * 1_000_000.0) as f32],
+                    end: [
+                        (f64::from(end[0]) * 1_000_000.0) as f32,
+                        (f64::from(end[1]) * 1_000_000.0) as f32,
+                    ],
                     end_radius: (f64::from(*end_radius) * 1_000_000.0) as f32,
                 };
                 (Arc::new(shading), bbox, None, None)
@@ -770,9 +779,7 @@ impl Interpreter {
                 page.styles[page.glyphs[span.start - 1].style as usize].text_object;
             let previous_start = page.glyphs[..span.start]
                 .iter()
-                .rposition(|glyph| {
-                    page.styles[glyph.style as usize].text_object != previous_object
-                })
+                .rposition(|glyph| page.styles[glyph.style as usize].text_object != previous_object)
                 .map_or(0, |index| index + 1);
             let previous_text = page.glyphs[previous_start..span.start]
                 .iter()
@@ -964,8 +971,8 @@ impl Interpreter {
             threshold /= 2.0;
         }
         if threshold == 0.0 {
-            threshold =
-                normalize_width_threshold(Self::char_width_units(font, code)) * font_size_h / 1000.0;
+            threshold = normalize_width_threshold(Self::char_width_units(font, code)) * font_size_h
+                / 1000.0;
         }
         threshold > 0.0 && spacing >= threshold
     }
@@ -1051,9 +1058,7 @@ impl Interpreter {
         let rise_device = if self.core.text_state.rise == 0.0 {
             0
         } else {
-            to_micro(
-                text_to_user.apply_xy(0.0, self.core.text_state.rise).1 - text_to_user.f,
-            )
+            to_micro(text_to_user.apply_xy(0.0, self.core.text_state.rise).1 - text_to_user.f)
         };
         let mcid = self
             .mcid_stack
@@ -1139,7 +1144,8 @@ impl Interpreter {
         if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
             let code_len = usize::from(font.code_len.max(1));
             for chunk in bytes.chunks(code_len) {
-                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
+                let (dx, dy) =
+                    self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
                 let de = dx * text_to_user.a + dy * text_to_user.c;
                 let df = dx * text_to_user.b + dy * text_to_user.d;
                 text_to_user.e += de;
@@ -1149,7 +1155,8 @@ impl Interpreter {
             }
         } else {
             for chunk in font.code_chunks(bytes) {
-                let (dx, dy) = self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
+                let (dx, dy) =
+                    self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
                 let de = dx * text_to_user.a + dy * text_to_user.c;
                 let df = dx * text_to_user.b + dy * text_to_user.d;
                 text_to_user.e += de;
@@ -1247,8 +1254,7 @@ impl Interpreter {
                 }
                 crate::font::TextPiece::Gap(advance) => {
                     let dx = advance / 1000.0 * size + word_spacing;
-                    self.core.text_matrix =
-                        Matrix::translate(dx, 0.0).then(self.core.text_matrix);
+                    self.core.text_matrix = Matrix::translate(dx, 0.0).then(self.core.text_matrix);
                 }
             }
         }
@@ -1404,8 +1410,8 @@ impl Interpreter {
         // Zero-size text and invisible glyphs are still valid PDF, but the
         // layout records no glyph for them (`MIN_TEXT_SIZE`), so the
         // painting path must not address a phantom entry.
-        let glyph_index = (self.core.page.glyphs.len() > glyphs_before)
-            .then(|| self.core.page.glyphs.len() - 1);
+        let glyph_index =
+            (self.core.page.glyphs.len() > glyphs_before).then(|| self.core.page.glyphs.len() - 1);
         // `ActualText` is positioned at the first glyph of the marked
         // span.  Capture that origin before the text matrix advances.
         if let Some(Some(span)) = self.marked_stack.last_mut() {
@@ -1499,13 +1505,18 @@ impl Interpreter {
                         Some(substitute) if substitute.type1_program().is_some() => {
                             // synthetic_bold carries the requested weight for a
                             // face that is not itself bold.
-                            if substitute.synthetic_bold { 700 } else { 400 }
+                            if substitute.synthetic_bold {
+                                700
+                            } else {
+                                400
+                            }
                         }
                         _ => 0,
                     };
                     let mm_width = if mm_weight > 0 {
                         let advance = self.core.page.glyph_advance(index).x as f64 / 1_000_000.0;
-                        let size = self.core.page.styles[self.core.page.glyphs[index].style as usize]
+                        let size = self.core.page.styles
+                            [self.core.page.glyphs[index].style as usize]
                             .font_size as f64
                             / 1_000_000.0;
                         if size > 0.0 {
@@ -1553,10 +1564,8 @@ impl Interpreter {
                             bbox,
                             with_alpha(self.fill, self.fill_alpha),
                         );
-                    } else if let Some(outline_snap) = (mode == 0)
-                        .then_some(glyph_index)
-                        .flatten()
-                        .map(|index| {
+                    } else if let Some(outline_snap) =
+                        (mode == 0).then_some(glyph_index).flatten().map(|index| {
                             let glyph = &self.core.page.glyphs[index];
                             let origin = self.core.page.glyph_origin(index);
                             let advance = self.core.page.glyph_advance(index);
@@ -1638,6 +1647,6 @@ impl Interpreter {
                 }
             }
         }
-            (dx, dy)
-}
+        (dx, dy)
+    }
 }

@@ -8,6 +8,13 @@ repository = "https://github.com/typographia/torcular-content"
 rust-version = "1.89"
 
 [features]
+# The shared IR/wasm JIT is optional but enabled by default; --no-default-features
+# builds the VM without wasm-encoder.
+default = ["ps-jit"]
+# Legacy tree-walking Type 4 interpreter.  Deprecated; off by default so the
+# old evaluator is completely stripped unless explicitly enabled for
+# comparison/testing.
+interp = []
 # Bundle the Noto Serif CJK SC faces (SimSun/STKaiti/NSimSun substitution
 # class, ~47MB of OFL-licensed CFF) into the binary.  Native builds only:
 # the wasm target stays lean and relies on host fonts.

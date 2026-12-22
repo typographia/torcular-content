@@ -34,9 +34,7 @@ impl Font {
             let target = ch.encode_utf8(&mut buffer);
             for code in 0u32..=255 {
                 let matches = match self.decode_text(code, code_len) {
-                    DecodedText::Char(candidate) => {
-                        candidate.encode_utf8(&mut [0u8; 4]) == target
-                    }
+                    DecodedText::Char(candidate) => candidate.encode_utf8(&mut [0u8; 4]) == target,
                     DecodedText::Shared(text) => text.as_ref() == &*target,
                     DecodedText::Owned(text) => text.as_str() == &*target,
                     DecodedText::Unmapped => false,
@@ -74,7 +72,9 @@ impl Font {
                     .position(|&candidate| u32::from(candidate) == gid)
                     .map(|cid| cid as u32)?,
             };
-            if code <= u32::from(u16::MAX) && self.glyph_id(&face, code, self.code_len.max(1)) == Some(gid) {
+            if code <= u32::from(u16::MAX)
+                && self.glyph_id(&face, code, self.code_len.max(1)) == Some(gid)
+            {
                 return Some(code);
             }
         }

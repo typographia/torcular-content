@@ -112,8 +112,7 @@ impl Font {
             .iter()
             .find(|entry| entry.code_len == self.code_len.max(1))
             .or_else(|| entries.first())?;
-        (entry.code_len != 0 && entry.code_len <= 4)
-            .then_some((entry.source_code, entry.code_len))
+        (entry.code_len != 0 && entry.code_len <= 4).then_some((entry.source_code, entry.code_len))
     }
 
     /// Encodes `text` back into this font's character codes.  Simple fonts
@@ -347,9 +346,8 @@ impl Font {
                 }
             }
         }
-        let normalize = |value: &str| -> String {
-            value.chars().filter(|ch| !ch.is_whitespace()).collect()
-        };
+        let normalize =
+            |value: &str| -> String { value.chars().filter(|ch| !ch.is_whitespace()).collect() };
         normalize(&decoded) == normalize(text)
     }
 
@@ -359,7 +357,12 @@ impl Font {
     /// one ToUnicode destination), and the reverse map's first entry can be
     /// the wrong variant.  Among the codes that decode to `ch`, pick the one
     /// whose width matches `advance_pt` at `size_pt`.
-    pub fn pick_code_for_char(&self, ch: char, advance_pt: Option<f64>, size_pt: f64) -> Option<u32> {
+    pub fn pick_code_for_char(
+        &self,
+        ch: char,
+        advance_pt: Option<f64>,
+        size_pt: f64,
+    ) -> Option<u32> {
         let mut candidates: Vec<u32> = Vec::new();
         if let Some(map) = &self.to_unicode {
             let mut units = [0u16; 2];
@@ -393,5 +396,4 @@ impl Font {
         }
         candidates.first().copied()
     }
-
 }

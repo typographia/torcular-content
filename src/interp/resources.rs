@@ -107,7 +107,8 @@ pub(crate) fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTree
         return (states, BTreeSet::new());
     };
     if config
-        .get_opt(b"BaseState").and_then(|object| object.as_name().ok())
+        .get_opt(b"BaseState")
+        .and_then(|object| object.as_name().ok())
         .is_some_and(|state| state == b"OFF")
     {
         for value in states.values_mut() {
@@ -148,7 +149,8 @@ pub(crate) fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTree
             if let Some(dict) = dict {
                 index += 1;
                 let event = dict
-                    .get_opt(b"Event").and_then(|object| object.as_name().ok())
+                    .get_opt(b"Event")
+                    .and_then(|object| object.as_name().ok())
                     .unwrap_or(b"View");
                 if event != b"View" {
                     continue;
@@ -212,7 +214,8 @@ pub(crate) fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTree
             None => true,
             Some(Object::Name(name)) => name == b"View" || name == b"All",
             Some(Object::Array(items)) => items.iter().any(|item| {
-                item.as_name().is_ok_and(|name| name == b"View" || name == b"All")
+                item.as_name()
+                    .is_ok_and(|name| name == b"View" || name == b"All")
             }),
             _ => true,
         };
@@ -250,7 +253,10 @@ pub(crate) fn ocg_visibility(doc: &Document) -> (BTreeMap<ObjectId, bool>, BTree
     (states, hidden_names)
 }
 
-pub(crate) fn collect_property_ids(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, ObjectId> {
+pub(crate) fn collect_property_ids(
+    doc: &Document,
+    page_id: ObjectId,
+) -> BTreeMap<Vec<u8>, ObjectId> {
     let mut ids = BTreeMap::new();
     for resource in page_resource_dicts(doc, page_id) {
         let Ok(properties) = resource
@@ -325,7 +331,10 @@ pub(crate) fn extend_properties(
     }
 }
 
-pub(crate) fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&torcular_syntax::Dictionary> {
+pub(crate) fn page_resource_dicts(
+    doc: &Document,
+    page_id: ObjectId,
+) -> Vec<&torcular_syntax::Dictionary> {
     // The nearest /Resources dictionary wins as a whole (pdfium
     // CPDF_PageObjectHolder::GetResources).  pdf.js merges per
     // category/name instead; that is a registered disagreement and a repair
@@ -351,7 +360,9 @@ pub(crate) fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&tor
                 _ => {}
             }
         }
-        current = page.get_opt(b"Parent").and_then(|object| object.as_reference().ok());
+        current = page
+            .get_opt(b"Parent")
+            .and_then(|object| object.as_reference().ok());
     }
     Vec::new()
 }
@@ -368,17 +379,13 @@ pub fn page_rules(display: &DisplayList) -> torcular_layout::PageRules {
         let dx = (b.x - a.x).abs();
         let dy = (b.y - a.y).abs();
         if dy <= PT * 3 / 2 && dx >= PT * 3 {
-            rules.horizontal.push((
-                a.x.min(b.x),
-                a.x.max(b.x),
-                (a.y + b.y) / 2,
-            ));
+            rules
+                .horizontal
+                .push((a.x.min(b.x), a.x.max(b.x), (a.y + b.y) / 2));
         } else if dx <= PT * 3 / 2 && dy >= PT * 3 {
-            rules.vertical.push((
-                a.y.min(b.y),
-                a.y.max(b.y),
-                (a.x + b.x) / 2,
-            ));
+            rules
+                .vertical
+                .push((a.y.min(b.y), a.y.max(b.y), (a.x + b.x) / 2));
         }
     }
 
@@ -516,7 +523,10 @@ pub(crate) fn extend_fonts(
             _ => None,
         };
         if let Some(dict) = dict {
-            fonts.insert(name.to_vec(), Font::from_dict_with_search(doc, dict, search));
+            fonts.insert(
+                name.to_vec(),
+                Font::from_dict_with_search(doc, dict, search),
+            );
         }
     }
 }
@@ -621,7 +631,10 @@ pub(crate) fn extend_xobjects(
     notes: &mut Vec<String>,
     image_cache: &mut ImageCache,
 ) {
-    let Ok(xobjects) = resource.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
+    let Ok(xobjects) = resource
+        .get_deref(b"XObject", doc)
+        .and_then(Object::as_dict)
+    else {
         return;
     };
     for (name, value) in xobjects.iter() {
@@ -638,7 +651,8 @@ pub(crate) fn extend_xobjects(
         };
         let is_image = stream
             .dict
-            .get_opt(b"Subtype").and_then(|object| object.as_name().ok())
+            .get_opt(b"Subtype")
+            .and_then(|object| object.as_name().ok())
             .is_some_and(|subtype| subtype == b"Image");
         names.insert(name.to_vec(), is_image);
         if !is_image {
@@ -811,45 +825,45 @@ pub(crate) fn extend_extgstates(
                 .map(Some)
         });
         let soft_mask_specified = dict.has(b"SMask");
-        let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only {
+        let (soft_mask, soft_mask_luminosity, soft_mask_transfer, soft_mask_backdrop) = if text_only
+        {
             // A soft mask only affects pixels; skipping it also avoids
             // decoding the mask form's images during text extraction.
             (None, true, None, None)
         } else {
-            dict
-            .get_deref(b"SMask", doc)
-            .and_then(Object::as_dict)
-            .ok()
-            .map(|mask| {
-                let luminosity = mask
-                    .get_deref(b"S", doc)
-                    .and_then(Object::as_name)
-                    .map(|name| name == b"Luminosity")
-                    .unwrap_or(true);
-                let form = mask
-                    .get_deref(b"G", doc)
-                    .and_then(Object::as_stream)
-                    .ok()
-                    .and_then(|stream| form_data(doc, stream, 0, search, false, cache))
-                    .map(|mut form| {
-                        // A mask form without /Resources takes the page's
-                        // resources, not the resources of the stream that
-                        // set /SMask (ISO 32000-1 7.8.3; pdfium LoadSMask,
-                        // cpdf_renderstatus.cpp:1509-1511).
-                        form.page_fallback = !form.own_resources;
-                        form
-                    });
-                let transfer = mask
-                    .get_opt(b"TR2")
-                    .or_else(|| mask.get_opt(b"TR"))
-                    .and_then(|object| parse_function(doc, object));
-                // An alpha mask clears to transparent; a luminosity mask is
-                // cleared to /BC, default opaque black (pdfium
-                // cpdf_renderstatus.cpp:1531-1536,1604-1638).
-                let backdrop = luminosity.then(|| soft_mask_backdrop(doc, mask));
-                (form, luminosity, transfer, backdrop)
-            })
-            .unwrap_or((None, true, None, None))
+            dict.get_deref(b"SMask", doc)
+                .and_then(Object::as_dict)
+                .ok()
+                .map(|mask| {
+                    let luminosity = mask
+                        .get_deref(b"S", doc)
+                        .and_then(Object::as_name)
+                        .map(|name| name == b"Luminosity")
+                        .unwrap_or(true);
+                    let form = mask
+                        .get_deref(b"G", doc)
+                        .and_then(Object::as_stream)
+                        .ok()
+                        .and_then(|stream| form_data(doc, stream, 0, search, false, cache))
+                        .map(|mut form| {
+                            // A mask form without /Resources takes the page's
+                            // resources, not the resources of the stream that
+                            // set /SMask (ISO 32000-1 7.8.3; pdfium LoadSMask,
+                            // cpdf_renderstatus.cpp:1509-1511).
+                            form.page_fallback = !form.own_resources;
+                            form
+                        });
+                    let transfer = mask
+                        .get_opt(b"TR2")
+                        .or_else(|| mask.get_opt(b"TR"))
+                        .and_then(|object| parse_function(doc, object));
+                    // An alpha mask clears to transparent; a luminosity mask is
+                    // cleared to /BC, default opaque black (pdfium
+                    // cpdf_renderstatus.cpp:1531-1536,1604-1638).
+                    let backdrop = luminosity.then(|| soft_mask_backdrop(doc, mask));
+                    (form, luminosity, transfer, backdrop)
+                })
+                .unwrap_or((None, true, None, None))
         };
         let line_width = dict
             .get_deref(b"LW", doc)
@@ -1189,7 +1203,12 @@ pub(crate) fn extend_forms(
         let Some(stream) = stream else {
             continue;
         };
-        if stream.dict.get_opt(b"Subtype").and_then(|object| object.as_name().ok()) != Some(b"Form") {
+        if stream
+            .dict
+            .get_opt(b"Subtype")
+            .and_then(|object| object.as_name().ok())
+            != Some(b"Form")
+        {
             continue;
         }
         if let Some(mut form) = form_data(doc, stream, depth, search, text_only, cache) {
@@ -1273,14 +1292,7 @@ pub(crate) fn build_resource_maps(
         );
     }
     let mut extgstates = ExtGStateMap::default();
-    extend_extgstates(
-        doc,
-        resource,
-        search,
-        &mut extgstates,
-        text_only,
-        cache,
-    );
+    extend_extgstates(doc, resource, search, &mut extgstates, text_only, cache);
     maps.extgstates = Arc::new(extgstates);
     extend_properties(doc, resource, &mut maps.properties);
     extend_forms(
@@ -1353,7 +1365,8 @@ pub(crate) fn form_data(
         .filter(|group| {
             group
                 .get_deref(b"S", doc)
-                .and_then(Object::as_name).is_ok_and(|subtype| subtype == b"Transparency")
+                .and_then(Object::as_name)
+                .is_ok_and(|subtype| subtype == b"Transparency")
         })
         .map(|group| {
             let isolated = group

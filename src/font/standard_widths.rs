@@ -497,7 +497,10 @@ pub(crate) fn parse_cid_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u3
     map
 }
 
-pub(crate) fn parse_vertical_widths(doc: &Document, widths: &[Object]) -> BTreeMap<u32, (f64, f64, f64)> {
+pub(crate) fn parse_vertical_widths(
+    doc: &Document,
+    widths: &[Object],
+) -> BTreeMap<u32, (f64, f64, f64)> {
     let mut map = BTreeMap::new();
     let mut index = 0;
     while index + 1 < widths.len() {

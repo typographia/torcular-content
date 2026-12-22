@@ -318,10 +318,10 @@ pub use type3::*;
 pub use type3_path::*;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod type3_differences_tests;
-#[cfg(test)]
 mod differences_base_suppression_tests;
 #[cfg(test)]
 mod notdef_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod type3_differences_tests;

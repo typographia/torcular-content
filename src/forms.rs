@@ -666,9 +666,7 @@ fn walk_field(
                     .and_then(|dict| dict.get_opt(b"S"))
                     .and_then(|object| object.as_name().ok())
                     .is_some_and(|name| name == b"SubmitForm");
-                is_submit.then(|| id.unwrap_or_else(|| {
-                    object_id.unwrap_or((0, 0))
-                }))
+                is_submit.then(|| id.unwrap_or_else(|| object_id.unwrap_or((0, 0))))
             }),
         object_id,
         default_appearance: merged.default_appearance.clone(),
@@ -791,9 +789,6 @@ fn read_actions(document: &Document, dict: &Dictionary) -> FieldActions {
 /// paragraph/line breaks kept as newlines.  This is a display helper, not a
 /// full XML parser; the raw markup stays available on FormField::rich_text.
 pub fn rich_text_plain(markup: &str) -> String {
-
-
-
     let mut out = String::new();
     let mut chars = markup.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
@@ -1140,15 +1135,9 @@ fn encode_fdf(values: &[(String, Option<String>)]) -> Vec<u8> {
         }
     }
     let mut out: Vec<(u32, String)> = Vec::new();
-    out.push((
-        1,
-        "<< /Type /Catalog /FDF 2 0 R >>".to_string(),
-    ));
+    out.push((1, "<< /Type /Catalog /FDF 2 0 R >>".to_string()));
     let fields_ref = format!("[{fields}]");
-    out.push((
-        2,
-        format!("<< /Fields {fields_ref} >>"),
-    ));
+    out.push((2, format!("<< /Fields {fields_ref} >>")));
     let mut file: Vec<u8> = Vec::new();
     file.extend_from_slice(b"%FDF-1.2\n%\xe2\xe3\xcf\xd3\n");
     let mut offsets: Vec<(u32, usize)> = Vec::new();
@@ -1747,8 +1736,8 @@ mod submit_tests {
             "S" => "SubmitForm",
             "F" => Object::string_literal(b"https://example.test/submit".to_vec()),
         };
-        let request = build_submit_request(&document, &Object::Dictionary(action))
-            .expect("submit request");
+        let request =
+            build_submit_request(&document, &Object::Dictionary(action)).expect("submit request");
         assert_eq!(request.url, "https://example.test/submit");
         assert_eq!(request.content_type, "application/vnd.fdf");
         let body = String::from_utf8_lossy(&request.body);
@@ -1768,8 +1757,8 @@ mod submit_tests {
             "F" => "https://example.test/submit",
             "Format" => "HTML",
         };
-        let request = build_submit_request(&document, &Object::Dictionary(action))
-            .expect("submit request");
+        let request =
+            build_submit_request(&document, &Object::Dictionary(action)).expect("submit request");
         assert_eq!(request.content_type, "application/x-www-form-urlencoded");
         let body = String::from_utf8_lossy(&request.body);
         assert_eq!(body, "customer=Acme");
@@ -1782,12 +1771,15 @@ mod submit_tests {
             "S" => "SubmitForm",
             "Format" => "XFDF",
         };
-        let request = build_submit_request(&document, &Object::Dictionary(action))
-            .expect("submit request");
+        let request =
+            build_submit_request(&document, &Object::Dictionary(action)).expect("submit request");
         assert_eq!(request.content_type, "application/xml");
         let body = String::from_utf8_lossy(&request.body);
         assert!(body.contains("<xfdf"), "{body}");
-        assert!(body.contains("<field name=\"customer\"><value>Acme</value></field>"), "{body}");
+        assert!(
+            body.contains("<field name=\"customer\"><value>Acme</value></field>"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -1798,10 +1790,9 @@ mod submit_tests {
     }
 }
 
-
 #[cfg(test)]
 mod name_tree_regression_tests {
-    use torcular_syntax::lopdf::{dictionary, Document, Object, Destination};
+    use torcular_syntax::lopdf::{dictionary, Destination, Document, Object};
 
     // Fuzz crash-5bbf3b1c: a name-tree value that is a dict WITHOUT /D
     // panicked the parse (DictKey("D") unwrap).  Malformed entries must
@@ -1955,7 +1946,10 @@ mod rich_text_tests {
         });
         document.trailer.set("Root", catalog);
         let fields = document_form_fields(&document);
-        let rich = fields.iter().find(|field| field.name == "rt").expect("field");
+        let rich = fields
+            .iter()
+            .find(|field| field.name == "rt")
+            .expect("field");
         assert_eq!(
             rich.rich_text.as_deref(),
             Some("<body><p>Hello <b>PubSec</b></p></body>")

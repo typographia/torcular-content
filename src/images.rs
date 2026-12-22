@@ -14,9 +14,7 @@ use torcular_display::{Bpc, ImageRasterizer};
 use torcular_syntax::lopdf::Stream;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
-use crate::interp::{
-    image_xobject_data, parse_default_color_spaces, DefaultColorSpaces,
-};
+use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
 use crate::page::PageTreeError;
 
 /// Why one image XObject could not be decoded to RGBA8.
@@ -166,7 +164,8 @@ impl Walker<'_> {
                 .and_then(|object| object.as_name().ok());
             match subtype {
                 Some(b"Image") => {
-                    let image = self.extract(&String::from_utf8_lossy(name), stream, resources, &defaults);
+                    let image =
+                        self.extract(&String::from_utf8_lossy(name), stream, resources, &defaults);
                     self.images.push(image);
                 }
                 Some(b"Form") => {
@@ -319,11 +318,7 @@ mod tests {
     use torcular_syntax::lopdf::{dictionary, ObjectId};
     use torcular_syntax::Dictionary as PdfDictionary;
 
-    fn finish_page(
-        doc: &mut Document,
-        resources: Object,
-        content: Vec<u8>,
-    ) -> ObjectId {
+    fn finish_page(doc: &mut Document, resources: Object, content: Vec<u8>) -> ObjectId {
         let pages_id = doc.new_object_id();
         let content_id = doc.add_object(Stream::new(dictionary! {}, content));
         let page_id = doc.add_object(dictionary! {
@@ -491,7 +486,12 @@ mod tests {
         let form = form_image(&mut doc, false);
         let resources = xobject_resources(
             &mut doc,
-            vec![("ImRgb", rgb), ("ImIdx", indexed), ("ImMask", mask), ("Fm", form)],
+            vec![
+                ("ImRgb", rgb),
+                ("ImIdx", indexed),
+                ("ImMask", mask),
+                ("Fm", form),
+            ],
         );
         let page = finish_page(&mut doc, resources, b"".to_vec());
 
@@ -517,7 +517,10 @@ mod tests {
         assert!(mask.is_mask);
         // Pixel-exact decoding (stencil paint, /SMask alpha) is covered where
         // the codec lives; here the walk and the metadata are what matter.
-        assert_eq!(rgba(mask).len(), mask.width as usize * mask.height as usize * 4);
+        assert_eq!(
+            rgba(mask).len(),
+            mask.width as usize * mask.height as usize * 4
+        );
 
         let form = images.iter().find(|image| image.name == "FIm").unwrap();
         assert_eq!((form.width, form.height), (1, 1));

@@ -18,8 +18,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use torcular_layout::{LayoutPage, PageBox, Rect};
 use torcular_display::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
+use torcular_layout::{LayoutPage, PageBox, Rect};
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
 use torcular_xfa::image::{image_placement, jpeg_dpi, png_dpi};
@@ -1946,8 +1946,15 @@ mod tests {
         );
         let (document, page_id) =
             document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
-        let pages = layout_xfa_pages(&document, page_id, &FontSearch::bundled(), false, true, false)
-            .expect("xfa pages");
+        let pages = layout_xfa_pages(
+            &document,
+            page_id,
+            &FontSearch::bundled(),
+            false,
+            true,
+            false,
+        )
+        .expect("xfa pages");
         assert_eq!(pages.len(), 2);
         let texts = |page: &torcular_xfa::layout::XfaLayoutPage| {
             page.items
@@ -2072,7 +2079,9 @@ mod tests {
             "{}/../../../refs/engines/pdfium/testing/resources/embedder_tests/xfa_image_edit_agg.png",
             env!("CARGO_MANIFEST_DIR")
         );
-        let Ok(golden_bytes) = std::fs::read(&golden_path) else { return; };
+        let Ok(golden_bytes) = std::fs::read(&golden_path) else {
+            return;
+        };
         let decoder = png::Decoder::new(std::io::Cursor::new(golden_bytes));
         let mut reader = decoder.read_info().expect("golden info");
         let mut buffer = vec![0; reader.output_buffer_size().expect("golden size")];
@@ -2133,10 +2142,8 @@ mod tests {
             r#"<image contentType="image/jpg" aspect="width" hAlign="center" vAlign="middle">"#,
         );
         assert_ne!(patched, template, "fixture carries the image element");
-        let (document, page_id) = document_with_template(
-            &patched,
-            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
-        );
+        let (document, page_id) =
+            document_with_template(&patched, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
         let render = layout_xfa_page(
             &document,
             page_id,
@@ -2522,7 +2529,6 @@ mod tests {
             render.warnings
         );
     }
-
 
     // 2x2 red placeholder (template) vs 4x4 blue image (form packet).
     const PLACEHOLDER_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9Uz/2Q==";

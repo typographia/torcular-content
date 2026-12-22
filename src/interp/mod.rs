@@ -12,13 +12,12 @@ use std::sync::Arc;
 
 use skrifa::outline::OutlinePen;
 use skrifa::MetadataProvider;
-use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_display::{
     BlendMode, Bpc, ClipPoint, ClipStroke, DisplayList, DrawOp, GlyphOutline, GlyphSnap,
-    IccProfile, ImageColorSpace,
-    ImageData, ImageFilter, InkPass, PathSegment, ShadingData, ShadingKind, ShadingSource,
-    StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
+    IccProfile, ImageColorSpace, ImageData, ImageFilter, InkPass, PathSegment, ShadingData,
+    ShadingKind, ShadingSource, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
 };
+use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::decode_text_string;
 use torcular_syntax::lopdf::dictionary;
@@ -252,7 +251,11 @@ pub(crate) const SHADING_SOURCE_PIXEL_LIMIT: usize = 1 << 20;
 /// Re-converts an ICC shading's stops/pixels and background for the current
 /// intent/BPC when the parse-time values (intent 0, BPC off) are not what the
 /// state asks for.  The Arc in the resource cache is never mutated.
-pub(crate) fn shading_with_policy(shading: &ShadingData, intent: u8, bpc: Bpc) -> Option<ShadingData> {
+pub(crate) fn shading_with_policy(
+    shading: &ShadingData,
+    intent: u8,
+    bpc: Bpc,
+) -> Option<ShadingData> {
     let Some(source) = shading.source.as_ref() else {
         return Some(shading.clone());
     };
@@ -487,7 +490,10 @@ pub(crate) fn image_ink_supported(image: &ImageData, group: Option<&Arc<IccProfi
         )
 }
 
-pub(crate) fn shading_ink_matches(icc: Option<&Arc<IccProfile>>, group: Option<&Arc<IccProfile>>) -> bool {
+pub(crate) fn shading_ink_matches(
+    icc: Option<&Arc<IccProfile>>,
+    group: Option<&Arc<IccProfile>>,
+) -> bool {
     match (icc, group) {
         // Device CMYK is already the group's space (ISO 32000-1 11.7.2).
         (None, _) => true,
@@ -661,13 +667,16 @@ fn font_cache_bytes(font: &Font) -> usize {
             .iter()
             .map(|name| name.capacity() + 24)
             .sum::<usize>()
-        + font.type3_charprocs.values().map(|proc| proc.len() + 24).sum::<usize>();
+        + font
+            .type3_charprocs
+            .values()
+            .map(|proc| proc.len() + 24)
+            .sum::<usize>();
     std::mem::size_of::<Font>()
         + font.base_name.len()
         + font.widths.capacity() * std::mem::size_of::<f64>()
         + font.cid_widths.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<f64>())
-        + font.vertical_widths.len()
-            * (std::mem::size_of::<u32>() + 3 * std::mem::size_of::<f64>())
+        + font.vertical_widths.len() * (std::mem::size_of::<u32>() + 3 * std::mem::size_of::<f64>())
         + font.font_data.as_ref().map_or(0, |data| data.capacity())
         + font.type1_data.as_ref().map_or(0, |data| data.capacity())
         + font.cid_to_gid.as_ref().map_or(0, |map| map.capacity() * 2)
@@ -879,11 +888,7 @@ impl ImageCache {
             return;
         }
         self.bytes += bytes;
-        self.entries.push(ImageCacheEntry {
-            key,
-            image,
-            bytes,
-        });
+        self.entries.push(ImageCacheEntry { key, image, bytes });
     }
 }
 
@@ -1062,7 +1067,6 @@ pub struct Interpreter {
     pub(crate) dash_offset: f32,
 }
 
-
 mod api;
 mod appearance;
 mod color;
@@ -1082,14 +1086,14 @@ pub use text::*;
 pub use util::*;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod sampled_function_tests;
-#[cfg(test)]
 mod cal_rgb_tests;
-#[cfg(test)]
-mod icc_space_tests;
 #[cfg(test)]
 mod form_scope_tests;
 #[cfg(test)]
+mod icc_space_tests;
+#[cfg(test)]
 mod page_group_tests;
+#[cfg(test)]
+mod sampled_function_tests;
+#[cfg(test)]
+mod tests;

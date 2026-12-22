@@ -8,10 +8,7 @@ pub(crate) fn unit_square_segments(ctm: Matrix) -> Vec<PathSegment> {
     let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
     let mut points = corners.iter().map(|(x, y)| {
         let (px, py) = ctm.apply_xy(*x, *y);
-        Point::new(
-            to_micro(px),
-            to_micro(py),
-        )
+        Point::new(to_micro(px), to_micro(py))
     });
     let first = points.next().expect("four corners");
     let mut segments = vec![PathSegment::MoveTo(first)];
@@ -100,10 +97,7 @@ impl GlyphPen {
         let (x, y) = self
             .matrix
             .apply_xy(f64::from(x) * self.x_scale, f64::from(y) + self.rise);
-        Point::new(
-            to_micro(x),
-            to_micro(y),
-        )
+        Point::new(to_micro(x), to_micro(y))
     }
 
     pub(crate) fn line(&mut self, x: f32, y: f32) {
@@ -150,10 +144,7 @@ impl OutlinePen for GlyphPen {
 }
 
 pub(crate) fn micro_point(x: f64, y: f64) -> Point {
-    Point::new(
-        to_micro(x),
-        to_micro(y),
-    )
+    Point::new(to_micro(x), to_micro(y))
 }
 
 pub(crate) fn circle_segments(cx: f64, cy: f64, radius: f64, clockwise: bool) -> Vec<PathSegment> {
@@ -203,7 +194,10 @@ pub(crate) fn circle_segments(cx: f64, cy: f64, radius: f64, clockwise: bool) ->
 /// The page-space region where an axial/radial shading is defined when both
 /// `/Extend` entries are false.  Outside this region the `/Background` colour
 /// (or nothing) is painted.
-pub(crate) fn shading_domain_segments(kind: &ShadingKind, matrix: Matrix) -> Option<Vec<PathSegment>> {
+pub(crate) fn shading_domain_segments(
+    kind: &ShadingKind,
+    matrix: Matrix,
+) -> Option<Vec<PathSegment>> {
     match kind {
         ShadingKind::Axial { start, end } => {
             let (sx, sy) = matrix.apply_xy(f64::from(start[0]), f64::from(start[1]));
@@ -354,7 +348,9 @@ fn clip_path_is_bbox_rect(segments: &[PathSegment], bbox: Rect) -> bool {
     let mut start = 0usize;
     let mut index = 0usize;
     while index <= segments.len() {
-        if index == segments.len() || (index > start && matches!(segments[index], PathSegment::MoveTo(_))) {
+        if index == segments.len()
+            || (index > start && matches!(segments[index], PathSegment::MoveTo(_)))
+        {
             if !(start == rect_start && index == rect_end) {
                 let area = subpath_signed_area(&segments[start..index]);
                 if area != 0.0 {
@@ -422,7 +418,11 @@ fn subpath_signed_area(subpath: &[PathSegment]) -> f64 {
     let mut previous: Option<(f64, f64)> = None;
     let mut current = (0.0f64, 0.0f64);
     let mut count = 0usize;
-    let mut add = |point: (f64, f64), area: &mut f64, first: &mut (f64, f64), previous: &mut Option<(f64, f64)>, count: &mut usize| {
+    let mut add = |point: (f64, f64),
+                   area: &mut f64,
+                   first: &mut (f64, f64),
+                   previous: &mut Option<(f64, f64)>,
+                   count: &mut usize| {
         if let Some((px, py)) = *previous {
             *area += px * point.1 - point.0 * py;
         } else {
@@ -598,5 +598,9 @@ pub(crate) fn glyph_shape_hash(segments: &[PathSegment], origin: Point) -> u64 {
         }
     }
     let value = hasher.finish();
-    if value == 0 { 1 } else { value }
+    if value == 0 {
+        1
+    } else {
+        value
+    }
 }

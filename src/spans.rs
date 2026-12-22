@@ -195,9 +195,9 @@ fn operand_start(data: &[u8], keyword_at: usize, count: usize) -> usize {
                 if start > 0 && data[start - 1] == b'/' {
                     start -= 1;
                 }
-                let is_number = data[start..at].iter().all(|byte| {
-                    byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.')
-                });
+                let is_number = data[start..at]
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.'));
                 let is_name = data[start] == b'/';
                 if !is_number && !is_name {
                     // A bare-letter token is a keyword, not an operand:
@@ -217,7 +217,10 @@ fn operand_start(data: &[u8], keyword_at: usize, count: usize) -> usize {
 }
 
 fn is_delimiter(b: u8) -> bool {
-    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%') || is_white(b)
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    ) || is_white(b)
 }
 
 /// Lexes one already-decoded content stream and reports its text-object byte
@@ -848,7 +851,10 @@ mod tests {
             .map(|range| String::from_utf8_lossy(&data[range.clone()]).to_string())
             .collect::<Vec<_>>()
             .join(" | ");
-        assert_eq!(removed, "/F1 11 Tf | 1 2 Td | (x) Tj", "colour op must NOT be in the removal set");
+        assert_eq!(
+            removed, "/F1 11 Tf | 1 2 Td | (x) Tj",
+            "colour op must NOT be in the removal set"
+        );
         assert_eq!(spans.stray_show_ops.len(), 0);
         assert_eq!(spans.inline_object_show_ops.len(), 0);
     }

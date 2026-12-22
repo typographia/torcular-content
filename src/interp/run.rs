@@ -1,7 +1,7 @@
 //! Page/annotation/form execution: setup, streaming, groups, ink passes and finish.
 
-use super::*;
 use super::util::{glyph_shape_hash, simplify_clip_segments};
+use super::*;
 
 impl Interpreter {
     pub fn run(&mut self, content: &[u8]) -> Result<(), InterpretError> {
@@ -56,7 +56,6 @@ impl Interpreter {
     /// space under a /CS /DeviceCMYK page), so wrap_page_group appends them
     /// after the page's group.
     pub fn run_annotations(
-
         &mut self,
         doc: &Document,
         page_id: ObjectId,
@@ -125,7 +124,10 @@ impl Interpreter {
             // pdfium's GenerateTextAP enlarges a /Text annotation to 20x20
             // for its generated icon (cpdf_generateap.cpp:1239-1243); the
             // placement and the /Rect clip follow that box.
-            if annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok()) == Some(b"Text")
+            if annotation
+                .get_opt(b"Subtype")
+                .and_then(|object| object.as_name().ok())
+                == Some(b"Text")
                 && !has_normal_appearance(doc, annotation)
             {
                 rect = Rect::new(
@@ -437,7 +439,11 @@ impl Interpreter {
     /// cell of a tiling pattern (rendered once, then replicated) or the form
     /// of a soft mask.  `run_form_with_ctm` handles the form's `/BBox` clip,
     /// `/Group` buffering and nested resource stack.
-    pub(crate) fn build_form_display_list_at(&mut self, form: &FormData, ctm: Matrix) -> Option<DisplayList> {
+    pub(crate) fn build_form_display_list_at(
+        &mut self,
+        form: &FormData,
+        ctm: Matrix,
+    ) -> Option<DisplayList> {
         let saved_frames = std::mem::replace(
             &mut self.frames,
             vec![Frame {
@@ -539,7 +545,12 @@ impl Interpreter {
     /// glyph position, then the text matrix and CTM.  A CharProc that sets its
     /// own colour, line width or pattern therefore comes out as written
     /// instead of being flattened to one path in the text colour.
-    pub(crate) fn run_type3_char(&mut self, font: &Arc<Font>, code: u32, text_to_user: Matrix) -> bool {
+    pub(crate) fn run_type3_char(
+        &mut self,
+        font: &Arc<Font>,
+        code: u32,
+        text_to_user: Matrix,
+    ) -> bool {
         if self.type3_depth >= MAX_TYPE3_RUN_DEPTH {
             return false;
         }
@@ -804,11 +815,7 @@ impl Interpreter {
                 // the fallback - then record the two ink passes that let the
                 // RGB rasteriser compute the subtractive blend.  A mark
                 // without a CMYK tint makes the passes unusable.
-                let normal = self.run_group_frame(
-                    &form.content,
-                    invocation_alpha,
-                    saved_blend,
-                );
+                let normal = self.run_group_frame(&form.content, invocation_alpha, saved_blend);
                 let ink_group = group.icc.clone();
                 match self.record_ink_passes(
                     &form.content,
@@ -985,7 +992,8 @@ impl Interpreter {
         match item {
             Object::Reference(id) => Some(self.ocg_states.get(id).copied().unwrap_or(true)),
             Object::Dictionary(dict) => Some(
-                dict.get_opt(b"Name").and_then(|object| object.as_str().ok())
+                dict.get_opt(b"Name")
+                    .and_then(|object| object.as_str().ok())
                     .map(|name| !self.hidden_ocg_names.contains(name))
                     .unwrap_or(true),
             ),
@@ -999,12 +1007,20 @@ impl Interpreter {
         dict: &torcular_syntax::Dictionary,
         id: Option<ObjectId>,
     ) -> bool {
-        let node_type = dict.get_opt(b"Type").and_then(|object| object.as_name().ok());
+        let node_type = dict
+            .get_opt(b"Type")
+            .and_then(|object| object.as_name().ok());
         if node_type == Some(b"OCMD") {
-            if let Some(expression) = dict.get_opt(b"VE").and_then(|object| object.as_array().ok()) {
+            if let Some(expression) = dict
+                .get_opt(b"VE")
+                .and_then(|object| object.as_array().ok())
+            {
                 return !self.ve_visible(expression, 0).unwrap_or(false);
             }
-            let policy = dict.get_opt(b"P").and_then(|object| object.as_name().ok()).unwrap_or(b"AnyOn");
+            let policy = dict
+                .get_opt(b"P")
+                .and_then(|object| object.as_name().ok())
+                .unwrap_or(b"AnyOn");
             let states = dict
                 .get_opt(b"OCGs")
                 .and_then(|object| object.as_array().ok())
@@ -1035,7 +1051,8 @@ impl Interpreter {
         if let Some(id) = id {
             return !self.ocg_states.get(&id).copied().unwrap_or(true);
         }
-        dict.get_opt(b"Name").and_then(|object| object.as_str().ok())
+        dict.get_opt(b"Name")
+            .and_then(|object| object.as_str().ok())
             .is_some_and(|name| self.hidden_ocg_names.contains(name))
     }
 
@@ -1177,7 +1194,12 @@ impl Interpreter {
     }
 
     /// Runs a group's content into a frame carrying its compositing state.
-    pub(crate) fn run_group_frame(&mut self, content: &[u8], alpha: f32, blend: BlendMode) -> Frame {
+    pub(crate) fn run_group_frame(
+        &mut self,
+        content: &[u8],
+        alpha: f32,
+        blend: BlendMode,
+    ) -> Frame {
         self.frames.push(Frame {
             clip: None,
             clip_segments: None,
@@ -1205,14 +1227,15 @@ impl Interpreter {
     /// 32000-1 11.6.6 Table 147); a DeviceCMYK mark is already in that space
     /// (11.7.2), and so is one whose profile matches the group's.  A profile
     /// without a B2A table cannot be a group space, so the group falls back.
-    pub(crate) fn ink_components(&self, space: &PdfColorSpace, components: &[f32]) -> Option<Vec<f32>> {
+    pub(crate) fn ink_components(
+        &self,
+        space: &PdfColorSpace,
+        components: &[f32],
+    ) -> Option<Vec<f32>> {
         let Some(IccProfile::Cmyk(dest)) = self.ink_group.as_deref() else {
             return Some(components.to_vec());
         };
-        let PdfColorSpace::Cmyk {
-            icc: Some(source),
-        } = space
-        else {
+        let PdfColorSpace::Cmyk { icc: Some(source) } = space else {
             return Some(components.to_vec());
         };
         let IccProfile::Cmyk(source) = source.as_ref() else {
@@ -1347,5 +1370,4 @@ impl Interpreter {
     pub fn finish(self) -> LayoutPage {
         self.finish_page().0
     }
-
 }

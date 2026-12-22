@@ -148,7 +148,12 @@ impl Font {
     /// origin by half the excess or scale x, so the painted glyph ends at the
     /// declared advance.  Standard-14 names and vertical writing keep nominal
     /// outlines (cpdf_font.cpp:242-266,451-475).
-    pub(crate) fn spacing_adjust(&self, code: u32, font_width: Option<f64>, size: f64) -> Option<(f64, f64)> {
+    pub(crate) fn spacing_adjust(
+        &self,
+        code: u32,
+        font_width: Option<f64>,
+        size: f64,
+    ) -> Option<(f64, f64)> {
         if self.is_embedded()
             || self.vertical
             || !self.has_widths
@@ -252,5 +257,4 @@ impl Font {
         }
         code
     }
-
 }

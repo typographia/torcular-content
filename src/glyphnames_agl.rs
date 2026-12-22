@@ -4337,8 +4337,7 @@ static AGL: &[(&[u8], u32)] = &[
 
 /// Standard-AGL-only glyph-name lookup for text extraction.
 pub(crate) fn agl_name_unicode(name: &[u8]) -> Option<u32> {
-    AGL
-        .binary_search_by(|(candidate, _)| (*candidate).cmp(name))
+    AGL.binary_search_by(|(candidate, _)| (*candidate).cmp(name))
         .ok()
         .map(|index| AGL[index].1)
 }

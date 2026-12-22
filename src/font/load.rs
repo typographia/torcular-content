@@ -256,5 +256,4 @@ impl Font {
             self.italic_angle.is_some_and(|angle| angle != 0.0) || self.flags & 0x40 != 0;
         request
     }
-
 }

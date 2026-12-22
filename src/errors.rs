@@ -10,7 +10,9 @@ impl From<PageTreeError> for EngineError {
         let kind = match &error {
             PageTreeError::MissingCatalog | PageTreeError::MissingPageTree => ErrorKind::NotFound,
         };
-        EngineError::new(kind).with_context("page tree").with_source(error)
+        EngineError::new(kind)
+            .with_context("page tree")
+            .with_source(error)
     }
 }
 
@@ -20,7 +22,9 @@ impl From<ImageError> for EngineError {
             ImageError::PageTree(_) => ErrorKind::NotFound,
             ImageError::PageNotFound(_) => ErrorKind::NotFound,
         };
-        EngineError::new(kind).with_context("image extraction").with_source(error)
+        EngineError::new(kind)
+            .with_context("image extraction")
+            .with_source(error)
     }
 }
 
@@ -30,7 +34,9 @@ impl From<ImageDecodeError> for EngineError {
             ImageDecodeError::Metadata(_) => ErrorKind::InvalidInput,
             ImageDecodeError::Codec(_) => ErrorKind::Unsupported,
         };
-        EngineError::new(kind).with_context("image decode").with_source(error)
+        EngineError::new(kind)
+            .with_context("image decode")
+            .with_source(error)
     }
 }
 

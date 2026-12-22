@@ -290,8 +290,8 @@ impl SubstituteFont {
             // A Type 1 substitute (the generic Chrome Sans/Serif faces): the
             // glyphs are addressed by name, so there is no charmap to build a
             // unicode width table from; the PDF /Widths stay authoritative.
-            let ascent =
-                (type1.font_bbox[3] * type1.font_matrix[3]).max(type1.font_bbox[1] * type1.font_matrix[3]);
+            let ascent = (type1.font_bbox[3] * type1.font_matrix[3])
+                .max(type1.font_bbox[1] * type1.font_matrix[3]);
             let descent = type1.font_bbox[1] * type1.font_matrix[3];
             let bbox = [
                 type1.font_bbox[0] * type1.font_matrix[0],
@@ -662,7 +662,12 @@ impl FontRequest {
             let mut sans: Vec<&str> = Vec::new();
             if is_japanese_family(&key) {
                 serif.extend_from_slice(&["Noto Serif CJK JP", "Source Han Serif JP", "Yu Mincho"]);
-                sans.extend_from_slice(&["Noto Sans CJK JP", "Source Han Sans JP", "Yu Gothic", "Meiryo"]);
+                sans.extend_from_slice(&[
+                    "Noto Sans CJK JP",
+                    "Source Han Sans JP",
+                    "Yu Gothic",
+                    "Meiryo",
+                ]);
             }
             serif.extend_from_slice(CJK_SERIF);
             sans.extend_from_slice(CJK_SANS);
@@ -1487,20 +1492,13 @@ fn read_font_metadata(path: &Path, limit: usize) -> Option<Vec<(u32, Vec<u8>)>> 
 
     let mut faces = Vec::with_capacity(offsets.len());
     for (index, base) in offsets.into_iter().enumerate() {
-        faces.push((
-            index as u32,
-            read_face_blob(&mut file, base, file_len)?,
-        ));
+        faces.push((index as u32, read_face_blob(&mut file, base, file_len)?));
     }
     Some(faces)
 }
 
 /// Build a tiny sfnt containing only `name`, `OS/2` and `head`.
-fn read_face_blob(
-    file: &mut std::fs::File,
-    base: usize,
-    file_len: usize,
-) -> Option<Vec<u8>> {
+fn read_face_blob(file: &mut std::fs::File, base: usize, file_len: usize) -> Option<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     file.seek(SeekFrom::Start(base as u64)).ok()?;
@@ -1547,7 +1545,11 @@ fn build_sfnt(scalar_type: &[u8], tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 
     let data_start = 12 + count * 16;
     let mut out = Vec::with_capacity(
-        data_start + tables.iter().map(|(_, data)| (data.len() + 3) & !3).sum::<usize>(),
+        data_start
+            + tables
+                .iter()
+                .map(|(_, data)| (data.len() + 3) & !3)
+                .sum::<usize>(),
     );
     out.extend_from_slice(scalar_type);
     out.extend_from_slice(&(count as u16).to_be_bytes());
@@ -1563,8 +1565,7 @@ fn build_sfnt(scalar_type: &[u8], tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
         out[records_at..records_at + 4].copy_from_slice(tag);
         out[records_at + 4..records_at + 8].copy_from_slice(&checksum(data).to_be_bytes());
         out[records_at + 8..records_at + 12].copy_from_slice(&(offset as u32).to_be_bytes());
-        out[records_at + 12..records_at + 16]
-            .copy_from_slice(&(data.len() as u32).to_be_bytes());
+        out[records_at + 12..records_at + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
         records_at += 16;
 
         out.extend_from_slice(data);
@@ -1605,27 +1606,139 @@ fn be_u32(bytes: &[u8]) -> Option<u32> {
 /// mark a font as serif when its descriptor has no Serif flag.  The table is
 /// the reference implementation's data, reproduced verbatim.
 const PDFJS_SERIF_FAMILIES: &[&str] = &[
-    "Adobe Jenson", "Adobe Text", "Albertus", "Aldus", "Alexandria", "Algerian",
-    "American Typewriter", "Antiqua", "Apex", "Arno", "Aster", "Aurora", "Baskerville", "Bell",
-    "Bembo", "Bembo Schoolbook", "Benguiat", "Berkeley Old Style", "Bernhard Modern",
-    "Berthold City", "Bodoni", "Bauer Bodoni", "Book Antiqua", "Bookman", "Bordeaux Roman",
-    "Californian FB", "Calisto", "Calvert", "Capitals", "Cambria", "Cartier", "Caslon",
-    "Catull", "Centaur", "Century Old Style", "Century Schoolbook", "Chaparral", "Charis SIL",
-    "Cheltenham", "Cholla Slab", "Clarendon", "Clearface", "Cochin", "Colonna",
-    "Computer Modern", "Concrete Roman", "Constantia", "Cooper Black", "Corona", "Ecotype",
-    "Egyptienne", "Elephant", "Excelsior", "Fairfield", "FF Scala", "Folkard", "Footlight",
-    "FreeSerif", "Friz Quadrata", "Garamond", "Gentium", "Georgia", "Gloucester",
-    "Goudy Old Style", "Goudy Schoolbook", "Goudy Pro Font", "Granjon", "Guardian Egyptian",
-    "Heather", "Hercules", "High Tower Text", "Hiroshige", "Hoefler Text", "Humana Serif",
-    "Imprint", "Ionic No. 5", "Janson", "Joanna", "Korinna", "Lexicon", "LiberationSerif",
-    "Liberation Serif", "Linux Libertine", "Literaturnaya", "Lucida", "Lucida Bright", "Melior",
-    "Memphis", "Miller", "Minion", "Modern", "Mona Lisa", "Mrs Eaves", "MS Serif", "Museo Slab",
-    "New York", "Nimbus Roman", "NPS Rawlinson Roadway", "NuptialScript", "Palatino",
-    "Perpetua", "Plantin", "Plantin Schoolbook", "Playbill", "Poor Richard",
-    "Rawlinson Roadway", "Renault", "Requiem", "Rockwell", "Roman", "Rotis Serif", "Sabon",
-    "Scala", "Seagull", "Sistina", "Souvenir", "STIX", "Stone Informal", "Stone Serif",
-    "Sylfaen", "Times", "Trajan", "Trinité", "Trump Mediaeval", "Utopia", "Vale Type",
-    "Bitstream Vera", "Vera Serif", "Versailles", "Wanted", "Weiss", "Wide Latin", "Windsor",
+    "Adobe Jenson",
+    "Adobe Text",
+    "Albertus",
+    "Aldus",
+    "Alexandria",
+    "Algerian",
+    "American Typewriter",
+    "Antiqua",
+    "Apex",
+    "Arno",
+    "Aster",
+    "Aurora",
+    "Baskerville",
+    "Bell",
+    "Bembo",
+    "Bembo Schoolbook",
+    "Benguiat",
+    "Berkeley Old Style",
+    "Bernhard Modern",
+    "Berthold City",
+    "Bodoni",
+    "Bauer Bodoni",
+    "Book Antiqua",
+    "Bookman",
+    "Bordeaux Roman",
+    "Californian FB",
+    "Calisto",
+    "Calvert",
+    "Capitals",
+    "Cambria",
+    "Cartier",
+    "Caslon",
+    "Catull",
+    "Centaur",
+    "Century Old Style",
+    "Century Schoolbook",
+    "Chaparral",
+    "Charis SIL",
+    "Cheltenham",
+    "Cholla Slab",
+    "Clarendon",
+    "Clearface",
+    "Cochin",
+    "Colonna",
+    "Computer Modern",
+    "Concrete Roman",
+    "Constantia",
+    "Cooper Black",
+    "Corona",
+    "Ecotype",
+    "Egyptienne",
+    "Elephant",
+    "Excelsior",
+    "Fairfield",
+    "FF Scala",
+    "Folkard",
+    "Footlight",
+    "FreeSerif",
+    "Friz Quadrata",
+    "Garamond",
+    "Gentium",
+    "Georgia",
+    "Gloucester",
+    "Goudy Old Style",
+    "Goudy Schoolbook",
+    "Goudy Pro Font",
+    "Granjon",
+    "Guardian Egyptian",
+    "Heather",
+    "Hercules",
+    "High Tower Text",
+    "Hiroshige",
+    "Hoefler Text",
+    "Humana Serif",
+    "Imprint",
+    "Ionic No. 5",
+    "Janson",
+    "Joanna",
+    "Korinna",
+    "Lexicon",
+    "LiberationSerif",
+    "Liberation Serif",
+    "Linux Libertine",
+    "Literaturnaya",
+    "Lucida",
+    "Lucida Bright",
+    "Melior",
+    "Memphis",
+    "Miller",
+    "Minion",
+    "Modern",
+    "Mona Lisa",
+    "Mrs Eaves",
+    "MS Serif",
+    "Museo Slab",
+    "New York",
+    "Nimbus Roman",
+    "NPS Rawlinson Roadway",
+    "NuptialScript",
+    "Palatino",
+    "Perpetua",
+    "Plantin",
+    "Plantin Schoolbook",
+    "Playbill",
+    "Poor Richard",
+    "Rawlinson Roadway",
+    "Renault",
+    "Requiem",
+    "Rockwell",
+    "Roman",
+    "Rotis Serif",
+    "Sabon",
+    "Scala",
+    "Seagull",
+    "Sistina",
+    "Souvenir",
+    "STIX",
+    "Stone Informal",
+    "Stone Serif",
+    "Sylfaen",
+    "Times",
+    "Trajan",
+    "Trinité",
+    "Trump Mediaeval",
+    "Utopia",
+    "Vale Type",
+    "Bitstream Vera",
+    "Vera Serif",
+    "Versailles",
+    "Wanted",
+    "Weiss",
+    "Wide Latin",
+    "Windsor",
     "XITS",
 ];
 
@@ -1790,9 +1903,7 @@ fn is_standard_family(normalized_family: &str) -> bool {
         "zapfdingbats",
         "arial",
     ];
-    STEMS
-        .iter()
-        .any(|stem| normalized_family.starts_with(stem))
+    STEMS.iter().any(|stem| normalized_family.starts_with(stem))
 }
 
 /// The built-in family a standard-14 spelling maps onto
@@ -1854,7 +1965,10 @@ fn is_cjk_family(normalized_family: &str) -> bool {
         "meiryo",
         "nanum",
     ];
-    SERIF.iter().chain(SANS).any(|alias| normalized_family.contains(alias))
+    SERIF
+        .iter()
+        .chain(SANS)
+        .any(|alias| normalized_family.contains(alias))
         || is_japanese_family(normalized_family)
 }
 
@@ -1885,9 +1999,7 @@ fn is_japanese_family(normalized_family: &str) -> bool {
         "hiragino",
         "osaka",
     ];
-    NAMES
-        .iter()
-        .any(|alias| normalized_family.contains(alias))
+    NAMES.iter().any(|alias| normalized_family.contains(alias))
 }
 
 /// The Linux faces pdfium falls back to for a CJK family name
@@ -1899,8 +2011,16 @@ fn linux_cjk_aliases(charset: CjkCharset, normalized_family: &str) -> &'static [
     const JP_GOTHIC: &[&str] = &["TakaoGothic", "VL Gothic", "IPAGothic", "Kochi Gothic"];
     const JP_PMINCHO: &[&str] = &["TakaoPMincho", "IPAPMincho", "VL Gothic", "Kochi Mincho"];
     const JP_MINCHO: &[&str] = &["TakaoMincho", "IPAMincho", "VL Gothic", "Kochi Mincho"];
-    const GB: &[&str] = &["AR PL UMing CN Light", "WenQuanYi Micro Hei", "AR PL UKai CN"];
-    const B5: &[&str] = &["AR PL UMing TW Light", "WenQuanYi Micro Hei", "AR PL UKai TW"];
+    const GB: &[&str] = &[
+        "AR PL UMing CN Light",
+        "WenQuanYi Micro Hei",
+        "AR PL UKai CN",
+    ];
+    const B5: &[&str] = &[
+        "AR PL UMing TW Light",
+        "WenQuanYi Micro Hei",
+        "AR PL UKai TW",
+    ];
     const HG: &[&str] = &["UnDotum"];
     // The table is chosen by the font's charset, not by its name
     // (fx_linux_impl.cpp:92-143 switches on FX_Charset).
@@ -1922,13 +2042,18 @@ fn linux_cjk_aliases(charset: CjkCharset, normalized_family: &str) -> &'static [
         }
         return JP_MINCHO;
     }
-    if ["simsun", "nsimsun", "stsong", "song", "sung", "simhei", "heiti", "yahei", "fangsong"]
-        .iter()
-        .any(|alias| normalized_family.contains(alias))
+    if [
+        "simsun", "nsimsun", "stsong", "song", "sung", "simhei", "heiti", "yahei", "fangsong",
+    ]
+    .iter()
+    .any(|alias| normalized_family.contains(alias))
     {
         return GB;
     }
-    if ["ming", "uming", "kai", "ukai"].iter().any(|alias| normalized_family.contains(alias)) {
+    if ["ming", "uming", "kai", "ukai"]
+        .iter()
+        .any(|alias| normalized_family.contains(alias))
+    {
         return B5;
     }
     if ["batang", "gulim", "dotum", "malgun", "nanum", "undotum"]
@@ -2062,7 +2187,10 @@ mod tests {
             FontRequest::from_base_font_with_flags("LiberationMono", Some(1)).monospace,
             "the FixedPitch bit"
         );
-        assert!(FontRequest::from_base_font("CourierNew").monospace, "Courier is a base face");
+        assert!(
+            FontRequest::from_base_font("CourierNew").monospace,
+            "Courier is a base face"
+        );
     }
 
     #[test]
@@ -2210,10 +2338,22 @@ mod tests {
         // IPAMincho, ...; MS Gothic -> TakaoGothic, ...  A Japanese /BaseFont
         // (or a Japan1 CID font, which font.rs requests as `MS Mincho`) must
         // not fall through to a Latin face.
-        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "msmincho")[0], "TakaoMincho");
-        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "mspmincho")[0], "TakaoPMincho");
-        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "msgothic")[0], "TakaoGothic");
-        assert_eq!(linux_cjk_aliases(CjkCharset::Japan, "mspgothic")[0], "TakaoPGothic");
+        assert_eq!(
+            linux_cjk_aliases(CjkCharset::Japan, "msmincho")[0],
+            "TakaoMincho"
+        );
+        assert_eq!(
+            linux_cjk_aliases(CjkCharset::Japan, "mspmincho")[0],
+            "TakaoPMincho"
+        );
+        assert_eq!(
+            linux_cjk_aliases(CjkCharset::Japan, "msgothic")[0],
+            "TakaoGothic"
+        );
+        assert_eq!(
+            linux_cjk_aliases(CjkCharset::Japan, "mspgothic")[0],
+            "TakaoPGothic"
+        );
         assert!(is_cjk_family("msmincho"));
         assert!(is_cjk_family("msgothic"));
         assert!(is_cjk_family("yumincho"));
@@ -2236,7 +2376,10 @@ mod tests {
             .iter()
             .position(|name| name == "Noto Serif CJK SC")
             .unwrap_or_else(|| panic!("MS Mincho candidates: {candidates:?}"));
-        assert!(takao < noto, "pdfium's Linux faces come first: {candidates:?}");
+        assert!(
+            takao < noto,
+            "pdfium's Linux faces come first: {candidates:?}"
+        );
     }
 
     #[test]
@@ -2245,7 +2388,13 @@ mod tests {
         // has no CJK faces, so this test needs the environment scan.
         let search = FontSearch::from_environment();
         for family in [
-            "STKaiti", "SimSun", "KaiTi", "SimHei", "MS Mincho", "MS Gothic", "Yu Mincho",
+            "STKaiti",
+            "SimSun",
+            "KaiTi",
+            "SimHei",
+            "MS Mincho",
+            "MS Gothic",
+            "Yu Mincho",
         ] {
             let mut request = FontRequest::from_base_font(family);
             request.cjk = if family.contains("Mincho") || family.contains("Gothic") {

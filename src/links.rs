@@ -821,7 +821,12 @@ mod tests {
             "Type" => "Page",
             "Parent" => pages_id,
         });
-        let dest = || vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec().into())];
+        let dest = || {
+            vec![
+                Object::Reference(page_id),
+                Object::Name(b"Fit".to_vec().into()),
+            ]
+        };
         // /A wins over /Dest and /AA.
         let with_a = link_object(
             &mut document,

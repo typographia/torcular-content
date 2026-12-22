@@ -46,8 +46,16 @@ impl Interpreter {
         if scale <= 0.0 {
             return None;
         }
-        let x_unit = if ctm.b == 0.0 { ctm.a.abs() } else { ctm.a.hypot(ctm.b) };
-        let y_unit = if ctm.c == 0.0 { ctm.d.abs() } else { ctm.c.hypot(ctm.d) };
+        let x_unit = if ctm.b == 0.0 {
+            ctm.a.abs()
+        } else {
+            ctm.a.hypot(ctm.b)
+        };
+        let y_unit = if ctm.c == 0.0 {
+            ctm.d.abs()
+        } else {
+            ctm.c.hypot(ctm.d)
+        };
         if (x_unit - y_unit).abs() <= 1e-4 * scale.max(1.0) {
             return None;
         }
@@ -346,20 +354,22 @@ impl Interpreter {
                             self.soft_mask = None;
                             if let Some(mask) = state.soft_mask {
                                 if let Some(mask_list) = self.build_form_display_list(&mask) {
-                                    let transfer = state.soft_mask_transfer.as_ref().map(|function| {
-                                        let mut table = [0u8; 256];
-                                        for (index, slot) in table.iter_mut().enumerate() {
-                                            let value = function.eval(index as f32 / 255.0);
-                                            *slot = (value
-                                                .first()
-                                                .copied()
-                                                .unwrap_or(0.0)
-                                                .clamp(0.0, 1.0)
-                                                * 255.0)
-                                                .round() as u8;
-                                        }
-                                        Arc::new(table)
-                                    });
+                                    let transfer =
+                                        state.soft_mask_transfer.as_ref().map(|function| {
+                                            let mut table = [0u8; 256];
+                                            for (index, slot) in table.iter_mut().enumerate() {
+                                                let value = function.eval(index as f32 / 255.0);
+                                                *slot = (value
+                                                    .first()
+                                                    .copied()
+                                                    .unwrap_or(0.0)
+                                                    .clamp(0.0, 1.0)
+                                                    * 255.0)
+                                                    .round()
+                                                    as u8;
+                                            }
+                                            Arc::new(table)
+                                        });
                                     self.soft_mask = Some(ActiveSoftMask {
                                         list: Arc::new(mask_list),
                                         luminosity: state.soft_mask_luminosity,
@@ -853,9 +863,9 @@ impl Interpreter {
                                 .image_mask
                                 .then(|| with_alpha(self.fill, self.fill_alpha));
                             let ink = if image.color_space == ImageColorSpace::Cmyk
-                            || (image.color_space == ImageColorSpace::Indexed
-                                && image.cmyk_palette.is_some())
-                        {
+                                || (image.color_space == ImageColorSpace::Indexed
+                                    && image.cmyk_palette.is_some())
+                            {
                                 self.ink
                             } else {
                                 None
@@ -1120,10 +1130,7 @@ impl Interpreter {
             "Tm" => {
                 if let Some(matrix) = matrix_from_operands(&operands) {
                     let old = self.core.text_matrix;
-                    let vertical = self
-                        .current_font
-                        .as_ref()
-                        .is_some_and(|font| font.vertical);
+                    let vertical = self.current_font.as_ref().is_some_and(|font| font.vertical);
                     let leading = self.core.text_state.leading.abs();
                     let threshold = if leading > 1e-6 {
                         leading * 0.5
@@ -1178,5 +1185,4 @@ impl Interpreter {
             _ => {}
         }
     }
-
 }

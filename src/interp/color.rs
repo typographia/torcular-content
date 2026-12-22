@@ -65,9 +65,7 @@ impl DefaultColorSpaces {
     }
 
     pub(crate) fn rgb(&self) -> PdfColorSpace {
-        self.rgb
-            .clone()
-            .unwrap_or(PdfColorSpace::Rgb { icc: None })
+        self.rgb.clone().unwrap_or(PdfColorSpace::Rgb { icc: None })
     }
 
     pub(crate) fn cmyk(&self) -> PdfColorSpace {
@@ -215,12 +213,17 @@ pub(crate) const RESOURCE_CACHE_LIMIT: usize = 64;
 impl ResourceCache {
     pub(crate) fn get(&self, resource: &Dictionary) -> Option<Arc<ResourceMaps>> {
         let fingerprint = resource_fingerprint(resource);
-        self.entries.get(&fingerprint)?.iter().find_map(|(known, maps)| {
-            (known == resource).then(|| Arc::clone(maps))
-        })
+        self.entries
+            .get(&fingerprint)?
+            .iter()
+            .find_map(|(known, maps)| (known == resource).then(|| Arc::clone(maps)))
     }
 
-    pub(crate) fn intern(&mut self, resource: &Dictionary, maps: ResourceMaps) -> Arc<ResourceMaps> {
+    pub(crate) fn intern(
+        &mut self,
+        resource: &Dictionary,
+        maps: ResourceMaps,
+    ) -> Arc<ResourceMaps> {
         let fingerprint = resource_fingerprint(resource);
         let maps = Arc::new(maps);
         if self.stored >= RESOURCE_CACHE_LIMIT {
@@ -373,7 +376,11 @@ impl Interpreter {
     /// palette) is replaced here.  A space without its own profile keeps the
     /// default substitution the decoder already applied to a device name
     /// (ISO 32000-1 8.6.5.6).
-    pub(crate) fn apply_inline_color_space(&mut self, image: &mut ImageData, space: &PdfColorSpace) {
+    pub(crate) fn apply_inline_color_space(
+        &mut self,
+        image: &mut ImageData,
+        space: &PdfColorSpace,
+    ) {
         let to_rgb = |rgba: [f32; 4]| {
             [
                 (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -627,9 +634,9 @@ impl Interpreter {
 /// The ICC profile a parsed default space carries, without allocating.
 pub(crate) fn default_profile(space: &PdfColorSpace) -> Option<Arc<IccProfile>> {
     match space {
-        PdfColorSpace::Gray { icc }
-        | PdfColorSpace::Rgb { icc }
-        | PdfColorSpace::Cmyk { icc } => icc.clone(),
+        PdfColorSpace::Gray { icc } | PdfColorSpace::Rgb { icc } | PdfColorSpace::Cmyk { icc } => {
+            icc.clone()
+        }
         _ => None,
     }
 }
@@ -694,6 +701,8 @@ pub(crate) enum ShadingFunction {
         /// Original PostScript stream, retained for an optional wasm-JIT
         /// batch executor.  `program` remains the interpreter ground truth.
         source: String,
+        /// One compiled VM procedure shared by every sample of this function.
+        compiled_vm: Arc<std::sync::OnceLock<Arc<crate::ps_ir::PsProgram>>>,
     },
 }
 
@@ -725,7 +734,11 @@ impl ShadingFunction {
                 // (ISO 32000-1 7.10.4).
                 let span = domain[1] - domain[0];
                 let t = if span > 0.0 {
-                    (inputs.first().copied().unwrap_or(domain[0]).clamp(domain[0], domain[1])
+                    (inputs
+                        .first()
+                        .copied()
+                        .unwrap_or(domain[0])
+                        .clamp(domain[0], domain[1])
                         - domain[0])
                         / span
                 } else {
@@ -763,7 +776,20 @@ impl ShadingFunction {
                     .map(|function| function.eval(encoded))
                     .unwrap_or_default()
             }
-            Self::Type4 { program, outputs, .. } => eval_type4(program, inputs, *outputs),
+            Self::Type4 {
+                program,
+                outputs,
+                compiled_vm,
+                ..
+            } => {
+                #[cfg(feature = "interp")]
+                if crate::postscript_mode() == crate::PostScriptMode::Interp {
+                    return eval_type4_legacy(program, inputs, *outputs);
+                }
+                let compiled =
+                    compiled_vm.get_or_init(|| crate::ps_vm::compile_program_optimized(program));
+                crate::ps_vm::eval_type4_vm_compiled(compiled, inputs, *outputs)
+            }
         }
     }
 
@@ -794,6 +820,8 @@ impl ShadingFunction {
             source,
             inputs,
             outputs,
+            program,
+            compiled_vm,
             ..
         } = self
         else {
@@ -803,7 +831,19 @@ impl ShadingFunction {
             return None;
         }
         let count = input_data.len() / *inputs;
-        let values = crate::type4_batch_executor()?(source, *inputs, *outputs, input_data)?;
+        let values = if let Some(values) = crate::type4_batch_executor()
+            .and_then(|executor| executor(source, *inputs, *outputs, input_data))
+        {
+            values
+        } else {
+            #[cfg(feature = "interp")]
+            if crate::postscript_mode() == crate::PostScriptMode::Interp {
+                return None;
+            }
+            let compiled =
+                compiled_vm.get_or_init(|| crate::ps_vm::compile_program_optimized(program));
+            crate::ps_vm::eval_type4_vm_batch(compiled, input_data, *inputs, *outputs)?
+        };
         (values.len() == count * *outputs).then_some(values)
     }
 }
@@ -1350,73 +1390,31 @@ pub(crate) fn extend_color_spaces(
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum PsToken {
+#[derive(Clone, Debug, PartialEq)]
+pub enum PsToken {
     Number(f32),
     Op(String),
+    LiteralName(String),
+    ImmediateName(String),
+    String(Vec<u8>),
     Proc(Vec<PsToken>),
 }
 
+/// Parses a Type 4 function body into the shared token AST.  The actual
+/// execution is always the VM; the deprecated tree evaluator is only compiled
+/// with feature `interp`.
+pub(crate) fn parse_postscript(source: &str) -> Vec<PsToken> {
+    crate::ps_vm::parse_ps_program(source).unwrap_or_default()
+}
+
+#[cfg(feature = "interp")]
 #[derive(Clone, Debug)]
 pub(crate) enum PsValue {
     Number(f32),
     Proc(Vec<PsToken>),
 }
 
-pub(crate) fn parse_postscript(source: &str) -> Vec<PsToken> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for ch in source.chars() {
-        if ch == '{' || ch == '}' {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            words.push(ch.to_string());
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
-        }
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    fn sequence(words: &[String], index: &mut usize, nested: bool) -> Vec<PsToken> {
-        let mut tokens = Vec::new();
-        while *index < words.len() {
-            match words[*index].as_str() {
-                "{" => {
-                    *index += 1;
-                    tokens.push(PsToken::Proc(sequence(words, index, true)));
-                }
-                "}" if nested => {
-                    *index += 1;
-                    break;
-                }
-                "}" => *index += 1,
-                word => {
-                    *index += 1;
-                    if let Ok(value) = word.parse::<f32>() {
-                        tokens.push(PsToken::Number(value));
-                    } else {
-                        tokens.push(PsToken::Op(word.to_string()));
-                    }
-                }
-            }
-        }
-        tokens
-    }
-    let tokens = sequence(&words, &mut 0, false);
-    // A Type 4 function body is conventionally wrapped in braces.  The outer
-    // braces delimit the function itself, so execute their contents directly.
-    if let [PsToken::Proc(inner)] = tokens.as_slice() {
-        return inner.clone();
-    }
-    tokens
-}
-
+#[cfg(feature = "interp")]
 pub(crate) fn pop_number(stack: &mut Vec<PsValue>) -> f32 {
     match stack.pop() {
         Some(PsValue::Number(value)) => value,
@@ -1424,6 +1422,7 @@ pub(crate) fn pop_number(stack: &mut Vec<PsValue>) -> f32 {
     }
 }
 
+#[cfg(feature = "interp")]
 pub(crate) fn pop_proc(stack: &mut Vec<PsValue>) -> Vec<PsToken> {
     match stack.pop() {
         Some(PsValue::Proc(proc)) => proc,
@@ -1431,6 +1430,7 @@ pub(crate) fn pop_proc(stack: &mut Vec<PsValue>) -> Vec<PsToken> {
     }
 }
 
+#[cfg(feature = "interp")]
 pub(crate) fn eval_postscript(tokens: &[PsToken], stack: &mut Vec<PsValue>, budget: &mut usize) {
     for token in tokens {
         if *budget == 0 {
@@ -1441,10 +1441,12 @@ pub(crate) fn eval_postscript(tokens: &[PsToken], stack: &mut Vec<PsValue>, budg
             PsToken::Number(value) => stack.push(PsValue::Number(*value)),
             PsToken::Proc(proc) => stack.push(PsValue::Proc(proc.clone())),
             PsToken::Op(operator) => eval_postscript_op(operator, stack, budget),
+            PsToken::LiteralName(_) | PsToken::ImmediateName(_) | PsToken::String(_) => {}
         }
     }
 }
 
+#[cfg(feature = "interp")]
 pub(crate) fn eval_postscript_op(operator: &str, stack: &mut Vec<PsValue>, budget: &mut usize) {
     match operator {
         "add" | "sub" | "mul" | "div" | "idiv" | "mod" | "exp" => {
@@ -1588,7 +1590,8 @@ pub(crate) fn eval_postscript_op(operator: &str, stack: &mut Vec<PsValue>, budge
     }
 }
 
-pub(crate) fn eval_type4(program: &[PsToken], inputs: &[f32], outputs: usize) -> Vec<f32> {
+#[cfg(feature = "interp")]
+fn eval_type4_legacy(program: &[PsToken], inputs: &[f32], outputs: usize) -> Vec<f32> {
     let mut stack = inputs
         .iter()
         .copied()
@@ -1608,6 +1611,18 @@ pub(crate) fn eval_type4(program: &[PsToken], inputs: &[f32], outputs: usize) ->
     }
     values.resize(outputs, 0.0);
     values
+}
+
+/// Evaluates a Type 4 function.  The VM is the only path unless the deprecated
+/// `interp` feature is compiled and selected.
+pub(crate) fn eval_type4(program: &[PsToken], inputs: &[f32], outputs: usize) -> Vec<f32> {
+    #[cfg(feature = "interp")]
+    {
+        if crate::postscript_mode() == crate::PostScriptMode::Interp {
+            return eval_type4_legacy(program, inputs, outputs);
+        }
+    }
+    crate::ps_vm::eval_type4_vm(program, inputs, outputs)
 }
 
 pub(crate) fn parse_shading(
@@ -2079,10 +2094,7 @@ pub(crate) fn split_patch_horizontal(patch: &DevicePatch) -> (DevicePatch, Devic
 
 /// Flatten a cubic Bezier, appending every point after the start.
 pub(crate) fn flatten_cubic(control: [[f32; 2]; 4], depth: u32, out: &mut Vec<[f32; 2]>) {
-    let chord = [
-        control[3][0] - control[0][0],
-        control[3][1] - control[0][1],
-    ];
+    let chord = [control[3][0] - control[0][0], control[3][1] - control[0][1]];
     let length = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt();
     let deviation = |point: [f32; 2]| -> f32 {
         if length < 1e-6 {
@@ -2172,10 +2184,7 @@ pub(crate) fn fill_patch_polygon(
                 continue;
             }
             let t = (scan - a[1]) / (b[1] - a[1]);
-            crossings.push((
-                a[0] + t * (b[0] - a[0]),
-                if b[1] > a[1] { 1 } else { -1 },
-            ));
+            crossings.push((a[0] + t * (b[0] - a[0]), if b[1] > a[1] { 1 } else { -1 }));
         }
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut winding = 0;
@@ -2228,10 +2237,30 @@ pub(crate) fn paint_edge_cells(
     let end_y = b[1].floor() as i64;
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
-    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
-    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
-    let delta_x = if dx != 0.0 { 1.0 / dx.abs() } else { f32::INFINITY };
-    let delta_y = if dy != 0.0 { 1.0 / dy.abs() } else { f32::INFINITY };
+    let step_x = if dx > 0.0 {
+        1
+    } else if dx < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_y = if dy > 0.0 {
+        1
+    } else if dy < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let delta_x = if dx != 0.0 {
+        1.0 / dx.abs()
+    } else {
+        f32::INFINITY
+    };
+    let delta_y = if dy != 0.0 {
+        1.0 / dy.abs()
+    } else {
+        f32::INFINITY
+    };
     let next_x = |x: i64| if step_x > 0 { x as f32 + 1.0 } else { x as f32 };
     let next_y = |y: i64| if step_y > 0 { y as f32 + 1.0 } else { y as f32 };
     let mut max_x = if step_x != 0 {
@@ -2369,8 +2398,7 @@ pub(crate) fn draw_mesh_triangle(
                     + (colors[(i + 1) % 3][channel] - colors[i][channel]) * distance;
                 if let Some(cmyk_colors) = &cmyk_colors {
                     cmyk[count][channel] = cmyk_colors[i][channel]
-                        + (cmyk_colors[(i + 1) % 3][channel] - cmyk_colors[i][channel])
-                            * distance;
+                        + (cmyk_colors[(i + 1) % 3][channel] - cmyk_colors[i][channel]) * distance;
                 }
                 if let Some(source_colors) = &source_colors {
                     source[count][channel] = source_colors[i][channel]
@@ -2445,8 +2473,7 @@ pub(crate) fn draw_mesh_triangle(
             if let Some(buffer) = cmyk_buffer.as_deref_mut() {
                 for channel in 0..4 {
                     cmyk_value[channel] += cmyk_unit[channel];
-                    buffer[index + channel] =
-                        (cmyk_value[channel].clamp(0.0, 1.0) * 255.0) as u8;
+                    buffer[index + channel] = (cmyk_value[channel].clamp(0.0, 1.0) * 255.0) as u8;
                 }
             }
             if let Some(buffer) = source_buffer.as_deref_mut() {
@@ -2934,8 +2961,7 @@ pub(crate) fn parse_mesh_shading(
             };
             for row in 0..4 {
                 for column in 0..4 {
-                    let (x, y) =
-                        to_pixel(patch.grid[row][column][0], patch.grid[row][column][1]);
+                    let (x, y) = to_pixel(patch.grid[row][column][0], patch.grid[row][column][1]);
                     device.grid[row][column] = [x, y];
                 }
             }
@@ -3037,9 +3063,9 @@ pub(crate) fn parse_mesh_shading(
 /// same flip, so the two cancel).
 pub(crate) fn shading_flip_y(shading: &ShadingData, combined: &Matrix) -> bool {
     match &shading.kind {
-        ShadingKind::Sampled { bottom_up: true, .. } => {
-            sampled_flip_y(&shading.matrix, combined)
-        }
+        ShadingKind::Sampled {
+            bottom_up: true, ..
+        } => sampled_flip_y(&shading.matrix, combined),
         // A mesh rasterises with row 0 at the top of its bounds, so it only
         // needs the flip when the mapping itself turns the page upside down.
         _ => combined.d < 0.0,
@@ -3165,8 +3191,7 @@ pub(crate) fn parse_sampled_shading(
                     + (domain[3] as f64 - domain[2] as f64) * row as f64 / steps_y as f64;
                 for column in 0..width {
                     let x = domain[0] as f64
-                        + (domain[1] as f64 - domain[0] as f64) * column as f64
-                        / steps_x as f64;
+                        + (domain[1] as f64 - domain[0] as f64) * column as f64 / steps_x as f64;
                     inputs.push(x as f32);
                     inputs.push(y as f32);
                 }
@@ -3374,6 +3399,7 @@ pub(crate) fn parse_function(doc: &Document, object: &Object) -> Option<ShadingF
                 inputs,
                 outputs: range.len() / 2,
                 source,
+                compiled_vm: Arc::new(std::sync::OnceLock::new()),
             })
         }
         _ => None,
@@ -3565,7 +3591,12 @@ pub(crate) fn multi_component_device_n_space(
 
 /// One sample's value after `/Decode`, mirroring the renderer's
 /// `decoded_fraction` (ISO 32000-1 Table 89).
-pub(crate) fn decoded_component(decode: Option<&[f32]>, component: usize, sample: u32, maximum: u32) -> f32 {
+pub(crate) fn decoded_component(
+    decode: Option<&[f32]>,
+    component: usize,
+    sample: u32,
+    maximum: u32,
+) -> f32 {
     let (minimum, maximum_value) = decode
         .and_then(|decode| {
             (decode.len() >= component * 2 + 2)
@@ -3591,7 +3622,10 @@ pub(crate) fn decoded_component(decode: Option<&[f32]>, component: usize, sample
 /// with rendering intent 0 and BPC off, which is what pdf.js does when it
 /// bakes an image's colour into its sample data (PDFImage.createImageData
 /// calls getRgbItem with the parser's default intent).
-pub(crate) fn convert_device_n_image(image: &mut ImageData, space: &PdfColorSpace) -> Result<(), String> {
+pub(crate) fn convert_device_n_image(
+    image: &mut ImageData,
+    space: &PdfColorSpace,
+) -> Result<(), String> {
     let components = space.components();
     debug_assert!(components > 1);
     // 8- and 16-bit samples carry whole bytes; 1/2/4-bit packed tints are
@@ -3674,7 +3708,10 @@ pub(crate) fn image_data(
     image_data_depth(doc, stream, defaults, color_space_override, 0)
 }
 
-pub(crate) fn jbig2_globals(doc: &Document, stream: &torcular_syntax::lopdf::Stream) -> Option<Arc<Vec<u8>>> {
+pub(crate) fn jbig2_globals(
+    doc: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+) -> Option<Arc<Vec<u8>>> {
     let parms = stream.dict.get_deref(b"DecodeParms", doc).ok()?;
     let dict = match parms {
         Object::Dictionary(dict) => dict,
@@ -3705,9 +3742,7 @@ pub(crate) fn ccitt_params(
     let dict = match parms {
         Some(Object::Dictionary(dict)) => Some(dict.clone()),
         Some(Object::Array(array)) => stream.filters().ok().and_then(|filters| {
-            let index = filters
-                .iter()
-                .position(|name| *name == b"CCITTFaxDecode")?;
+            let index = filters.iter().position(|name| *name == b"CCITTFaxDecode")?;
             let (_, object) = doc.dereference(array.get(index)?).ok()?;
             object.as_dict().ok().cloned()
         }),
@@ -3924,7 +3959,8 @@ pub(crate) fn image_data_depth(
         .ok()
         .and_then(|object| object.as_bool().ok())
         .unwrap_or(false);
-    let color_object = color_space_override.or_else(|| stream.dict.get_deref(b"ColorSpace", doc).ok());
+    let color_object =
+        color_space_override.or_else(|| stream.dict.get_deref(b"ColorSpace", doc).ok());
     let color_name = color_object.and_then(|object| match object {
         Object::Name(name) => Some(name.clone()),
         Object::Array(array) => array
@@ -3963,15 +3999,18 @@ pub(crate) fn image_data_depth(
             .as_ref()
             .map(PdfColorSpace::components)
             .or_else(|| {
-                array.get(1).and_then(|object| object.as_name().ok()).map(|name| {
-                    if name == b"DeviceGray" {
-                        1
-                    } else if name == b"DeviceCMYK" {
-                        4
-                    } else {
-                        3
-                    }
-                })
+                array
+                    .get(1)
+                    .and_then(|object| object.as_name().ok())
+                    .map(|name| {
+                        if name == b"DeviceGray" {
+                            1
+                        } else if name == b"DeviceCMYK" {
+                            4
+                        } else {
+                            3
+                        }
+                    })
             })
             .unwrap_or(3);
         let high = array
@@ -4031,8 +4070,10 @@ pub(crate) fn image_data_depth(
                                     Some(source) => {
                                         if let Some(entries) = source_entries.as_mut() {
                                             let mut entry = [0u8; 4];
-                                            for (slot, value) in entry.iter_mut().zip(source.iter()) {
-                                                *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                            for (slot, value) in entry.iter_mut().zip(source.iter())
+                                            {
+                                                *slot =
+                                                    (value.clamp(0.0, 1.0) * 255.0).round() as u8;
                                             }
                                             entries.push(entry);
                                         }
@@ -4093,7 +4134,8 @@ pub(crate) fn image_data_depth(
         // sample per pixel; the colour comes from the tint transform and its
         // alternate space.  Fold the whole 0..1 range into a 256-entry
         // palette so the renderer's Indexed path applies it unchanged.
-        match color_object.and_then(|object| parse_color_space_with_defaults(doc, object, defaults)) {
+        match color_object.and_then(|object| parse_color_space_with_defaults(doc, object, defaults))
+        {
             Some(space) if space.components() == 1 => {
                 // The baked entries use intent 0 with BPC off; an ICC RGB
                 // alternate keeps the transformed device components so the
@@ -4312,7 +4354,8 @@ pub(crate) fn image_data_depth(
         })
         .filter(|values: &Arc<Vec<f32>>| !values.is_empty());
 
-    Some(ImageData { lab: is_lab,
+    Some(ImageData {
+        lab: is_lab,
         cmyk_palette,
         cmyk_palette_icc,
         width: width as u32,

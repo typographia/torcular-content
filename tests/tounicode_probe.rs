@@ -17,7 +17,9 @@ fn run_font_probe(pdf_name: &str) {
         env!("CARGO_MANIFEST_DIR"),
         pdf_name
     );
-    let Ok(bytes) = std::fs::read(&path) else { return; };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
     let doc = PdfFile::from_bytes(bytes).document().expect("parse");
     for (_, object) in &doc.objects {
         let Ok(dict) = object.as_dict() else { continue };
@@ -25,13 +27,14 @@ fn run_font_probe(pdf_name: &str) {
             .get(b"Type")
             .and_then(Object::as_name)
             .is_ok_and(|name| name == b"Font");
-        if !is_font { continue }
+        if !is_font {
+            continue;
+        }
         let font = Font::from_dict(&doc, dict);
         eprintln!(
             "font: base={:?} subtype={:?} flags={:#x} symbolic={}",
             font.base_name,
-            dict
-                .get(b"Subtype")
+            dict.get(b"Subtype")
                 .and_then(|o| o.as_name())
                 .map(|name| String::from_utf8_lossy(name).into_owned())
                 .unwrap_or_default(),
@@ -52,7 +55,10 @@ fn run_font_probe(pdf_name: &str) {
         eprintln!("  simple_text.len() = {}", font.simple_text.len());
         eprintln!("  has_encoding_entry: {}", dict.get(b"Encoding").is_ok());
         eprintln!("  has_tounicode: {}", dict.get(b"ToUnicode").is_ok());
-        eprintln!("  encoding value: {:?}", dict.get(b"Encoding").map(|o| format!("{o:?}")));
+        eprintln!(
+            "  encoding value: {:?}",
+            dict.get(b"Encoding").map(|o| format!("{o:?}"))
+        );
         if let Ok(enc) = dict.get_deref(b"Encoding", &doc) {
             if let Ok(enc_dict) = enc.as_dict() {
                 eprintln!("  enc dict keys: {:?}", {
@@ -66,7 +72,10 @@ fn run_font_probe(pdf_name: &str) {
         }
         eprintln!("  has_encoding_entry: {}", dict.get(b"Encoding").is_ok());
         eprintln!("  has_tounicode: {}", dict.get(b"ToUnicode").is_ok());
-        eprintln!("  encoding value: {:?}", dict.get(b"Encoding").map(|o| format!("{o:?}")));
+        eprintln!(
+            "  encoding value: {:?}",
+            dict.get(b"Encoding").map(|o| format!("{o:?}"))
+        );
         if let Ok(enc) = dict.get_deref(b"Encoding", &doc) {
             if let Ok(enc_dict) = enc.as_dict() {
                 eprintln!("  enc dict keys: {:?}", {
@@ -80,7 +89,10 @@ fn run_font_probe(pdf_name: &str) {
         }
         if let Ok(desc) = dict.get_deref(b"FontDescriptor", &doc) {
             if let Ok(desc_dict) = desc.as_dict() {
-                eprintln!("  desc /Flags: {:?}", desc_dict.get(b"Flags").and_then(|o| o.as_i64()));
+                eprintln!(
+                    "  desc /Flags: {:?}",
+                    desc_dict.get(b"Flags").and_then(|o| o.as_i64())
+                );
             }
         }
     }
@@ -124,7 +136,9 @@ fn probe_simple_font_encoding_source() {
         env!("CARGO_MANIFEST_DIR"),
         name
     );
-    let Ok(bytes) = std::fs::read(&path) else { return; };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
     let doc = PdfFile::from_bytes(bytes).document().expect("parse");
     for (_, object) in &doc.objects {
         let Ok(dict) = object.as_dict() else { continue };
@@ -165,7 +179,6 @@ fn probe_simple_font_encoding_source() {
             font.decode(0x41, 2),
             font.decode(0x72, 2),
         );
-
     }
 }
 

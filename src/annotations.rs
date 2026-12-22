@@ -63,7 +63,6 @@ pub fn document_annotations(document: &Document) -> Vec<Annotation> {
     annotations
 }
 
-
 /// pdf.js `Annotation.setAppearance`: an `/AP` dictionary contributes an
 /// appearance only when `/N` is a stream or a state dictionary whose `/AS`
 /// state names a stream.
@@ -89,10 +88,7 @@ fn annotation_has_appearance(dict: &torcular_syntax::Dictionary, document: &Docu
             else {
                 return false;
             };
-            matches!(
-                states.get_deref(state, document),
-                Ok(Object::Stream(_))
-            )
+            matches!(states.get_deref(state, document), Ok(Object::Stream(_)))
         }
         _ => false,
     }
@@ -189,12 +185,7 @@ fn annotation_from_dict(
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|pair| {
-                    [
-                        to_micro(f64::from(pair[0])),
-                        to_micro(f64::from(pair[1])),
-                    ]
-                })
+                .map(|pair| [to_micro(f64::from(pair[0])), to_micro(f64::from(pair[1]))])
                 .collect()
         })
         .unwrap_or_default();

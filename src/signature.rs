@@ -1495,13 +1495,13 @@ mod chain_tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time")
             .as_secs();
-        let this_update = GeneralizedTime::from_unix_duration(Duration::from_secs(now - 60))
-            .expect("thisUpdate");
+        let this_update =
+            GeneralizedTime::from_unix_duration(Duration::from_secs(now - 60)).expect("thisUpdate");
         let next_update =
             GeneralizedTime::from_unix_duration(Duration::from_secs(now + 24 * 60 * 60))
                 .expect("nextUpdate");
-        let produced_at = GeneralizedTime::from_unix_duration(Duration::from_secs(now))
-            .expect("producedAt");
+        let produced_at =
+            GeneralizedTime::from_unix_duration(Duration::from_secs(now)).expect("producedAt");
 
         let issuer_name = ca
             .tbs_certificate()
@@ -1537,11 +1537,8 @@ mod chain_tests {
         };
         let tbs = ResponseData {
             version: None,
-            responder_id: Any::new(
-                TagNumber(1).context_specific(true),
-                issuer_name,
-            )
-            .expect("responder id"),
+            responder_id: Any::new(TagNumber(1).context_specific(true), issuer_name)
+                .expect("responder id"),
             produced_at,
             responses: SingleResponses {
                 response: SingleResponse {
@@ -1572,7 +1569,8 @@ mod chain_tests {
         };
         let response_bytes = ResponseBytes {
             response_type: ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1"),
-            response: OctetString::new(basic.to_der().expect("basic DER")).expect("response octets"),
+            response: OctetString::new(basic.to_der().expect("basic DER"))
+                .expect("response octets"),
         };
         OcspOuter {
             response_status: Any::new(Tag::Enumerated, vec![0]).expect("response status"),
@@ -1597,8 +1595,7 @@ mod chain_tests {
     #[test]
     fn a_good_ocsp_response_trusts_the_chain() {
         let fixture = ocsp_fixture();
-        let response =
-            crate::ocsp::OcspResponse::from_der(&fixture.good).expect("good response");
+        let response = crate::ocsp::OcspResponse::from_der(&fixture.good).expect("good response");
         let decision = ChainTrust::new(vec![fixture.ca])
             .with_ocsp(vec![response])
             .evaluate(&fixture.leaf, &[]);

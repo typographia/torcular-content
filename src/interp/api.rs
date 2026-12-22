@@ -67,14 +67,7 @@ impl Interpreter {
         images: &mut ImageCache,
     ) -> Self {
         Self::for_page_in_mode(
-            doc,
-            page_id,
-            page_index,
-            page_box,
-            search,
-            false,
-            fonts,
-            images,
+            doc, page_id, page_index, page_box, search, false, fonts, images,
         )
     }
 
@@ -84,12 +77,7 @@ impl Interpreter {
     /// this mode skips image decoding, shadings, patterns and the display
     /// list, while still executing Form XObjects so their text is included.
     /// It produces the same [`LayoutPage`] as [`Interpreter::for_page`].
-    pub fn for_text(
-        doc: &Document,
-        page_id: ObjectId,
-        page_index: u32,
-        page_box: PageBox,
-    ) -> Self {
+    pub fn for_text(doc: &Document, page_id: ObjectId, page_index: u32, page_box: PageBox) -> Self {
         Self::for_text_with_search(
             doc,
             page_id,
@@ -325,5 +313,4 @@ impl Interpreter {
             spaces: std::cell::RefCell::new(Vec::new()),
         })
     }
-
 }

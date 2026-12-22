@@ -59,7 +59,10 @@ pub(crate) fn appearance_colour_string(values: &[f64], fill: bool) -> String {
 
 /// Border width: /BS /W, else /Border[2], else 1 (cpdf_appearancegenerator_
 /// common.cpp GetBorderWidth).
-pub(crate) fn annotation_border_width(doc: &Document, annotation: &torcular_syntax::Dictionary) -> f64 {
+pub(crate) fn annotation_border_width(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> f64 {
     if let Ok(bs) = annotation.get_deref(b"BS", doc).and_then(Object::as_dict) {
         return bs
             .get_deref(b"W", doc)
@@ -84,7 +87,10 @@ pub(crate) fn annotation_border_width(doc: &Document, annotation: &torcular_synt
 /// The dash operator for the border: a dashed /BS draws its /D (a default
 /// dash of 3 when empty); /Border[3] carries its own array
 /// (cpdf_appearancegenerator_common.cpp GetDashPatternString).
-pub(crate) fn annotation_dash_string(doc: &Document, annotation: &torcular_syntax::Dictionary) -> String {
+pub(crate) fn annotation_dash_string(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> String {
     fn dash_values(doc: &Document, array: &[Object]) -> Vec<f64> {
         array
             .iter()
@@ -110,7 +116,10 @@ pub(crate) fn annotation_dash_string(doc: &Document, annotation: &torcular_synta
         text
     }
     if let Ok(bs) = annotation.get_deref(b"BS", doc).and_then(Object::as_dict) {
-        let style = bs.get_opt(b"S").and_then(|object| object.as_name().ok()).unwrap_or(b"S");
+        let style = bs
+            .get_opt(b"S")
+            .and_then(|object| object.as_name().ok())
+            .unwrap_or(b"S");
         if style != b"D" {
             return String::new();
         }
@@ -161,8 +170,7 @@ pub(crate) fn generated_text_note_appearance(
     if right <= left || top <= bottom {
         return None;
     }
-    let (mut content, resources) =
-        generated_appearance_state(annotation, BlendMode::Normal);
+    let (mut content, resources) = generated_appearance_state(annotation, BlendMode::Normal);
     content.push_str("1 1 0 rg 0 0 0 RG 1 w ");
     let tip_left = left + 4.0;
     let tip_right = tip_left + 4.0;
@@ -223,7 +231,10 @@ pub(crate) fn generated_shape_appearance(
     fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
-    match annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok())? {
+    match annotation
+        .get_opt(b"Subtype")
+        .and_then(|object| object.as_name().ok())?
+    {
         b"Text" => generated_text_note_appearance(annotation, rect),
         b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts, search),
         b"Ink" => generated_ink_appearance(doc, annotation),
@@ -244,7 +255,10 @@ pub(crate) fn generated_box_appearance(
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
 ) -> Option<(FormData, Rect)> {
-    let circle = match annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok())? {
+    let circle = match annotation
+        .get_opt(b"Subtype")
+        .and_then(|object| object.as_name().ok())?
+    {
         b"Square" => false,
         b"Circle" => true,
         _ => return None,
@@ -276,8 +290,7 @@ pub(crate) fn generated_box_appearance(
     let stroke = width > 0.0;
     let fill = annotation_colour(doc, annotation, b"IC");
     let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
-    let (mut content, resources) =
-        generated_appearance_state(annotation, BlendMode::Normal);
+    let (mut content, resources) = generated_appearance_state(annotation, BlendMode::Normal);
     if let Some(fill) = &fill {
         content.push_str(&appearance_colour_string(fill, true));
     }
@@ -376,14 +389,17 @@ pub(crate) fn generated_ink_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
 ) -> Option<(FormData, Rect)> {
-    let ink_list = annotation.get_deref(b"InkList", doc).ok()?.as_array().ok()?;
+    let ink_list = annotation
+        .get_deref(b"InkList", doc)
+        .ok()?
+        .as_array()
+        .ok()?;
     let width = annotation_border_width(doc, annotation);
     if !(width > 0.0) {
         return None;
     }
     let border = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
-    let (mut content, resources) =
-        generated_appearance_state(annotation, BlendMode::Normal);
+    let (mut content, resources) = generated_appearance_state(annotation, BlendMode::Normal);
     content.push_str(&appearance_colour_string(&border, false));
     content.push_str(&appearance_number(width));
     // GenerateInkAP strokes with round caps and round joins.
@@ -618,7 +634,11 @@ pub(crate) fn free_text_font(
     }
     if let Some(dict) = acroform
         .and_then(|acroform| acroform.get_deref(b"DR", doc).ok())
-        .and_then(|dr| dr.as_dict().ok().and_then(|dr| dr.get_deref(b"Font", doc).ok()))
+        .and_then(|dr| {
+            dr.as_dict()
+                .ok()
+                .and_then(|dr| dr.get_deref(b"Font", doc).ok())
+        })
         .and_then(|list| list.as_dict().ok())
         .and_then(|list| list.get(name).ok())
         .and_then(|value| match value {
@@ -706,7 +726,10 @@ pub(crate) fn push_show_text_justified(
     horz_scale: f64,
 ) {
     let is_space = |character: char| matches!(character, ' ' | '\u{00A0}' | '\u{3000}');
-    let spaces = text.chars().filter(|character| is_space(*character)).count();
+    let spaces = text
+        .chars()
+        .filter(|character| is_space(*character))
+        .count();
     if extra <= 0.0 || spaces == 0 || size <= 0.0 || horz_scale <= 0.0 {
         push_show_text(content, text, font);
         return;
@@ -820,9 +843,7 @@ pub(crate) fn shaped_run_advance(font: &Font, text: &str, size: f64) -> Option<f
     let rtl = text.chars().next().is_some_and(|character| {
         matches!(
             unicode_bidi::bidi_class(character),
-            unicode_bidi::BidiClass::R
-                | unicode_bidi::BidiClass::AL
-                | unicode_bidi::BidiClass::AN
+            unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL | unicode_bidi::BidiClass::AN
         )
     });
     let glyphs = torcular_harfbuzz::shape(text, &face, index, rtl)?;
@@ -914,8 +935,7 @@ pub(crate) fn cpvt_is_punctuation(ch: char) -> bool {
     if (0x0080..=0x00FF).contains(&word) {
         return matches!(
             word,
-            0x0082 | 0x0084 | 0x0085 | 0x0091 | 0x0092 | 0x0093 | 0x0094 | 0x0096
-                | 0x00B4 | 0x00B8
+            0x0082 | 0x0084 | 0x0085 | 0x0091 | 0x0092 | 0x0093 | 0x0094 | 0x0096 | 0x00B4 | 0x00B8
         );
     }
     if (0x2000..=0x206F).contains(&word) {
@@ -1000,8 +1020,18 @@ pub(crate) fn cpvt_is_prefix_symbol(ch: char) -> bool {
     let word = ch as u32;
     let currency = matches!(
         word,
-        0x0024 | 0x0080 | 0x00A2 | 0x00A3 | 0x00A4 | 0x00A5 | 0xFE69 | 0xFF04 | 0xFFE0
-            | 0xFFE1 | 0xFFE5 | 0xFFE6
+        0x0024
+            | 0x0080
+            | 0x00A2
+            | 0x00A3
+            | 0x00A4
+            | 0x00A5
+            | 0xFE69
+            | 0xFF04
+            | 0xFFE0
+            | 0xFFE1
+            | 0xFFE5
+            | 0xFFE6
     ) || (0x20A0..=0x20CF).contains(&word);
     currency || word == 0x2116
 }
@@ -1011,9 +1041,7 @@ pub(crate) fn cpvt_is_prefix_symbol(ch: char) -> bool {
 /// word before it, opening punctuation to the word after it, and any other
 /// script boundary (CJK, currency) may break.
 pub(crate) fn cpvt_need_division(prev: char, cur: char) -> bool {
-    if (cpvt_is_latin(prev) || cpvt_is_digit(prev))
-        && (cpvt_is_latin(cur) || cpvt_is_digit(cur))
-    {
+    if (cpvt_is_latin(prev) || cpvt_is_digit(prev)) && (cpvt_is_latin(cur) || cpvt_is_digit(cur)) {
         return false;
     }
     if cpvt_is_space(cur) || cpvt_is_punctuation(cur) {
@@ -1235,7 +1263,13 @@ pub(crate) fn emit_free_text_border(
 /// the right/bottom trapezoid, and the outer half-width ring.  `left` and
 /// `top` here are the outer edge of the band, so the caller passes the widget
 /// rect expanded by half the width.
-pub(crate) fn emit_widget_theme_bevel(content: &mut String, left: f64, bottom: f64, right: f64, top: f64) {
+pub(crate) fn emit_widget_theme_bevel(
+    content: &mut String,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+) {
     const THEME_LIGHT: [f64; 3] = [242.0 / 255.0, 242.0 / 255.0, 242.0 / 255.0];
     const THEME_DARK: [f64; 3] = [174.0 / 255.0, 174.0 / 255.0, 174.0 / 255.0];
     let width = 1.0;
@@ -1305,7 +1339,10 @@ pub(crate) fn collapse_free_text(text: &str) -> String {
 /// parser is ported here only far enough to select the body and keep its
 /// paragraph and <br> breaks; style attributes are ignored and the box still
 /// uses the /DA face and size.  A body that is empty falls back to /Contents.
-pub(crate) fn free_text_rich_text(doc: &Document, annotation: &torcular_syntax::Dictionary) -> Option<String> {
+pub(crate) fn free_text_rich_text(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> Option<String> {
     let rc = annotation
         .get_deref(b"RC", doc)
         .ok()
@@ -1353,7 +1390,6 @@ pub(crate) fn rich_text_plain(xml: &str) -> String {
         .collect::<Vec<_>>();
     lines.join("\n")
 }
-
 
 /// One styled run of an /RC paragraph (stage 2: size, colour and underline;
 /// font family/weight/italic and script are still the /DA face).
@@ -1687,10 +1723,7 @@ pub(crate) fn rich_text_styled(
                             for (key, target) in [("size", "font-size"), ("color", "color")] {
                                 if let Some(value) = attribute(raw, key) {
                                     let mut delta = RichStyle::default();
-                                    apply_rich_style(
-                                        &format!("{target}:{value}"),
-                                        &mut delta,
-                                    );
+                                    apply_rich_style(&format!("{target}:{value}"), &mut delta);
                                     if delta.size.is_some() {
                                         style.size = delta.size;
                                     }
@@ -1746,9 +1779,9 @@ pub(crate) fn rich_text_styled(
     }
     if !line.is_empty() {
         segments.push(RichSegment {
-                                runs: std::mem::take(&mut line),
-                                break_style: style.clone(),
-                            });
+            runs: std::mem::take(&mut line),
+            break_style: style.clone(),
+        });
     }
     if !segments.is_empty() {
         paragraphs.push(RichParagraph { props, segments });
@@ -1952,7 +1985,9 @@ pub(crate) fn push_rich_text(out: &mut String, chunk: &str) {
             "apos" => Some('\''),
             "nbsp" => Some(' '),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
             _ if entity.starts_with('#') => {
                 entity[1..].parse::<u32>().ok().and_then(char::from_u32)
@@ -2155,8 +2190,14 @@ pub(crate) fn emit_callout_ending(
             let half = 3.0 * stroke;
             content.push_str(&format!(
                 "{} {} m {} {} l {} {} l {} {} l h S\n",
-                num(-half), num(-half), num(half), num(-half),
-                num(half), num(half), num(-half), num(half)
+                num(-half),
+                num(-half),
+                num(half),
+                num(-half),
+                num(half),
+                num(half),
+                num(-half),
+                num(half)
             ));
         }
         b"Diamond" => {
@@ -2172,11 +2213,7 @@ pub(crate) fn emit_callout_ending(
         b"Butt" | b"Slash" => {
             let factor = if ending == b"Butt" { 6.0 } else { 18.0 };
             let half = factor * stroke / 2.0;
-            content.push_str(&format!(
-                "{} 0 m {} 0 l S\n",
-                num(-half),
-                num(half)
-            ));
+            content.push_str(&format!("{} 0 m {} 0 l S\n", num(-half), num(half)));
         }
         _ => {}
     }
@@ -2273,7 +2310,6 @@ pub(crate) fn mirror_pair(character: char) -> char {
         _ => character,
     }
 }
-
 
 /// Greedy UAX #14 wrap for one styled paragraph: break at the furthest break
 /// opportunity whose ink fits, or hard-break a word wider than the plate at a
@@ -2389,11 +2425,7 @@ pub(crate) fn wrap_rich_paragraph(
                 .or_else(|| (start + 1..chars.len()).find(|&index| graphemes[index]))
                 .unwrap_or(chars.len())
         });
-        emit(
-            &chars[start..break_at],
-            &mut lines,
-            break_at < chars.len(),
-        );
+        emit(&chars[start..break_at], &mut lines, break_at < chars.len());
         start = break_at;
     }
     if lines.is_empty() {
@@ -2408,10 +2440,7 @@ pub(crate) fn wrap_rich_paragraph(
 
 pub(crate) fn rich_family_name(family: &str) -> String {
     let lower = family.to_ascii_lowercase();
-    if lower.contains("helvetica")
-        || lower.contains("arial")
-        || lower.contains("sans")
-    {
+    if lower.contains("helvetica") || lower.contains("arial") || lower.contains("sans") {
         "Helvetica".to_string()
     } else if lower.contains("times") || lower.contains("serif") {
         "Times".to_string()
@@ -2594,11 +2623,7 @@ pub(crate) fn emit_hb_run(
     if glyphs.iter().any(|glyph| glyph.glyph_id > 0xFFFF) {
         return None;
     }
-    let key = (
-        Arc::as_ptr(&face) as *const u8 as usize,
-        face.len(),
-        index,
-    );
+    let key = (Arc::as_ptr(&face) as *const u8 as usize, face.len(), index);
     let alias = if let Some((alias, _)) = cache.get(&key) {
         alias.clone()
     } else {
@@ -2660,8 +2685,8 @@ pub(crate) fn auto_rich_size(
     search: &crate::substitute::FontSearch,
 ) -> f64 {
     const STEPS: [f64; 25] = [
-        144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
-        35.0, 30.0, 25.0, 20.0, 18.0, 14.0, 12.0, 10.0, 9.0, 8.0, 6.0, 4.0,
+        144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0, 35.0,
+        30.0, 25.0, 20.0, 18.0, 14.0, 12.0, 10.0, 9.0, 8.0, 6.0, 4.0,
     ];
     // The reference refuses the ladder only when a run overrides its size or
     // script; different families are laid out and measured with their own
@@ -2674,18 +2699,11 @@ pub(crate) fn auto_rich_size(
                 if run.style.size.is_some() || run.style.script.is_some() {
                     return 12.0;
                 }
-                let key = (
-                    run.style.family.clone(),
-                    run.style.bold,
-                    run.style.italic,
-                );
+                let key = (run.style.family.clone(), run.style.bold, run.style.italic);
                 if faces.contains_key(&key) {
                     continue;
                 }
-                let base = key
-                    .0
-                    .clone()
-                    .unwrap_or_else(|| font.base_name.to_string());
+                let base = key.0.clone().unwrap_or_else(|| font.base_name.to_string());
                 let name = rich_base_font(&base, key.1, key.2);
                 faces.insert(
                     key,
@@ -2710,8 +2728,7 @@ pub(crate) fn auto_rich_size(
     let run_width = |run: &RichRun, size: f64| {
         let face = face_of(&run.style);
         let spacing = run.style.letter_spacing.unwrap_or(0.0);
-        (free_text_line_width(&run.text, face, size)
-            + spacing * run.text.chars().count() as f64)
+        (free_text_line_width(&run.text, face, size) + spacing * run.text.chars().count() as f64)
             * run.style.horz_scale
     };
     for size in STEPS {
@@ -2740,11 +2757,7 @@ pub(crate) fn auto_rich_size(
                     let line_indent = if first_line { indent } else { 0.0 };
                     first_line = false;
                     let avail = (inner - line_indent).max(0.0);
-                    let mut ink: f64 = line
-                        .runs
-                        .iter()
-                        .map(|run| run_width(run, size))
-                        .sum();
+                    let mut ink: f64 = line.runs.iter().map(|run| run_width(run, size)).sum();
                     'trim: for run in line.runs.iter().rev() {
                         for character in run.text.chars().rev() {
                             if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
@@ -2838,9 +2851,14 @@ pub(crate) fn emit_styled_free_text(
             } else {
                 0.0
             };
-            for mut line in
-                wrap_rich_paragraph(&segment.runs, inner, indent, body_size, font, &HashMap::new())
-            {
+            for mut line in wrap_rich_paragraph(
+                &segment.runs,
+                inner,
+                indent,
+                body_size,
+                font,
+                &HashMap::new(),
+            ) {
                 first_line = false;
                 line.break_style = segment.break_style.clone();
                 lines.push(line);
@@ -2874,11 +2892,7 @@ pub(crate) fn emit_styled_free_text(
     for (_, lines) in &wrapped {
         for line in lines {
             for run in &line.runs {
-                let key = (
-                    run.style.family.clone(),
-                    run.style.bold,
-                    run.style.italic,
-                );
+                let key = (run.style.family.clone(), run.style.bold, run.style.italic);
                 if faces.contains_key(&key) {
                     continue;
                 }
@@ -2929,15 +2943,8 @@ pub(crate) fn emit_styled_free_text(
             // break (the reference's segment.break_style), not the body face.
             let style = &line.break_style;
             let size = style.size.unwrap_or(body_size);
-            let key = (
-                style.family.clone(),
-                style.bold,
-                style.italic,
-            );
-            let face = faces
-                .get(&key)
-                .map(|(_, face)| face)
-                .unwrap_or(font);
+            let key = (style.family.clone(), style.bold, style.italic);
+            let face = faces.get(&key).map(|(_, face)| face).unwrap_or(font);
             return (
                 face.ascent * size,
                 -face.descent * size,
@@ -2951,15 +2958,8 @@ pub(crate) fn emit_styled_free_text(
             let size = scaled_size(&run.style);
             let rise = run_rise(&run.style);
             max_size = max_size.max(run.style.size.unwrap_or(body_size));
-            let key = (
-                run.style.family.clone(),
-                run.style.bold,
-                run.style.italic,
-            );
-            let face = faces
-                .get(&key)
-                .map(|(_, face)| face)
-                .unwrap_or(font);
+            let key = (run.style.family.clone(), run.style.bold, run.style.italic);
+            let face = faces.get(&key).map(|(_, face)| face).unwrap_or(font);
             ascent = ascent.max(face.ascent * size + rise.max(0.0));
             descent = descent.max(-face.descent * size - rise.min(0.0));
         }
@@ -3004,10 +3004,7 @@ pub(crate) fn emit_styled_free_text(
     ));
     let mut decorations: Vec<(f64, f64, f64, f64, Vec<f64>)> = Vec::new();
     let mut cursor = 0.0;
-    let fallback_colour = da
-        .colour
-        .clone()
-        .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let fallback_colour = da.colour.clone().unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
     for (paragraph_index, (props, lines)) in wrapped.iter().enumerate() {
         cursor += if paragraph_index == 0 {
             props.margin_top
@@ -3037,15 +3034,8 @@ pub(crate) fn emit_styled_free_text(
                 .iter()
                 .map(|run| {
                     let size = scaled_size(&run.style);
-                    let key = (
-                        run.style.family.clone(),
-                        run.style.bold,
-                        run.style.italic,
-                    );
-                    let face = faces
-                        .get(&key)
-                        .map(|(_, face)| face)
-                        .unwrap_or(font);
+                    let key = (run.style.family.clone(), run.style.bold, run.style.italic);
+                    let face = faces.get(&key).map(|(_, face)| face).unwrap_or(font);
                     let spacing = run.style.letter_spacing.unwrap_or(0.0);
                     let base = {
                         #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
@@ -3058,8 +3048,7 @@ pub(crate) fn emit_styled_free_text(
                             free_text_line_width(&run.text, face, size)
                         }
                     };
-                    (base + spacing * run.text.chars().count() as f64)
-                        * run.style.horz_scale
+                    (base + spacing * run.text.chars().count() as f64) * run.style.horz_scale
                 })
                 .collect::<Vec<_>>();
             let width: f64 = widths.iter().sum();
@@ -3069,20 +3058,12 @@ pub(crate) fn emit_styled_free_text(
             let mut ink = width;
             'trim: for run in line.runs.iter().rev() {
                 let size = scaled_size(&run.style);
-                let key = (
-                    run.style.family.clone(),
-                    run.style.bold,
-                    run.style.italic,
-                );
-                let face = faces
-                    .get(&key)
-                    .map(|(_, face)| face)
-                    .unwrap_or(font);
+                let key = (run.style.family.clone(), run.style.bold, run.style.italic);
+                let face = faces.get(&key).map(|(_, face)| face).unwrap_or(font);
                 let spacing = run.style.letter_spacing.unwrap_or(0.0);
                 for character in run.text.chars().rev() {
                     if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
-                        ink -= (free_text_line_width(&character.to_string(), face, size)
-                            + spacing)
+                        ink -= (free_text_line_width(&character.to_string(), face, size) + spacing)
                             * run.style.horz_scale;
                     } else {
                         break 'trim;
@@ -3114,11 +3095,7 @@ pub(crate) fn emit_styled_free_text(
                 })
                 .sum();
             let justify = line_align == 3 && line.broke && spaces > 0;
-            let extra = if justify {
-                slack / spaces as f64
-            } else {
-                0.0
-            };
+            let extra = if justify { slack / spaces as f64 } else { 0.0 };
             let mut x = plate_left
                 + margin_left
                 + indent
@@ -3128,142 +3105,139 @@ pub(crate) fn emit_styled_free_text(
                     _ => 0.0,
                 };
             let baseline = plate_top - top_offset - cursor - ascent;
-        for (run, run_width) in line.runs.iter().zip(widths.iter()) {
-            let size = scaled_size(&run.style);
-            let rise = run_rise(&run.style);
-            let key = (
-                run.style.family.clone(),
-                run.style.bold,
-                run.style.italic,
-            );
-            let (alias, face) = faces.get(&key).expect("resolved above");
-            let colour = run.style.colour.clone().unwrap_or_else(|| fallback_colour.clone());
-            let run_spaces = run
-                .text
-                .chars()
-                .filter(|character| matches!(character, ' ' | '\u{00A0}' | '\u{3000}'))
-                .count();
-            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            let run_rtl = run_is_rtl(run);
-            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            let run_hb = line_hb || run_rtl || run_has_complex_ltr(run);
-            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-            if run_hb {
-                let spacing = run.style.letter_spacing.unwrap_or(0.0);
-                if let Some(end) = emit_hb_run(
+            for (run, run_width) in line.runs.iter().zip(widths.iter()) {
+                let size = scaled_size(&run.style);
+                let rise = run_rise(&run.style);
+                let key = (run.style.family.clone(), run.style.bold, run.style.italic);
+                let (alias, face) = faces.get(&key).expect("resolved above");
+                let colour = run
+                    .style
+                    .colour
+                    .clone()
+                    .unwrap_or_else(|| fallback_colour.clone());
+                let run_spaces = run
+                    .text
+                    .chars()
+                    .filter(|character| matches!(character, ' ' | '\u{00A0}' | '\u{3000}'))
+                    .count();
+                #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+                let run_rtl = run_is_rtl(run);
+                #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+                let run_hb = line_hb || run_rtl || run_has_complex_ltr(run);
+                #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+                if run_hb {
+                    let spacing = run.style.letter_spacing.unwrap_or(0.0);
+                    if let Some(end) = emit_hb_run(
+                        content,
+                        run,
+                        face,
+                        size,
+                        x,
+                        baseline + rise,
+                        spacing,
+                        extra,
+                        run.style.horz_scale,
+                        run_rtl,
+                        &colour,
+                        search,
+                        fonts,
+                        &mut hb_cache,
+                        &mut hb_next_alias,
+                    ) {
+                        if run.style.underline {
+                            let descent = -face.descent * size;
+                            decorations.push((
+                                x,
+                                end,
+                                baseline + rise - 0.44 * descent,
+                                0.16 * descent,
+                                colour,
+                            ));
+                        }
+                        x = end;
+                        continue;
+                    }
+                }
+                content.push_str("/");
+                content.push_str(&String::from_utf8_lossy(alias));
+                content.push(' ');
+                content.push_str(&appearance_number(size));
+                content.push_str(" Tf\n");
+                content.push_str(&appearance_number(run.style.letter_spacing.unwrap_or(0.0)));
+                content.push_str(" Tc\n");
+                content.push_str(&appearance_number(run.style.horz_scale * 100.0));
+                content.push_str(" Tz\n");
+                content.push_str(&appearance_colour_string(&colour, true));
+                content.push_str("1 0 0 1 ");
+                write_point(content, (x, baseline + rise));
+                content.push_str(" Tm ");
+                push_show_text_justified(
                     content,
-                    run,
+                    &run.text,
                     face,
                     size,
-                    x,
-                    baseline + rise,
-                    spacing,
                     extra,
                     run.style.horz_scale,
-                    run_rtl,
-                    &colour,
-                    search,
-                    fonts,
-                    &mut hb_cache,
-                    &mut hb_next_alias,
-                ) {
-                    if run.style.underline {
-                        let descent = -face.descent * size;
-                        decorations.push((
-                            x,
-                            end,
-                            baseline + rise - 0.44 * descent,
-                            0.16 * descent,
-                            colour,
-                        ));
-                    }
-                    x = end;
-                    continue;
-                }
-            }
-            content.push_str("/");
-            content.push_str(&String::from_utf8_lossy(alias));
-            content.push(' ');
-            content.push_str(&appearance_number(size));
-            content.push_str(" Tf\n");
-            content.push_str(&appearance_number(
-                run.style.letter_spacing.unwrap_or(0.0),
-            ));
-            content.push_str(" Tc\n");
-            content.push_str(&appearance_number(run.style.horz_scale * 100.0));
-            content.push_str(" Tz\n");
-            content.push_str(&appearance_colour_string(&colour, true));
-            content.push_str("1 0 0 1 ");
-            write_point(content, (x, baseline + rise));
-            content.push_str(" Tm ");
-            push_show_text_justified(
-                content,
-                &run.text,
-                face,
-                size,
-                extra,
-                run.style.horz_scale,
-            );
-            if run.style.underline {
-                let descent = -face.descent * size;
-                decorations.push((
-                    x,
-                    x + run_width + extra * run_spaces as f64,
-                    baseline + rise - 0.44 * descent,
-                    0.16 * descent,
-                    colour.clone(),
-                ));
-            }
-            if run.style.word_underline || run.style.line_through {
-                let ascent = face.ascent * size;
-                let descent = -face.descent * size;
-                if run.style.word_underline {
-                    let mut cursor = x;
-                    let mut word_start: Option<f64> = None;
-                    for character in run.text.chars() {
-                        let width =
-                            free_text_line_width(&character.to_string(), face, size)
-                                * run.style.horz_scale;
-                        if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
-                            if let Some(start) = word_start.take() {
-                                decorations.push((
-                                    start,
-                                    cursor,
-                                    baseline + rise - 0.44 * descent,
-                                    0.16 * descent,
-                                    colour.clone(),
-                                ));
-                            }
-                        } else {
-                            word_start.get_or_insert(cursor);
-                        }
-                        cursor += width;
-                        if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
-                            cursor += extra;
-                        }
-                    }
-                    if let Some(start) = word_start {
-                        decorations.push((
-                            start,
-                            cursor,
-                            baseline + rise - 0.44 * descent,
-                            0.16 * descent,
-                            colour.clone(),
-                        ));
-                    }
-                }
-                if run.style.line_through {
+                );
+                if run.style.underline {
+                    let descent = -face.descent * size;
                     decorations.push((
                         x,
                         x + run_width + extra * run_spaces as f64,
-                        baseline + rise + 0.39 * ascent,
-                        0.04 * ascent,
-                        colour,
+                        baseline + rise - 0.44 * descent,
+                        0.16 * descent,
+                        colour.clone(),
                     ));
                 }
+                if run.style.word_underline || run.style.line_through {
+                    let ascent = face.ascent * size;
+                    let descent = -face.descent * size;
+                    if run.style.word_underline {
+                        let mut cursor = x;
+                        let mut word_start: Option<f64> = None;
+                        for character in run.text.chars() {
+                            let width = free_text_line_width(&character.to_string(), face, size)
+                                * run.style.horz_scale;
+                            if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
+                                if let Some(start) = word_start.take() {
+                                    decorations.push((
+                                        start,
+                                        cursor,
+                                        baseline + rise - 0.44 * descent,
+                                        0.16 * descent,
+                                        colour.clone(),
+                                    ));
+                                }
+                            } else {
+                                word_start.get_or_insert(cursor);
+                            }
+                            cursor += width;
+                            if matches!(character, ' ' | '\u{00A0}' | '\u{3000}') {
+                                cursor += extra;
+                            }
+                        }
+                        if let Some(start) = word_start {
+                            decorations.push((
+                                start,
+                                cursor,
+                                baseline + rise - 0.44 * descent,
+                                0.16 * descent,
+                                colour.clone(),
+                            ));
+                        }
+                    }
+                    if run.style.line_through {
+                        decorations.push((
+                            x,
+                            x + run_width + extra * run_spaces as f64,
+                            baseline + rise + 0.39 * ascent,
+                            0.04 * ascent,
+                            colour,
+                        ));
+                    }
+                }
+                x += run_width + extra * run_spaces as f64;
             }
-            x += run_width + extra * run_spaces as f64;
-        }
             cursor += line_box(props, line_height);
         }
     }
@@ -3283,7 +3257,6 @@ pub(crate) fn emit_styled_free_text(
     }
     content.push_str("Q\nEMC\n");
 }
-
 
 /// GenerateFreeTextAP's plain-box path (cpdf_appearancegenerator_freetext.cpp):
 /// the /C background, the solid border ring, and /Contents wrapped into the
@@ -3366,15 +3339,24 @@ pub(crate) fn recorded_rotation(
     if values.len() != 4 {
         return None;
     }
-    let (left, right) = (f64::from(values[0].min(values[2])), f64::from(values[0].max(values[2])));
-    let (bottom, top) = (f64::from(values[1].min(values[3])), f64::from(values[1].max(values[3])));
+    let (left, right) = (
+        f64::from(values[0].min(values[2])),
+        f64::from(values[0].max(values[2])),
+    );
+    let (bottom, top) = (
+        f64::from(values[1].min(values[3])),
+        f64::from(values[1].max(values[3])),
+    );
     if right - left <= 0.0 || top - bottom <= 0.0 {
         return None;
     }
     Some((degrees, [left, bottom, right, top]))
 }
 
-pub(crate) fn recorded_vertical_alignment(doc: &Document, annotation: &torcular_syntax::Dictionary) -> i64 {
+pub(crate) fn recorded_vertical_alignment(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+) -> i64 {
     embed_metadata(doc, annotation)
         .and_then(|metadata| metadata.get_opt(b"VerticalAlignment"))
         .and_then(|object| object.as_i64().ok())
@@ -3468,10 +3450,7 @@ pub(crate) fn generated_free_text_appearance(
     let da_text = free_text_default_appearance(doc, annotation, acroform);
     let da = parse_default_appearance(&da_text)?;
     let font = free_text_font(doc, &da.font, fonts, acroform, search);
-    let colour = da
-        .colour
-        .clone()
-        .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let colour = da.colour.clone().unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
 
     // FreeText takes its border from /BS alone (GetBorderStyleInfo); /Border
     // is not consulted, and Beveled/Inset double the width.
@@ -3541,7 +3520,12 @@ pub(crate) fn generated_free_text_appearance(
             let half_height = ((box_top - box_bottom) - 2.0 * inset).max(0.0) / 2.0;
             let cx = (box_left + box_right) / 2.0;
             let cy = (box_bottom + box_top) / 2.0;
-            (cx - half_width, cy - half_height, cx + half_width, cy + half_height)
+            (
+                cx - half_width,
+                cy - half_height,
+                cx + half_width,
+                cy + half_height,
+            )
         };
 
     let align = annotation.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
@@ -3581,10 +3565,7 @@ pub(crate) fn generated_free_text_appearance(
         (Arc::clone(&font), da.font.clone())
     };
     let plain_size = ds_style.size.unwrap_or(da.size);
-    let plain_colour = ds_style
-        .colour
-        .clone()
-        .unwrap_or_else(|| colour.clone());
+    let plain_colour = ds_style.colour.clone().unwrap_or_else(|| colour.clone());
     let plain_align = ds_props.align.unwrap_or(align);
     let mut content = String::from("/GS gs\n");
 
@@ -3593,25 +3574,18 @@ pub(crate) fn generated_free_text_appearance(
         // A callout draws its leader first, then the text box as one
         // fill/stroke rectangle (AppendCalloutEnvelope); the border styles
         // in /BS do not apply to that box.
-        let stroke = da
-            .colour
-            .clone()
-            .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+        let stroke = da.colour.clone().unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
         let ending = annotation
             .get_deref(b"LE", doc)
             .ok()
             .and_then(|object| object.as_name().ok())
             .map(<[u8]>::to_vec);
-        emit_free_text_callout(
-            &mut content,
-            points,
-            width,
-            &stroke,
-            ending.as_deref(),
-        );
+        emit_free_text_callout(&mut content, points, width, &stroke, ending.as_deref());
         if let Some(matrix) = callout_matrix {
-            content.push_str("q
-");
+            content.push_str(
+                "q
+",
+            );
             content.push_str(&format!(
                 "{} {} {} {} {} {} cm
 ",
@@ -3665,7 +3639,13 @@ pub(crate) fn generated_free_text_appearance(
         // carry a black ring).
         if let Some(border) = &da.colour {
             emit_free_text_border(
-                &mut content, &style, border, box_left, box_bottom, box_right, box_top,
+                &mut content,
+                &style,
+                border,
+                box_left,
+                box_bottom,
+                box_right,
+                box_top,
             );
         }
     }
@@ -3702,105 +3682,105 @@ pub(crate) fn generated_free_text_appearance(
             &mut maps.fonts,
         );
     } else {
-    let plate_width = (plate_right - plate_left).max(0.0);
-    let plate_height = (plate_top - plate_bottom).max(0.0);
-    let text = free_text_rich_text(doc, annotation).unwrap_or_else(|| collapse_free_text(&contents));
-    let lines = if text.is_empty() {
-        vec![""]
-    } else {
-        text.lines().collect::<Vec<_>>()
-    };
-    // /DS paragraph properties apply to the plain text too.  FromPlainText
-    // makes one paragraph per line, so text-indent applies to every line and
-    // adjacent margins collapse to the larger one.
-    let margin_left = ds_props.margin_left.max(0.0);
-    let margin_right = ds_props.margin_right.max(0.0);
-    let indent = ds_props.text_indent;
-    let inner_width = (plate_width - margin_left - margin_right).max(0.0);
-    let paragraph_gap = ds_props.margin_bottom.max(ds_props.margin_top);
-    // /DA size 0 searches CPVT's ladder, largest first, for the size whose
-    // block fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
-    let mut size = plain_size;
-    if size <= 0.0 {
-        const AUTO_SIZE_STEPS: [f64; 25] = [
-            144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
-            35.0, 30.0, 25.0, 20.0, 18.0, 14.0, 12.0, 10.0, 9.0, 8.0, 6.0, 4.0,
-        ];
-        for candidate in AUTO_SIZE_STEPS {
-            size = candidate;
-            let natural = (plain_font.ascent - plain_font.descent + 0.2) * candidate;
-            let line_height = ds_props
-                .line_height
-                .filter(|height| *height > 0.0)
-                .unwrap_or(natural);
-            let widest = lines
-                .iter()
-                .map(|line| free_text_line_width(line, &plain_font, candidate))
-                .fold(0.0, f64::max);
-            let count = lines.len() as f64;
-            let height = ds_props.margin_top
-                + count * line_height
-                + (count - 1.0).max(0.0) * paragraph_gap
-                + ds_props.margin_bottom;
-            if height <= plate_height + 0.01
-                && widest <= (inner_width - indent).max(0.0) + 0.01
-            {
-                break;
+        let plate_width = (plate_right - plate_left).max(0.0);
+        let plate_height = (plate_top - plate_bottom).max(0.0);
+        let text =
+            free_text_rich_text(doc, annotation).unwrap_or_else(|| collapse_free_text(&contents));
+        let lines = if text.is_empty() {
+            vec![""]
+        } else {
+            text.lines().collect::<Vec<_>>()
+        };
+        // /DS paragraph properties apply to the plain text too.  FromPlainText
+        // makes one paragraph per line, so text-indent applies to every line and
+        // adjacent margins collapse to the larger one.
+        let margin_left = ds_props.margin_left.max(0.0);
+        let margin_right = ds_props.margin_right.max(0.0);
+        let indent = ds_props.text_indent;
+        let inner_width = (plate_width - margin_left - margin_right).max(0.0);
+        let paragraph_gap = ds_props.margin_bottom.max(ds_props.margin_top);
+        // /DA size 0 searches CPVT's ladder, largest first, for the size whose
+        // block fits the plate (cpdf_richtextlayout.cpp:42-44,695-705).
+        let mut size = plain_size;
+        if size <= 0.0 {
+            const AUTO_SIZE_STEPS: [f64; 25] = [
+                144.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 55.0, 50.0, 45.0, 40.0,
+                35.0, 30.0, 25.0, 20.0, 18.0, 14.0, 12.0, 10.0, 9.0, 8.0, 6.0, 4.0,
+            ];
+            for candidate in AUTO_SIZE_STEPS {
+                size = candidate;
+                let natural = (plain_font.ascent - plain_font.descent + 0.2) * candidate;
+                let line_height = ds_props
+                    .line_height
+                    .filter(|height| *height > 0.0)
+                    .unwrap_or(natural);
+                let widest = lines
+                    .iter()
+                    .map(|line| free_text_line_width(line, &plain_font, candidate))
+                    .fold(0.0, f64::max);
+                let count = lines.len() as f64;
+                let height = ds_props.margin_top
+                    + count * line_height
+                    + (count - 1.0).max(0.0) * paragraph_gap
+                    + ds_props.margin_bottom;
+                if height <= plate_height + 0.01 && widest <= (inner_width - indent).max(0.0) + 0.01
+                {
+                    break;
+                }
             }
         }
-    }
-    let ascent = plain_font.ascent * size;
-    let descent = -plain_font.descent * size;
-    let natural_box = ascent + descent + 0.2 * size;
-    let line_box = ds_props
-        .line_height
-        .filter(|height| *height > 0.0)
-        .unwrap_or(natural_box);
-    // A plain box centres its block on the plate (measured on 100- and
-    // 300-point boxes; the source's GetVerticalAlign default of kTop is not
-    // what the reference build paints).
-    let count = lines.len() as f64;
-    let block_height = ds_props.margin_top
-        + count * line_box
-        + (count - 1.0).max(0.0) * paragraph_gap
-        + ds_props.margin_bottom;
-    let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
-    content.push_str("/Tx BMC\nq\n");
-    write_point(&mut content, (plate_left, plate_bottom));
-    content.push_str(&format!(
-        " {} {} re W n\nBT\n/",
-        appearance_number(plate_width),
-        appearance_number(plate_top - plate_bottom)
-    ));
-    content.push_str(&String::from_utf8_lossy(&plain_alias));
-    content.push(' ');
-    content.push_str(&appearance_number(size));
-    content.push_str(" Tf\n");
-    content.push_str(&appearance_colour_string(&plain_colour, true));
-    for (index, line) in lines.iter().enumerate() {
-        let line_width = free_text_line_width(line, &plain_font, size);
-        let avail = (inner_width - indent).max(0.0);
-        let slack = (avail - line_width).max(0.0);
-        let x = plate_left
-            + margin_left
-            + indent
-            + match plain_align {
-                1 => slack / 2.0,
-                2 => slack,
-                _ => 0.0,
-            };
-        let baseline = plate_top
-            - top_offset
-            - ds_props.margin_top
-            - index as f64 * (line_box + paragraph_gap)
-            - ascent;
-        // Absolute placement: Td accumulates, so a second line would drift.
-        content.push_str("1 0 0 1 ");
-        write_point(&mut content, (x, baseline));
-        content.push_str(" Tm ");
-        push_show_text(&mut content, line, &plain_font);
-    }
-    content.push_str("ET\nQ\nEMC\n");
+        let ascent = plain_font.ascent * size;
+        let descent = -plain_font.descent * size;
+        let natural_box = ascent + descent + 0.2 * size;
+        let line_box = ds_props
+            .line_height
+            .filter(|height| *height > 0.0)
+            .unwrap_or(natural_box);
+        // A plain box centres its block on the plate (measured on 100- and
+        // 300-point boxes; the source's GetVerticalAlign default of kTop is not
+        // what the reference build paints).
+        let count = lines.len() as f64;
+        let block_height = ds_props.margin_top
+            + count * line_box
+            + (count - 1.0).max(0.0) * paragraph_gap
+            + ds_props.margin_bottom;
+        let top_offset = ((plate_height - block_height) / 2.0).max(0.0);
+        content.push_str("/Tx BMC\nq\n");
+        write_point(&mut content, (plate_left, plate_bottom));
+        content.push_str(&format!(
+            " {} {} re W n\nBT\n/",
+            appearance_number(plate_width),
+            appearance_number(plate_top - plate_bottom)
+        ));
+        content.push_str(&String::from_utf8_lossy(&plain_alias));
+        content.push(' ');
+        content.push_str(&appearance_number(size));
+        content.push_str(" Tf\n");
+        content.push_str(&appearance_colour_string(&plain_colour, true));
+        for (index, line) in lines.iter().enumerate() {
+            let line_width = free_text_line_width(line, &plain_font, size);
+            let avail = (inner_width - indent).max(0.0);
+            let slack = (avail - line_width).max(0.0);
+            let x = plate_left
+                + margin_left
+                + indent
+                + match plain_align {
+                    1 => slack / 2.0,
+                    2 => slack,
+                    _ => 0.0,
+                };
+            let baseline = plate_top
+                - top_offset
+                - ds_props.margin_top
+                - index as f64 * (line_box + paragraph_gap)
+                - ascent;
+            // Absolute placement: Td accumulates, so a second line would drift.
+            content.push_str("1 0 0 1 ");
+            write_point(&mut content, (x, baseline));
+            content.push_str(" Tm ");
+            push_show_text(&mut content, line, &plain_font);
+        }
+        content.push_str("ET\nQ\nEMC\n");
     }
     if callout_matrix.is_some() {
         content.push_str("Q\n");
@@ -3918,7 +3898,10 @@ pub(crate) fn is_axis_aligned_zig_zag(quad: &MarkupQuad) -> bool {
     let scale = 1.0_f64
         .max(markup_length(markup_sub(quad.upper_end, quad.upper_start)))
         .max(markup_length(markup_sub(quad.lower_end, quad.lower_start)))
-        .max(markup_length(markup_sub(quad.lower_start, quad.upper_start)))
+        .max(markup_length(markup_sub(
+            quad.lower_start,
+            quad.upper_start,
+        )))
         .max(markup_length(markup_sub(quad.lower_end, quad.upper_end)));
     let tolerance = MARKUP_QUAD_TOLERANCE * scale;
     (quad.upper_start.1 - quad.upper_end.1).abs() <= tolerance
@@ -3997,7 +3980,11 @@ pub(crate) fn emit_oriented_squiggle(content: &mut String, quad: &MarkupQuad, de
         is_upwards = !is_upwards;
     }
     let remainder = length - (distance - delta);
-    let height = if is_upwards { remainder } else { delta - remainder };
+    let height = if is_upwards {
+        remainder
+    } else {
+        delta - remainder
+    };
     write_point(
         content,
         (
@@ -4019,7 +4006,9 @@ pub(crate) fn generated_markup_appearance(
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
 ) -> Option<(FormData, Rect)> {
-    let subtype = annotation.get_opt(b"Subtype").and_then(|object| object.as_name().ok())?;
+    let subtype = annotation
+        .get_opt(b"Subtype")
+        .and_then(|object| object.as_name().ok())?;
     let highlight = subtype == b"Highlight";
     let default_colour = if highlight {
         vec![1.0, 1.0, 0.0]
@@ -4032,8 +4021,7 @@ pub(crate) fn generated_markup_appearance(
     } else {
         BlendMode::Normal
     };
-    let (mut content, resources) =
-        generated_appearance_state(annotation, default_blend);
+    let (mut content, resources) = generated_appearance_state(annotation, default_blend);
     let values = annotation
         .get_deref(b"QuadPoints", doc)
         .ok()
@@ -4242,8 +4230,7 @@ pub(crate) fn generated_redact_appearance(
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
 ) -> Option<(FormData, Rect)> {
-    let colour =
-        annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![1.0, 0.0, 0.0]);
+    let colour = annotation_colour(doc, annotation, b"C").unwrap_or_else(|| vec![1.0, 0.0, 0.0]);
     let (mut content, resources) = generated_appearance_state(annotation, BlendMode::Normal);
     content.push_str(&appearance_colour_string(&colour, false));
     let width = annotation_border_width(doc, annotation);
@@ -4355,12 +4342,14 @@ pub(crate) fn generated_appearance_maps(
     default_blend: BlendMode,
 ) -> ResourceMaps {
     let opacity = annotation
-        .get_opt(b"CA").and_then(|object| object.as_float().ok())
+        .get_opt(b"CA")
+        .and_then(|object| object.as_float().ok())
         .map(f64::from)
         .unwrap_or(1.0)
         .clamp(0.0, 1.0) as f32;
     let blend = annotation
-        .get_opt(b"BM").and_then(|object| object.as_name().ok())
+        .get_opt(b"BM")
+        .and_then(|object| object.as_name().ok())
         .map(BlendMode::from_pdf_name)
         .unwrap_or(default_blend);
     let mut extgstates = ExtGStateMap::default();
@@ -4501,8 +4490,14 @@ pub(crate) fn generated_annotation_appearance_with(
     // A widget inherits /FT, /Ff, /V, /DA, /MK and /BS from its field
     // through the /Parent chain (ISO 32000-1 12.7.3.1).
     let mut current = Some(annotation);
-    let (mut field_type, mut flags, mut value, mut da, mut mk, mut rv) =
-        (None, 0i64, value_override.map(str::to_string), None, None, None);
+    let (mut field_type, mut flags, mut value, mut da, mut mk, mut rv) = (
+        None,
+        0i64,
+        value_override.map(str::to_string),
+        None,
+        None,
+        None,
+    );
     let mut depth = 0;
     while let Some(dict) = current {
         if depth > 32 {
@@ -4510,9 +4505,7 @@ pub(crate) fn generated_annotation_appearance_with(
         }
         depth += 1;
         if field_type.is_none() {
-            field_type = dict
-                .get_opt(b"FT")
-                .and_then(|object| object.as_name().ok());
+            field_type = dict.get_opt(b"FT").and_then(|object| object.as_name().ok());
         }
         if flags == 0 {
             flags = dict
@@ -4628,10 +4621,7 @@ pub(crate) fn generated_annotation_appearance_with(
         colour: Some(vec![0.0, 0.0, 0.0]),
     });
     let size = if parsed.size > 0.0 { parsed.size } else { 12.0 };
-    let text_colour = parsed
-        .colour
-        .clone()
-        .unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+    let text_colour = parsed.colour.clone().unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
     // A styled text field without /AP paints its /RV markup: Acrobat
     // regenerates the appearance from the rich value, and the plain /V would
     // drop every run style.
@@ -4682,8 +4672,10 @@ pub(crate) fn generated_annotation_appearance_with(
 "
                     ));
                     content.push_str(&String::from_utf8_lossy(&body_content));
-                    content.push_str("Q
-");
+                    content.push_str(
+                        "Q
+",
+                    );
                     return Some(GeneratedAppearance {
                         form: FormData {
                             object_id: None,
@@ -4703,10 +4695,11 @@ pub(crate) fn generated_annotation_appearance_with(
         }
     }
 
-
     // The symbol a widget shows when on, named by /MK /CA
     // (CheckStyleFromCaption, forms.cpp:525-542).
-    let symbol = caption.as_deref().and_then(|caption| caption.chars().next());
+    let symbol = caption
+        .as_deref()
+        .and_then(|caption| caption.chars().next());
     let check_style = match symbol {
         Some('4') => Some(CheckStyle::Check),
         Some('8') => Some(CheckStyle::Cross),
@@ -4728,14 +4721,14 @@ pub(crate) fn generated_annotation_appearance_with(
         if radio_circle {
             // The circle below paints it.
         } else {
-        content.push_str("q\n");
-        content.push_str(&appearance_colour_string(background, true));
-        write_point(&mut content, (left, bottom));
-        content.push_str(&format!(
-            " {} {} re f\nQ\n",
-            appearance_number(right - left),
-            appearance_number(top - bottom)
-        ));
+            content.push_str("q\n");
+            content.push_str(&appearance_colour_string(background, true));
+            write_point(&mut content, (left, bottom));
+            content.push_str(&format!(
+                " {} {} re f\nQ\n",
+                appearance_number(right - left),
+                appearance_number(top - bottom)
+            ));
         }
     }
     if width > 0.0 && !radio_circle {
@@ -4842,13 +4835,7 @@ pub(crate) fn generated_annotation_appearance_with(
             if on {
                 content.push_str("q\n");
                 content.push_str(&appearance_colour_string(&text_colour, true));
-                write_ellipse(
-                    &mut content,
-                    cx,
-                    cy,
-                    (rx - width) * 0.5,
-                    (ry - width) * 0.5,
-                );
+                write_ellipse(&mut content, cx, cy, (rx - width) * 0.5, (ry - width) * 0.5);
                 content.push_str("f*\nQ\n");
             }
         } else if on {
@@ -4934,9 +4921,11 @@ pub(crate) fn generated_annotation_appearance_with(
             }
             let is_selected = selected.iter().any(|value| *value == index as i64);
             if is_selected {
-                content.push_str("q
+                content.push_str(
+                    "q
 0 0.2 0.443 rg
-");
+",
+                );
                 write_point(&mut content, (body_left, baseline + descent));
                 content.push_str(&format!(
                     " {} {} re f
@@ -4946,13 +4935,17 @@ Q
                     appearance_number(line_height)
                 ));
             }
-            content.push_str("BT
-/");
+            content.push_str(
+                "BT
+/",
+            );
             content.push_str(&String::from_utf8_lossy(&parsed.font));
             content.push(' ');
             content.push_str(&appearance_number(size));
-            content.push_str(" Tf
-");
+            content.push_str(
+                " Tf
+",
+            );
             let colour = if is_selected {
                 vec![1.0, 1.0, 1.0]
             } else {
@@ -4995,12 +4988,7 @@ Q
                 // rect deflated by the border width (CPWL_Wnd::GetClientRect,
                 // fpdfsdk/pwl/cpwl_wnd.cpp:466-477), not the appearance
                 // body, which is inset by twice the width.
-                (
-                    left + width,
-                    bottom + width,
-                    right - width,
-                    top - width,
-                )
+                (left + width, bottom + width, right - width, top - width)
             };
             let align = if is_push { 1 } else { align };
             emit_widget_text(
@@ -5430,7 +5418,12 @@ pub(crate) fn collapse_widget_whitespace(text: &str) -> String {
 }
 
 /// The left edge of a line inside a plate for /Q alignment.
-pub(crate) fn alignment_x(line: &str, width: f64, align: i64, width_of: impl Fn(char) -> f64) -> f64 {
+pub(crate) fn alignment_x(
+    line: &str,
+    width: f64,
+    align: i64,
+    width_of: impl Fn(char) -> f64,
+) -> f64 {
     let line_width: f64 = line.chars().map(width_of).sum();
     let slack = (width - line_width).max(0.0);
     match align {
@@ -5571,7 +5564,10 @@ pub(crate) fn write_check_symbol(
 /// `cpdf_annot.cpp:133-142`; pdf.js requires `/AS` and paints nothing without
 /// it (registered disagreement).
 pub(crate) fn appearance_state(doc: &Document, annotation: &Dictionary) -> Option<Vec<u8>> {
-    if let Some(name) = annotation.get_opt(b"AS").and_then(|object| object.as_name().ok()) {
+    if let Some(name) = annotation
+        .get_opt(b"AS")
+        .and_then(|object| object.as_name().ok())
+    {
         if !name.is_empty() {
             return Some(name.to_vec());
         }

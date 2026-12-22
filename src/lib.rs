@@ -15,54 +15,57 @@ pub mod appearance;
 pub mod attachments;
 pub mod cmap;
 pub mod font;
-mod glyphnames_agl;
 pub mod forms;
+mod glyphnames_agl;
 pub mod images;
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
 pub mod labels;
-pub mod manifest;
-pub mod rich_text;
 pub mod links;
+pub mod manifest;
 pub mod metadata;
 pub mod outline;
 pub mod page;
+pub mod ps_egraph;
+pub mod ps_ir;
 #[cfg(feature = "ps-jit")]
 pub mod ps_jit;
+pub mod ps_vm;
 pub mod regions;
 mod rich_break;
-pub mod standard_font_cid;
+pub mod rich_text;
 pub mod spans;
+pub mod standard_font_cid;
 pub mod structure;
-pub mod textpage;
 pub mod substitute;
 mod symbol_encoding;
+pub mod textpage;
 /// The XFA packet model, re-exported so hosts that already depend on
 /// content can read packets/datasets without a second dependency edge.
 pub use torcular_xfa;
 
+pub mod xfa_codabar;
+pub mod xfa_code11;
+pub mod xfa_code128;
+pub mod xfa_code39;
+pub mod xfa_code49;
+mod xfa_code49_tables;
+pub mod xfa_code93;
+pub mod xfa_datamatrix;
+pub mod xfa_ean;
 pub mod xfa_image_decode;
+pub mod xfa_itf;
 pub mod xfa_marks;
 pub mod xfa_page;
 pub mod xfa_pdf417;
-pub mod xfa_code128;
-pub mod xfa_code39;
-pub mod xfa_codabar;
-pub mod xfa_itf;
-pub mod xfa_code93;
-pub mod xfa_code11;
-pub mod xfa_code49;
-mod xfa_code49_tables;
-pub mod xfa_ean;
-pub mod xfa_datamatrix;
 
 pub use actions::{document_actions, DocumentActions, PageActions};
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
 pub use font::{Font, TextPiece};
-pub mod ocsp;
 mod errors;
+pub mod ocsp;
 pub mod pubsec;
 pub mod signature;
 
@@ -70,36 +73,33 @@ pub use forms::{
     build_submit_request, byte_range_covers_document, document_form_fields, document_signatures,
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
+pub use images::{page_images, ExtractedImage, ImageDecodeError, ImageError};
+pub use interp::{
+    fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
+    ImageCache, InterpretError, Interpreter,
+};
+pub use labels::{document_page_labels, PageLabel};
+pub use links::{document_links, Link, LinkTarget};
+pub use manifest::{document_manifest, Manifest, ManifestPage};
+pub use metadata::{document_metadata, parse_xmp, xmp_packet, DocumentMetadata, XmpMetadata};
 pub use ocsp::{OcspCertStatus, OcspResponse};
+pub use outline::{document_outlines, OutlineItem};
+pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
 pub use pubsec::{unlock_pubsec, EnvelopedContent, PubSecRecipient};
+pub use regions::{
+    line_for_box, page_regions, LayoutRegion, PageRegions, RegionKind, RegionOverlap,
+    RegionTextLine,
+};
 pub use signature::{
     signer_fingerprint, ChainTrust, FingerprintTrust, NoTrust, SignatureTrustProvider,
     SignatureVerification, TrustDecision,
-};
-pub use interp::{
-    fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,
-    ImageCache,
-    InterpretError, Interpreter,
-};
-pub use images::{page_images, ExtractedImage, ImageDecodeError, ImageError};
-pub use labels::{document_page_labels, PageLabel};
-pub use manifest::{document_manifest, Manifest, ManifestPage};
-pub use links::{document_links, Link, LinkTarget};
-pub use metadata::{
-    document_metadata, parse_xmp, xmp_packet, DocumentMetadata, XmpMetadata,
-};
-pub use outline::{document_outlines, OutlineItem};
-pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
-pub use regions::{
-    line_for_box, page_regions, LayoutRegion, PageRegions, RegionKind, RegionOverlap, RegionTextLine,
 };
 pub use spans::{scan_marked_content_spans, scan_text_spans, MarkedContentSpan, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};
 pub use xfa_page::{
     layout_xfa_page, layout_xfa_page_items, layout_xfa_page_with_datasets, layout_xfa_pages,
-    paint_xfa_page,
-    paint_xfa_page_with_datasets, paint_xfa_page_with_options, page_is_xfa_fallback,
-    xfa_substitute_face, XfaPageRender, XfaPaintOutcome,
+    page_is_xfa_fallback, paint_xfa_page, paint_xfa_page_with_datasets,
+    paint_xfa_page_with_options, xfa_substitute_face, XfaPageRender, XfaPaintOutcome,
 };
 
 /// Optional host hook for evaluating `/FunctionType 4` PostScript grids in
@@ -112,6 +112,51 @@ pub type Type4BatchExecutor =
 
 static TYPE4_BATCH_EXECUTOR: Mutex<Option<Type4BatchExecutor>> = Mutex::new(None);
 
+/// Selects the PostScript execution engine for `/FunctionType 4` fallback
+/// evaluation.  The explicit VM is the default.  The legacy tree interpreter
+/// exists only when the `interp` feature is enabled (deprecated opt-in
+/// comparison path); without that feature the old evaluator is fully stripped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PostScriptMode {
+    /// Legacy tree-walking interpreter.  Present only with feature `interp`.
+    #[cfg(feature = "interp")]
+    #[deprecated(
+        note = "use PostScriptMode::Vm; the legacy interpreter is kept only for comparison"
+    )]
+    Interp = 0,
+    /// Explicit Ghostscript/PostScript-style VM.
+    #[default]
+    Vm = 1,
+}
+
+#[cfg(feature = "interp")]
+static POSTSCRIPT_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(PostScriptMode::Vm as u8);
+
+/// Selects the PostScript execution engine.  `Vm` is the default; `Interp`
+/// is deprecated and only available with feature `interp`.
+pub fn set_postscript_mode(mode: PostScriptMode) {
+    #[cfg(feature = "interp")]
+    POSTSCRIPT_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "interp"))]
+    let _ = mode;
+}
+
+pub fn postscript_mode() -> PostScriptMode {
+    #[cfg(feature = "interp")]
+    {
+        match POSTSCRIPT_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => PostScriptMode::Vm,
+            #[allow(deprecated)]
+            _ => PostScriptMode::Interp,
+        }
+    }
+    #[cfg(not(feature = "interp"))]
+    {
+        PostScriptMode::Vm
+    }
+}
+
 /// Register (or clear with `None`) the process-wide Type 4 batch executor.
 /// The executor must validate its own input; the renderer only trusts a
 /// result whose length matches the requested sample count.
@@ -122,10 +167,7 @@ pub fn set_type4_batch_executor(executor: Option<Type4BatchExecutor>) {
 }
 
 pub(crate) fn type4_batch_executor() -> Option<Type4BatchExecutor> {
-    TYPE4_BATCH_EXECUTOR
-        .lock()
-        .ok()
-        .and_then(|slot| *slot)
+    TYPE4_BATCH_EXECUTOR.lock().ok().and_then(|slot| *slot)
 }
 
 use torcular_layout::{
@@ -580,12 +622,10 @@ impl ContentInterpreter {
     /// Values shared by every glyph of one show operation.  `None` for a
     /// non-finite linear part, where pure translation can change it.
     pub(crate) fn prepare_glyph_metrics(&self, trm: Matrix) -> Option<GlyphMetrics> {
-        if !(trm.a.is_finite() && trm.b.is_finite() && trm.c.is_finite() && trm.d.is_finite())
-        {
+        if !(trm.a.is_finite() && trm.b.is_finite() && trm.c.is_finite() && trm.d.is_finite()) {
             return None;
         }
-        let effective_size =
-            column_length(trm.a, trm.b).min(column_length(trm.c, trm.d));
+        let effective_size = column_length(trm.a, trm.b).min(column_length(trm.c, trm.d));
         Some(GlyphMetrics {
             effective_size,
             font_size_micro: to_micro(effective_size),
@@ -912,8 +952,8 @@ mod tests {
             w_vertical: 0.0,
             rise: 0.0,
             style_id: u32::MAX,
-                        italic_angle_mdeg: 0,
-});
+            italic_angle_mdeg: 0,
+        });
         assert_eq!(
             interp.page.styles[interp.page.glyphs[0].style as usize].font_size,
             12_000_000
@@ -943,8 +983,8 @@ mod tests {
             w_vertical: 0.0,
             rise: 0.0,
             style_id: u32::MAX,
-                        italic_angle_mdeg: 0,
-});
+            italic_angle_mdeg: 0,
+        });
         assert_eq!(interp.page.glyphs.len(), 1);
         assert!((interp.text_matrix.e - 7.2).abs() < 1e-9);
     }

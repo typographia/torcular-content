@@ -38,7 +38,8 @@ const GUARD: [u8; 3] = [1, 1, 1];
 const MIDDLE: [u8; 5] = [1, 1, 1, 1, 1];
 
 /// Parity mask for the six left-hand digits, indexed by the first digit.
-const FIRST_DIGIT_ENCODINGS: [u8; 10] = [0x00, 0x0B, 0x0D, 0x0E, 0x13, 0x19, 0x1C, 0x15, 0x16, 0x1A];
+const FIRST_DIGIT_ENCODINGS: [u8; 10] =
+    [0x00, 0x0B, 0x0D, 0x0E, 0x13, 0x19, 0x1C, 0x15, 0x16, 0x1A];
 
 /// L (odd parity) element widths for digits 0..=9.  The right-hand digits use
 /// the same widths starting with a bar.
@@ -232,14 +233,14 @@ mod tests {
     #[test]
     fn encodes_pdfium_ean13_vectors() {
         let first = concat!(
-            "# #",    // start
+            "# #",     // start
             "  #  ##", // 2 L
             " #### #", // 3 L
             "  ### #", // 4 G
             " ##   #", // 5 L
             "    # #", // 6 G
             "  #   #", // 7 G
-            " # # ",  // middle
+            " # # ",   // middle
             "#  #   ", // 8 R
             "### #  ", // 9 R
             "###  # ", // 0 R
@@ -346,7 +347,10 @@ mod tests {
             "###  # ", // 0 R
             "# #",     // end
         );
-        assert_eq!(render(&encode_upca("777666555440").expect("encode")), second);
+        assert_eq!(
+            render(&encode_upca("777666555440").expect("encode")),
+            second
+        );
     }
 
     #[test]

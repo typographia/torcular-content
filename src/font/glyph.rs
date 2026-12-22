@@ -15,27 +15,27 @@ impl Font {
         let gid = if font.is_cid {
             font.cid_to_gid.get(cid).copied()
         } else {
-                // The PDF `/Encoding /Differences` is authoritative over the
-                // CFF's built-in `/Encoding`, which PDF producers often leave
-                // as a standard encoding unrelated to the subset codes.
-                let by_name = self
-                    .simple_glyph_names
-                    .get(cid)
-                    .filter(|name| !name.is_empty())
-                    .and_then(|name| {
-                        font.charset
-                            .iter()
-                            .position(|candidate| candidate == name)
-                            .map(|gid| gid as u16)
-                    });
-                // Subset charsets frequently use Adobe's `uniXXXX`/`uXXXXX`
-                // naming: resolve through the ToUnicode text so a code whose
-                // Differences name is `lessequal` still finds the charset
-                // entry `uni2264`.
-                let by_unicode = self
-                    .decode(code, code_len)
-                    .chars()
-                    .find_map(|ch| charset_pos_by_unicode(&font.charset, u32::from(ch)));
+            // The PDF `/Encoding /Differences` is authoritative over the
+            // CFF's built-in `/Encoding`, which PDF producers often leave
+            // as a standard encoding unrelated to the subset codes.
+            let by_name = self
+                .simple_glyph_names
+                .get(cid)
+                .filter(|name| !name.is_empty())
+                .and_then(|name| {
+                    font.charset
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .map(|gid| gid as u16)
+                });
+            // Subset charsets frequently use Adobe's `uniXXXX`/`uXXXXX`
+            // naming: resolve through the ToUnicode text so a code whose
+            // Differences name is `lessequal` still finds the charset
+            // entry `uni2264`.
+            let by_unicode = self
+                .decode(code, code_len)
+                .chars()
+                .find_map(|ch| charset_pos_by_unicode(&font.charset, u32::from(ch)));
             by_name
                 .or(by_unicode)
                 .or_else(|| font.encoding.get(cid).copied())
@@ -171,5 +171,4 @@ impl Font {
         let ch = text.chars().next()?;
         font.charmap().map(ch).map(|gid| gid.to_u32())
     }
-
 }

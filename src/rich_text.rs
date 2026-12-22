@@ -40,7 +40,12 @@ pub fn parse_rich_text(xml: &str, base_size: f32, base_color: [f32; 3]) -> Vec<R
     while index < bytes.len() {
         if bytes[index] == b'<' {
             if let Some(offset) = xml[index..].find('>') {
-                flush(&mut runs, &mut text, *stack.last().unwrap_or(&base), base_size);
+                flush(
+                    &mut runs,
+                    &mut text,
+                    *stack.last().unwrap_or(&base),
+                    base_size,
+                );
                 let raw = &xml[index + 1..index + offset];
                 let closing = raw.starts_with('/');
                 let mut name = raw
@@ -106,7 +111,12 @@ pub fn parse_rich_text(xml: &str, base_size: f32, base_color: [f32; 3]) -> Vec<R
         text.push(character);
         index += character.len_utf8();
     }
-    flush(&mut runs, &mut text, *stack.last().unwrap_or(&base), base_size);
+    flush(
+        &mut runs,
+        &mut text,
+        *stack.last().unwrap_or(&base),
+        base_size,
+    );
     runs
 }
 
@@ -163,7 +173,9 @@ fn parse_color(value: &str) -> Option<[f32; 3]> {
     let hex = value.trim().trim_start_matches('#');
     if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
         let channel = |at: usize| {
-            u8::from_str_radix(&hex[at..at + 2], 16).ok().map(|v| f32::from(v) / 255.0)
+            u8::from_str_radix(&hex[at..at + 2], 16)
+                .ok()
+                .map(|v| f32::from(v) / 255.0)
         };
         return Some([channel(0)?, channel(2)?, channel(4)?]);
     }
@@ -178,7 +190,9 @@ fn decode_entity(entity: &str) -> Option<char> {
         "quot" => Some('"'),
         "apos" => Some('\''),
         other if other.starts_with("#x") || other.starts_with("#X") => {
-            u32::from_str_radix(&other[2..], 16).ok().and_then(char::from_u32)
+            u32::from_str_radix(&other[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
         }
         other if other.starts_with('#') => other[1..].parse::<u32>().ok().and_then(char::from_u32),
         _ => None,
@@ -234,7 +248,10 @@ pub fn generate_content(runs: &[RichRun], width: f32, height: f32, align: u8) ->
                 ));
                 current = (font, run.color);
             }
-            content.push_str(&format!("({}) Tj\n", crate::appearance::escape_literal(chunk)));
+            content.push_str(&format!(
+                "({}) Tj\n",
+                crate::appearance::escape_literal(chunk)
+            ));
         }
         content.push_str("ET\n");
         line.clear();

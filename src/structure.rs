@@ -226,10 +226,7 @@ fn collect_marked_content(
     }
 }
 
-fn parse_role_map(
-    document: &Document,
-    root: &Dictionary,
-) -> BTreeMap<String, String> {
+fn parse_role_map(document: &Document, root: &Dictionary) -> BTreeMap<String, String> {
     let mut map_out = BTreeMap::new();
     if let Ok(map) = root.get_deref(b"RoleMap", document) {
         if let Ok(dict) = map.as_dict() {
@@ -720,7 +717,10 @@ mod tests {
         // Every glyph of the marked run carries the enclosing MCID.
         assert!(!layout.glyphs.is_empty());
         assert!(
-            layout.glyphs.iter().all(|glyph| layout.styles[glyph.style as usize].mcid() == Some(0)),
+            layout
+                .glyphs
+                .iter()
+                .all(|glyph| layout.styles[glyph.style as usize].mcid() == Some(0)),
             "glyphs lost the marked-content id: {:?}",
             layout
                 .glyphs
@@ -958,7 +958,6 @@ mod tests {
     }
 }
 
-
 /// A page-local slice of the structure tree.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageStructureNode {
@@ -1029,11 +1028,7 @@ fn page_parent_mcids(document: &Document, page_id: ObjectId) -> BTreeSet<u32> {
     entries
         .iter()
         .enumerate()
-        .filter_map(|(index, entry)| {
-            entry
-                .as_ref()
-                .and_then(|_| u32::try_from(index).ok())
-        })
+        .filter_map(|(index, entry)| entry.as_ref().and_then(|_| u32::try_from(index).ok()))
         .collect()
 }
 

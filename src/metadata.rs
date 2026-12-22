@@ -373,7 +373,10 @@ mod tests {
         assert_eq!(metadata.subject.as_deref(), Some("Subject & more"));
         assert_eq!(metadata.keywords.as_deref(), Some("one, two"));
         assert_eq!(metadata.producer.as_deref(), Some("torcular"));
-        assert_eq!(metadata.creation_date.as_deref(), Some("2024-01-02T03:04:05Z"));
+        assert_eq!(
+            metadata.creation_date.as_deref(),
+            Some("2024-01-02T03:04:05Z")
+        );
         assert_eq!(
             metadata.modification_date.as_deref(),
             Some("2024-02-03T04:05:06Z")

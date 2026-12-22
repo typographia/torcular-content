@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use crate::ps_ir::{InstKind, SourceSpan};
+
 use wasm_encoder::{
     BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Ieee32,
     ImportSection, Instruction, MemArg, MemArgTarget, MemorySection, MemoryType, Module,
@@ -94,14 +96,11 @@ const MATH_ATAN2: u32 = 5;
 const MATH_POW: u32 = 6;
 const EVAL_FUNC: u32 = 7;
 
-/// A parsed PostScript token.  `Proc` is a literal procedure and is resolved
-/// at compile time; it is never stored in the runtime stack.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Token {
-    Number(f32),
-    Op(String),
-    Proc(Vec<Token>),
-}
+/// The shared PostScript token/AST type.  The JIT consumes the compiled
+/// [`crate::ps_ir::PsProgram`] derived from these tokens, the same IR as the VM.
+pub type Token = crate::interp::PsToken;
+
+pub use crate::ps_ir::PsProgram;
 
 /// Where the linear memory comes from.  `Owned` is the standalone/test
 /// form; `Imported` is the torcular-web / unkernel-style form where the
@@ -120,6 +119,19 @@ pub struct Compiled {
     pub inputs: usize,
     pub outputs: usize,
     pub memory: MemoryMode,
+    /// Logical IR `(proc, pc)` -> wasm body instruction index, with source
+    /// spans when the IR was compiled from spanned source.  Also emitted as
+    /// the `torcular.pcmap` custom wasm section.
+    pub pc_map: Vec<PcMapEntry>,
+}
+
+/// One entry of the JIT PC map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcMapEntry {
+    pub proc: u32,
+    pub pc: u32,
+    pub body_index: u32,
+    pub source: Option<SourceSpan>,
 }
 
 /// Compilation or parse failure.  Every variant means "keep the interpreter".
@@ -142,64 +154,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Parse a Type-4 function body exactly as `torcular-content` does, including
-/// stripping the conventional outer braces.
+/// Parse a Type-4 function body with the shared VM parser.  The JIT consumes
+/// the resulting shared IR; parse errors keep the interpreter fallback.
 pub fn parse(source: &str) -> Result<Vec<Token>, Error> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for ch in source.chars() {
-        if ch == '{' || ch == '}' {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            words.push(ch.to_string());
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
-        }
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-
-    fn sequence(words: &[String], index: &mut usize, nested: bool) -> Result<Vec<Token>, Error> {
-        let mut tokens = Vec::new();
-        while *index < words.len() {
-            match words[*index].as_str() {
-                "{" => {
-                    *index += 1;
-                    tokens.push(Token::Proc(sequence(words, index, true)?));
-                }
-                "}" if nested => {
-                    *index += 1;
-                    return Ok(tokens);
-                }
-                "}" => {
-                    *index += 1;
-                }
-                word => {
-                    *index += 1;
-                    tokens.push(match word.parse::<f32>() {
-                        Ok(value) => Token::Number(value),
-                        Err(_) => Token::Op(word.to_string()),
-                    });
-                }
-            }
-        }
-        if nested {
-            return Err(Error::Parse("unclosed procedure".to_string()));
-        }
-        Ok(tokens)
-    }
-
-    let tokens = sequence(&words, &mut 0, false)?;
-    if let [Token::Proc(inner)] = tokens.as_slice() {
-        return Ok(inner.clone());
-    }
-    Ok(tokens)
+    crate::ps_vm::parse_ps_program(source).map_err(|error| Error::Parse(error.to_string()))
 }
 
 /// Parse source and emit a module.  `inputs` is the number of `/Domain`
@@ -215,11 +173,13 @@ pub fn compile_with(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<Compiled, Error> {
-    let tokens = parse(source)?;
-    compile_tokens_with(&tokens, inputs, outputs, memory)
+    let (tokens, spans) = crate::ps_vm::parse_ps_program_spanned(source)
+        .map_err(|error| Error::Parse(error.to_string()))?;
+    let program = crate::ps_ir::compile_tokens_with_spans(&tokens, Some(&spans)).optimize();
+    compile_ir_with(&program, inputs, outputs, memory)
 }
 
-/// Emit a module for already parsed tokens.
+/// Emit a module for already parsed tokens by compiling the shared IR first.
 pub fn compile_tokens(tokens: &[Token], inputs: usize, outputs: usize) -> Result<Compiled, Error> {
     compile_tokens_with(tokens, inputs, outputs, MemoryMode::Owned)
 }
@@ -230,17 +190,36 @@ pub fn compile_tokens_with(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<Compiled, Error> {
+    let program = crate::ps_ir::compile_tokens(tokens).optimize();
+    compile_ir_with(&program, inputs, outputs, memory)
+}
+
+/// Emit a module directly from a shared [`PsProgram`] IR.
+pub fn compile_ir(program: &PsProgram, inputs: usize, outputs: usize) -> Result<Compiled, Error> {
+    compile_ir_with(program, inputs, outputs, MemoryMode::Owned)
+}
+
+pub fn compile_ir_with(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+) -> Result<Compiled, Error> {
     if inputs == 0 || inputs > 32 {
-        return Err(Error::BadArity(format!("inputs must be 1..=32, got {inputs}")));
+        return Err(Error::BadArity(format!(
+            "inputs must be 1..=32, got {inputs}"
+        )));
     }
     if outputs == 0 || outputs > 32 {
-        return Err(Error::BadArity(format!("outputs must be 1..=32, got {outputs}")));
+        return Err(Error::BadArity(format!(
+            "outputs must be 1..=32, got {outputs}"
+        )));
     }
 
-    let mut compiler = Compiler::new(inputs, outputs, memory);
+    let mut compiler = Compiler::new(program, inputs, outputs, memory);
     let mut state = vec![Slot::Number(None); inputs];
     compiler.emit_program();
-    compiler.compile_tokens(tokens, &mut state)?;
+    compiler.compile_proc(program.entry(), &mut state)?;
     compiler.emit_loop_tail();
     if state.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
         return Err(Error::Unsupported(
@@ -253,19 +232,21 @@ pub fn compile_tokens_with(
             "operand stack needs {stack_bytes} bytes (limit {STACK_BYTES})"
         )));
     }
+    let pc_map = compiler.pc_map.clone();
     let bytes = compiler.finish()?;
     Ok(Compiled {
         bytes,
         inputs,
         outputs,
         memory,
+        pc_map,
     })
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Slot {
     Number(Option<f32>),
-    Proc(Vec<Token>),
+    Proc(u32),
 }
 
 impl Slot {
@@ -277,7 +258,8 @@ impl Slot {
     }
 }
 
-struct Compiler {
+struct Compiler<'a> {
+    program: &'a PsProgram,
     inputs: usize,
     outputs: usize,
     memory: MemoryMode,
@@ -285,10 +267,11 @@ struct Compiler {
     locals: Vec<ValType>,
     /// Deepest operand stack observed while compiling, in slots.
     max_depth: usize,
+    pc_map: Vec<PcMapEntry>,
 }
 
-impl Compiler {
-    fn new(inputs: usize, outputs: usize, memory: MemoryMode) -> Self {
+impl<'a> Compiler<'a> {
+    fn new(program: &'a PsProgram, inputs: usize, outputs: usize, memory: MemoryMode) -> Self {
         let locals = vec![
             ValType::I32, // IP
             ValType::I32, // OP
@@ -301,12 +284,14 @@ impl Compiler {
             ValType::F32, // TMP2_F32
         ];
         Self {
+            program,
             inputs,
             outputs,
             memory,
             body: Vec::new(),
             locals,
             max_depth: inputs,
+            pc_map: Vec::new(),
         }
     }
 
@@ -329,7 +314,9 @@ impl Compiler {
         // 1: f32 -> f32
         types.ty().function([ValType::F32], [ValType::F32]);
         // 2: f32, f32 -> f32
-        types.ty().function([ValType::F32, ValType::F32], [ValType::F32]);
+        types
+            .ty()
+            .function([ValType::F32, ValType::F32], [ValType::F32]);
 
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -375,11 +362,7 @@ impl Compiler {
         exports.export("memory", ExportKind::Memory, 0);
         exports.export("eval", ExportKind::Func, EVAL_FUNC);
 
-        let locals = self
-            .locals
-            .iter()
-            .map(|ty| (1u32, *ty))
-            .collect::<Vec<_>>();
+        let locals = self.locals.iter().map(|ty| (1u32, *ty)).collect::<Vec<_>>();
         let mut function = Function::new(locals);
         for instruction in &self.body {
             function.instruction(instruction);
@@ -388,6 +371,7 @@ impl Compiler {
         let mut code = CodeSection::new();
         code.function(&function);
 
+        let pc_map = self.pc_map.clone();
         let mut module = Module::new();
         module.section(&types);
         module.section(&imports);
@@ -397,6 +381,28 @@ impl Compiler {
         }
         module.section(&exports);
         module.section(&code);
+        let mut data = Vec::new();
+        data.extend_from_slice(&(pc_map.len() as u32).to_le_bytes());
+        for entry in &pc_map {
+            data.extend_from_slice(&entry.proc.to_le_bytes());
+            data.extend_from_slice(&entry.pc.to_le_bytes());
+            data.extend_from_slice(&entry.body_index.to_le_bytes());
+            match entry.source {
+                Some(span) => {
+                    data.push(1);
+                    data.extend_from_slice(&span.start.to_le_bytes());
+                    data.extend_from_slice(&span.end.to_le_bytes());
+                    data.extend_from_slice(&span.line.to_le_bytes());
+                    data.extend_from_slice(&span.column.to_le_bytes());
+                }
+                None => data.push(0),
+            }
+        }
+        let section = wasm_encoder::CustomSection {
+            name: "torcular.pcmap".into(),
+            data: data.into(),
+        };
+        module.section(&section);
         Ok(module.finish())
     }
 
@@ -443,7 +449,8 @@ impl Compiler {
         self.local_get(AVAIL);
         self.i32_const(self.outputs as i32);
         self.body.push(Instruction::I32GtU);
-        self.body.push(Instruction::If(BlockType::Result(ValType::I32)));
+        self.body
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
         self.local_get(AVAIL);
         self.i32_const(self.outputs as i32);
         self.body.push(Instruction::I32Sub);
@@ -460,7 +467,8 @@ impl Compiler {
             self.local_get(IDX);
             self.local_get(AVAIL);
             self.body.push(Instruction::I32LtU);
-            self.body.push(Instruction::If(BlockType::Result(ValType::F32)));
+            self.body
+                .push(Instruction::If(BlockType::Result(ValType::F32)));
             self.local_get(SCRATCH);
             self.local_get(IDX);
             self.i32_const(4);
@@ -491,15 +499,31 @@ impl Compiler {
         self.body.push(Instruction::End);
     }
 
-    fn compile_tokens(&mut self, tokens: &[Token], state: &mut StackState) -> Result<(), Error> {
-        for token in tokens {
-            match token {
-                Token::Number(value) => {
-                    self.push_number(*value);
-                    state.push(Slot::Number(Some(*value)));
+    fn compile_proc(&mut self, proc: u32, state: &mut StackState) -> Result<(), Error> {
+        let program = self.program;
+        for (pc, inst) in program.instructions(proc).enumerate() {
+            self.pc_map.push(PcMapEntry {
+                proc,
+                pc: pc as u32,
+                body_index: self.body.len() as u32,
+                source: program.span(proc, pc as u32),
+            });
+            match inst.decode() {
+                InstKind::Number(id) => {
+                    let value = program.number(id).ok_or_else(|| {
+                        Error::Unsupported(format!("number constant {id} out of range"))
+                    })?;
+                    self.push_number(value);
+                    state.push(Slot::Number(Some(value)));
                 }
-                Token::Proc(proc) => state.push(Slot::Proc(proc.clone())),
-                Token::Op(operator) => self.compile_op(operator, state)?,
+                InstKind::Proc(proc) => state.push(Slot::Proc(proc)),
+                InstKind::Op(op) => self.compile_op(op.name(), state)?,
+                InstKind::LiteralName(_) | InstKind::Name(_) | InstKind::String(_) => {
+                    return Err(Error::Unsupported(
+                        "dynamic names, literal names and strings are not supported by the Type 4 JIT"
+                            .to_string(),
+                    ));
+                }
             }
             self.max_depth = self.max_depth.max(state.len());
         }
@@ -509,6 +533,14 @@ impl Compiler {
     fn compile_op(&mut self, operator: &str, state: &mut StackState) -> Result<(), Error> {
         match operator {
             "cvr" => {}
+            "cvi" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.body.push(Instruction::I32TruncSatF32S);
+                self.body.push(Instruction::F32ConvertI32S);
+                self.store_at_sp(4);
+                state.push(Slot::Number(None));
+            }
             "add" | "sub" | "mul" | "div" => {
                 self.pop_number(state, operator)?;
                 self.pop_number(state, operator)?;
@@ -530,11 +562,12 @@ impl Compiler {
             "mod" => {
                 self.pop_number(state, operator)?;
                 self.pop_number(state, operator)?;
-                // a - b * floor(a / b), including the divisor's sign.
+                // Match the VM/legacy Type 4 `rem_euclid`: first the truncated
+                // remainder a - b * trunc(a / b), then add |b| when negative.
                 self.load_at_sp(8);
                 self.load_at_sp(4);
                 self.body.push(Instruction::F32Div);
-                self.body.push(Instruction::F32Floor);
+                self.body.push(Instruction::F32Trunc);
                 self.local_set(TMP_F32);
                 self.load_at_sp(4);
                 self.local_get(TMP_F32);
@@ -544,6 +577,16 @@ impl Compiler {
                 self.local_get(TMP2_F32);
                 self.body.push(Instruction::F32Sub);
                 self.store_at_sp(8);
+                self.load_at_sp(8);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Lt);
+                self.body.push(Instruction::If(BlockType::Empty));
+                self.load_at_sp(8);
+                self.load_at_sp(4);
+                self.body.push(Instruction::F32Abs);
+                self.body.push(Instruction::F32Add);
+                self.store_at_sp(8);
+                self.body.push(Instruction::End);
                 self.pop_runtime();
                 state.push(Slot::Number(None));
             }
@@ -642,8 +685,10 @@ impl Compiler {
                 }
                 let count = count as usize;
                 self.pop_runtime();
-                for index in 0..count {
-                    self.load_at_sp((count * 4) as u32 - (index as u32 * 4));
+                // After appending i elements, the next source remains
+                // `count` slots below the current SP.
+                for _ in 0..count {
+                    self.load_at_sp((count * 4) as u32);
                     self.store_at_sp(0);
                     self.add_sp(4);
                 }
@@ -691,7 +736,10 @@ impl Compiler {
                     return Ok(());
                 }
                 let start = state.len() - count;
-                if state[start..].iter().any(|slot| matches!(slot, Slot::Proc(_))) {
+                if state[start..]
+                    .iter()
+                    .any(|slot| matches!(slot, Slot::Proc(_)))
+                {
                     return Err(Error::Unsupported("roll over a procedure".to_string()));
                 }
                 let shift = (shift as i32).rem_euclid(count as i32) as usize;
@@ -745,16 +793,20 @@ impl Compiler {
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
                 if !matches!(condition, Slot::Number(_)) {
-                    return Err(Error::Unsupported("if condition is not numeric".to_string()));
+                    return Err(Error::Unsupported(
+                        "if condition is not numeric".to_string(),
+                    ));
                 }
-                let Slot::Proc(then_tokens) = proc else {
-                    return Err(Error::Unsupported("if without a literal procedure".to_string()));
+                let Slot::Proc(then_proc) = proc else {
+                    return Err(Error::Unsupported(
+                        "if without a literal procedure".to_string(),
+                    ));
                 };
                 self.emit_if_condition();
                 let base = state.clone();
                 let mut then_state = base.clone();
                 self.body.push(Instruction::If(BlockType::Empty));
-                self.compile_tokens(&then_tokens, &mut then_state)?;
+                self.compile_proc(then_proc, &mut then_state)?;
                 self.body.push(Instruction::Else);
                 self.body.push(Instruction::End);
                 *state = merge_states(&then_state, &base)?;
@@ -764,14 +816,16 @@ impl Compiler {
                 let consequent = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
                 if !matches!(condition, Slot::Number(_)) {
-                    return Err(Error::Unsupported("ifelse condition is not numeric".to_string()));
+                    return Err(Error::Unsupported(
+                        "ifelse condition is not numeric".to_string(),
+                    ));
                 }
-                let Slot::Proc(alternate_tokens) = alternate else {
+                let Slot::Proc(alternate_proc) = alternate else {
                     return Err(Error::Unsupported(
                         "ifelse without a literal alternate".to_string(),
                     ));
                 };
-                let Slot::Proc(consequent_tokens) = consequent else {
+                let Slot::Proc(consequent_proc) = consequent else {
                     return Err(Error::Unsupported(
                         "ifelse without a literal consequent".to_string(),
                     ));
@@ -781,27 +835,56 @@ impl Compiler {
                 let mut then_state = base.clone();
                 let mut else_state = base.clone();
                 self.body.push(Instruction::If(BlockType::Empty));
-                self.compile_tokens(&consequent_tokens, &mut then_state)?;
+                self.compile_proc(consequent_proc, &mut then_state)?;
                 self.body.push(Instruction::Else);
-                self.compile_tokens(&alternate_tokens, &mut else_state)?;
+                self.compile_proc(alternate_proc, &mut else_state)?;
                 self.body.push(Instruction::End);
                 *state = merge_states(&then_state, &else_state)?;
             }
             "exec" => {
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let Slot::Proc(tokens) = proc else {
-                    return Err(Error::Unsupported("exec without a literal procedure".to_string()));
+                let Slot::Proc(body) = proc else {
+                    return Err(Error::Unsupported(
+                        "exec without a literal procedure".to_string(),
+                    ));
                 };
-                self.compile_tokens(&tokens, state)?;
+                self.compile_proc(body, state)?;
             }
+            "count" => {
+                let depth = state.len() as f32;
+                self.local_get(SP);
+                self.i32_const(2);
+                self.body.push(Instruction::I32ShrU);
+                self.body.push(Instruction::F32ConvertI32U);
+                self.store_at_sp(0);
+                self.add_sp(4);
+                state.push(Slot::Number(Some(depth)));
+            }
+            "clear" => {
+                self.i32_const(0);
+                self.local_set(SP);
+                state.clear();
+            }
+            "bind" => match state.last() {
+                Some(Slot::Proc(_)) => {}
+                Some(Slot::Number(_)) => {
+                    state.pop();
+                    self.pop_runtime();
+                }
+                None => {}
+            },
             "repeat" => {
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let count = self.pop_const_state(state, operator, true)?;
-                let Slot::Proc(tokens) = proc else {
-                    return Err(Error::Unsupported("repeat without a literal procedure".to_string()));
+                let Slot::Proc(body) = proc else {
+                    return Err(Error::Unsupported(
+                        "repeat without a literal procedure".to_string(),
+                    ));
                 };
                 let Some(count) = count else {
-                    return Err(Error::Unsupported("repeat requires a constant count".to_string()));
+                    return Err(Error::Unsupported(
+                        "repeat requires a constant count".to_string(),
+                    ));
                 };
                 if count < 0.0 || count.fract() != 0.0 {
                     return Err(Error::Unsupported(format!("repeat count {count}")));
@@ -810,7 +893,7 @@ impl Compiler {
                 let body_len = self.body.len();
                 let locals_len = self.locals.len();
                 let mut dry_state = base.clone();
-                self.compile_tokens(&tokens, &mut dry_state)?;
+                self.compile_proc(body, &mut dry_state)?;
                 if !same_shape(&base, &dry_state) {
                     return Err(Error::Unsupported(
                         "repeat body changes the stack shape".to_string(),
@@ -837,7 +920,7 @@ impl Compiler {
                 self.body.push(Instruction::I32LeS);
                 self.body.push(Instruction::BrIf(1));
                 let mut loop_state = base.clone();
-                self.compile_tokens(&tokens, &mut loop_state)?;
+                self.compile_proc(body, &mut loop_state)?;
                 self.local_get(counter);
                 self.i32_const(1);
                 self.body.push(Instruction::I32Sub);
@@ -998,8 +1081,18 @@ impl Compiler {
             Unary::Neg => self.body.push(Instruction::F32Neg),
             Unary::Abs => self.body.push(Instruction::F32Abs),
             Unary::Sqrt => {
+                // Match the VM/Rust `f32::max`: NaN clamps to 0.  wasm
+                // `f32.max` instead propagates NaN.
+                self.local_set(TMP_F32);
+                self.local_get(TMP_F32);
                 self.f32_const(0.0);
-                self.body.push(Instruction::F32Max);
+                self.body.push(Instruction::F32Gt);
+                self.body
+                    .push(Instruction::If(BlockType::Result(ValType::F32)));
+                self.local_get(TMP_F32);
+                self.body.push(Instruction::Else);
+                self.f32_const(0.0);
+                self.body.push(Instruction::End);
                 self.body.push(Instruction::F32Sqrt);
             }
             Unary::Floor => self.body.push(Instruction::F32Floor),
@@ -1027,11 +1120,25 @@ impl Compiler {
             "sin" | "cos" => {
                 self.f32_const(std::f32::consts::PI / 180.0);
                 self.body.push(Instruction::F32Mul);
-                self.call_unary_import(if operator == "sin" { MATH_SIN } else { MATH_COS });
+                self.call_unary_import(if operator == "sin" {
+                    MATH_SIN
+                } else {
+                    MATH_COS
+                });
             }
             "ln" | "log" => {
+                // Match the VM/Rust `f32::max`: NaN clamps to MIN_POSITIVE.
+                // wasm `f32.max` would propagate NaN instead.
+                self.local_set(TMP_F32);
+                self.local_get(TMP_F32);
                 self.f32_const(f32::MIN_POSITIVE);
-                self.body.push(Instruction::F32Max);
+                self.body.push(Instruction::F32Gt);
+                self.body
+                    .push(Instruction::If(BlockType::Result(ValType::F32)));
+                self.local_get(TMP_F32);
+                self.body.push(Instruction::Else);
+                self.f32_const(f32::MIN_POSITIVE);
+                self.body.push(Instruction::End);
                 self.call_unary_import(if operator == "ln" { MATH_LN } else { MATH_LOG });
             }
             _ => unreachable!(),
@@ -1104,7 +1211,8 @@ impl Compiler {
                 self.local_get(START);
                 self.i32_const(0);
                 self.body.push(Instruction::I32GeS);
-                self.body.push(Instruction::If(BlockType::Result(ValType::I32)));
+                self.body
+                    .push(Instruction::If(BlockType::Result(ValType::I32)));
                 self.local_get(AVAIL);
                 self.local_get(START);
                 self.body.push(Instruction::I32Shl);
@@ -1190,10 +1298,7 @@ fn merge_states(left: &[Slot], right: &[Slot]) -> Result<StackState, Error> {
             "branch leaves different stack shapes".to_string(),
         ));
     }
-    if left
-        .iter()
-        .any(|slot| matches!(slot, Slot::Proc(_)))
-    {
+    if left.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
         return Err(Error::Unsupported(
             "branch leaves a procedure on the operand stack".to_string(),
         ));
