@@ -26,6 +26,8 @@ pub struct Annotation {
     /// `/NM` unique name.
     pub name: Option<String>,
     pub flags: u32,
+    /// Whether the annotation dictionary carries an `/AP` appearance.
+    pub has_appearance: bool,
     /// `/C` in 0..=1.
     pub color: Option<[f32; 3]>,
     /// `/A /URI` target when the action is a URI.
@@ -59,6 +61,41 @@ pub fn document_annotations(document: &Document) -> Vec<Annotation> {
         }
     }
     annotations
+}
+
+
+/// pdf.js `Annotation.setAppearance`: an `/AP` dictionary contributes an
+/// appearance only when `/N` is a stream or a state dictionary whose `/AS`
+/// state names a stream.
+fn annotation_has_appearance(dict: &torcular_syntax::Dictionary, document: &Document) -> bool {
+    let Ok(ap) = dict
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+        .ok_or(())
+    else {
+        return false;
+    };
+    let Ok(normal) = ap.get_deref(b"N", document) else {
+        return false;
+    };
+    match normal {
+        Object::Stream(_) => true,
+        Object::Dictionary(states) => {
+            let Some(state) = dict
+                .get_deref(b"AS", document)
+                .ok()
+                .and_then(|object| object.as_name().ok())
+            else {
+                return false;
+            };
+            matches!(
+                states.get_deref(state, document),
+                Ok(Object::Stream(_))
+            )
+        }
+        _ => false,
+    }
 }
 
 fn annotation_from_dict(
@@ -175,6 +212,7 @@ fn annotation_from_dict(
             .and_then(|object| object.as_i64().ok())
             .unwrap_or(0)
             .clamp(0, i64::from(u32::MAX)) as u32,
+        has_appearance: annotation_has_appearance(dict, document),
         color,
         uri,
         quad_points,
