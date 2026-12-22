@@ -4,7 +4,7 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
 
@@ -28,6 +28,8 @@ pub mod links;
 pub mod metadata;
 pub mod outline;
 pub mod page;
+#[cfg(feature = "ps-jit")]
+pub mod ps_jit;
 pub mod regions;
 mod rich_break;
 pub mod standard_font_cid;
@@ -99,6 +101,32 @@ pub use xfa_page::{
     paint_xfa_page_with_datasets, paint_xfa_page_with_options, page_is_xfa_fallback,
     xfa_substitute_face, XfaPageRender, XfaPaintOutcome,
 };
+
+/// Optional host hook for evaluating `/FunctionType 4` PostScript grids in
+/// one batch.  `input_data` is row-major `count * inputs` f32 values; the
+/// result must be `count * outputs` values, or `None` to fall back to the
+/// interpreter.  The web adapter registers a wasm-JIT implementation; native
+/// and default builds leave the hook unset.
+pub type Type4BatchExecutor =
+    fn(source: &str, inputs: usize, outputs: usize, input_data: &[f32]) -> Option<Vec<f32>>;
+
+static TYPE4_BATCH_EXECUTOR: Mutex<Option<Type4BatchExecutor>> = Mutex::new(None);
+
+/// Register (or clear with `None`) the process-wide Type 4 batch executor.
+/// The executor must validate its own input; the renderer only trusts a
+/// result whose length matches the requested sample count.
+pub fn set_type4_batch_executor(executor: Option<Type4BatchExecutor>) {
+    if let Ok(mut slot) = TYPE4_BATCH_EXECUTOR.lock() {
+        *slot = executor;
+    }
+}
+
+pub(crate) fn type4_batch_executor() -> Option<Type4BatchExecutor> {
+    TYPE4_BATCH_EXECUTOR
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+}
 
 use torcular_layout::{
     FontId, GlyphCompact, GlyphPaint, GlyphStyle, GlyphText, LayoutPage, Point, Rect,

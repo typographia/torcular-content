@@ -2274,7 +2274,9 @@ end
             alternate: Box::new(PdfColorSpace::Cmyk { icc: None }),
             tint: Some(ShadingFunction::Type4 {
                 program: parse_postscript("0 0 3 -1 roll"),
+                inputs: 1,
                 outputs: 4,
+                source: "0 0 3 -1 roll".to_string(),
             }),
         };
         let color = space.to_rgba(&[0.25]);

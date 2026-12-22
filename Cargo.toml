@@ -30,6 +30,9 @@ image-png = ["dep:png"]
 image-bmp = ["dep:image"]
 image-gif = ["dep:gif"]
 image-tiff = ["dep:tiff", "dep:flate2", "dep:weezl"]
+# Experimental ISO 32000 /FunctionType 4 -> wasm emitter (see
+# docs/notes/ps-wasm-jit.md); the renderer hook itself is always present.
+ps-jit = ["dep:wasm-encoder"]
 
 [dependencies]
 torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
@@ -56,6 +59,7 @@ gif = { git = "https://github.com/typographia/gif.git", rev = "a365ab8bac15e7fdc
 tiff = { git = "https://github.com/typographia/tiff.git", rev = "b167fe16d1a075bdc84b86cd696509957aa3365f", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"], optional = true }
 flate2 = { version = "1.1", optional = true }
 weezl = { version = "0.1", optional = true }
+wasm-encoder = { version = "0.263", optional = true }
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
 x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }

@@ -71,3 +71,54 @@
         let mid = stitch.eval(0.25);
         assert!((mid[1] - 0.25).abs() < 0.02, "{mid:?}");
     }
+
+    fn batch_executor(
+        source: &str,
+        inputs: usize,
+        outputs: usize,
+        input_data: &[f32],
+    ) -> Option<Vec<f32>> {
+        if source != "batch-test" {
+            return None;
+        }
+        let count = input_data.len() / inputs;
+        Some(
+            std::iter::repeat_n(0.25f32, count * outputs).collect(),
+        )
+    }
+
+    #[test]
+    fn direct_type4_sampled_shading_uses_batch_executor() {
+        let mut doc = Document::new();
+        let function = doc.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 4,
+                "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+                "Range" => vec![
+                    0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()
+                ],
+            },
+            b"batch-test".to_vec(),
+        ));
+        let shading = dictionary! {
+            "ShadingType" => 1,
+            "ColorSpace" => "DeviceRGB",
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Matrix" => vec![
+                1.into(), 0.into(), 0.into(),
+                1.into(), 0.into(), 0.into()
+            ],
+            "Function" => Object::Reference(function),
+        };
+        crate::set_type4_batch_executor(Some(batch_executor));
+        let parsed = parse_shading(&doc, &shading, None).expect("shading parses");
+        crate::set_type4_batch_executor(None);
+        let ShadingKind::Sampled { pixels, width, height, .. } = parsed.kind else {
+            panic!("expected sampled shading");
+        };
+        assert_eq!((width, height), (129, 129));
+        assert!(
+            pixels.chunks_exact(4).all(|pixel| pixel == [64, 64, 64, 255]),
+            "batch result was not used"
+        );
+    }

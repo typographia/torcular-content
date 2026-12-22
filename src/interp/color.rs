@@ -689,7 +689,11 @@ pub(crate) enum ShadingFunction {
     },
     Type4 {
         program: Vec<PsToken>,
+        inputs: usize,
         outputs: usize,
+        /// Original PostScript stream, retained for an optional wasm-JIT
+        /// batch executor.  `program` remains the interpreter ground truth.
+        source: String,
     },
 }
 
@@ -759,8 +763,48 @@ impl ShadingFunction {
                     .map(|function| function.eval(encoded))
                     .unwrap_or_default()
             }
-            Self::Type4 { program, outputs } => eval_type4(program, inputs, *outputs),
+            Self::Type4 { program, outputs, .. } => eval_type4(program, inputs, *outputs),
         }
+    }
+
+    /// Input arity when this function can be evaluated as one direct Type 4
+    /// batch; `None` for exponential/sampled/stitching functions.
+    pub(crate) fn batch_inputs(&self) -> Option<usize> {
+        match self {
+            Self::Type4 { inputs, .. } => Some(*inputs),
+            _ => None,
+        }
+    }
+
+    /// Output arity when this function can be evaluated as one direct Type 4
+    /// batch; `None` for exponential/sampled/stitching functions.
+    pub(crate) fn batch_outputs(&self) -> Option<usize> {
+        match self {
+            Self::Type4 { outputs, .. } => Some(*outputs),
+            _ => None,
+        }
+    }
+
+    /// Try the optional host batch executor for a whole Type 4 sample grid.
+    /// Returns `None` when no executor is installed, the input stride does
+    /// not match `/Domain`, or the host rejected the program; callers then
+    /// use the interpreter path unchanged.
+    pub(crate) fn eval_inputs_batch(&self, input_data: &[f32]) -> Option<Vec<f32>> {
+        let Self::Type4 {
+            source,
+            inputs,
+            outputs,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if *inputs == 0 || input_data.len() % *inputs != 0 {
+            return None;
+        }
+        let count = input_data.len() / *inputs;
+        let values = crate::type4_batch_executor()?(source, *inputs, *outputs, input_data)?;
+        (values.len() == count * *outputs).then_some(values)
     }
 }
 
@@ -3108,6 +3152,34 @@ pub(crate) fn parse_sampled_shading(
     let mut source_ok = keep_source;
     let mut pixels = Vec::with_capacity(width * height * 4);
     let mut cmyk_pixels = cmyk.then(|| Vec::with_capacity(width * height * 4));
+    // A direct Type 4 function can evaluate the complete sample lattice in
+    // one host batch (wasm-JIT or another executor).  If the hook is absent
+    // or rejects the program, the loop below uses the interpreter as before.
+    let mut batch_components = None;
+    let mut batch_outputs = 0usize;
+    if functions.len() == 1 && functions[0].batch_inputs() == Some(2) {
+        if let Some(outputs) = functions[0].batch_outputs() {
+            let mut inputs = Vec::with_capacity(width * height * 2);
+            for row in 0..height {
+                let y = domain[2] as f64
+                    + (domain[3] as f64 - domain[2] as f64) * row as f64 / steps_y as f64;
+                for column in 0..width {
+                    let x = domain[0] as f64
+                        + (domain[1] as f64 - domain[0] as f64) * column as f64
+                        / steps_x as f64;
+                    inputs.push(x as f32);
+                    inputs.push(y as f32);
+                }
+            }
+            if let Some(values) = functions[0].eval_inputs_batch(&inputs) {
+                if values.len() == width * height * outputs {
+                    batch_components = Some(values);
+                    batch_outputs = outputs;
+                }
+            }
+        }
+    }
+    let mut sample_index = 0usize;
     // Row 0 is the domain's y minimum; DrawOp::Shading::flip_y places it at
     // the page bottom exactly when the final domain -> page y scale is
     // positive (see sampled_flip_y).
@@ -3117,7 +3189,10 @@ pub(crate) fn parse_sampled_shading(
         for column in 0..width {
             let x = domain[0] as f64
                 + (domain[1] as f64 - domain[0] as f64) * column as f64 / steps_x as f64;
-            let components = if functions.len() == 1 {
+            let components = if let Some(batch) = batch_components.as_ref() {
+                let start = sample_index * batch_outputs;
+                batch[start..start + batch_outputs].to_vec()
+            } else if functions.len() == 1 {
                 functions[0].eval_inputs(&[x as f32, y as f32])
             } else {
                 let mut components = Vec::new();
@@ -3126,6 +3201,7 @@ pub(crate) fn parse_sampled_shading(
                 }
                 components
             };
+            sample_index += 1;
             let color = color_space.to_rgba(&components);
             pixels.extend_from_slice(&[
                 (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -3287,12 +3363,17 @@ pub(crate) fn parse_function(doc: &Document, object: &Object) -> Option<ShadingF
         }
         4 => {
             let stream = function_stream?;
-            let program =
-                parse_postscript(&String::from_utf8_lossy(&stream.get_plain_content().ok()?));
+            let source = String::from_utf8_lossy(&stream.get_plain_content().ok()?).into_owned();
+            let program = parse_postscript(&source);
+            let inputs = numeric_array(doc, dict.get_opt(b"Domain")?)
+                .map(|values| (values.len() / 2).max(1))
+                .unwrap_or(1);
             let range = numeric_array(doc, dict.get_opt(b"Range")?)?;
             Some(ShadingFunction::Type4 {
                 program,
+                inputs,
                 outputs: range.len() / 2,
+                source,
             })
         }
         _ => None,
