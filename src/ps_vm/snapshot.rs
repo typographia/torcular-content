@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    program_digest, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
+    program_digest, put_bytes, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
     CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, PsDict, PsProgram, SaveFrame, Undo,
     Value, Vm, VmMode,
 };
@@ -905,6 +905,80 @@ struct Decoded<G> {
     step_limit: u64,
 }
 
+fn validate_proc_ref(
+    program: &PsProgram,
+    proc: u32,
+    pc: Option<u32>,
+) -> Result<(), CheckpointError> {
+    let Some(info) = program.proc_info(proc) else {
+        return Err(CheckpointError(format!(
+            "page snapshot references unknown procedure {proc}"
+        )));
+    };
+    if let Some(pc) = pc {
+        if pc > info.len {
+            return Err(CheckpointError(format!(
+                "page snapshot pc {pc} out of range for procedure {proc}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snap_value(value: &SnapValue, program: &PsProgram) -> Result<(), CheckpointError> {
+    if let SnapValue::Exec(proc) = value {
+        validate_proc_ref(program, *proc, None)?;
+    }
+    Ok(())
+}
+
+fn validate_snap_exec(frame: &SnapExecFrame, program: &PsProgram) -> Result<(), CheckpointError> {
+    match frame {
+        SnapExecFrame::Proc { proc, pc, .. } | SnapExecFrame::Loop { proc, pc } => {
+            validate_proc_ref(program, *proc, Some(*pc))?;
+        }
+        SnapExecFrame::Forall { items, proc, .. } => {
+            validate_proc_ref(program, *proc, None)?;
+            for item in items {
+                validate_snap_value(item, program)?;
+            }
+        }
+        SnapExecFrame::For { proc, .. } => validate_proc_ref(program, *proc, None)?,
+        SnapExecFrame::Stopped => {}
+    }
+    Ok(())
+}
+
+fn validate_snap_undo(undo: &SnapUndo, program: &PsProgram) -> Result<(), CheckpointError> {
+    match undo {
+        SnapUndo::Dict { old, .. } => {
+            if let Some(value) = old {
+                validate_snap_value(value, program)?;
+            }
+        }
+        SnapUndo::Array { old, .. } => validate_snap_value(old, program)?,
+        SnapUndo::String { .. } => {}
+    }
+    Ok(())
+}
+
+fn validate_snap_object(object: &SnapObject, program: &PsProgram) -> Result<(), CheckpointError> {
+    match object {
+        SnapObject::String(_) => {}
+        SnapObject::Array(values) => {
+            for value in values {
+                validate_snap_value(value, program)?;
+            }
+        }
+        SnapObject::Dict(entries) => {
+            for (_, value) in entries {
+                validate_snap_value(value, program)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_snapshot<G: CheckpointHostCodec>(
     bytes: &[u8],
     program: &PsProgram,
@@ -998,6 +1072,10 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         });
     }
 
+    for object in &raw_objects {
+        validate_snap_object(object, program)?;
+    }
+
     let mut shells = Vec::with_capacity(raw_objects.len());
     for object in &raw_objects {
         shells.push(match object {
@@ -1040,6 +1118,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
     let mut operands = Vec::with_capacity(operand_count);
     for _ in 0..operand_count {
         let value = read_value(&mut reader, &strings)?;
+        validate_snap_value(&value, program)?;
         operands.push(materialize_value(&value, &strings, &shells)?);
     }
     let exec_count = reader.var_u32()? as usize;
@@ -1051,6 +1130,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
     let mut exec = Vec::with_capacity(exec_count);
     for _ in 0..exec_count {
         let frame = read_exec(&mut reader, &strings)?;
+        validate_snap_exec(&frame, program)?;
         exec.push(materialize_exec(&frame, &strings, &shells)?);
     }
     let dict_count = reader.var_u32()? as usize;
@@ -1091,6 +1171,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         let mut undo = Vec::with_capacity(undo_count);
         for _ in 0..undo_count {
             let raw = read_undo(&mut reader, &strings)?;
+            validate_snap_undo(&raw, program)?;
             undo.push(materialize_undo(&raw, &strings, &shells)?);
         }
         saves.push(SaveFrame {
@@ -1132,103 +1213,386 @@ fn decode_snapshot<G: CheckpointHostCodec>(
     })
 }
 
-/// Bounded LRU cache for compact page snapshots.  Keys are host-chosen
-/// (document revision + side + page + device configuration).
-#[derive(Clone, Debug)]
-pub struct PageSnapshotCache {
-    entries: Vec<(u64, PageSnapshot, usize)>,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
+/// Execution target a serialized page content belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PageTarget {
+    Vm = 0,
+    Jit = 1,
 }
 
-impl PageSnapshotCache {
-    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+/// JIT-side page data: compile arity/memory mode and optional precompiled
+/// wasm bytes.  The program IR lives in the enclosing [`PageContent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JitPageState {
+    inputs: u32,
+    outputs: u32,
+    imported_memory: bool,
+    compiled_wasm: Option<Vec<u8>>,
+}
+
+impl JitPageState {
+    pub fn new(
+        inputs: usize,
+        outputs: usize,
+        imported_memory: bool,
+        compiled_wasm: Option<Vec<u8>>,
+    ) -> Result<Self, CheckpointError> {
+        if inputs == 0 || inputs > 32 {
+            return Err(CheckpointError(format!(
+                "JIT page inputs must be 1..=32, got {inputs}"
+            )));
+        }
+        if outputs == 0 || outputs > 32 {
+            return Err(CheckpointError(format!(
+                "JIT page outputs must be 1..=32, got {outputs}"
+            )));
+        }
+        Ok(Self {
+            inputs: inputs as u32,
+            outputs: outputs as u32,
+            imported_memory,
+            compiled_wasm,
+        })
+    }
+
+    #[must_use]
+    pub fn inputs(&self) -> usize {
+        self.inputs as usize
+    }
+
+    #[must_use]
+    pub fn outputs(&self) -> usize {
+        self.outputs as usize
+    }
+
+    #[must_use]
+    pub fn imported_memory(&self) -> bool {
+        self.imported_memory
+    }
+
+    #[must_use]
+    pub fn compiled_wasm(&self) -> Option<&[u8]> {
+        self.compiled_wasm.as_deref()
+    }
+}
+
+const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
+const CONTENT_VERSION: u8 = 2;
+
+/// Serializable page content for either execution target.
+///
+/// Unlike [`PageSnapshot`] (which is a compact VM resume point that omits the
+/// program IR), a `PageContent` embeds the shared [`PsProgram`] IR, the page
+/// context register bank, and the target-specific payload:
+///
+/// * `Vm`: a compact `PSPS` [`PageSnapshot`] (stacks/dicts/saves/host state);
+/// * `Jit`: [`JitPageState`] (arity, memory mode and optional compiled wasm).
+///
+/// This is the reader-facing content/snapshot unit: one serialized blob can be
+/// cached per page/side and restored by the VM or JIT target without keeping
+/// the program IR separately.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageContent {
+    target: PageTarget,
+    mode: VmMode,
+    program: Arc<PsProgram>,
+    context: ContextRegisters,
+    vm_snapshot: Option<PageSnapshot>,
+    jit: Option<JitPageState>,
+}
+
+impl PageContent {
+    /// Captures the current VM state plus its program IR and context bank.
+    pub fn from_vm<G: Clone + CheckpointHostCodec>(vm: &Vm<G>) -> Result<Self, CheckpointError> {
+        let snapshot = vm.page_snapshot()?;
+        Ok(Self {
+            target: PageTarget::Vm,
+            mode: vm.mode,
+            program: Arc::clone(&vm.program),
+            context: vm.context.clone(),
+            vm_snapshot: Some(snapshot),
+            jit: None,
+        })
+    }
+
+    /// Minimal VM page content: only the page program IR and the context
+    /// register bank, with no operand/execution/dictionary/save snapshot.
+    /// Use this when the page PS is self-contained and starts from a fresh
+    /// VM; restoring it resets the VM and pushes the program entry.
+    pub fn from_vm_minimal<G: Clone>(vm: &Vm<G>) -> Self {
         Self {
-            entries: Vec::new(),
-            bytes: 0,
-            max_entries: max_entries.max(1),
-            max_bytes,
+            target: PageTarget::Vm,
+            mode: vm.mode,
+            program: Arc::clone(&vm.program),
+            context: vm.context.clone(),
+            vm_snapshot: None,
+            jit: None,
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
-        self.max_entries = max_entries.max(1);
-        self.max_bytes = max_bytes;
-        while !self.entries.is_empty()
-            && (self.entries.len() > self.max_entries
-                || (self.max_bytes > 0 && self.bytes > self.max_bytes))
-        {
-            let evicted = self.entries.remove(0);
-            self.bytes = self.bytes.saturating_sub(evicted.2);
+    /// Builds a minimal VM page content from a page PS program and context.
+    pub fn from_page_program(
+        program: Arc<PsProgram>,
+        context: ContextRegisters,
+        mode: VmMode,
+    ) -> Self {
+        Self {
+            target: PageTarget::Vm,
+            mode,
+            program,
+            context,
+            vm_snapshot: None,
+            jit: None,
         }
     }
 
-    pub fn insert(&mut self, key: u64, snapshot: PageSnapshot) -> bool {
-        let size = snapshot.estimated_bytes();
-        if self.max_bytes > 0 && size > self.max_bytes {
-            return false;
+    /// Builds a JIT-target page content from a shared program and JIT state.
+    pub fn from_jit(
+        program: Arc<PsProgram>,
+        context: ContextRegisters,
+        state: JitPageState,
+    ) -> Self {
+        Self {
+            target: PageTarget::Jit,
+            mode: VmMode::Type4,
+            program,
+            context,
+            vm_snapshot: None,
+            jit: Some(state),
         }
-        if let Some(position) = self
-            .entries
-            .iter()
-            .position(|(cached, _, _)| *cached == key)
-        {
-            let evicted = self.entries.remove(position);
-            self.bytes = self.bytes.saturating_sub(evicted.2);
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_entries
-                || (self.max_bytes > 0 && self.bytes.saturating_add(size) > self.max_bytes))
-        {
-            let evicted = self.entries.remove(0);
-            self.bytes = self.bytes.saturating_sub(evicted.2);
-        }
-        self.bytes = self.bytes.saturating_add(size);
-        self.entries.push((key, snapshot, size));
-        true
     }
 
-    pub fn get(&mut self, key: u64) -> Option<&PageSnapshot> {
-        let position = self
-            .entries
-            .iter()
-            .position(|(cached, _, _)| *cached == key)?;
-        let entry = self.entries.remove(position);
-        self.entries.push(entry);
-        self.entries.last().map(|(_, snapshot, _)| snapshot)
+    #[must_use]
+    pub fn target(&self) -> PageTarget {
+        self.target
     }
 
-    pub fn remove(&mut self, key: u64) -> Option<PageSnapshot> {
-        let position = self
-            .entries
-            .iter()
-            .position(|(cached, _, _)| *cached == key)?;
-        let (_, snapshot, size) = self.entries.remove(position);
-        self.bytes = self.bytes.saturating_sub(size);
-        Some(snapshot)
+    #[must_use]
+    pub fn mode(&self) -> VmMode {
+        self.mode
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
+    /// True when this content carries only the page program + context (no VM
+    /// resume snapshot); JIT content is always minimal in this sense.
+    #[must_use]
+    pub fn is_minimal(&self) -> bool {
+        self.vm_snapshot.is_none()
+    }
+
+    /// Approximate serialized size in bytes (control-plane cache budgeting).
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let program = self.program.encode().map(|bytes| bytes.len()).unwrap_or(0);
+        let context = 1 + self.context.iter_set().count() * 4;
+        let payload = match self.target {
+            PageTarget::Vm => self
+                .vm_snapshot
+                .as_ref()
+                .map_or(1, |snapshot| 1 + 4 + snapshot.len()),
+            PageTarget::Jit => self.jit.as_ref().map_or(0, |state| {
+                1 + 1
+                    + 1
+                    + 1
+                    + state
+                        .compiled_wasm
+                        .as_ref()
+                        .map_or(0, |bytes| 4 + bytes.len())
+            }),
+        };
+        6 + 1 + program + context + payload
+    }
+
+    #[must_use]
+    pub fn program(&self) -> &Arc<PsProgram> {
+        &self.program
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &ContextRegisters {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn vm_snapshot(&self) -> Option<&PageSnapshot> {
+        self.vm_snapshot.as_ref()
+    }
+
+    #[must_use]
+    pub fn jit_state(&self) -> Option<&JitPageState> {
+        self.jit.as_ref()
+    }
+
+    #[must_use]
+    pub fn program_digest(&self) -> ProgramDigest {
+        self.program.digest()
+    }
+
+    /// Serializes the page content (program IR + context + target payload) as
+    /// a self-contained `PSPC` v2 byte stream.  Minimal VM content omits the
+    /// snapshot payload (one presence byte).
+    pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CONTENT_MAGIC);
+        out.push(CONTENT_VERSION);
+        out.push(self.target as u8);
+        out.push(self.mode as u8);
+        put_bytes(&mut out, &self.program.encode()?)?;
+        self.context.encode(&mut out);
+        match self.target {
+            PageTarget::Vm => match &self.vm_snapshot {
+                Some(snapshot) => {
+                    out.push(1);
+                    put_bytes(&mut out, snapshot.as_bytes())?;
+                }
+                None => out.push(0),
+            },
+            PageTarget::Jit => {
+                let state = self.jit.as_ref().ok_or_else(|| {
+                    CheckpointError("JIT page content is missing its state".to_string())
+                })?;
+                put_var_u32(&mut out, state.inputs);
+                put_var_u32(&mut out, state.outputs);
+                out.push(u8::from(state.imported_memory));
+                match &state.compiled_wasm {
+                    Some(bytes) => {
+                        out.push(1);
+                        put_bytes(&mut out, bytes)?;
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decodes a `PSPC` v2 page content blob.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
+        let mut reader = CpReader { bytes, pos: 0 };
+        if reader.take(4)? != CONTENT_MAGIC {
+            return Err(CheckpointError("bad page content magic".to_string()));
+        }
+        if reader.u8()? != CONTENT_VERSION {
+            return Err(CheckpointError(
+                "unsupported page content version".to_string(),
+            ));
+        }
+        let target = match reader.u8()? {
+            0 => PageTarget::Vm,
+            1 => PageTarget::Jit,
+            other => {
+                return Err(CheckpointError(format!(
+                    "unknown page content target {other}"
+                )))
+            }
+        };
+        let mode = match reader.u8()? {
+            0 => VmMode::PostScript,
+            1 => VmMode::Type4,
+            other => {
+                return Err(CheckpointError(format!(
+                    "unknown page content mode {other}"
+                )))
+            }
+        };
+        let program = Arc::new(PsProgram::decode(&reader.bytes()?)?);
+        let context = ContextRegisters::decode(&mut reader)?;
+        let (vm_snapshot, jit) = match target {
+            PageTarget::Vm => {
+                let snapshot = if reader.u8()? != 0 {
+                    let snapshot = PageSnapshot::from_bytes(reader.bytes()?)?;
+                    if snapshot.program_digest() != program.digest() {
+                        return Err(CheckpointError(
+                            "page content snapshot belongs to a different program".to_string(),
+                        ));
+                    }
+                    Some(snapshot)
+                } else {
+                    None
+                };
+                (snapshot, None)
+            }
+            PageTarget::Jit => {
+                let inputs = reader.var_u32()? as usize;
+                let outputs = reader.var_u32()? as usize;
+                let imported_memory = reader.u8()? != 0;
+                let compiled_wasm = if reader.u8()? != 0 {
+                    Some(reader.bytes()?)
+                } else {
+                    None
+                };
+                let state = JitPageState::new(inputs, outputs, imported_memory, compiled_wasm)?;
+                (None, Some(state))
+            }
+        };
+        if reader.pos != bytes.len() {
+            return Err(CheckpointError(
+                "trailing bytes in page content".to_string(),
+            ));
+        }
+        Ok(Self {
+            target,
+            mode,
+            program,
+            context,
+            vm_snapshot,
+            jit,
+        })
+    }
+
+    /// Restores this content into a VM (VM target only).  With a snapshot the
+    /// compact resume state is digest-checked and restored; minimal content
+    /// resets the VM and pushes the embedded page program entry with the
+    /// serialized context registers.
+    pub fn restore_vm<G: Clone + CheckpointHostCodec>(
+        &self,
+        vm: &mut Vm<G>,
+    ) -> Result<(), CheckpointError> {
+        if self.target != PageTarget::Vm {
+            return Err(CheckpointError(
+                "page content target is not the VM".to_string(),
+            ));
+        }
+        if let Some(snapshot) = &self.vm_snapshot {
+            vm.restore_page_snapshot(snapshot, Arc::clone(&self.program))?;
+            vm.mode = self.mode;
+            vm.context = self.context.clone();
+            return Ok(());
+        }
+        vm.mode = self.mode;
+        vm.operands.clear();
+        vm.exec.clear();
+        vm.dicts.clear();
+        vm.dicts.push(PsDict::new());
+        vm.dict_bindings = 0;
+        vm.saves.clear();
+        vm.next_save = 1;
+        vm.gstates.clear();
+        vm.context = self.context.clone();
+        vm.pages_emitted = 0;
+        vm.debug_enabled = false;
+        vm.sample_period = 0;
+        vm.breakpoints.clear();
+        vm.skip_breakpoint = None;
+        vm.debug = Default::default();
+        vm.push_compiled(Arc::clone(&self.program));
+        Ok(())
     }
 }
 
-impl Default for PageSnapshotCache {
-    fn default() -> Self {
-        Self::new(32, 2 * 1024 * 1024)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ps_vm::{compile_program, parse_ps_program};
+
+    #[test]
+    fn snapshot_validation_rejects_unknown_proc_refs() {
+        let tokens = parse_ps_program("1 2 add").expect("parse");
+        let program = compile_program(&tokens);
+        let entry = program.entry();
+        let len = program.proc_info(entry).unwrap().len;
+        assert!(validate_proc_ref(&program, entry, Some(len)).is_ok());
+        assert!(validate_proc_ref(&program, entry, Some(len + 1)).is_err());
+        assert!(validate_proc_ref(&program, entry + 1, None).is_err());
     }
 }

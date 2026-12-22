@@ -909,43 +909,18 @@ fn plan_peephole(slice: &[Inst], numbers: &NumberTable) -> Option<PeepholeAction
                 if shift == 0 {
                     return Some(PeepholeAction::Remove(3));
                 }
-                if count == 2 && shift == 1 {
-                    return Some(PeepholeAction::Replace(
-                        3,
-                        [None, None],
-                        [Some(OpCode::Exch), None],
-                    ));
-                }
             }
         }
     }
-    // Number n; Copy/Index/Roll with trivial count.
+    // Number n; Copy with a non-positive count is a no-op in Type 4 mode.
+    // Do not rewrite count==1 to Dup or Index/Roll to Dup/Exch: those
+    // rewrites assume enough operands are present, while the VM treats an
+    // out-of-range copy/index/roll as a no-op (Type 4 underflow semantics).
     if slice.len() >= 2 {
-        if let (InstKind::Number(id), InstKind::Op(op)) = (kind0, slice[1].decode()) {
+        if let (InstKind::Number(id), InstKind::Op(OpCode::Copy)) = (kind0, slice[1].decode()) {
             if let Some(count) = integer_constant(numbers, id) {
-                match op {
-                    OpCode::Copy => {
-                        if count <= 0 {
-                            return Some(PeepholeAction::Remove(2));
-                        }
-                        if count == 1 {
-                            return Some(PeepholeAction::Replace(
-                                2,
-                                [None, None],
-                                [Some(OpCode::Dup), None],
-                            ));
-                        }
-                    }
-                    OpCode::Index => {
-                        if count <= 0 {
-                            return Some(PeepholeAction::Replace(
-                                2,
-                                [None, None],
-                                [Some(OpCode::Dup), None],
-                            ));
-                        }
-                    }
-                    _ => {}
+                if count <= 0 {
+                    return Some(PeepholeAction::Remove(2));
                 }
             }
         }
@@ -1484,10 +1459,7 @@ mod tests {
             ("2 dup neg", &[], 2),
             ("2 dup sqrt", &[], 2),
             ("2 2 roll", &[1.0, 2.0], 2),
-            ("2 1 roll", &[1.0, 2.0], 2),
             ("0 copy", &[5.0], 1),
-            ("1 copy", &[5.0], 2),
-            ("0 index", &[5.0], 2),
             ("5 pop", &[7.0], 1),
             ("dup pop", &[9.0], 1),
             ("exch exch", &[1.0, 2.0], 2),
@@ -1576,6 +1548,31 @@ mod tests {
             let expected = eval_type4(&original, inputs, outputs);
             let actual = eval_type4(&optimized, inputs, outputs);
             assert_eq!(expected, actual, "source: {source}");
+        }
+    }
+
+    #[test]
+    fn stack_rewrites_preserve_type4_underflow_semantics() {
+        // These rewrites would assume enough operands are present; the VM
+        // treats out-of-range copy/index/roll as a no-op, so the optimizer
+        // must not turn them into Dup/Exch.
+        for (source, inputs, outputs) in [
+            ("2 1 roll", &[][..], 0usize),
+            ("2 1 roll", &[7.0f32][..], 1usize),
+            ("1 copy", &[][..], 0usize),
+            ("0 index", &[][..], 0usize),
+        ] {
+            let original = program(source);
+            let (optimized, _) = optimize_program(&original);
+            let expected = eval_type4(&original, inputs, outputs);
+            let actual = eval_type4(&optimized, inputs, outputs);
+            assert_eq!(expected.len(), actual.len(), "source: {source}");
+            for (left, right) in expected.iter().zip(actual.iter()) {
+                assert!(
+                    same_float(*left, *right),
+                    "source: {source} expected={left:?} actual={right:?}"
+                );
+            }
         }
     }
 

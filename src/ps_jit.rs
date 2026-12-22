@@ -12,8 +12,10 @@
 //! truth for every rejected program.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::ps_ir::{InstKind, SourceSpan};
+use crate::ps_vm::{ContextRegisters, JitPageState, PageContent};
 
 use wasm_encoder::{
     BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Ieee32,
@@ -241,6 +243,52 @@ pub fn compile_ir_with(
         memory,
         pc_map,
     })
+}
+
+/// Compiles a JIT-target [`PageContent`] with precompiled wasm bytes.
+///
+/// The returned content embeds the shared IR, the page context registers and
+/// the compiled module, so a reader can serialize it per page and restore the
+/// JIT target without recompiling.
+pub fn compile_page_content(
+    program: Arc<PsProgram>,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    context: ContextRegisters,
+) -> Result<PageContent, Error> {
+    let compiled = compile_ir_with(&program, inputs, outputs, memory)?;
+    let state = JitPageState::new(
+        inputs,
+        outputs,
+        memory == MemoryMode::Imported,
+        Some(compiled.bytes),
+    )
+    .map_err(|error| Error::BadArity(error.0))?;
+    Ok(PageContent::from_jit(program, context, state))
+}
+
+/// Restores a JIT-target [`PageContent`].  Uses the embedded compiled wasm
+/// bytes when present; otherwise recompiles from the embedded shared IR.
+pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
+    let state = content
+        .jit_state()
+        .ok_or_else(|| Error::Unsupported("page content target is not the JIT".to_string()))?;
+    let memory = if state.imported_memory() {
+        MemoryMode::Imported
+    } else {
+        MemoryMode::Owned
+    };
+    if let Some(bytes) = state.compiled_wasm() {
+        return Ok(Compiled {
+            bytes: bytes.to_vec(),
+            inputs: state.inputs(),
+            outputs: state.outputs(),
+            memory,
+            pc_map: Vec::new(),
+        });
+    }
+    compile_ir_with(content.program(), state.inputs(), state.outputs(), memory)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -680,11 +728,13 @@ impl<'a> Compiler<'a> {
                 let count = count.ok_or_else(|| {
                     Error::Unsupported(format!("{operator} requires a constant count"))
                 })?;
-                if count < 0.0 || count.fract() != 0.0 || count as usize > state.len() {
-                    return Err(Error::Unsupported(format!("{operator} count {count}")));
-                }
-                let count = count as usize;
+                // Match the VM Type 4 path: truncate/clamp the count and treat
+                // an out-of-range count as a no-op.
+                let count = count.max(0.0) as usize;
                 self.pop_runtime();
+                if count == 0 || count > state.len() {
+                    return Ok(());
+                }
                 // After appending i elements, the next source remains
                 // `count` slots below the current SP.
                 for _ in 0..count {
@@ -695,20 +745,17 @@ impl<'a> Compiler<'a> {
                 let start = state.len() - count;
                 let copied = state[start..].to_vec();
                 state.extend(copied);
-                if count == 0 {
-                    return Ok(());
-                }
             }
             "index" => {
                 let index = self.pop_const_state(state, operator, true)?;
                 let index = index.ok_or_else(|| {
                     Error::Unsupported(format!("{operator} requires a constant index"))
                 })?;
-                if index < 0.0 || index.fract() != 0.0 || index as usize >= state.len() {
-                    return Err(Error::Unsupported(format!("{operator} index {index}")));
-                }
-                let index = index as usize;
+                let index = index.max(0.0) as usize;
                 self.pop_runtime();
+                if index >= state.len() {
+                    return Ok(());
+                }
                 self.load_at_sp((index as u32 + 1) * 4);
                 self.store_at_sp(0);
                 self.add_sp(4);
@@ -718,50 +765,108 @@ impl<'a> Compiler<'a> {
             "roll" => {
                 let shift = self.pop_const_state(state, operator, true)?;
                 let count = self.pop_const_state(state, operator, true)?;
-                let (Some(shift), Some(count)) = (shift, count) else {
-                    return Err(Error::Unsupported(
-                        "roll requires constant count and shift".to_string(),
-                    ));
-                };
-                if count < 0.0 || count.fract() != 0.0 || count as usize > state.len() {
-                    return Err(Error::Unsupported(format!("roll count {count}")));
-                }
-                if shift.fract() != 0.0 {
-                    return Err(Error::Unsupported(format!("roll shift {shift}")));
-                }
-                let count = count as usize;
-                if count == 0 {
+                if let (Some(shift), Some(count)) = (shift, count) {
+                    let count = count.max(0.0) as usize;
+                    let shift = shift as i32;
+                    if count <= 1 || count > state.len() {
+                        self.pop_runtime();
+                        self.pop_runtime();
+                        return Ok(());
+                    }
+                    let start = state.len() - count;
+                    if state[start..]
+                        .iter()
+                        .any(|slot| matches!(slot, Slot::Proc(_)))
+                    {
+                        return Err(Error::Unsupported("roll over a procedure".to_string()));
+                    }
+                    let shift = shift.rem_euclid(count as i32) as usize;
+                    let base = self.alloc_local(ValType::F32);
+                    for _ in 1..count {
+                        self.alloc_local(ValType::F32);
+                    }
                     self.pop_runtime();
                     self.pop_runtime();
-                    return Ok(());
+                    for index in 0..count {
+                        self.load_at_sp(((count - index) * 4) as u32);
+                        self.local_set(base + index as u32);
+                    }
+                    for index in 0..count {
+                        let source = (index + count - shift) % count;
+                        self.local_get(base + source as u32);
+                        self.store_at_sp(((count - index) * 4) as u32);
+                    }
+                    let mut slice = state[start..].to_vec();
+                    slice.rotate_right(shift);
+                    state.truncate(start);
+                    state.extend(slice);
+                } else {
+                    // Runtime count/shift: roll preserves the stack depth, so
+                    // the static stack state stays valid.  Match Type 4
+                    // semantics: out-of-range counts are a no-op.
+                    let count_local = self.alloc_local(ValType::I32);
+                    let shift_local = self.alloc_local(ValType::I32);
+                    let avail_local = self.alloc_local(ValType::I32);
+                    self.load_at_sp(4);
+                    self.body.push(Instruction::I32TruncSatF32S);
+                    self.local_set(shift_local);
+                    self.load_at_sp(8);
+                    self.body.push(Instruction::I32TruncSatF32S);
+                    self.local_set(count_local);
+                    self.pop_runtime();
+                    self.pop_runtime();
+                    self.local_get(SP);
+                    self.i32_const(2);
+                    self.body.push(Instruction::I32ShrU);
+                    self.local_set(avail_local);
+                    self.local_get(count_local);
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32GtS);
+                    self.local_get(count_local);
+                    self.local_get(avail_local);
+                    self.body.push(Instruction::I32LeS);
+                    self.body.push(Instruction::I32And);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.local_get(shift_local);
+                    self.local_get(count_local);
+                    self.body.push(Instruction::I32RemS);
+                    self.local_set(shift_local);
+                    self.local_get(shift_local);
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32LtS);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.local_get(shift_local);
+                    self.local_get(count_local);
+                    self.body.push(Instruction::I32Add);
+                    self.local_set(shift_local);
+                    self.body.push(Instruction::End);
+                    self.local_get(shift_local);
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32Ne);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    let base = self.alloc_local(ValType::I32);
+                    self.local_get(SCRATCH);
+                    self.local_get(SP);
+                    self.local_get(count_local);
+                    self.i32_const(4);
+                    self.body.push(Instruction::I32Mul);
+                    self.body.push(Instruction::I32Sub);
+                    self.body.push(Instruction::I32Add);
+                    self.local_set(base);
+                    let first_len = self.alloc_local(ValType::I32);
+                    self.local_get(count_local);
+                    self.local_get(shift_local);
+                    self.body.push(Instruction::I32Sub);
+                    self.local_set(first_len);
+                    let zero = self.alloc_local(ValType::I32);
+                    self.i32_const(0);
+                    self.local_set(zero);
+                    self.emit_reverse_range(base, zero, first_len);
+                    self.emit_reverse_range(base, first_len, shift_local);
+                    self.emit_reverse_range(base, zero, count_local);
+                    self.body.push(Instruction::End);
+                    self.body.push(Instruction::End);
                 }
-                let start = state.len() - count;
-                if state[start..]
-                    .iter()
-                    .any(|slot| matches!(slot, Slot::Proc(_)))
-                {
-                    return Err(Error::Unsupported("roll over a procedure".to_string()));
-                }
-                let shift = (shift as i32).rem_euclid(count as i32) as usize;
-                let base = self.alloc_local(ValType::F32);
-                for _ in 1..count {
-                    self.alloc_local(ValType::F32);
-                }
-                self.pop_runtime();
-                self.pop_runtime();
-                for index in 0..count {
-                    self.load_at_sp(((count - index) * 4) as u32);
-                    self.local_set(base + index as u32);
-                }
-                for index in 0..count {
-                    let source = (index + count - shift) % count;
-                    self.local_get(base + source as u32);
-                    self.store_at_sp(((count - index) * 4) as u32);
-                }
-                let mut slice = state[start..].to_vec();
-                slice.rotate_right(shift);
-                state.truncate(start);
-                state.extend(slice);
             }
             "true" => {
                 self.push_number(1.0);
@@ -875,37 +980,66 @@ impl<'a> Compiler<'a> {
             },
             "repeat" => {
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let count = self.pop_const_state(state, operator, true)?;
+                let count = state.pop().ok_or_else(|| self.underflow(operator))?;
+                if !matches!(count, Slot::Number(_)) {
+                    return Err(Error::Unsupported(
+                        "repeat expects a numeric count".to_string(),
+                    ));
+                }
+                let count_value = count.number_value();
                 let Slot::Proc(body) = proc else {
                     return Err(Error::Unsupported(
                         "repeat without a literal procedure".to_string(),
                     ));
                 };
-                let Some(count) = count else {
-                    return Err(Error::Unsupported(
-                        "repeat requires a constant count".to_string(),
-                    ));
-                };
-                if count < 0.0 || count.fract() != 0.0 {
-                    return Err(Error::Unsupported(format!("repeat count {count}")));
-                }
                 let base = state.clone();
                 let body_len = self.body.len();
                 let locals_len = self.locals.len();
+                let pc_map_len = self.pc_map.len();
                 let mut dry_state = base.clone();
                 self.compile_proc(body, &mut dry_state)?;
-                if !same_shape(&base, &dry_state) {
-                    return Err(Error::Unsupported(
-                        "repeat body changes the stack shape".to_string(),
-                    ));
-                }
+                let same = same_shape(&base, &dry_state);
                 self.body.truncate(body_len);
                 self.locals.truncate(locals_len);
+                self.pc_map.truncate(pc_map_len);
+                if !same {
+                    // A constant count can be unrolled so a body that changes
+                    // the stack shape still matches the VM.  Runtime counts
+                    // keep the stack-neutral loop restriction.
+                    let Some(value) = count_value else {
+                        return Err(Error::Unsupported(
+                            "repeat body changes the stack shape".to_string(),
+                        ));
+                    };
+                    let count = (value.max(0.0) as usize).min(10_000);
+                    if count > 64 {
+                        return Err(Error::Unsupported(
+                            "repeat body changes the stack shape".to_string(),
+                        ));
+                    }
+                    self.pop_runtime();
+                    let mut unrolled = base.clone();
+                    for _ in 0..count {
+                        self.compile_proc(body, &mut unrolled)?;
+                    }
+                    *state = unrolled;
+                    return Ok(());
+                }
                 let counter = self.alloc_local(ValType::I32);
+                // Pop the count, then load it from the slot SP now points at.
                 self.pop_runtime();
                 self.load_at_sp(0);
                 self.body.push(Instruction::I32TruncSatF32S);
                 self.local_set(counter);
+                // Match the VM: negative/NaN counts clamp to 0, huge counts
+                // cap at 10,000 iterations.
+                self.local_get(counter);
+                self.i32_const(0);
+                self.body.push(Instruction::I32LtS);
+                self.body.push(Instruction::If(BlockType::Empty));
+                self.i32_const(0);
+                self.local_set(counter);
+                self.body.push(Instruction::End);
                 self.local_get(counter);
                 self.i32_const(10_000);
                 self.body.push(Instruction::I32GtS);
@@ -935,6 +1069,65 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    fn emit_reverse_range(&mut self, base: u32, start: u32, len: u32) {
+        let left = self.alloc_local(ValType::I32);
+        let right = self.alloc_local(ValType::I32);
+        let tmp = self.alloc_local(ValType::F32);
+        self.local_get(start);
+        self.local_set(left);
+        self.local_get(start);
+        self.local_get(len);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(right);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.local_get(left);
+        self.local_get(right);
+        self.body.push(Instruction::I32GeS);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(base);
+        self.local_get(left);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.local_set(tmp);
+        self.local_get(base);
+        self.local_get(right);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.local_set(TMP2_F32);
+        self.local_get(base);
+        self.local_get(left);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_get(TMP2_F32);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.local_get(base);
+        self.local_get(right);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_get(tmp);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.local_get(left);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(left);
+        self.local_get(right);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(right);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
     }
 
     fn emit_if_condition(&mut self) {
@@ -1103,6 +1296,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn unary_round(&mut self) {
+        // Rust `f32::round` is exact half-away-from-zero.  For |x| >= 2^23
+        // every f32 is already an integer, so adding 0.5 can round to the
+        // wrong neighbour; return x unchanged in that range.
+        self.load_at_sp(4);
+        self.body.push(Instruction::F32Abs);
+        self.f32_const(8_388_608.0);
+        self.body.push(Instruction::F32Ge);
+        self.body
+            .push(Instruction::If(BlockType::Result(ValType::F32)));
+        self.load_at_sp(4);
+        self.body.push(Instruction::Else);
         self.f32_const(0.5);
         self.load_at_sp(4);
         self.body.push(Instruction::F32Copysign);
@@ -1111,6 +1315,7 @@ impl<'a> Compiler<'a> {
         self.local_get(TMP2_F32);
         self.body.push(Instruction::F32Add);
         self.body.push(Instruction::F32Trunc);
+        self.body.push(Instruction::End);
         self.store_at_sp(4);
     }
 

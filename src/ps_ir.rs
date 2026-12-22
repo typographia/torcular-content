@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use sha2::{Digest, Sha256};
 
 use crate::interp::PsToken;
 
@@ -563,7 +565,7 @@ impl Iterator for CodeIter<'_> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct PsProgram {
     code: CodeArena,
     procs: Vec<ProcInfo>,
@@ -572,11 +574,57 @@ pub struct PsProgram {
     numbers: Vec<f32>,
     spans: Vec<SourceSpan>,
     entry: u32,
+    /// Cached SHA-256 of the canonical PSIR encoding.  Page snapshots and
+    /// restores compare this digest instead of re-encoding the program.
+    digest: OnceLock<[u8; 32]>,
+}
+
+impl Clone for PsProgram {
+    fn clone(&self) -> Self {
+        let digest = OnceLock::new();
+        if let Some(value) = self.digest.get() {
+            let _ = digest.set(*value);
+        }
+        Self {
+            code: self.code.clone(),
+            procs: self.procs.clone(),
+            names: self.names.clone(),
+            strings: self.strings.clone(),
+            numbers: self.numbers.clone(),
+            spans: self.spans.clone(),
+            entry: self.entry,
+            digest,
+        }
+    }
+}
+
+impl PartialEq for PsProgram {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.procs == other.procs
+            && self.names == other.names
+            && self.strings == other.strings
+            && self.numbers == other.numbers
+            && self.spans == other.spans
+            && self.entry == other.entry
+    }
 }
 
 impl PsProgram {
     pub fn entry(&self) -> u32 {
         self.entry
+    }
+
+    /// Content identity of this program: SHA-256 of its canonical PSIR
+    /// encoding, cached after the first call.
+    pub fn digest(&self) -> [u8; 32] {
+        *self.digest.get_or_init(|| {
+            let bytes = self.encode().unwrap_or_default();
+            let digest = Sha256::digest(&bytes);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            out
+        })
     }
 
     /// Iterates a procedure's instructions without requiring them to be a
@@ -706,6 +754,7 @@ impl PsProgram {
             numbers,
             spans: if keep_spans { spans } else { Vec::new() },
             entry: self.entry,
+            digest: OnceLock::new(),
         }
     }
 
@@ -822,6 +871,7 @@ impl PsProgram {
             numbers,
             spans,
             entry,
+            digest: OnceLock::new(),
         };
         program.validate()?;
         Ok(program)
@@ -1054,6 +1104,7 @@ pub fn compile_tokens_with_spans(tokens: &[PsToken], spans: Option<&[TokenSpan]>
         numbers: builder.numbers,
         spans: builder.spans,
         entry,
+        digest: OnceLock::new(),
     }
 }
 
@@ -1073,8 +1124,11 @@ mod tests {
         let program = compile_tokens(&tokens);
         let encoded = program.encode().expect("encode");
         assert_eq!(&encoded[..4], b"PSIR");
+        let digest = program.digest();
+        assert_eq!(program.digest(), digest);
         let decoded = PsProgram::decode(&encoded).expect("decode");
         assert_eq!(decoded, program);
+        assert_eq!(decoded.digest(), digest);
         assert_eq!(decoded.encode().unwrap(), encoded);
     }
 

@@ -14,13 +14,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-
 use super::interp::PsToken;
 use crate::ps_ir::{self, Inst, InstKind, OpCode, PsProgram, SourceSpan, TokenSpan};
 
 mod snapshot;
-pub use snapshot::{PageSnapshot, PageSnapshotCache, ProgramDigest};
+pub use snapshot::{JitPageState, PageContent, PageSnapshot, PageTarget, ProgramDigest};
 
 /// Execution mode for the VM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1193,20 +1191,23 @@ impl<G: Clone> Vm<G> {
             let Some(inst) = self.next_inst() else {
                 return Ok(RunOutcome::Completed);
             };
-            let location = Self::breakpoint_key(self.debug.current_proc, self.debug.current_pc);
-            if self.breakpoints.contains(&location) {
-                if self.skip_breakpoint == Some(location) {
-                    self.skip_breakpoint = None;
-                } else {
-                    self.skip_breakpoint = Some(location);
-                    self.rewind_current();
-                    if self.debug_enabled {
-                        self.debug.breakpoint_hits = self.debug.breakpoint_hits.saturating_add(1);
+            if !self.breakpoints.is_empty() {
+                let location = Self::breakpoint_key(self.debug.current_proc, self.debug.current_pc);
+                if self.breakpoints.contains(&location) {
+                    if self.skip_breakpoint == Some(location) {
+                        self.skip_breakpoint = None;
+                    } else {
+                        self.skip_breakpoint = Some(location);
+                        self.rewind_current();
+                        if self.debug_enabled {
+                            self.debug.breakpoint_hits =
+                                self.debug.breakpoint_hits.saturating_add(1);
+                        }
+                        return Ok(RunOutcome::Breakpoint);
                     }
-                    return Ok(RunOutcome::Breakpoint);
+                } else {
+                    self.skip_breakpoint = None;
                 }
-            } else {
-                self.skip_breakpoint = None;
             }
             steps += 1;
             if self.execute_fetched(inst)? {
@@ -1279,7 +1280,7 @@ impl<G: Clone> Vm<G> {
         }
         match self.execute_inst(inst) {
             Ok(boundary) => {
-                if !boundary {
+                if !boundary && self.debug_enabled {
                     self.update_stack_peak();
                 }
                 Ok(boundary)
@@ -2744,11 +2745,7 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
 /// 32-byte digest instead of the whole IR, so an 80 KiB Type 4 program costs
 /// the same 32 bytes per saved page as a small one.
 fn program_digest(program: &PsProgram) -> [u8; 32] {
-    let bytes = program.encode().unwrap_or_default();
-    let digest = Sha256::digest(&bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    program.digest()
 }
 
 fn put_u64(out: &mut Vec<u8>, value: u64) {
@@ -3768,18 +3765,81 @@ mod tests {
         let snapshot = vm.page_snapshot().expect("snapshot");
         let mut other = Vm::<()>::with_program((), Arc::clone(&second), VmMode::PostScript);
         assert!(other.restore_page_snapshot(&snapshot, second).is_err());
+    }
 
-        let mut cache = PageSnapshotCache::new(2, 1 << 20);
-        assert!(cache.insert(1, snapshot.clone()));
-        assert!(cache.insert(2, snapshot.clone()));
-        assert!(cache.get(1).is_some());
-        assert!(cache.insert(3, snapshot));
-        assert!(cache.get(2).is_none());
-        assert!(cache.get(1).is_some());
-        assert_eq!(cache.len(), 2);
-        cache.set_limits(1, 1 << 20);
-        assert_eq!(cache.len(), 1);
-        assert!(cache.bytes() > 0);
+    #[test]
+    fn minimal_page_content_is_program_plus_context() {
+        let tokens = parse_ps_program("/x 1 def x showpage x 10 add").expect("parse");
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<u32>::with_program(7, Arc::clone(&program), VmMode::PostScript);
+        vm.write_context(ContextRegister::PageIndex, 0.0);
+        vm.write_context(ContextRegister::PageWidth, 612.0);
+        vm.write_context(ContextRegister::FillAlpha, 0.5);
+        assert_eq!(vm.run().unwrap(), RunOutcome::PageBoundary);
+
+        let full = PageContent::from_vm(&vm).expect("full content");
+        let minimal = PageContent::from_vm_minimal(&vm);
+        assert!(minimal.is_minimal());
+        assert!(minimal.vm_snapshot().is_none());
+        assert_eq!(minimal.target(), PageTarget::Vm);
+        assert_eq!(minimal.mode(), VmMode::PostScript);
+        assert_eq!(minimal.program_digest(), program.digest());
+        assert_eq!(minimal.context(), vm.context_registers());
+        assert!(minimal.estimated_bytes() < full.estimated_bytes());
+
+        let bytes = minimal.encode().expect("encode minimal");
+        let mut old_version = bytes.clone();
+        old_version[4] = 1;
+        assert!(PageContent::decode(&old_version).is_err());
+        let decoded = PageContent::decode(&bytes).expect("decode minimal");
+        assert!(decoded.is_minimal());
+        assert_eq!(decoded.context(), vm.context_registers());
+        let mut fresh = Vm::<u32>::with_host(99);
+        decoded.restore_vm(&mut fresh).expect("restore minimal");
+        assert_eq!(*fresh.host(), 99);
+        assert_eq!(fresh.read_context(ContextRegister::PageWidth), 612.0);
+        assert_eq!(fresh.run().unwrap(), RunOutcome::PageBoundary);
+        assert_eq!(fresh.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(fresh.operands(), &[Value::Number(1.0), Value::Number(11.0)]);
+    }
+
+    #[test]
+    fn page_content_roundtrip_vm_target() {
+        let tokens = parse_ps_program("/x 1 def x showpage /x 2 def x 10 add").expect("parse");
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<u32>::with_program(7, Arc::clone(&program), VmMode::PostScript);
+        vm.write_context(ContextRegister::PageIndex, 0.0);
+        vm.write_context(ContextRegister::PageWidth, 612.0);
+        vm.write_context(ContextRegister::FillAlpha, 0.5);
+        assert_eq!(vm.run().unwrap(), RunOutcome::PageBoundary);
+        let content = PageContent::from_vm(&vm).expect("page content");
+        assert_eq!(content.target(), PageTarget::Vm);
+        assert_eq!(content.program_digest(), program.digest());
+        assert_eq!(content.context(), vm.context_registers());
+        assert_eq!(content.vm_snapshot().unwrap().page_count().unwrap(), 1);
+        let bytes = content.encode().expect("encode page content");
+        let decoded = PageContent::decode(&bytes).expect("decode page content");
+        assert_eq!(decoded.target(), PageTarget::Vm);
+        assert_eq!(decoded.program_digest(), program.digest());
+        assert_eq!(decoded.context(), vm.context_registers());
+
+        let mut jumped = Vm::<u32>::with_host(99);
+        decoded.restore_vm(&mut jumped).expect("restore vm content");
+        assert_eq!(jumped.page_count(), 1);
+        assert_eq!(*jumped.host(), 7);
+        assert_eq!(jumped.read_context(ContextRegister::PageWidth), 612.0);
+        assert_eq!(jumped.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(
+            jumped.operands(),
+            &[Value::Number(1.0), Value::Number(12.0)]
+        );
+
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(PageContent::decode(&bad).is_err());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(PageContent::decode(&bad_magic).is_err());
     }
 
     #[test]
