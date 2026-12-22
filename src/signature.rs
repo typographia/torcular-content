@@ -1328,33 +1328,291 @@ mod chain_tests {
         );
     }
 
-    fn ocsp_trust(response: crate::ocsp::OcspResponse) -> ChainTrust {
-        use x509_cert::der::DecodePem;
-        let ca = Certificate::from_pem(include_str!("../tests/fixtures/ocsp_ca.pem")).expect("CA");
-        ChainTrust::new(vec![ca]).with_ocsp(vec![response])
+    struct TestCertProfile {
+        subject: x509_cert::name::Name,
+        issuer: x509_cert::name::Name,
     }
 
-    fn ocsp_leaf() -> Certificate {
-        use x509_cert::der::DecodePem;
-        Certificate::from_pem(include_str!("../tests/fixtures/ocsp_leaf.pem")).expect("leaf")
+    impl x509_cert::builder::profile::BuilderProfile for TestCertProfile {
+        fn get_issuer(&self, _subject: &x509_cert::name::Name) -> x509_cert::name::Name {
+            self.issuer.clone()
+        }
+
+        fn get_subject(&self) -> x509_cert::name::Name {
+            self.subject.clone()
+        }
+
+        fn build_extensions(
+            &self,
+            _spk: x509_cert::spki::SubjectPublicKeyInfoRef<'_>,
+            _issuer_spk: x509_cert::spki::SubjectPublicKeyInfoRef<'_>,
+            _tbs: &x509_cert::certificate::TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<x509_cert::ext::Extension>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct OcspFixture {
+        ca: Certificate,
+        leaf: Certificate,
+        good: Vec<u8>,
+        revoked: Vec<u8>,
+    }
+
+    fn test_ca_and_leaf() -> (Certificate, Certificate, p256::ecdsa::SigningKey) {
+        use std::str::FromStr;
+        use std::time::Duration;
+        use x509_cert::builder::{Builder, CertificateBuilder};
+        use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::SubjectPublicKeyInfoOwned;
+        use x509_cert::time::Validity;
+
+        let ca_name = Name::from_str("CN=Torcular OCSP Test CA").expect("CA name");
+        let leaf_name = Name::from_str("CN=Torcular OCSP Leaf").expect("leaf name");
+        let ca_key = p256::ecdsa::SigningKey::from_slice(&[0x11; 32]).expect("CA key");
+        let leaf_key = p256::ecdsa::SigningKey::from_slice(&[0x12; 32]).expect("leaf key");
+        let ca_spki = SubjectPublicKeyInfoOwned::from_key(ca_key.verifying_key()).expect("CA SPKI");
+        let leaf_spki =
+            SubjectPublicKeyInfoOwned::from_key(leaf_key.verifying_key()).expect("leaf SPKI");
+
+        let mut ca_builder = CertificateBuilder::new(
+            TestCertProfile {
+                subject: ca_name.clone(),
+                issuer: ca_name.clone(),
+            },
+            SerialNumber::from(0xCA01u32),
+            Validity::from_now(Duration::from_secs(10 * 365 * 24 * 60 * 60)).expect("validity"),
+            ca_spki,
+        )
+        .expect("CA builder");
+        ca_builder
+            .add_extension(&BasicConstraints {
+                ca: true,
+                path_len_constraint: None,
+            })
+            .expect("CA constraints");
+        ca_builder
+            .add_extension(&KeyUsage(KeyUsages::KeyCertSign.into()))
+            .expect("CA key usage");
+        let ca = ca_builder
+            .build::<_, p256::ecdsa::DerSignature>(&ca_key)
+            .expect("CA certificate");
+
+        let mut leaf_builder = CertificateBuilder::new(
+            TestCertProfile {
+                subject: leaf_name,
+                issuer: ca_name,
+            },
+            SerialNumber::from(0x1EAFu32),
+            Validity::from_now(Duration::from_secs(10 * 365 * 24 * 60 * 60)).expect("validity"),
+            leaf_spki,
+        )
+        .expect("leaf builder");
+        leaf_builder
+            .add_extension(&BasicConstraints {
+                ca: false,
+                path_len_constraint: None,
+            })
+            .expect("leaf constraints");
+        leaf_builder
+            .add_extension(&KeyUsage(KeyUsages::DigitalSignature.into()))
+            .expect("leaf key usage");
+        let leaf = leaf_builder
+            .build::<_, p256::ecdsa::DerSignature>(&ca_key)
+            .expect("leaf certificate");
+        (ca, leaf, ca_key)
+    }
+
+    fn ocsp_response(
+        ca: &Certificate,
+        leaf: &Certificate,
+        ca_key: &p256::ecdsa::SigningKey,
+        revoked: bool,
+    ) -> Vec<u8> {
+        use der::asn1::{BitString, GeneralizedTime};
+        use der::{Tag, TagNumber};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use x509_cert::spki::AlgorithmIdentifierOwned;
+
+        #[derive(Clone, Debug, Sequence)]
+        struct CertId {
+            hash_algorithm: AlgorithmIdentifierOwned,
+            issuer_name_hash: OctetString,
+            issuer_key_hash: OctetString,
+            serial_number: x509_cert::serial_number::SerialNumber,
+        }
+
+        #[derive(Clone, Debug, Sequence)]
+        struct SingleResponse {
+            cert_id: CertId,
+            cert_status: Any,
+            this_update: GeneralizedTime,
+            #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+            next_update: Option<GeneralizedTime>,
+        }
+
+        #[derive(Clone, Debug, Sequence)]
+        struct SingleResponses {
+            response: SingleResponse,
+        }
+
+        #[derive(Clone, Debug, Sequence)]
+        struct ResponseData {
+            #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+            version: Option<Any>,
+            responder_id: Any,
+            produced_at: GeneralizedTime,
+            responses: SingleResponses,
+            #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
+            response_extensions: Option<Any>,
+        }
+
+        #[derive(Sequence)]
+        struct BasicOcspResponse {
+            tbs_response_data: ResponseData,
+            signature_algorithm: AlgorithmIdentifierOwned,
+            signature: BitString,
+            #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+            certs: Option<Any>,
+        }
+
+        #[derive(Sequence)]
+        struct ResponseBytes {
+            response_type: ObjectIdentifier,
+            response: OctetString,
+        }
+
+        #[derive(Sequence)]
+        struct OcspOuter {
+            response_status: Any,
+            #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+            response_bytes: Option<Any>,
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs();
+        let this_update = GeneralizedTime::from_unix_duration(Duration::from_secs(now - 60))
+            .expect("thisUpdate");
+        let next_update =
+            GeneralizedTime::from_unix_duration(Duration::from_secs(now + 24 * 60 * 60))
+                .expect("nextUpdate");
+        let produced_at = GeneralizedTime::from_unix_duration(Duration::from_secs(now))
+            .expect("producedAt");
+
+        let issuer_name = ca
+            .tbs_certificate()
+            .subject()
+            .to_der()
+            .expect("issuer name DER");
+        let issuer_key_hash = Sha1::digest(
+            ca.tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .raw_bytes(),
+        );
+        let cert_id = CertId {
+            hash_algorithm: AlgorithmIdentifierOwned {
+                oid: ObjectIdentifier::new_unwrap("1.3.14.3.2.26"),
+                parameters: Some(Any::null()),
+            },
+            issuer_name_hash: OctetString::new(Sha1::digest(&issuer_name).to_vec())
+                .expect("name hash"),
+            issuer_key_hash: OctetString::new(issuer_key_hash.to_vec()).expect("key hash"),
+            serial_number: leaf.tbs_certificate().serial_number().clone(),
+        };
+        let cert_status = if revoked {
+            let revoked_at = GeneralizedTime::from_unix_duration(Duration::from_secs(now - 30))
+                .expect("revocation time");
+            Any::new(
+                TagNumber(1).context_specific(true),
+                revoked_at.to_der().expect("revocation time DER"),
+            )
+            .expect("revoked status")
+        } else {
+            Any::new(TagNumber(0).context_specific(false), Vec::new()).expect("good status")
+        };
+        let tbs = ResponseData {
+            version: None,
+            responder_id: Any::new(
+                TagNumber(1).context_specific(true),
+                issuer_name,
+            )
+            .expect("responder id"),
+            produced_at,
+            responses: SingleResponses {
+                response: SingleResponse {
+                    cert_id,
+                    cert_status,
+                    this_update,
+                    next_update: Some(next_update),
+                },
+            },
+            response_extensions: None,
+        };
+        let tbs_der = tbs.to_der().expect("TBS DER");
+        let signature = {
+            use p256::ecdsa::signature::hazmat::PrehashSigner;
+            let digest = Sha256::digest(&tbs_der);
+            let signature: p256::ecdsa::Signature =
+                ca_key.sign_prehash(&digest).expect("OCSP signature");
+            signature.to_der().as_bytes().to_vec()
+        };
+        let basic = BasicOcspResponse {
+            tbs_response_data: tbs,
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
+                parameters: None,
+            },
+            signature: BitString::from_bytes(&signature).expect("signature bit string"),
+            certs: None,
+        };
+        let response_bytes = ResponseBytes {
+            response_type: ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1"),
+            response: OctetString::new(basic.to_der().expect("basic DER")).expect("response octets"),
+        };
+        OcspOuter {
+            response_status: Any::new(Tag::Enumerated, vec![0]).expect("response status"),
+            response_bytes: Some(Any::encode_from(&response_bytes).expect("response bytes")),
+        }
+        .to_der()
+        .expect("OCSP response DER")
+    }
+
+    fn ocsp_fixture() -> OcspFixture {
+        let (ca, leaf, ca_key) = test_ca_and_leaf();
+        let good = ocsp_response(&ca, &leaf, &ca_key, false);
+        let revoked = ocsp_response(&ca, &leaf, &ca_key, true);
+        OcspFixture {
+            ca,
+            leaf,
+            good,
+            revoked,
+        }
     }
 
     #[test]
     fn a_good_ocsp_response_trusts_the_chain() {
+        let fixture = ocsp_fixture();
         let response =
-            crate::ocsp::OcspResponse::from_der(include_bytes!("../tests/fixtures/ocsp_good.der"))
-                .expect("good response");
-        let decision = ocsp_trust(response).evaluate(&ocsp_leaf(), &[]);
+            crate::ocsp::OcspResponse::from_der(&fixture.good).expect("good response");
+        let decision = ChainTrust::new(vec![fixture.ca])
+            .with_ocsp(vec![response])
+            .evaluate(&fixture.leaf, &[]);
         assert!(decision.trusted, "{:?}", decision.error);
     }
 
     #[test]
     fn a_revoked_ocsp_response_rejects_the_chain() {
-        let response = crate::ocsp::OcspResponse::from_der(include_bytes!(
-            "../tests/fixtures/ocsp_revoked.der"
-        ))
-        .expect("revoked response");
-        let decision = ocsp_trust(response).evaluate(&ocsp_leaf(), &[]);
+        let fixture = ocsp_fixture();
+        let response =
+            crate::ocsp::OcspResponse::from_der(&fixture.revoked).expect("revoked response");
+        let decision = ChainTrust::new(vec![fixture.ca])
+            .with_ocsp(vec![response])
+            .evaluate(&fixture.leaf, &[]);
         assert!(!decision.trusted);
         assert!(
             decision
@@ -1369,13 +1627,14 @@ mod chain_tests {
 
     #[test]
     fn a_tampered_ocsp_response_fails_signature_verification() {
-        let mut der = include_bytes!("../tests/fixtures/ocsp_good.der").to_vec();
-        // Byte 300 sits inside the ECDSA signature value: the DER layout is
-        // OCSPResponse / BasicOCSPResponse (30 82 02DD) / tbsResponseData
-        // (214 bytes) / AlgorithmIdentifier / BIT STRING.
-        der[300] ^= 0x01;
+        let fixture = ocsp_fixture();
+        let mut der = fixture.good.clone();
+        let last = der.len() - 1;
+        der[last] ^= 0x01;
         let response = crate::ocsp::OcspResponse::from_der(&der).expect("parsed response");
-        let decision = ocsp_trust(response).evaluate(&ocsp_leaf(), &[]);
+        let decision = ChainTrust::new(vec![fixture.ca])
+            .with_ocsp(vec![response])
+            .evaluate(&fixture.leaf, &[]);
         assert!(!decision.trusted);
         assert!(
             decision

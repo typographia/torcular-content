@@ -74,6 +74,7 @@ torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.gi
 [dev-dependencies]
 torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
 png = "0.18"
+x509-cert = { version = "0.3", default-features = false, features = ["builder", "pem", "std"] }
 
 [lints.rust]
 unsafe_code = "forbid"
