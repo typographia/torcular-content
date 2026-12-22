@@ -639,10 +639,40 @@ pub(crate) enum FormKey {
 /// retained.
 #[derive(Default)]
 pub struct FontCache {
-    pub(crate) fonts: FxHashMap<ObjectId, Arc<Font>>,
+    pub(crate) fonts: FxHashMap<ObjectId, (Arc<Font>, usize)>,
+    order: VecDeque<ObjectId>,
+    bytes: usize,
 }
 
 pub(crate) const FONT_CACHE_LIMIT: usize = 256;
+/// Byte budget for retained parsed fonts (embedded programs plus their
+/// parsed encodings/metrics).  Documents with hundreds of subset fonts must
+/// not pin every program for the lifetime of the wasm viewer.
+pub(crate) const FONT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+fn font_cache_bytes(font: &Font) -> usize {
+    let strings = font
+        .simple_text
+        .values()
+        .map(|text| text.len() + 24)
+        .sum::<usize>()
+        + font
+            .simple_glyph_names
+            .iter()
+            .map(|name| name.capacity() + 24)
+            .sum::<usize>()
+        + font.type3_charprocs.values().map(|proc| proc.len() + 24).sum::<usize>();
+    std::mem::size_of::<Font>()
+        + font.base_name.len()
+        + font.widths.capacity() * std::mem::size_of::<f64>()
+        + font.cid_widths.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<f64>())
+        + font.vertical_widths.len()
+            * (std::mem::size_of::<u32>() + 3 * std::mem::size_of::<f64>())
+        + font.font_data.as_ref().map_or(0, |data| data.capacity())
+        + font.type1_data.as_ref().map_or(0, |data| data.capacity())
+        + font.cid_to_gid.as_ref().map_or(0, |map| map.capacity() * 2)
+        + strings
+}
 
 /// Maximum nesting of Type3 CharProc executions.  A CharProc may draw text in
 /// another Type3 font; a self-referential one must not recurse forever.
@@ -653,14 +683,40 @@ impl FontCache {
         Self::default()
     }
 
+    pub fn entries(&self) -> usize {
+        self.fonts.len()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn get(&self, id: ObjectId) -> Option<Arc<Font>> {
-        self.fonts.get(&id).cloned()
+        self.fonts.get(&id).map(|(font, _)| Arc::clone(font))
     }
 
     pub(crate) fn insert(&mut self, id: ObjectId, font: &Arc<Font>) {
-        if self.fonts.len() < FONT_CACHE_LIMIT {
-            self.fonts.insert(id, Arc::clone(font));
+        if self.fonts.contains_key(&id) {
+            return;
         }
+        let bytes = font_cache_bytes(font);
+        if bytes > FONT_CACHE_BYTES {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.fonts.len() >= FONT_CACHE_LIMIT
+                || self.bytes.saturating_add(bytes) > FONT_CACHE_BYTES)
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old_bytes)) = self.fonts.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.fonts.insert(id, (Arc::clone(font), bytes));
+        self.order.push_back(id);
+        self.bytes += bytes;
     }
 }
 
