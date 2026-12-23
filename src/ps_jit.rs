@@ -14,8 +14,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ps_ir::{InstKind, SourceSpan};
-use crate::ps_vm::{ContextRegisters, JitPageState, PageContent};
+use crate::ps_ir::{InstKind, OpCode, SourceSpan};
+use crate::ps_vm::{
+    ContextRegister, ContextRegisters, HostCommandOpcode, HostRegister, JitPageState, PageContent,
+    COLOR_SPACE_CMYK, COLOR_SPACE_GRAY, COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT,
+    HOST_REGISTER_COUNT,
+};
 
 use wasm_encoder::{
     BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Ieee32,
@@ -23,9 +27,84 @@ use wasm_encoder::{
     TypeSection, ValType,
 };
 
-/// Bytes of operand-stack space at address 0.
+/// Total scratch-region bytes the host must supply.  The operand stack uses
+/// the low [`STACK_LIMIT_BYTES`]; the numeric host-state save area takes the
+/// rest.
 pub const STACK_BYTES: u32 = 32 * 1024;
-/// Input arrays start here (after the operand stack).
+/// Operand-stack bytes available before the numeric host-state region.
+pub const STACK_LIMIT_BYTES: u32 = 12 * 1024;
+/// Numeric host-state region reserved at the top of the scratch region.
+pub const STATE_REGION_BYTES: u32 = STACK_BYTES - STACK_LIMIT_BYTES;
+const CONTEXT_BYTES: u32 = CONTEXT_REGISTER_COUNT as u32 * 4;
+const HOST_BYTES: u32 = HOST_REGISTER_COUNT as u32 * 4;
+const DEVICE_FLAGS_BYTES: u32 = 8;
+/// One saved numeric gsave entry: context + host registers + device flags,
+/// rounded to 8 bytes.
+pub const STATE_GSTATE_BYTES: u32 = 304;
+/// Offset of the current context/host register bank relative to the state base.
+pub const STATE_CONTEXT_OFFSET: u32 = 0;
+/// Offset of the current host register bank relative to the state base.
+pub const STATE_HOST_OFFSET: u32 = STATE_CONTEXT_OFFSET + CONTEXT_BYTES;
+/// Offset of the low/high device-flag words relative to the state base.
+pub const STATE_DEVICE_FLAGS_OFFSET: u32 = STATE_HOST_OFFSET + HOST_BYTES;
+/// Offset of the current gsave depth (`u32`) relative to the state base.
+pub const STATE_DEPTH_OFFSET: u32 = STATE_DEVICE_FLAGS_OFFSET + DEVICE_FLAGS_BYTES + 4;
+/// Offset of the per-sample page counter (`u32`) relative to the state base.
+pub const STATE_PAGE_COUNT_OFFSET: u32 = STATE_DEPTH_OFFSET + 4;
+const STATE_HEADER_BYTES: u32 = STATE_PAGE_COUNT_OFFSET + 4;
+/// Maximum nested `gsave` entries the JIT state region can hold.  The rest of
+/// the region is the numeric host-command queue.
+pub const MAX_GSTATE_DEPTH: u32 = 48;
+/// Offset of the queued host-command count (`u32`) relative to the state base.
+pub const STATE_COMMAND_COUNT_OFFSET: u32 =
+    STATE_HEADER_BYTES + MAX_GSTATE_DEPTH * STATE_GSTATE_BYTES;
+/// Offset of the first queued host command relative to the state base.
+pub const STATE_COMMAND_BASE_OFFSET: u32 = STATE_COMMAND_COUNT_OFFSET + 4;
+/// Bytes per queued host command: opcode/argument-count word + eight f32 args.
+pub const HOST_COMMAND_BYTES: u32 = 40;
+/// Maximum queued JIT host commands (the VM queue is much larger).
+pub const JIT_HOST_COMMAND_CAPACITY: u32 =
+    (STATE_REGION_BYTES - STATE_COMMAND_BASE_OFFSET) / HOST_COMMAND_BYTES;
+/// State base relative to the scratch pointer passed to `eval`.
+pub const STATE_BASE_OFFSET: u32 = STACK_LIMIT_BYTES;
+
+/// Address of the current context register inside the caller-supplied scratch.
+#[must_use]
+pub fn context_register_addr(scratch: u32, register: ContextRegister) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_CONTEXT_OFFSET + register.index() as u32 * 4
+}
+
+/// Address of the current host register inside the caller-supplied scratch.
+#[must_use]
+pub fn host_register_addr(scratch: u32, register: HostRegister) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_HOST_OFFSET + register.index() as u32 * 4
+}
+
+/// Address of the current gsave depth word.
+#[must_use]
+pub fn gstate_depth_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_DEPTH_OFFSET
+}
+
+/// Address of the last-sample `showpage` counter.
+#[must_use]
+pub fn page_count_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_PAGE_COUNT_OFFSET
+}
+
+/// Address of the queued JIT host-command count.
+#[must_use]
+pub fn host_command_count_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_COMMAND_COUNT_OFFSET
+}
+
+/// Address of one queued JIT host command (`{opcode:u16, argc:u16, args:[f32;8]}`).
+#[must_use]
+pub fn host_command_addr(scratch: u32, index: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_COMMAND_BASE_OFFSET + index * HOST_COMMAND_BYTES
+}
+
+/// Input arrays start here (after the operand stack and state region).
 pub const INPUT_OFFSET: u32 = 32 * 1024;
 /// Output arrays start here.  A caller should batch so the output region
 /// stays within [`MEMORY_BYTES`].
@@ -89,6 +168,10 @@ const AVAIL: u32 = 9;
 const START: u32 = 10;
 const IDX: u32 = 11;
 const TMP2_F32: u32 = 12;
+
+/// Sentinel f32 bit pattern for PostScript `mark` on the numeric JIT stack.
+/// Stack ops copy f32 bits unchanged; counttomark/cleartomark compare bits.
+const MARK_BITS: u32 = 0x7fc0_0001;
 
 const MATH_SIN: u32 = 0;
 const MATH_COS: u32 = 1;
@@ -228,10 +311,16 @@ pub fn compile_ir_with(
             "a procedure remains on the operand stack".to_string(),
         ));
     }
+    if state.iter().any(|slot| matches!(slot, Slot::Mark)) {
+        return Err(Error::Unsupported(
+            "a mark remains on the operand stack".to_string(),
+        ));
+    }
     let stack_bytes = compiler.max_depth.saturating_mul(4);
-    if stack_bytes > STACK_BYTES as usize {
+    if stack_bytes > compiler.stack_limit as usize {
         return Err(Error::Unsupported(format!(
-            "operand stack needs {stack_bytes} bytes (limit {STACK_BYTES})"
+            "operand stack needs {stack_bytes} bytes (limit {})",
+            compiler.stack_limit
         )));
     }
     let pc_map = compiler.pc_map.clone();
@@ -291,17 +380,111 @@ pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
     compile_ir_with(content.program(), state.inputs(), state.outputs(), memory)
 }
 
+fn op_uses_host_state(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::Gsave
+            | OpCode::Grestore
+            | OpCode::Showpage
+            | OpCode::NewPath
+            | OpCode::MoveTo
+            | OpCode::LineTo
+            | OpCode::CurveTo
+            | OpCode::ClosePath
+            | OpCode::Rect
+            | OpCode::Fill
+            | OpCode::Eofill
+            | OpCode::Stroke
+            | OpCode::Clip
+            | OpCode::Eoclip
+            | OpCode::SetLineWidth
+            | OpCode::SetMiterLimit
+            | OpCode::SetLineCap
+            | OpCode::SetLineJoin
+            | OpCode::SetFlat
+            | OpCode::SetStrokeAdjust
+            | OpCode::SetOverprint
+            | OpCode::SetGray
+            | OpCode::SetRgbColor
+            | OpCode::SetCmykColor
+            | OpCode::SetFillGray
+            | OpCode::SetStrokeGray
+            | OpCode::SetFillRgbColor
+            | OpCode::SetStrokeRgbColor
+            | OpCode::SetFillCmykColor
+            | OpCode::SetStrokeCmykColor
+            | OpCode::SetCharSpacing
+            | OpCode::SetWordSpacing
+            | OpCode::SetHorizontalScale
+            | OpCode::SetTextMatrix
+            | OpCode::CurrentLineWidth
+            | OpCode::CurrentMiterLimit
+            | OpCode::CurrentLineCap
+            | OpCode::CurrentLineJoin
+            | OpCode::CurrentFlat
+            | OpCode::CurrentStrokeAdjust
+            | OpCode::CurrentOverprint
+            | OpCode::CurrentRgbColor
+            | OpCode::CurrentCmykColor
+            | OpCode::CurrentPoint
+            | OpCode::SetFontId
+            | OpCode::SetFontSize
+            | OpCode::SetFont
+            | OpCode::Show
+            | OpCode::Concat
+            | OpCode::CurrentMatrix
+    )
+}
+
+fn program_uses_host_state(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Op(op) = inst.decode() {
+                if op_uses_host_state(op) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn program_uses_page_state(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Op(op) = inst.decode() {
+                match op {
+                    OpCode::Showpage
+                    | OpCode::NewPath
+                    | OpCode::MoveTo
+                    | OpCode::LineTo
+                    | OpCode::CurveTo
+                    | OpCode::ClosePath
+                    | OpCode::Rect
+                    | OpCode::Fill
+                    | OpCode::Eofill
+                    | OpCode::Stroke
+                    | OpCode::Clip => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Slot {
     Number(Option<f32>),
     Proc(u32),
+    Mark,
 }
 
 impl Slot {
     fn number_value(&self) -> Option<f32> {
         match self {
             Self::Number(value) => *value,
-            Self::Proc(_) => None,
+            Self::Proc(_) | Self::Mark => None,
         }
     }
 }
@@ -315,6 +498,26 @@ struct Compiler<'a> {
     locals: Vec<ValType>,
     /// Deepest operand stack observed while compiling, in slots.
     max_depth: usize,
+    /// Set after a runtime `copy`/`index` or a shape-changing control-flow
+    /// construct makes the stack shape dynamic.  Numeric/stack ops still
+    /// compile; control ops needing literal procedures reject until runtime
+    /// procedures exist.
+    dynamic_stack: bool,
+    /// Number of open wasm blocks (`if`/`loop`/`block`) used to resolve PS
+    /// `exit` targets.
+    nesting: usize,
+    /// Nesting level of the block associated with each enclosing PS loop.
+    loop_targets: Vec<usize>,
+    /// Nesting level of the per-sample block (`showpage` jumps to its end).
+    sample_target: Option<usize>,
+    /// True when the program touches `showpage` or host-command operators, so
+    /// per-sample page/command state must be reset.  Pure numeric Type 4
+    /// programs skip those stores.
+    page_state: bool,
+    /// Operand-stack ceiling.  Programs that touch numeric host state reserve
+    /// the top of the scratch region for it; pure numeric programs can use the
+    /// whole scratch region as stack.
+    stack_limit: u32,
     pc_map: Vec<PcMapEntry>,
 }
 
@@ -339,6 +542,16 @@ impl<'a> Compiler<'a> {
             body: Vec::new(),
             locals,
             max_depth: inputs,
+            dynamic_stack: false,
+            nesting: 0,
+            loop_targets: Vec::new(),
+            sample_target: None,
+            page_state: program_uses_page_state(program),
+            stack_limit: if program_uses_host_state(program) {
+                STACK_LIMIT_BYTES
+            } else {
+                STACK_BYTES
+            },
             pc_map: Vec::new(),
         }
     }
@@ -485,10 +698,29 @@ impl<'a> Compiler<'a> {
             self.local_set(IP);
         }
 
+        // A per-sample block lets `showpage` stop this sample early without
+        // leaving the eval loop.  The loop tail closes it.
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.sample_target = Some(self.nesting);
+        if self.page_state {
+            // Type 4 resets the page counter and drains host commands per sample.
+            self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
+            self.i32_const(0);
+            self.body.push(Instruction::I32Store(mem_arg()));
+            self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
+            self.i32_const(0);
+            self.body.push(Instruction::I32Store(mem_arg()));
+        }
+
         // The caller compiles the token body after this prologue.
     }
 
     fn emit_loop_tail(&mut self) {
+        debug_assert_eq!(self.nesting, 1, "per-sample block not closed");
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+
         // avail = sp / 4; start = max(0, avail - outputs)
         self.local_get(SP);
         self.i32_const(2);
@@ -562,9 +794,18 @@ impl<'a> Compiler<'a> {
                         Error::Unsupported(format!("number constant {id} out of range"))
                     })?;
                     self.push_number(value);
-                    state.push(Slot::Number(Some(value)));
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(Some(value)));
+                    }
                 }
-                InstKind::Proc(proc) => state.push(Slot::Proc(proc)),
+                InstKind::Proc(proc) => {
+                    if self.dynamic_stack {
+                        return Err(Error::Unsupported(
+                            "procedure after a dynamic stack operation".to_string(),
+                        ));
+                    }
+                    state.push(Slot::Proc(proc));
+                }
                 InstKind::Op(op) => self.compile_op(op.name(), state)?,
                 InstKind::LiteralName(_) | InstKind::Name(_) | InstKind::String(_) => {
                     return Err(Error::Unsupported(
@@ -573,7 +814,11 @@ impl<'a> Compiler<'a> {
                     ));
                 }
             }
-            self.max_depth = self.max_depth.max(state.len());
+            if self.dynamic_stack {
+                self.max_depth = self.stack_limit as usize / 4;
+            } else {
+                self.max_depth = self.max_depth.max(state.len());
+            }
         }
         Ok(())
     }
@@ -691,181 +936,159 @@ impl<'a> Compiler<'a> {
                 state.push(Slot::Number(None));
             }
             "dup" => {
-                if state.is_empty() {
-                    return Err(self.underflow(operator));
+                if self.dynamic_stack {
+                    self.emit_runtime_dup();
+                } else {
+                    if state.is_empty() {
+                        return Err(self.underflow(operator));
+                    }
+                    self.load_at_sp(4);
+                    self.store_at_sp(0);
+                    self.local_get(SP);
+                    self.i32_const(4);
+                    self.body.push(Instruction::I32Add);
+                    self.local_set(SP);
+                    let slot = state.last().cloned().expect("checked non-empty");
+                    state.push(slot);
                 }
-                self.load_at_sp(4);
-                self.store_at_sp(0);
-                self.local_get(SP);
-                self.i32_const(4);
-                self.body.push(Instruction::I32Add);
-                self.local_set(SP);
-                let slot = state.last().cloned().expect("checked non-empty");
-                state.push(slot);
             }
             "pop" => {
-                state.pop().ok_or_else(|| self.underflow(operator))?;
-                self.local_get(SP);
-                self.i32_const(4);
-                self.body.push(Instruction::I32Sub);
-                self.local_set(SP);
+                if self.dynamic_stack {
+                    self.emit_runtime_pop();
+                } else {
+                    state.pop().ok_or_else(|| self.underflow(operator))?;
+                    self.local_get(SP);
+                    self.i32_const(4);
+                    self.body.push(Instruction::I32Sub);
+                    self.local_set(SP);
+                }
             }
             "exch" => {
-                if state.len() < 2 {
-                    return Err(self.underflow(operator));
+                if self.dynamic_stack {
+                    self.emit_runtime_exch();
+                } else {
+                    if state.len() < 2 {
+                        return Err(self.underflow(operator));
+                    }
+                    self.load_at_sp(4);
+                    self.local_set_f32(TMP_F32);
+                    self.load_at_sp(8);
+                    self.local_set_f32(TMP2_F32);
+                    self.store_local_at_sp(8, TMP_F32);
+                    self.store_local_at_sp(4, TMP2_F32);
+                    let length = state.len();
+                    state.swap(length - 1, length - 2);
                 }
-                self.load_at_sp(4);
-                self.local_set_f32(TMP_F32);
-                self.load_at_sp(8);
-                self.local_set_f32(TMP2_F32);
-                self.store_local_at_sp(8, TMP_F32);
-                self.store_local_at_sp(4, TMP2_F32);
-                let length = state.len();
-                state.swap(length - 1, length - 2);
             }
             "copy" => {
-                let count = self.pop_const_state(state, operator, true)?;
-                let count = count.ok_or_else(|| {
-                    Error::Unsupported(format!("{operator} requires a constant count"))
-                })?;
-                // Match the VM Type 4 path: truncate/clamp the count and treat
-                // an out-of-range count as a no-op.
-                let count = count.max(0.0) as usize;
-                self.pop_runtime();
-                if count == 0 || count > state.len() {
-                    return Ok(());
+                if self.dynamic_stack {
+                    self.emit_runtime_copy();
+                } else {
+                    let count = self.pop_const_state(state, operator, true)?;
+                    if let Some(count) = count {
+                        // Match the VM Type 4 path: truncate/clamp the count
+                        // and treat an out-of-range count as a no-op.
+                        let count = count.max(0.0) as usize;
+                        self.pop_runtime();
+                        if count == 0 || count > state.len() {
+                            return Ok(());
+                        }
+                        // After appending i elements, the next source remains
+                        // `count` slots below the current SP.
+                        for _ in 0..count {
+                            self.load_at_sp((count * 4) as u32);
+                            self.store_at_sp(0);
+                            self.add_sp(4);
+                        }
+                        let start = state.len() - count;
+                        let copied = state[start..].to_vec();
+                        state.extend(copied);
+                    } else {
+                        if state.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
+                            return Err(Error::Unsupported(
+                                "dynamic copy over a procedure".to_string(),
+                            ));
+                        }
+                        self.emit_runtime_copy();
+                        self.dynamic_stack = true;
+                        state.clear();
+                    }
                 }
-                // After appending i elements, the next source remains
-                // `count` slots below the current SP.
-                for _ in 0..count {
-                    self.load_at_sp((count * 4) as u32);
-                    self.store_at_sp(0);
-                    self.add_sp(4);
-                }
-                let start = state.len() - count;
-                let copied = state[start..].to_vec();
-                state.extend(copied);
             }
             "index" => {
-                let index = self.pop_const_state(state, operator, true)?;
-                let index = index.ok_or_else(|| {
-                    Error::Unsupported(format!("{operator} requires a constant index"))
-                })?;
-                let index = index.max(0.0) as usize;
-                self.pop_runtime();
-                if index >= state.len() {
-                    return Ok(());
+                if self.dynamic_stack {
+                    self.emit_runtime_index();
+                } else {
+                    let index = self.pop_const_state(state, operator, true)?;
+                    if let Some(index) = index {
+                        let index = index.max(0.0) as usize;
+                        self.pop_runtime();
+                        if index >= state.len() {
+                            return Ok(());
+                        }
+                        self.load_at_sp((index as u32 + 1) * 4);
+                        self.store_at_sp(0);
+                        self.add_sp(4);
+                        let slot = state[state.len() - 1 - index].clone();
+                        state.push(slot);
+                    } else {
+                        if state.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
+                            return Err(Error::Unsupported(
+                                "dynamic index over a procedure".to_string(),
+                            ));
+                        }
+                        self.emit_runtime_index();
+                        self.dynamic_stack = true;
+                        state.clear();
+                    }
                 }
-                self.load_at_sp((index as u32 + 1) * 4);
-                self.store_at_sp(0);
-                self.add_sp(4);
-                let slot = state[state.len() - 1 - index].clone();
-                state.push(slot);
             }
             "roll" => {
-                let shift = self.pop_const_state(state, operator, true)?;
-                let count = self.pop_const_state(state, operator, true)?;
-                if let (Some(shift), Some(count)) = (shift, count) {
-                    let count = count.max(0.0) as usize;
-                    let shift = shift as i32;
-                    if count <= 1 || count > state.len() {
-                        self.pop_runtime();
-                        self.pop_runtime();
-                        return Ok(());
-                    }
-                    let start = state.len() - count;
-                    if state[start..]
-                        .iter()
-                        .any(|slot| matches!(slot, Slot::Proc(_)))
-                    {
-                        return Err(Error::Unsupported("roll over a procedure".to_string()));
-                    }
-                    let shift = shift.rem_euclid(count as i32) as usize;
-                    let base = self.alloc_local(ValType::F32);
-                    for _ in 1..count {
-                        self.alloc_local(ValType::F32);
-                    }
-                    self.pop_runtime();
-                    self.pop_runtime();
-                    for index in 0..count {
-                        self.load_at_sp(((count - index) * 4) as u32);
-                        self.local_set(base + index as u32);
-                    }
-                    for index in 0..count {
-                        let source = (index + count - shift) % count;
-                        self.local_get(base + source as u32);
-                        self.store_at_sp(((count - index) * 4) as u32);
-                    }
-                    let mut slice = state[start..].to_vec();
-                    slice.rotate_right(shift);
-                    state.truncate(start);
-                    state.extend(slice);
+                if self.dynamic_stack {
+                    self.emit_runtime_roll();
                 } else {
-                    // Runtime count/shift: roll preserves the stack depth, so
-                    // the static stack state stays valid.  Match Type 4
-                    // semantics: out-of-range counts are a no-op.
-                    let count_local = self.alloc_local(ValType::I32);
-                    let shift_local = self.alloc_local(ValType::I32);
-                    let avail_local = self.alloc_local(ValType::I32);
-                    self.load_at_sp(4);
-                    self.body.push(Instruction::I32TruncSatF32S);
-                    self.local_set(shift_local);
-                    self.load_at_sp(8);
-                    self.body.push(Instruction::I32TruncSatF32S);
-                    self.local_set(count_local);
-                    self.pop_runtime();
-                    self.pop_runtime();
-                    self.local_get(SP);
-                    self.i32_const(2);
-                    self.body.push(Instruction::I32ShrU);
-                    self.local_set(avail_local);
-                    self.local_get(count_local);
-                    self.i32_const(0);
-                    self.body.push(Instruction::I32GtS);
-                    self.local_get(count_local);
-                    self.local_get(avail_local);
-                    self.body.push(Instruction::I32LeS);
-                    self.body.push(Instruction::I32And);
-                    self.body.push(Instruction::If(BlockType::Empty));
-                    self.local_get(shift_local);
-                    self.local_get(count_local);
-                    self.body.push(Instruction::I32RemS);
-                    self.local_set(shift_local);
-                    self.local_get(shift_local);
-                    self.i32_const(0);
-                    self.body.push(Instruction::I32LtS);
-                    self.body.push(Instruction::If(BlockType::Empty));
-                    self.local_get(shift_local);
-                    self.local_get(count_local);
-                    self.body.push(Instruction::I32Add);
-                    self.local_set(shift_local);
-                    self.body.push(Instruction::End);
-                    self.local_get(shift_local);
-                    self.i32_const(0);
-                    self.body.push(Instruction::I32Ne);
-                    self.body.push(Instruction::If(BlockType::Empty));
-                    let base = self.alloc_local(ValType::I32);
-                    self.local_get(SCRATCH);
-                    self.local_get(SP);
-                    self.local_get(count_local);
-                    self.i32_const(4);
-                    self.body.push(Instruction::I32Mul);
-                    self.body.push(Instruction::I32Sub);
-                    self.body.push(Instruction::I32Add);
-                    self.local_set(base);
-                    let first_len = self.alloc_local(ValType::I32);
-                    self.local_get(count_local);
-                    self.local_get(shift_local);
-                    self.body.push(Instruction::I32Sub);
-                    self.local_set(first_len);
-                    let zero = self.alloc_local(ValType::I32);
-                    self.i32_const(0);
-                    self.local_set(zero);
-                    self.emit_reverse_range(base, zero, first_len);
-                    self.emit_reverse_range(base, first_len, shift_local);
-                    self.emit_reverse_range(base, zero, count_local);
-                    self.body.push(Instruction::End);
-                    self.body.push(Instruction::End);
+                    let shift = self.pop_const_state(state, operator, true)?;
+                    let count = self.pop_const_state(state, operator, true)?;
+                    if let (Some(shift), Some(count)) = (shift, count) {
+                        let count = count.max(0.0) as usize;
+                        let shift = shift as i32;
+                        if count <= 1 || count > state.len() {
+                            self.pop_runtime();
+                            self.pop_runtime();
+                            return Ok(());
+                        }
+                        let start = state.len() - count;
+                        if state[start..]
+                            .iter()
+                            .any(|slot| matches!(slot, Slot::Proc(_)))
+                        {
+                            return Err(Error::Unsupported("roll over a procedure".to_string()));
+                        }
+                        let shift = shift.rem_euclid(count as i32) as usize;
+                        let base = self.alloc_local(ValType::F32);
+                        for _ in 1..count {
+                            self.alloc_local(ValType::F32);
+                        }
+                        self.pop_runtime();
+                        self.pop_runtime();
+                        for index in 0..count {
+                            self.load_at_sp(((count - index) * 4) as u32);
+                            self.local_set(base + index as u32);
+                        }
+                        for index in 0..count {
+                            let source = (index + count - shift) % count;
+                            self.local_get(base + source as u32);
+                            self.store_at_sp(((count - index) * 4) as u32);
+                        }
+                        let mut slice = state[start..].to_vec();
+                        slice.rotate_right(shift);
+                        state.truncate(start);
+                        state.extend(slice);
+                    } else {
+                        // Runtime count/shift: roll preserves the stack depth,
+                        // so the static stack state stays valid.
+                        self.emit_runtime_roll();
+                    }
                 }
             }
             "true" => {
@@ -895,6 +1118,11 @@ impl<'a> Compiler<'a> {
                 state.push(Slot::Number(None));
             }
             "if" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "if after a dynamic stack operation".to_string(),
+                    ));
+                }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
                 if !matches!(condition, Slot::Number(_)) {
@@ -910,13 +1138,29 @@ impl<'a> Compiler<'a> {
                 self.emit_if_condition();
                 let base = state.clone();
                 let mut then_state = base.clone();
+                let saved_dynamic = self.dynamic_stack;
                 self.body.push(Instruction::If(BlockType::Empty));
+                self.nesting += 1;
                 self.compile_proc(then_proc, &mut then_state)?;
+                let then_dynamic = self.dynamic_stack;
+                self.dynamic_stack = saved_dynamic;
                 self.body.push(Instruction::Else);
                 self.body.push(Instruction::End);
-                *state = merge_states(&then_state, &base)?;
+                self.nesting -= 1;
+                let combined = saved_dynamic || then_dynamic || !same_shape(&base, &then_state);
+                self.dynamic_stack = combined;
+                if combined {
+                    state.clear();
+                } else {
+                    *state = merge_states(&then_state, &base)?;
+                }
             }
             "ifelse" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "ifelse after a dynamic stack operation".to_string(),
+                    ));
+                }
                 let alternate = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let consequent = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
@@ -939,14 +1183,35 @@ impl<'a> Compiler<'a> {
                 let base = state.clone();
                 let mut then_state = base.clone();
                 let mut else_state = base.clone();
+                let saved_dynamic = self.dynamic_stack;
                 self.body.push(Instruction::If(BlockType::Empty));
+                self.nesting += 1;
                 self.compile_proc(consequent_proc, &mut then_state)?;
+                let then_dynamic = self.dynamic_stack;
+                self.dynamic_stack = saved_dynamic;
                 self.body.push(Instruction::Else);
                 self.compile_proc(alternate_proc, &mut else_state)?;
+                let else_dynamic = self.dynamic_stack;
+                self.dynamic_stack = saved_dynamic;
                 self.body.push(Instruction::End);
-                *state = merge_states(&then_state, &else_state)?;
+                self.nesting -= 1;
+                let combined = saved_dynamic
+                    || then_dynamic
+                    || else_dynamic
+                    || !same_shape(&then_state, &else_state);
+                self.dynamic_stack = combined;
+                if combined {
+                    state.clear();
+                } else {
+                    *state = merge_states(&then_state, &else_state)?;
+                }
             }
             "exec" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "exec after a dynamic stack operation".to_string(),
+                    ));
+                }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let Slot::Proc(body) = proc else {
                     return Err(Error::Unsupported(
@@ -963,22 +1228,36 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::F32ConvertI32U);
                 self.store_at_sp(0);
                 self.add_sp(4);
-                state.push(Slot::Number(Some(depth)));
+                if !self.dynamic_stack {
+                    state.push(Slot::Number(Some(depth)));
+                }
             }
             "clear" => {
                 self.i32_const(0);
                 self.local_set(SP);
                 state.clear();
+                self.dynamic_stack = false;
             }
-            "bind" => match state.last() {
-                Some(Slot::Proc(_)) => {}
-                Some(Slot::Number(_)) => {
-                    state.pop();
-                    self.pop_runtime();
+            "bind" => {
+                if self.dynamic_stack {
+                    self.emit_runtime_pop();
+                } else {
+                    match state.last() {
+                        Some(Slot::Proc(_)) => {}
+                        Some(Slot::Number(_)) | Some(Slot::Mark) => {
+                            state.pop();
+                            self.pop_runtime();
+                        }
+                        None => {}
+                    }
                 }
-                None => {}
-            },
+            }
             "repeat" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "repeat after a dynamic stack operation".to_string(),
+                    ));
+                }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let count = state.pop().ok_or_else(|| self.underflow(operator))?;
                 if !matches!(count, Slot::Number(_)) {
@@ -1003,26 +1282,60 @@ impl<'a> Compiler<'a> {
                 self.locals.truncate(locals_len);
                 self.pc_map.truncate(pc_map_len);
                 if !same {
-                    // A constant count can be unrolled so a body that changes
-                    // the stack shape still matches the VM.  Runtime counts
-                    // keep the stack-neutral loop restriction.
-                    let Some(value) = count_value else {
-                        return Err(Error::Unsupported(
-                            "repeat body changes the stack shape".to_string(),
-                        ));
-                    };
-                    let count = (value.max(0.0) as usize).min(10_000);
-                    if count > 64 {
-                        return Err(Error::Unsupported(
-                            "repeat body changes the stack shape".to_string(),
-                        ));
+                    // A constant count can be unrolled; a runtime count is
+                    // compiled as a loop and leaves the stack shape dynamic
+                    // (runtime SP tracks each iteration).
+                    if let Some(value) = count_value {
+                        let count = (value.max(0.0) as usize).min(10_000);
+                        if count > 64 {
+                            return Err(Error::Unsupported(
+                                "repeat body changes the stack shape".to_string(),
+                            ));
+                        }
+                        self.pop_runtime();
+                        let mut unrolled = base.clone();
+                        for _ in 0..count {
+                            self.compile_proc(body, &mut unrolled)?;
+                        }
+                        *state = unrolled;
+                        return Ok(());
                     }
+                    let counter = self.alloc_local(ValType::I32);
                     self.pop_runtime();
-                    let mut unrolled = base.clone();
-                    for _ in 0..count {
-                        self.compile_proc(body, &mut unrolled)?;
-                    }
-                    *state = unrolled;
+                    self.load_at_sp(0);
+                    self.body.push(Instruction::I32TruncSatF32S);
+                    self.local_set(counter);
+                    self.local_get(counter);
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32LtS);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.i32_const(0);
+                    self.local_set(counter);
+                    self.body.push(Instruction::End);
+                    self.local_get(counter);
+                    self.i32_const(10_000);
+                    self.body.push(Instruction::I32GtS);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.i32_const(10_000);
+                    self.local_set(counter);
+                    self.body.push(Instruction::End);
+                    self.body.push(Instruction::Block(BlockType::Empty));
+                    self.body.push(Instruction::Loop(BlockType::Empty));
+                    self.local_get(counter);
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32LeS);
+                    self.body.push(Instruction::BrIf(1));
+                    let mut loop_state = base.clone();
+                    self.compile_proc(body, &mut loop_state)?;
+                    self.local_get(counter);
+                    self.i32_const(1);
+                    self.body.push(Instruction::I32Sub);
+                    self.local_set(counter);
+                    self.body.push(Instruction::Br(0));
+                    self.body.push(Instruction::End);
+                    self.body.push(Instruction::End);
+                    self.dynamic_stack = true;
+                    state.clear();
                     return Ok(());
                 }
                 let counter = self.alloc_local(ValType::I32);
@@ -1064,11 +1377,1349 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::End);
                 *state = base;
             }
+            "loop" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "loop after a dynamic stack operation".to_string(),
+                    ));
+                }
+                let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let Slot::Proc(body) = proc else {
+                    return Err(Error::Unsupported(
+                        "loop without a literal procedure".to_string(),
+                    ));
+                };
+                let base = state.clone();
+                self.body.push(Instruction::Block(BlockType::Empty));
+                self.nesting += 1;
+                let target = self.nesting;
+                self.body.push(Instruction::Loop(BlockType::Empty));
+                self.nesting += 1;
+                self.loop_targets.push(target);
+                let mut loop_state = base.clone();
+                self.compile_proc(body, &mut loop_state)?;
+                self.body.push(Instruction::Br(0));
+                self.body.push(Instruction::End);
+                self.body.push(Instruction::End);
+                self.nesting -= 2;
+                self.loop_targets.pop();
+                self.dynamic_stack = true;
+                state.clear();
+            }
+            "exit" => {
+                if let Some(&target) = self.loop_targets.last() {
+                    let depth = self.nesting.saturating_sub(target) as u32;
+                    self.body.push(Instruction::Br(depth));
+                }
+                // Type 4: exit outside a loop is a no-op.
+            }
+            "stopped" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "stopped after a dynamic stack operation".to_string(),
+                    ));
+                }
+                let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let Slot::Proc(body) = proc else {
+                    return Err(Error::Unsupported(
+                        "stopped without a literal procedure".to_string(),
+                    ));
+                };
+                let saved_dynamic = self.dynamic_stack;
+                let mut body_state = state.clone();
+                self.compile_proc(body, &mut body_state)?;
+                let body_dynamic = self.dynamic_stack;
+                let combined = saved_dynamic || body_dynamic || !same_shape(state, &body_state);
+                self.dynamic_stack = saved_dynamic;
+                self.push_number(0.0);
+                self.dynamic_stack = combined;
+                if combined {
+                    state.clear();
+                } else {
+                    state.push(Slot::Number(Some(0.0)));
+                }
+            }
+            "for" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "for after a dynamic stack operation".to_string(),
+                    ));
+                }
+                let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let limit_slot = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let step_slot = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let current_slot = state.pop().ok_or_else(|| self.underflow(operator))?;
+                if !matches!(limit_slot, Slot::Number(_))
+                    || !matches!(step_slot, Slot::Number(_))
+                    || !matches!(current_slot, Slot::Number(_))
+                {
+                    return Err(Error::Unsupported(
+                        "for expects numeric current/step/limit".to_string(),
+                    ));
+                }
+                let Slot::Proc(body) = proc else {
+                    return Err(Error::Unsupported(
+                        "for without a literal procedure".to_string(),
+                    ));
+                };
+                let base = state.clone();
+                let current = self.alloc_local(ValType::F32);
+                let step = self.alloc_local(ValType::F32);
+                let limit = self.alloc_local(ValType::F32);
+                self.load_at_sp(4);
+                self.local_set(limit);
+                self.load_at_sp(8);
+                self.local_set(step);
+                self.load_at_sp(12);
+                self.local_set(current);
+                self.pop_runtime();
+                self.pop_runtime();
+                self.pop_runtime();
+                self.body.push(Instruction::Block(BlockType::Empty));
+                self.nesting += 1;
+                let target = self.nesting;
+                self.body.push(Instruction::Loop(BlockType::Empty));
+                self.nesting += 1;
+                self.loop_targets.push(target);
+                // active = step != 0 && (step >= 0 ? current <= limit : current >= limit)
+                self.local_get(step);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Ne);
+                self.local_get(step);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Ge);
+                self.body
+                    .push(Instruction::If(BlockType::Result(ValType::I32)));
+                self.local_get(current);
+                self.local_get(limit);
+                self.body.push(Instruction::F32Le);
+                self.body.push(Instruction::Else);
+                self.local_get(current);
+                self.local_get(limit);
+                self.body.push(Instruction::F32Ge);
+                self.body.push(Instruction::End);
+                self.body.push(Instruction::I32And);
+                self.body.push(Instruction::I32Eqz);
+                self.body.push(Instruction::BrIf(1));
+                // push current
+                self.local_get(SCRATCH);
+                self.local_get(SP);
+                self.body.push(Instruction::I32Add);
+                self.local_get(current);
+                self.body.push(Instruction::F32Store(mem_arg()));
+                self.add_sp(4);
+                self.local_get(current);
+                self.local_get(step);
+                self.body.push(Instruction::F32Add);
+                self.local_set(current);
+                let mut loop_state = base.clone();
+                loop_state.push(Slot::Number(None));
+                self.compile_proc(body, &mut loop_state)?;
+                self.body.push(Instruction::Br(0));
+                self.body.push(Instruction::End);
+                self.body.push(Instruction::End);
+                self.nesting -= 2;
+                self.loop_targets.pop();
+                let combined = self.dynamic_stack || !same_shape(&base, &loop_state);
+                self.dynamic_stack = combined;
+                if combined {
+                    state.clear();
+                } else {
+                    *state = base;
+                }
+            }
+            "forall" => {
+                if self.dynamic_stack {
+                    return Err(Error::Unsupported(
+                        "forall after a dynamic stack operation".to_string(),
+                    ));
+                }
+                let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let Slot::Proc(_body) = proc else {
+                    return Err(Error::Unsupported(
+                        "forall without a literal procedure".to_string(),
+                    ));
+                };
+                // Type 4 numeric stacks only hold numbers; forall over a
+                // number is a no-op.  If a collection slot is present, pop it
+                // from the runtime stack as well.
+                if let Some(slot) = state.pop() {
+                    if !matches!(slot, Slot::Number(_)) {
+                        return Err(Error::Unsupported(
+                            "forall over a non-numeric collection".to_string(),
+                        ));
+                    }
+                    self.pop_runtime();
+                }
+            }
+            "setlinewidth" | "setmiterlimit" | "setlinecap" | "setlinejoin" | "setflat"
+            | "setoverprint" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                let offset = match operator {
+                    "setlinewidth" => {
+                        STATE_CONTEXT_OFFSET + ContextRegister::LineWidth.index() as u32 * 4
+                    }
+                    "setmiterlimit" => {
+                        STATE_CONTEXT_OFFSET + ContextRegister::MiterLimit.index() as u32 * 4
+                    }
+                    "setlinecap" => STATE_HOST_OFFSET + HostRegister::LineCap.index() as u32 * 4,
+                    "setlinejoin" => STATE_HOST_OFFSET + HostRegister::LineJoin.index() as u32 * 4,
+                    "setflat" => STATE_HOST_OFFSET + HostRegister::Flatness.index() as u32 * 4,
+                    _ => STATE_HOST_OFFSET + HostRegister::Overprint.index() as u32 * 4,
+                };
+                if matches!(operator, "setoverprint") {
+                    self.emit_bool_from_number();
+                }
+                self.emit_state_addr(offset);
+                self.local_get(TMP_F32);
+                self.body.push(Instruction::F32Store(mem_arg()));
+            }
+            "setstrokeadjust" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                self.emit_bool_from_number();
+                let offset = STATE_HOST_OFFSET + HostRegister::StrokeAdjust.index() as u32 * 4;
+                self.emit_state_addr(offset);
+                self.local_get(TMP_F32);
+                self.body.push(Instruction::F32Store(mem_arg()));
+            }
+            "setgray" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.clamp_unit_f32();
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                for register in [
+                    ContextRegister::FillRed,
+                    ContextRegister::FillGreen,
+                    ContextRegister::FillBlue,
+                    ContextRegister::StrokeRed,
+                    ContextRegister::StrokeGreen,
+                    ContextRegister::StrokeBlue,
+                ] {
+                    let offset = STATE_CONTEXT_OFFSET + register.index() as u32 * 4;
+                    self.emit_state_addr(offset);
+                    self.local_get(TMP_F32);
+                    self.body.push(Instruction::F32Store(mem_arg()));
+                }
+            }
+            "setrgbcolor" => {
+                self.pop_number(state, operator)?;
+                self.pop_number(state, operator)?;
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.clamp_unit_f32();
+                let blue = self.alloc_local(ValType::F32);
+                self.local_set(blue);
+                self.pop_runtime();
+                self.load_at_sp(4);
+                self.clamp_unit_f32();
+                let green = self.alloc_local(ValType::F32);
+                self.local_set(green);
+                self.pop_runtime();
+                self.load_at_sp(4);
+                self.clamp_unit_f32();
+                let red = self.alloc_local(ValType::F32);
+                self.local_set(red);
+                self.pop_runtime();
+                for (register, local) in [
+                    (ContextRegister::FillRed, red),
+                    (ContextRegister::FillGreen, green),
+                    (ContextRegister::FillBlue, blue),
+                    (ContextRegister::StrokeRed, red),
+                    (ContextRegister::StrokeGreen, green),
+                    (ContextRegister::StrokeBlue, blue),
+                ] {
+                    let offset = STATE_CONTEXT_OFFSET + register.index() as u32 * 4;
+                    self.emit_state_addr(offset);
+                    self.local_get(local);
+                    self.body.push(Instruction::F32Store(mem_arg()));
+                }
+            }
+            "newpath" => {
+                for register in [
+                    HostRegister::PathX,
+                    HostRegister::PathY,
+                    HostRegister::PathStartX,
+                    HostRegister::PathStartY,
+                    HostRegister::PathSubpathCount,
+                ] {
+                    self.emit_store_host_const(register, 0.0);
+                }
+                self.emit_command_from_locals(HostCommandOpcode::NewPath, &[]);
+            }
+            "moveto" => {
+                self.pop_number(state, operator)?;
+                self.pop_number(state, operator)?;
+                let y = self.alloc_local(ValType::F32);
+                let x = self.alloc_local(ValType::F32);
+                self.load_at_sp(4);
+                self.local_set(y);
+                self.load_at_sp(8);
+                self.local_set(x);
+                self.emit_store_host_local(HostRegister::PathX, x);
+                self.emit_store_host_local(HostRegister::PathY, y);
+                self.emit_store_host_local(HostRegister::PathStartX, x);
+                self.emit_store_host_local(HostRegister::PathStartY, y);
+                let offset = STATE_HOST_OFFSET + HostRegister::PathSubpathCount.index() as u32 * 4;
+                self.emit_state_addr(offset);
+                self.emit_state_addr(offset);
+                self.body.push(Instruction::F32Load(mem_arg()));
+                self.f32_const(1.0);
+                self.body.push(Instruction::F32Add);
+                self.body.push(Instruction::F32Store(mem_arg()));
+                self.emit_command_from_locals(HostCommandOpcode::MoveTo, &[x, y]);
+                self.pop_runtime();
+                self.pop_runtime();
+            }
+            "lineto" => {
+                self.pop_number(state, operator)?;
+                self.pop_number(state, operator)?;
+                let y = self.alloc_local(ValType::F32);
+                let x = self.alloc_local(ValType::F32);
+                self.load_at_sp(4);
+                self.local_set(y);
+                self.load_at_sp(8);
+                self.local_set(x);
+                self.emit_store_host_local(HostRegister::PathX, x);
+                self.emit_store_host_local(HostRegister::PathY, y);
+                self.emit_command_from_locals(HostCommandOpcode::LineTo, &[x, y]);
+                self.pop_runtime();
+                self.pop_runtime();
+            }
+            "curveto" => {
+                for _ in 0..6 {
+                    self.pop_number(state, operator)?;
+                }
+                let mut locals = Vec::new();
+                for index in 0..6 {
+                    let local = self.alloc_local(ValType::F32);
+                    self.load_at_sp(((6 - index) * 4) as u32);
+                    self.local_set(local);
+                    locals.push(local);
+                }
+                self.emit_store_host_local(HostRegister::PathX, locals[4]);
+                self.emit_store_host_local(HostRegister::PathY, locals[5]);
+                self.emit_command_from_locals(HostCommandOpcode::CurveTo, &locals);
+                for _ in 0..6 {
+                    self.pop_runtime();
+                }
+            }
+            "closepath" => {
+                self.emit_store_host_state_to_host(HostRegister::PathX, HostRegister::PathStartX);
+                self.emit_store_host_state_to_host(HostRegister::PathY, HostRegister::PathStartY);
+                self.emit_command_from_locals(HostCommandOpcode::ClosePath, &[]);
+            }
+            "rect" => {
+                for _ in 0..4 {
+                    self.pop_number(state, operator)?;
+                }
+                let mut locals = Vec::new();
+                for index in 0..4 {
+                    let local = self.alloc_local(ValType::F32);
+                    self.load_at_sp(((4 - index) * 4) as u32);
+                    self.local_set(local);
+                    locals.push(local);
+                }
+                for register in [HostRegister::PathX, HostRegister::PathStartX] {
+                    self.emit_store_host_local(register, locals[0]);
+                }
+                for register in [HostRegister::PathY, HostRegister::PathStartY] {
+                    self.emit_store_host_local(register, locals[1]);
+                }
+                let offset = STATE_HOST_OFFSET + HostRegister::PathSubpathCount.index() as u32 * 4;
+                self.emit_state_addr(offset);
+                self.emit_state_addr(offset);
+                self.body.push(Instruction::F32Load(mem_arg()));
+                self.f32_const(1.0);
+                self.body.push(Instruction::F32Add);
+                self.body.push(Instruction::F32Store(mem_arg()));
+                self.emit_command_from_locals(HostCommandOpcode::Rect, &locals);
+                for _ in 0..4 {
+                    self.pop_runtime();
+                }
+            }
+            "fill" | "eofill" | "stroke" | "clip" | "eoclip" => {
+                let opcode = match operator {
+                    "fill" => HostCommandOpcode::Fill,
+                    "eofill" => HostCommandOpcode::Eofill,
+                    "stroke" => HostCommandOpcode::Stroke,
+                    "clip" => HostCommandOpcode::Clip,
+                    _ => HostCommandOpcode::Eoclip,
+                };
+                self.emit_command_from_locals(opcode, &[]);
+            }
+            "setfontid" | "setfontsize" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                let register = if operator == "setfontid" {
+                    HostRegister::TextFont
+                } else {
+                    HostRegister::TextSize
+                };
+                self.emit_store_host_local(register, TMP_F32);
+            }
+            "setcmykcolor" => {
+                for _ in 0..4 {
+                    self.pop_number(state, operator)?;
+                }
+                let mut locals = Vec::new();
+                for index in 0..4 {
+                    self.load_at_sp(((4 - index) * 4) as u32);
+                    self.clamp_unit_f32();
+                    let local = self.alloc_local(ValType::F32);
+                    self.local_set(local);
+                    locals.push(local);
+                }
+                for _ in 0..4 {
+                    self.pop_runtime();
+                }
+                for (register, local) in [
+                    (HostRegister::FillCyan, locals[0]),
+                    (HostRegister::FillMagenta, locals[1]),
+                    (HostRegister::FillYellow, locals[2]),
+                    (HostRegister::FillBlack, locals[3]),
+                    (HostRegister::StrokeCyan, locals[0]),
+                    (HostRegister::StrokeMagenta, locals[1]),
+                    (HostRegister::StrokeYellow, locals[2]),
+                    (HostRegister::StrokeBlack, locals[3]),
+                ] {
+                    self.emit_store_host_local(register, local);
+                }
+            }
+            "setcharspacing" | "setwordspacing" | "sethorizontalscale" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                let register = match operator {
+                    "setcharspacing" => HostRegister::TextCharSpacing,
+                    "setwordspacing" => HostRegister::TextWordSpacing,
+                    _ => HostRegister::TextHorizontalScale,
+                };
+                self.emit_store_host_local(register, TMP_F32);
+            }
+            "settextmatrix" => {
+                for _ in 0..6 {
+                    self.pop_number(state, operator)?;
+                }
+                let registers = [
+                    HostRegister::TextMatrixA,
+                    HostRegister::TextMatrixB,
+                    HostRegister::TextMatrixC,
+                    HostRegister::TextMatrixD,
+                    HostRegister::TextMatrixE,
+                    HostRegister::TextMatrixF,
+                ];
+                let mut locals = Vec::new();
+                for index in 0..6 {
+                    let local = self.alloc_local(ValType::F32);
+                    self.load_at_sp(((6 - index) * 4) as u32);
+                    self.local_set(local);
+                    locals.push(local);
+                }
+                for _ in 0..6 {
+                    self.pop_runtime();
+                }
+                for (register, local) in registers.into_iter().zip(locals) {
+                    self.emit_store_host_local(register, local);
+                }
+            }
+            "currentlinewidth"
+            | "currentmiterlimit"
+            | "currentlinecap"
+            | "currentlinejoin"
+            | "currentflat"
+            | "currentstrokeadjust"
+            | "currentoverprint" => {
+                let offset = match operator {
+                    "currentlinewidth" => {
+                        STATE_CONTEXT_OFFSET + ContextRegister::LineWidth.index() as u32 * 4
+                    }
+                    "currentmiterlimit" => {
+                        STATE_CONTEXT_OFFSET + ContextRegister::MiterLimit.index() as u32 * 4
+                    }
+                    "currentlinecap" => {
+                        STATE_HOST_OFFSET + HostRegister::LineCap.index() as u32 * 4
+                    }
+                    "currentlinejoin" => {
+                        STATE_HOST_OFFSET + HostRegister::LineJoin.index() as u32 * 4
+                    }
+                    "currentflat" => STATE_HOST_OFFSET + HostRegister::Flatness.index() as u32 * 4,
+                    "currentstrokeadjust" => {
+                        STATE_HOST_OFFSET + HostRegister::StrokeAdjust.index() as u32 * 4
+                    }
+                    _ => STATE_HOST_OFFSET + HostRegister::Overprint.index() as u32 * 4,
+                };
+                self.emit_push_state_value(offset);
+                if matches!(operator, "currentstrokeadjust" | "currentoverprint") {
+                    self.f32_const(0.0);
+                    self.body.push(Instruction::F32Ne);
+                    self.body.push(Instruction::F32ConvertI32U);
+                    self.store_at_sp(4);
+                }
+                if !self.dynamic_stack {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "currentrgbcolor" => {
+                for register in [
+                    ContextRegister::FillRed,
+                    ContextRegister::FillGreen,
+                    ContextRegister::FillBlue,
+                ] {
+                    let offset = STATE_CONTEXT_OFFSET + register.index() as u32 * 4;
+                    self.emit_push_state_value(offset);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(None));
+                    }
+                }
+            }
+            "currentcmykcolor" => {
+                for register in [
+                    HostRegister::FillCyan,
+                    HostRegister::FillMagenta,
+                    HostRegister::FillYellow,
+                    HostRegister::FillBlack,
+                ] {
+                    let offset = STATE_HOST_OFFSET + register.index() as u32 * 4;
+                    self.emit_push_state_value(offset);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(None));
+                    }
+                }
+            }
+            "currentpoint" => {
+                for register in [HostRegister::PathX, HostRegister::PathY] {
+                    let offset = STATE_HOST_OFFSET + register.index() as u32 * 4;
+                    self.emit_push_state_value(offset);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(None));
+                    }
+                }
+            }
+            "setfillgray" => self.compile_gray_color(state, operator, true)?,
+            "setstrokegray" => self.compile_gray_color(state, operator, false)?,
+            "setfillrgbcolor" => self.compile_rgb_color(state, operator, true)?,
+            "setstrokergbcolor" => self.compile_rgb_color(state, operator, false)?,
+            "setfillcmykcolor" => self.compile_cmyk_color(state, operator, true)?,
+            "setstrokecmykcolor" => self.compile_cmyk_color(state, operator, false)?,
+            "concat" => {
+                for _ in 0..6 {
+                    self.pop_number(state, operator)?;
+                }
+                let mut args = Vec::new();
+                for index in 0..6 {
+                    let local = self.alloc_local(ValType::F32);
+                    self.load_at_sp(((6 - index) * 4) as u32);
+                    self.local_set(local);
+                    args.push(local);
+                }
+                let offsets = [
+                    ContextRegister::MatrixA,
+                    ContextRegister::MatrixB,
+                    ContextRegister::MatrixC,
+                    ContextRegister::MatrixD,
+                    ContextRegister::MatrixE,
+                    ContextRegister::MatrixF,
+                ];
+                let mut ctm = Vec::new();
+                for register in offsets {
+                    let local = self.alloc_local(ValType::F32);
+                    self.emit_state_addr(STATE_CONTEXT_OFFSET + register.index() as u32 * 4);
+                    self.body.push(Instruction::F32Load(mem_arg()));
+                    self.local_set(local);
+                    ctm.push(local);
+                }
+                let a = args[0];
+                let b = args[1];
+                let c = args[2];
+                let d = args[3];
+                let e = args[4];
+                let f = args[5];
+                // [a b c d e f] x CTM
+                let results = [
+                    (ContextRegister::MatrixA, 0, a, ctm[0], b, ctm[2], None),
+                    (ContextRegister::MatrixB, 1, a, ctm[1], b, ctm[3], None),
+                    (ContextRegister::MatrixC, 2, c, ctm[0], d, ctm[2], None),
+                    (ContextRegister::MatrixD, 3, c, ctm[1], d, ctm[3], None),
+                    (
+                        ContextRegister::MatrixE,
+                        4,
+                        e,
+                        ctm[0],
+                        f,
+                        ctm[2],
+                        Some(ctm[4]),
+                    ),
+                    (
+                        ContextRegister::MatrixF,
+                        5,
+                        e,
+                        ctm[1],
+                        f,
+                        ctm[3],
+                        Some(ctm[5]),
+                    ),
+                ];
+                for (register, _, left, left_matrix, right, right_matrix, add) in results {
+                    self.emit_state_addr(STATE_CONTEXT_OFFSET + register.index() as u32 * 4);
+                    self.local_get(left);
+                    self.local_get(left_matrix);
+                    self.body.push(Instruction::F32Mul);
+                    self.local_get(right);
+                    self.local_get(right_matrix);
+                    self.body.push(Instruction::F32Mul);
+                    self.body.push(Instruction::F32Add);
+                    if let Some(add) = add {
+                        self.local_get(add);
+                        self.body.push(Instruction::F32Add);
+                    }
+                    self.body.push(Instruction::F32Store(mem_arg()));
+                }
+                self.emit_command_from_locals(HostCommandOpcode::Concat, &args);
+                for _ in 0..6 {
+                    self.pop_runtime();
+                }
+            }
+            "currentmatrix" => {
+                for register in [
+                    ContextRegister::MatrixA,
+                    ContextRegister::MatrixB,
+                    ContextRegister::MatrixC,
+                    ContextRegister::MatrixD,
+                    ContextRegister::MatrixE,
+                    ContextRegister::MatrixF,
+                ] {
+                    let offset = STATE_CONTEXT_OFFSET + register.index() as u32 * 4;
+                    self.emit_push_state_value(offset);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(None));
+                    }
+                }
+            }
+            "gsave" => {
+                self.emit_gsave();
+            }
+            "grestore" => {
+                self.emit_grestore();
+            }
+            "showpage" => {
+                self.emit_command_from_locals(HostCommandOpcode::ShowPage, &[]);
+                self.emit_page_count();
+                let target = self.sample_target.ok_or_else(|| {
+                    Error::Unsupported("showpage outside the eval sample".to_string())
+                })?;
+                let depth = self.nesting.saturating_sub(target) as u32;
+                self.body.push(Instruction::Br(depth));
+            }
+            "mark" => {
+                self.push_number(f32::from_bits(MARK_BITS));
+                if !self.dynamic_stack {
+                    state.push(Slot::Mark);
+                }
+            }
+            "counttomark" => {
+                self.emit_runtime_counttomark();
+                if !self.dynamic_stack {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "cleartomark" => {
+                self.emit_runtime_cleartomark();
+                if !self.dynamic_stack {
+                    if let Some(position) =
+                        state.iter().rposition(|slot| matches!(slot, Slot::Mark))
+                    {
+                        state.truncate(position);
+                    }
+                }
+            }
             other => {
                 return Err(Error::Unsupported(format!("operator {other:?}")));
             }
         }
         Ok(())
+    }
+
+    fn emit_store_context_local(&mut self, register: ContextRegister, local: u32) {
+        let offset = STATE_CONTEXT_OFFSET + register.index() as u32 * 4;
+        self.emit_state_addr(offset);
+        self.local_get(local);
+        self.body.push(Instruction::F32Store(mem_arg()));
+    }
+
+    fn compile_gray_color(
+        &mut self,
+        state: &mut StackState,
+        operator: &str,
+        fill: bool,
+    ) -> Result<(), Error> {
+        self.pop_number(state, operator)?;
+        self.load_at_sp(4);
+        self.clamp_unit_f32();
+        self.local_set_f32(TMP_F32);
+        self.pop_runtime();
+        let registers = if fill {
+            [
+                ContextRegister::FillRed,
+                ContextRegister::FillGreen,
+                ContextRegister::FillBlue,
+            ]
+        } else {
+            [
+                ContextRegister::StrokeRed,
+                ContextRegister::StrokeGreen,
+                ContextRegister::StrokeBlue,
+            ]
+        };
+        for register in registers {
+            self.emit_store_context_local(register, TMP_F32);
+        }
+        self.emit_store_host_const(
+            if fill {
+                HostRegister::FillColorSpace
+            } else {
+                HostRegister::StrokeColorSpace
+            },
+            COLOR_SPACE_GRAY,
+        );
+        Ok(())
+    }
+
+    fn compile_rgb_color(
+        &mut self,
+        state: &mut StackState,
+        operator: &str,
+        fill: bool,
+    ) -> Result<(), Error> {
+        for _ in 0..3 {
+            self.pop_number(state, operator)?;
+        }
+        let mut locals = Vec::new();
+        for index in 0..3 {
+            self.load_at_sp(((3 - index) * 4) as u32);
+            self.clamp_unit_f32();
+            let local = self.alloc_local(ValType::F32);
+            self.local_set(local);
+            locals.push(local);
+        }
+        for _ in 0..3 {
+            self.pop_runtime();
+        }
+        let registers = if fill {
+            [
+                ContextRegister::FillRed,
+                ContextRegister::FillGreen,
+                ContextRegister::FillBlue,
+            ]
+        } else {
+            [
+                ContextRegister::StrokeRed,
+                ContextRegister::StrokeGreen,
+                ContextRegister::StrokeBlue,
+            ]
+        };
+        for (register, local) in registers.into_iter().zip(locals) {
+            self.emit_store_context_local(register, local);
+        }
+        self.emit_store_host_const(
+            if fill {
+                HostRegister::FillColorSpace
+            } else {
+                HostRegister::StrokeColorSpace
+            },
+            COLOR_SPACE_RGB,
+        );
+        Ok(())
+    }
+
+    fn compile_cmyk_color(
+        &mut self,
+        state: &mut StackState,
+        operator: &str,
+        fill: bool,
+    ) -> Result<(), Error> {
+        for _ in 0..4 {
+            self.pop_number(state, operator)?;
+        }
+        let mut locals = Vec::new();
+        for index in 0..4 {
+            self.load_at_sp(((4 - index) * 4) as u32);
+            self.clamp_unit_f32();
+            let local = self.alloc_local(ValType::F32);
+            self.local_set(local);
+            locals.push(local);
+        }
+        for _ in 0..4 {
+            self.pop_runtime();
+        }
+        let registers = if fill {
+            [
+                HostRegister::FillCyan,
+                HostRegister::FillMagenta,
+                HostRegister::FillYellow,
+                HostRegister::FillBlack,
+            ]
+        } else {
+            [
+                HostRegister::StrokeCyan,
+                HostRegister::StrokeMagenta,
+                HostRegister::StrokeYellow,
+                HostRegister::StrokeBlack,
+            ]
+        };
+        for (register, local) in registers.into_iter().zip(locals) {
+            self.emit_store_host_local(register, local);
+        }
+        self.emit_store_host_const(
+            if fill {
+                HostRegister::FillColorSpace
+            } else {
+                HostRegister::StrokeColorSpace
+            },
+            COLOR_SPACE_CMYK,
+        );
+        Ok(())
+    }
+
+    fn clamp_unit_f32(&mut self) {
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Max);
+        self.f32_const(1.0);
+        self.body.push(Instruction::F32Min);
+    }
+
+    fn emit_bool_from_number(&mut self) {
+        self.local_get(TMP_F32);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Ne);
+        self.body.push(Instruction::F32ConvertI32U);
+        self.local_set_f32(TMP_F32);
+    }
+
+    fn emit_store_host_const(&mut self, register: HostRegister, value: f32) {
+        let offset = STATE_HOST_OFFSET + register.index() as u32 * 4;
+        self.emit_state_addr(offset);
+        self.f32_const(value);
+        self.body.push(Instruction::F32Store(mem_arg()));
+    }
+
+    fn emit_store_host_state_to_host(&mut self, destination: HostRegister, source: HostRegister) {
+        let destination_offset = STATE_HOST_OFFSET + destination.index() as u32 * 4;
+        let source_offset = STATE_HOST_OFFSET + source.index() as u32 * 4;
+        self.emit_state_addr(destination_offset);
+        self.emit_state_addr(source_offset);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.body.push(Instruction::F32Store(mem_arg()));
+    }
+
+    fn emit_store_host_local(&mut self, register: HostRegister, local: u32) {
+        let offset = STATE_HOST_OFFSET + register.index() as u32 * 4;
+        self.emit_state_addr(offset);
+        self.local_get(local);
+        self.body.push(Instruction::F32Store(mem_arg()));
+    }
+
+    fn emit_command_from_locals(&mut self, opcode: HostCommandOpcode, locals: &[u32]) {
+        let count = self.alloc_local(ValType::I32);
+        let base = self.alloc_local(ValType::I32);
+        self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(count);
+        self.local_get(count);
+        self.i32_const(JIT_HOST_COMMAND_CAPACITY as i32);
+        self.body.push(Instruction::I32LtU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.emit_state_addr(STATE_COMMAND_BASE_OFFSET);
+        self.local_get(count);
+        self.i32_const(HOST_COMMAND_BYTES as i32);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_set(base);
+        self.local_get(base);
+        self.i32_const((opcode as u32 | (locals.len() as u32) << 16) as i32);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        for (index, local) in locals.iter().enumerate() {
+            self.local_get(base);
+            self.i32_const(4 + index as i32 * 4);
+            self.body.push(Instruction::I32Add);
+            self.local_get(*local);
+            self.body.push(Instruction::F32Store(mem_arg()));
+        }
+        self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
+        self.local_get(count);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_push_state_value(&mut self, offset: u32) {
+        self.emit_state_addr(offset);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.local_set_f32(TMP_F32);
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(TMP_F32);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.add_sp(4);
+    }
+
+    fn emit_state_addr(&mut self, offset: u32) {
+        self.local_get(SCRATCH);
+        self.i32_const((STATE_BASE_OFFSET + offset) as i32);
+        self.body.push(Instruction::I32Add);
+    }
+
+    fn emit_copy_state(&mut self, src: u32, dst: u32) {
+        let index = self.alloc_local(ValType::I32);
+        self.i32_const(0);
+        self.local_set(index);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.local_get(index);
+        self.i32_const((STATE_GSTATE_BYTES / 4) as i32);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(dst);
+        self.local_get(index);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_get(src);
+        self.local_get(index);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(index);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_gsave(&mut self) {
+        let depth = self.alloc_local(ValType::I32);
+        let src = self.alloc_local(ValType::I32);
+        let dst = self.alloc_local(ValType::I32);
+        self.emit_state_addr(STATE_DEPTH_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(depth);
+        self.local_get(depth);
+        self.i32_const(MAX_GSTATE_DEPTH as i32);
+        self.body.push(Instruction::I32LtU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.emit_state_addr(STATE_CONTEXT_OFFSET);
+        self.local_set(src);
+        self.emit_state_addr(STATE_HEADER_BYTES);
+        self.local_get(depth);
+        self.i32_const(STATE_GSTATE_BYTES as i32);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_set(dst);
+        self.emit_copy_state(src, dst);
+        self.emit_state_addr(STATE_DEPTH_OFFSET);
+        self.local_get(depth);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_grestore(&mut self) {
+        let depth = self.alloc_local(ValType::I32);
+        let src = self.alloc_local(ValType::I32);
+        let dst = self.alloc_local(ValType::I32);
+        self.emit_state_addr(STATE_DEPTH_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(depth);
+        self.local_get(depth);
+        self.i32_const(0);
+        self.body.push(Instruction::I32GtU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(depth);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(depth);
+        self.emit_state_addr(STATE_HEADER_BYTES);
+        self.local_get(depth);
+        self.i32_const(STATE_GSTATE_BYTES as i32);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_set(src);
+        self.emit_state_addr(STATE_CONTEXT_OFFSET);
+        self.local_set(dst);
+        self.emit_copy_state(src, dst);
+        self.emit_state_addr(STATE_DEPTH_OFFSET);
+        self.local_get(depth);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_page_count(&mut self) {
+        self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
+        self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Store(mem_arg()));
+    }
+
+    fn emit_runtime_counttomark(&mut self) {
+        let index = self.alloc_local(ValType::I32);
+        let available = self.alloc_local(ValType::I32);
+        let found = self.alloc_local(ValType::I32);
+        let result = self.alloc_local(ValType::I32);
+        self.local_get(SP);
+        self.i32_const(2);
+        self.body.push(Instruction::I32ShrU);
+        self.local_set(available);
+        self.local_get(available);
+        self.local_set(result);
+        self.i32_const(0);
+        self.local_set(index);
+        self.i32_const(0);
+        self.local_set(found);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.local_get(index);
+        self.local_get(available);
+        self.body.push(Instruction::I32GeS);
+        self.body.push(Instruction::BrIf(1));
+        // if found == 0 and stack[available - 1 - index] is MARK, result = index, found = 1
+        self.local_get(found);
+        self.i32_const(0);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.body.push(Instruction::I32ReinterpretF32);
+        self.i32_const(MARK_BITS as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(index);
+        self.local_set(result);
+        self.i32_const(1);
+        self.local_set(found);
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(index);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        // push result as f32 at SP
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(result);
+        self.body.push(Instruction::F32ConvertI32S);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.add_sp(4);
+    }
+
+    fn emit_runtime_cleartomark(&mut self) {
+        let index = self.alloc_local(ValType::I32);
+        let available = self.alloc_local(ValType::I32);
+        let found = self.alloc_local(ValType::I32);
+        let remove = self.alloc_local(ValType::I32);
+        self.local_get(SP);
+        self.i32_const(2);
+        self.body.push(Instruction::I32ShrU);
+        self.local_set(available);
+        self.i32_const(0);
+        self.local_set(index);
+        self.i32_const(0);
+        self.local_set(found);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.local_get(index);
+        self.local_get(available);
+        self.body.push(Instruction::I32GeS);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(found);
+        self.i32_const(0);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.body.push(Instruction::I32ReinterpretF32);
+        self.i32_const(MARK_BITS as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(remove);
+        self.i32_const(1);
+        self.local_set(found);
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(index);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.local_get(found);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(SP);
+        self.local_get(remove);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(SP);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_dup(&mut self) {
+        self.local_get(SP);
+        self.i32_const(4);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.load_at_sp(4);
+        self.store_at_sp(0);
+        self.add_sp(4);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_pop(&mut self) {
+        self.local_get(SP);
+        self.i32_const(4);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.pop_runtime();
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_exch(&mut self) {
+        self.local_get(SP);
+        self.i32_const(8);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.load_at_sp(4);
+        self.local_set_f32(TMP_F32);
+        self.load_at_sp(8);
+        self.local_set_f32(TMP2_F32);
+        self.store_local_at_sp(8, TMP_F32);
+        self.store_local_at_sp(4, TMP2_F32);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_copy(&mut self) {
+        let count = self.alloc_local(ValType::I32);
+        let avail = self.alloc_local(ValType::I32);
+        let index = self.alloc_local(ValType::I32);
+        self.load_at_sp(4);
+        self.body.push(Instruction::I32TruncSatF32S);
+        self.local_set(count);
+        self.pop_runtime();
+        self.local_get(SP);
+        self.i32_const(2);
+        self.body.push(Instruction::I32ShrU);
+        self.local_set(avail);
+        self.local_get(count);
+        self.i32_const(0);
+        self.body.push(Instruction::I32GtS);
+        self.local_get(count);
+        self.local_get(avail);
+        self.body.push(Instruction::I32LeS);
+        self.body.push(Instruction::I32And);
+        self.local_get(SP);
+        self.local_get(count);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(self.stack_limit as i32);
+        self.body.push(Instruction::I32LeU);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.i32_const(0);
+        self.local_set(index);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.local_get(index);
+        self.local_get(count);
+        self.body.push(Instruction::I32GeS);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(count);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::I32Add);
+        self.local_get(index);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.local_set(TMP_F32);
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(index);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_get(TMP_F32);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(index);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.local_get(SP);
+        self.local_get(count);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.local_set(SP);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_index(&mut self) {
+        let index = self.alloc_local(ValType::I32);
+        let avail = self.alloc_local(ValType::I32);
+        self.load_at_sp(4);
+        self.body.push(Instruction::I32TruncSatF32S);
+        self.local_set(index);
+        self.pop_runtime();
+        self.local_get(SP);
+        self.i32_const(2);
+        self.body.push(Instruction::I32ShrU);
+        self.local_set(avail);
+        self.local_get(index);
+        self.i32_const(0);
+        self.body.push(Instruction::I32GeS);
+        self.local_get(index);
+        self.local_get(avail);
+        self.body.push(Instruction::I32LtS);
+        self.body.push(Instruction::I32And);
+        self.local_get(SP);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(self.stack_limit as i32);
+        self.body.push(Instruction::I32LeU);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(index);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        self.local_set(TMP_F32);
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(TMP_F32);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.add_sp(4);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_roll(&mut self) {
+        let count_local = self.alloc_local(ValType::I32);
+        let shift_local = self.alloc_local(ValType::I32);
+        let avail_local = self.alloc_local(ValType::I32);
+        self.load_at_sp(4);
+        self.body.push(Instruction::I32TruncSatF32S);
+        self.local_set(shift_local);
+        self.load_at_sp(8);
+        self.body.push(Instruction::I32TruncSatF32S);
+        self.local_set(count_local);
+        self.pop_runtime();
+        self.pop_runtime();
+        self.local_get(SP);
+        self.i32_const(2);
+        self.body.push(Instruction::I32ShrU);
+        self.local_set(avail_local);
+        self.local_get(count_local);
+        self.i32_const(0);
+        self.body.push(Instruction::I32GtS);
+        self.local_get(count_local);
+        self.local_get(avail_local);
+        self.body.push(Instruction::I32LeS);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(shift_local);
+        self.local_get(count_local);
+        self.body.push(Instruction::I32RemS);
+        self.local_set(shift_local);
+        self.local_get(shift_local);
+        self.i32_const(0);
+        self.body.push(Instruction::I32LtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(shift_local);
+        self.local_get(count_local);
+        self.body.push(Instruction::I32Add);
+        self.local_set(shift_local);
+        self.body.push(Instruction::End);
+        self.local_get(shift_local);
+        self.i32_const(0);
+        self.body.push(Instruction::I32Ne);
+        self.body.push(Instruction::If(BlockType::Empty));
+        let base = self.alloc_local(ValType::I32);
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(count_local);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::I32Add);
+        self.local_set(base);
+        let first_len = self.alloc_local(ValType::I32);
+        self.local_get(count_local);
+        self.local_get(shift_local);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(first_len);
+        let zero = self.alloc_local(ValType::I32);
+        self.i32_const(0);
+        self.local_set(zero);
+        self.emit_reverse_range(base, zero, first_len);
+        self.emit_reverse_range(base, first_len, shift_local);
+        self.emit_reverse_range(base, zero, count_local);
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
     }
 
     fn emit_reverse_range(&mut self, base: u32, start: u32, len: u32) {
@@ -1138,6 +2789,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn pop_number(&mut self, state: &mut StackState, operator: &str) -> Result<(), Error> {
+        if self.dynamic_stack {
+            return Ok(());
+        }
         state
             .pop()
             .filter(|slot| matches!(slot, Slot::Number(_)))
@@ -1151,6 +2805,9 @@ impl<'a> Compiler<'a> {
         operator: &str,
         require_number: bool,
     ) -> Result<Option<f32>, Error> {
+        if self.dynamic_stack {
+            return Ok(None);
+        }
         let slot = state.pop().ok_or_else(|| self.underflow(operator))?;
         if require_number && !matches!(slot, Slot::Number(_)) {
             return Err(Error::Unsupported(format!("{operator} expects numbers")));

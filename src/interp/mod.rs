@@ -1097,3 +1097,6 @@ mod page_group_tests;
 mod sampled_function_tests;
 #[cfg(test)]
 mod tests;
+
+/// Page font resources for the VM/PDF lowering bridge.
+pub use resources::page_fonts;

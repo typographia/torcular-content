@@ -91,6 +91,14 @@ fn core_postscript_matches_ghostscript() {
         "0 [1 2 3] { add } forall",
         "/x 4 def x x mul",
         "/d 2 dict def d /y 5 put d /y get",
+        "3 setlinewidth currentlinewidth",
+        "2 setlinecap currentlinecap",
+        "1 setlinejoin currentlinejoin",
+        "4 setmiterlimit currentmiterlimit",
+        "0.25 0.5 0.75 setrgbcolor currentrgbcolor add add",
+        "0.1 0.2 0.3 0.4 setcmykcolor currentcmykcolor add add add",
+        "1 2 moveto currentpoint add",
+        "3 setlinewidth gsave 9 setlinewidth grestore currentlinewidth",
     ];
     for source in cases {
         let Some(expected) = gs_eval(source) else {

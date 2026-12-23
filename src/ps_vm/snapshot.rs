@@ -22,15 +22,16 @@ use std::sync::Arc;
 
 use super::{
     program_digest, put_bytes, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
-    CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, PsDict, PsProgram, SaveFrame, Undo,
-    Value, Vm, VmMode,
+    CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FontMetrics, HostCommand,
+    HostRegisters, ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo, Value, Vm, VmMode,
+    HOST_COMMAND_ARGS,
 };
 
 /// Content identity of the program a page snapshot belongs to.
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-const SNAPSHOT_VERSION: u8 = 1;
+const SNAPSHOT_VERSION: u8 = 3;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -833,6 +834,21 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         for bytes in &gstate_bytes {
             put_host(&mut body, bytes)?;
         }
+        put_var_len(&mut body, self.numeric_gstates.len())?;
+        for state in &self.numeric_gstates {
+            state.context.encode(&mut body);
+            state.host_registers.encode(&mut body);
+            put_var_u64(&mut body, state.device_flags);
+        }
+        put_var_len(&mut body, self.fonts.len())?;
+        for (id, metrics) in &self.fonts {
+            put_var_u32(&mut body, *id);
+            put_u32(&mut body, metrics.default_width.to_bits());
+            put_var_len(&mut body, metrics.widths.len())?;
+            for width in &metrics.widths {
+                put_u32(&mut body, width.to_bits());
+            }
+        }
 
         let mut out = Vec::new();
         out.extend_from_slice(SNAPSHOT_MAGIC);
@@ -843,6 +859,19 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         put_var_u32(&mut out, self.next_save);
         put_var_u64(&mut out, self.step_limit);
         self.context.encode(&mut out);
+        self.host_registers.encode(&mut out);
+        put_var_u64(&mut out, self.device_flags);
+        put_var_u32(
+            &mut out,
+            u32::try_from(self.host_commands.len())
+                .map_err(|_| CheckpointError("too many host commands".to_string()))?,
+        );
+        for command in &self.host_commands {
+            put_var_u32(&mut out, u32::from(command.opcode));
+            for arg in command.args {
+                put_u32(&mut out, arg.to_bits());
+            }
+        }
         put_var_len(&mut out, strings.values.len())?;
         for value in &strings.values {
             put_var_len(&mut out, value.len())?;
@@ -880,6 +909,11 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         self.host = decoded.host;
         self.gstates = decoded.gstates;
         self.context = decoded.context;
+        self.host_registers = decoded.host_registers;
+        self.device_flags = decoded.device_flags;
+        self.numeric_gstates = decoded.numeric_gstates;
+        self.host_commands = decoded.host_commands;
+        self.fonts = decoded.fonts;
         self.pages_emitted = decoded.pages_emitted;
         self.step_limit = decoded.step_limit;
         self.debug_enabled = false;
@@ -901,6 +935,11 @@ struct Decoded<G> {
     host: G,
     gstates: Vec<G>,
     context: ContextRegisters,
+    host_registers: HostRegisters,
+    device_flags: u64,
+    numeric_gstates: Vec<NumericGState>,
+    host_commands: Vec<HostCommand>,
+    fonts: Vec<(u32, FontMetrics)>,
     pages_emitted: u32,
     step_limit: u64,
 }
@@ -1013,6 +1052,19 @@ fn decode_snapshot<G: CheckpointHostCodec>(
     let next_save = reader.var_u32()?;
     let step_limit = reader.var_u64()?;
     let context = ContextRegisters::decode(&mut reader)?;
+    let host_registers = HostRegisters::decode(&mut reader)?;
+    let device_flags = reader.var_u64()?;
+    let host_command_count = reader.var_u32()? as usize;
+    let mut host_commands = Vec::with_capacity(host_command_count.min(1024));
+    for _ in 0..host_command_count {
+        let opcode = u16::try_from(reader.var_u32()?)
+            .map_err(|_| CheckpointError("host command opcode overflow".to_string()))?;
+        let mut args = [0.0; HOST_COMMAND_ARGS];
+        for slot in &mut args {
+            *slot = f32::from_bits(reader.u32()?);
+        }
+        host_commands.push(HostCommand::from_raw(opcode, args));
+    }
 
     let string_count = reader.var_u32()? as usize;
     if string_count > bytes.len() {
@@ -1193,6 +1245,45 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         let state_bytes = read_bytes(&mut reader)?;
         gstates.push(G::decode_checkpoint(&state_bytes)?);
     }
+    let numeric_gstate_count = reader.var_u32()? as usize;
+    if numeric_gstate_count > bytes.len() {
+        return Err(CheckpointError(
+            "page snapshot numeric gstates are invalid".to_string(),
+        ));
+    }
+    let mut numeric_gstates = Vec::with_capacity(numeric_gstate_count);
+    for _ in 0..numeric_gstate_count {
+        let context = ContextRegisters::decode(&mut reader)?;
+        let host_registers = HostRegisters::decode(&mut reader)?;
+        let device_flags = reader.var_u64()?;
+        numeric_gstates.push(NumericGState {
+            context,
+            host_registers,
+            device_flags,
+        });
+    }
+    let font_count = reader.var_u32()? as usize;
+    if font_count > bytes.len() {
+        return Err(CheckpointError(
+            "page snapshot font table is invalid".to_string(),
+        ));
+    }
+    let mut fonts = Vec::with_capacity(font_count);
+    for _ in 0..font_count {
+        let id = reader.var_u32()?;
+        let default_width = f32::from_bits(reader.u32()?);
+        let width_count = reader.var_u32()? as usize;
+        if width_count > bytes.len() {
+            return Err(CheckpointError(
+                "page snapshot font widths are invalid".to_string(),
+            ));
+        }
+        let mut widths = Vec::with_capacity(width_count);
+        for _ in 0..width_count {
+            widths.push(f32::from_bits(reader.u32()?));
+        }
+        fonts.push((id, FontMetrics::new(widths, default_width)));
+    }
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
             "trailing bytes in page snapshot".to_string(),
@@ -1208,6 +1299,11 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         host,
         gstates,
         context,
+        host_registers,
+        device_flags,
+        numeric_gstates,
+        host_commands,
+        fonts,
         pages_emitted,
         step_limit,
     })
@@ -1278,7 +1374,7 @@ impl JitPageState {
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 2;
+const CONTENT_VERSION: u8 = 5;
 
 /// Serializable page content for either execution target.
 ///
@@ -1298,6 +1394,10 @@ pub struct PageContent {
     mode: VmMode,
     program: Arc<PsProgram>,
     context: ContextRegisters,
+    host_registers: HostRegisters,
+    device_flags: u64,
+    fonts: Vec<(u32, FontMetrics)>,
+    images: Vec<(u32, ImageSpec)>,
     vm_snapshot: Option<PageSnapshot>,
     jit: Option<JitPageState>,
 }
@@ -1311,6 +1411,10 @@ impl PageContent {
             mode: vm.mode,
             program: Arc::clone(&vm.program),
             context: vm.context.clone(),
+            host_registers: vm.host_registers.clone(),
+            device_flags: vm.device_flags,
+            fonts: vm.fonts.clone(),
+            images: vm.images.clone(),
             vm_snapshot: Some(snapshot),
             jit: None,
         })
@@ -1326,12 +1430,16 @@ impl PageContent {
             mode: vm.mode,
             program: Arc::clone(&vm.program),
             context: vm.context.clone(),
+            host_registers: vm.host_registers.clone(),
+            device_flags: vm.device_flags,
+            fonts: vm.fonts.clone(),
+            images: vm.images.clone(),
             vm_snapshot: None,
             jit: None,
         }
     }
 
-    /// Builds a minimal VM page content from a page PS program and context.
+    /// Builds a minimal VM page content from an already compiled page program.
     pub fn from_page_program(
         program: Arc<PsProgram>,
         context: ContextRegisters,
@@ -1342,9 +1450,71 @@ impl PageContent {
             mode,
             program,
             context,
+            host_registers: HostRegisters::default(),
+            device_flags: 0,
+            fonts: Vec::new(),
+            images: Vec::new(),
             vm_snapshot: None,
             jit: None,
         }
+    }
+
+    /// Compiles one page's PostScript and builds minimal VM page content.
+    ///
+    /// The page program is parsed/compiled on its own (optionally optimized),
+    /// so the serialized content does not embed a document-wide IR.  This is
+    /// the default "context + page PS" page-jump form.
+    pub fn from_page_source(
+        source: &str,
+        context: ContextRegisters,
+        mode: VmMode,
+    ) -> Result<Self, CheckpointError> {
+        let tokens = super::parse_ps_program(source)
+            .map_err(|error| CheckpointError(format!("page PostScript parse: {error}")))?;
+        let program = Arc::new(crate::ps_ir::compile_tokens(&tokens).optimize());
+        Ok(Self::from_page_program(program, context, mode))
+    }
+
+    /// Compiles one page's PostScript with source spans (debug/JS bridge).
+    pub fn from_page_source_spanned(
+        source: &str,
+        context: ContextRegisters,
+        mode: VmMode,
+    ) -> Result<Self, CheckpointError> {
+        let (tokens, spans) = super::parse_ps_program_spanned(source)
+            .map_err(|error| CheckpointError(format!("page PostScript parse: {error}")))?;
+        let program =
+            Arc::new(crate::ps_ir::compile_tokens_with_spans(&tokens, Some(&spans)).optimize());
+        Ok(Self::from_page_program(program, context, mode))
+    }
+
+    /// Lowers a PDF content stream's path/state subset and builds minimal VM
+    /// page content.  Unsupported operators return an error so the caller can
+    /// keep the legacy interpreter for that page.
+    pub fn from_pdf_content(
+        data: &[u8],
+        context: ContextRegisters,
+        mode: VmMode,
+    ) -> Result<Self, CheckpointError> {
+        let program = super::compile_pdf_content(data, mode)
+            .map_err(|error| CheckpointError(format!("pdf content lowering: {error}")))?;
+        Ok(Self::from_page_program(program, context, mode))
+    }
+
+    /// Lowers a PDF content stream with host-resolved fonts and builds minimal
+    /// VM page content carrying the font table.
+    pub fn from_pdf_content_with_fonts<F>(
+        data: &[u8],
+        context: ContextRegisters,
+        mode: VmMode,
+        font_for: F,
+    ) -> Result<Self, CheckpointError>
+    where
+        F: Fn(&str) -> Option<(u32, FontMetrics)>,
+    {
+        let (program, fonts) = super::compile_pdf_content_with_fonts(data, mode, font_for)
+            .map_err(|error| CheckpointError(format!("pdf content lowering: {error}")))?;
+        Ok(Self::from_page_program(program, context, mode).with_fonts(fonts))
     }
 
     /// Builds a JIT-target page content from a shared program and JIT state.
@@ -1358,6 +1528,10 @@ impl PageContent {
             mode: VmMode::Type4,
             program,
             context,
+            host_registers: HostRegisters::default(),
+            device_flags: 0,
+            fonts: Vec::new(),
+            images: Vec::new(),
             vm_snapshot: None,
             jit: Some(state),
         }
@@ -1385,6 +1559,7 @@ impl PageContent {
     pub fn estimated_bytes(&self) -> usize {
         let program = self.program.encode().map(|bytes| bytes.len()).unwrap_or(0);
         let context = 1 + self.context.iter_set().count() * 4;
+        let host = 1 + self.host_registers.iter_set().count() * 4 + 8;
         let payload = match self.target {
             PageTarget::Vm => self
                 .vm_snapshot
@@ -1400,7 +1575,17 @@ impl PageContent {
                         .map_or(0, |bytes| 4 + bytes.len())
             }),
         };
-        6 + 1 + program + context + payload
+        let fonts = 4 + self
+            .fonts
+            .iter()
+            .map(|(_, metrics)| 4 + 4 + 4 + metrics.widths.len() * 4)
+            .sum::<usize>();
+        let images = 4 + self
+            .images
+            .iter()
+            .map(|(_, image)| 4 + 4 + 4 + 1 + 4 + image.data.len())
+            .sum::<usize>();
+        6 + 1 + 2 + program + context + host + fonts + images + payload
     }
 
     #[must_use]
@@ -1411,6 +1596,46 @@ impl PageContent {
     #[must_use]
     pub fn context(&self) -> &ContextRegisters {
         &self.context
+    }
+
+    #[must_use]
+    pub fn host_registers(&self) -> &HostRegisters {
+        &self.host_registers
+    }
+
+    #[must_use]
+    pub fn device_flags(&self) -> u64 {
+        self.device_flags
+    }
+
+    /// Replaces the numeric host-register bank/device flags (minimal content
+    /// builders can set page rendering state without a full VM snapshot).
+    pub fn with_host_context(mut self, host_registers: HostRegisters, device_flags: u64) -> Self {
+        self.host_registers = host_registers;
+        self.device_flags = device_flags;
+        self
+    }
+
+    /// Replaces the host font-metrics table carried by minimal content.
+    pub fn with_fonts(mut self, fonts: Vec<(u32, FontMetrics)>) -> Self {
+        self.fonts = fonts;
+        self
+    }
+
+    #[must_use]
+    pub fn fonts(&self) -> &[(u32, FontMetrics)] {
+        &self.fonts
+    }
+
+    /// Replaces the host image table carried by page content.
+    pub fn with_images(mut self, images: Vec<(u32, ImageSpec)>) -> Self {
+        self.images = images;
+        self
+    }
+
+    #[must_use]
+    pub fn images(&self) -> &[(u32, ImageSpec)] {
+        &self.images
     }
 
     #[must_use]
@@ -1429,7 +1654,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v2 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v5 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1439,6 +1664,25 @@ impl PageContent {
         out.push(self.mode as u8);
         put_bytes(&mut out, &self.program.encode()?)?;
         self.context.encode(&mut out);
+        self.host_registers.encode(&mut out);
+        put_var_u64(&mut out, self.device_flags);
+        put_var_len(&mut out, self.fonts.len())?;
+        for (id, metrics) in &self.fonts {
+            put_var_u32(&mut out, *id);
+            put_u32(&mut out, metrics.default_width.to_bits());
+            put_var_len(&mut out, metrics.widths.len())?;
+            for width in &metrics.widths {
+                put_u32(&mut out, width.to_bits());
+            }
+        }
+        put_var_len(&mut out, self.images.len())?;
+        for (id, image) in &self.images {
+            put_var_u32(&mut out, *id);
+            put_var_u32(&mut out, image.width);
+            put_var_u32(&mut out, image.height);
+            out.push(image.components);
+            put_bytes(&mut out, &image.data)?;
+        }
         match self.target {
             PageTarget::Vm => match &self.vm_snapshot {
                 Some(snapshot) => {
@@ -1466,7 +1710,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v2 page content blob.
+    /// Decodes a `PSPC` v5 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1497,6 +1741,53 @@ impl PageContent {
         };
         let program = Arc::new(PsProgram::decode(&reader.bytes()?)?);
         let context = ContextRegisters::decode(&mut reader)?;
+        let host_registers = HostRegisters::decode(&mut reader)?;
+        let device_flags = reader.var_u64()?;
+        let font_count = reader.var_u32()? as usize;
+        if font_count > bytes.len() {
+            return Err(CheckpointError(
+                "page content font table is invalid".to_string(),
+            ));
+        }
+        let mut fonts = Vec::with_capacity(font_count);
+        for _ in 0..font_count {
+            let id = reader.var_u32()?;
+            let default_width = f32::from_bits(reader.u32()?);
+            let width_count = reader.var_u32()? as usize;
+            if width_count > bytes.len() {
+                return Err(CheckpointError(
+                    "page content font widths are invalid".to_string(),
+                ));
+            }
+            let mut widths = Vec::with_capacity(width_count);
+            for _ in 0..width_count {
+                widths.push(f32::from_bits(reader.u32()?));
+            }
+            fonts.push((id, FontMetrics::new(widths, default_width)));
+        }
+        let image_count = reader.var_u32()? as usize;
+        if image_count > bytes.len() {
+            return Err(CheckpointError(
+                "page content image table is invalid".to_string(),
+            ));
+        }
+        let mut images = Vec::with_capacity(image_count);
+        for _ in 0..image_count {
+            let id = reader.var_u32()?;
+            let width = reader.var_u32()?;
+            let height = reader.var_u32()?;
+            let components = reader.u8()?;
+            let data = reader.bytes()?;
+            images.push((
+                id,
+                ImageSpec {
+                    width,
+                    height,
+                    components,
+                    data,
+                },
+            ));
+        }
         let (vm_snapshot, jit) = match target {
             PageTarget::Vm => {
                 let snapshot = if reader.u8()? != 0 {
@@ -1535,6 +1826,10 @@ impl PageContent {
             mode,
             program,
             context,
+            host_registers,
+            device_flags,
+            fonts,
+            images,
             vm_snapshot,
             jit,
         })
@@ -1557,23 +1852,26 @@ impl PageContent {
             vm.restore_page_snapshot(snapshot, Arc::clone(&self.program))?;
             vm.mode = self.mode;
             vm.context = self.context.clone();
+            vm.host_registers = self.host_registers.clone();
+            vm.device_flags = self.device_flags;
+            if !self.fonts.is_empty() {
+                vm.fonts = self.fonts.clone();
+            }
+            vm.images = self.images.clone();
             return Ok(());
         }
         vm.mode = self.mode;
-        vm.operands.clear();
-        vm.exec.clear();
-        vm.dicts.clear();
-        vm.dicts.push(PsDict::new());
-        vm.dict_bindings = 0;
-        vm.saves.clear();
-        vm.next_save = 1;
-        vm.gstates.clear();
+        vm.reset_for_page();
         vm.context = self.context.clone();
-        vm.pages_emitted = 0;
+        vm.host_registers = self.host_registers.clone();
+        vm.device_flags = self.device_flags;
+        vm.fonts = self.fonts.clone();
+        vm.images = self.images.clone();
         vm.debug_enabled = false;
         vm.sample_period = 0;
         vm.breakpoints.clear();
         vm.skip_breakpoint = None;
+        vm.clear_watchpoints();
         vm.debug = Default::default();
         vm.push_compiled(Arc::clone(&self.program));
         Ok(())

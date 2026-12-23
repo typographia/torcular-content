@@ -17,7 +17,13 @@ use std::sync::Arc;
 use super::interp::PsToken;
 use crate::ps_ir::{self, Inst, InstKind, OpCode, PsProgram, SourceSpan, TokenSpan};
 
+mod pdf;
 mod snapshot;
+pub use pdf::{
+    compile_pdf_content, compile_pdf_content_with_fonts, compile_pdf_content_with_resources,
+    lower_pdf_content_to_ps, lower_pdf_content_with_fonts, lower_pdf_content_with_resources,
+    pdf_page_content,
+};
 pub use snapshot::{JitPageState, PageContent, PageSnapshot, PageTarget, ProgramDigest};
 
 /// Execution mode for the VM.
@@ -49,6 +55,8 @@ pub enum StepOutcome {
     Executed,
     PageBoundary,
     Completed,
+    /// A watched context/host register changed during the step.
+    Breakpoint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +93,10 @@ pub enum ControlRegister {
     DebugEnabled,
     /// Sampling period in instructions (0 = off; requires DebugEnabled).
     SamplePeriod,
+    /// Pending numeric host commands (read-only count).
+    HostCommandCount,
+    /// Numeric device flags bitfield (read/write).
+    DeviceFlags,
 }
 
 /// Read-only debug registers.
@@ -232,10 +244,11 @@ pub struct ContextRegisters {
 
 impl Default for ContextRegisters {
     fn default() -> Self {
-        Self {
-            values: [0.0; CONTEXT_REGISTER_COUNT],
-            present: 0,
-        }
+        let mut values = [0.0; CONTEXT_REGISTER_COUNT];
+        // An unwritten CTM is the identity matrix, matching a fresh page.
+        values[ContextRegister::MatrixA.index()] = 1.0;
+        values[ContextRegister::MatrixD.index()] = 1.0;
+        Self { values, present: 0 }
     }
 }
 
@@ -293,7 +306,7 @@ impl ContextRegisters {
             ));
         }
         let mut registers = Self {
-            values: [0.0; CONTEXT_REGISTER_COUNT],
+            values: Self::default().values,
             present,
         };
         for register in ContextRegister::ALL {
@@ -304,6 +317,443 @@ impl ContextRegisters {
         Ok(registers)
     }
 }
+
+/// Numeric host/device register names.  These slots hold page-rendering state
+/// that is not part of the small page/device [`ContextRegister`] bank.  Hosts
+/// interact through numeric values only; no host struct or trait is required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum HostRegister {
+    LineCap = 0,
+    LineJoin,
+    DashCount,
+    Dash0,
+    Dash1,
+    Dash2,
+    Dash3,
+    Dash4,
+    Dash5,
+    Dash6,
+    Dash7,
+    FillColorSpace,
+    StrokeColorSpace,
+    TextFont,
+    TextSize,
+    TextLeading,
+    TextRise,
+    TextRenderMode,
+    TextCharSpacing,
+    TextWordSpacing,
+    TextHorizontalScale,
+    TextMatrixA,
+    TextMatrixB,
+    TextMatrixC,
+    TextMatrixD,
+    TextMatrixE,
+    TextMatrixF,
+    PathX,
+    PathY,
+    PathStartX,
+    PathStartY,
+    PathSubpathCount,
+    ClipX,
+    ClipY,
+    ClipWidth,
+    ClipHeight,
+    BlendMode,
+    SoftMask,
+    Overprint,
+    Flatness,
+    StrokeAdjust,
+    PageRotation,
+    DeviceDpi,
+    PageBoxX,
+    PageBoxY,
+    PageBoxWidth,
+    PageBoxHeight,
+    OutputIntent,
+    FillCyan,
+    FillMagenta,
+    FillYellow,
+    FillBlack,
+    StrokeCyan,
+    StrokeMagenta,
+    StrokeYellow,
+    StrokeBlack,
+}
+
+/// Number of slots in the numeric host/device register bank.
+pub const HOST_REGISTER_COUNT: usize = 56;
+
+/// Numeric colour-space codes stored in `fill_color_space`/`stroke_color_space`
+/// (matching PDF device-space component counts).
+pub const COLOR_SPACE_GRAY: f32 = 1.0;
+pub const COLOR_SPACE_RGB: f32 = 3.0;
+pub const COLOR_SPACE_CMYK: f32 = 4.0;
+
+impl HostRegister {
+    pub const ALL: [Self; HOST_REGISTER_COUNT] = [
+        Self::LineCap,
+        Self::LineJoin,
+        Self::DashCount,
+        Self::Dash0,
+        Self::Dash1,
+        Self::Dash2,
+        Self::Dash3,
+        Self::Dash4,
+        Self::Dash5,
+        Self::Dash6,
+        Self::Dash7,
+        Self::FillColorSpace,
+        Self::StrokeColorSpace,
+        Self::TextFont,
+        Self::TextSize,
+        Self::TextLeading,
+        Self::TextRise,
+        Self::TextRenderMode,
+        Self::TextCharSpacing,
+        Self::TextWordSpacing,
+        Self::TextHorizontalScale,
+        Self::TextMatrixA,
+        Self::TextMatrixB,
+        Self::TextMatrixC,
+        Self::TextMatrixD,
+        Self::TextMatrixE,
+        Self::TextMatrixF,
+        Self::PathX,
+        Self::PathY,
+        Self::PathStartX,
+        Self::PathStartY,
+        Self::PathSubpathCount,
+        Self::ClipX,
+        Self::ClipY,
+        Self::ClipWidth,
+        Self::ClipHeight,
+        Self::BlendMode,
+        Self::SoftMask,
+        Self::Overprint,
+        Self::Flatness,
+        Self::StrokeAdjust,
+        Self::PageRotation,
+        Self::DeviceDpi,
+        Self::PageBoxX,
+        Self::PageBoxY,
+        Self::PageBoxWidth,
+        Self::PageBoxHeight,
+        Self::OutputIntent,
+        Self::FillCyan,
+        Self::FillMagenta,
+        Self::FillYellow,
+        Self::FillBlack,
+        Self::StrokeCyan,
+        Self::StrokeMagenta,
+        Self::StrokeYellow,
+        Self::StrokeBlack,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LineCap => "line_cap",
+            Self::LineJoin => "line_join",
+            Self::DashCount => "dash_count",
+            Self::Dash0 => "dash_0",
+            Self::Dash1 => "dash_1",
+            Self::Dash2 => "dash_2",
+            Self::Dash3 => "dash_3",
+            Self::Dash4 => "dash_4",
+            Self::Dash5 => "dash_5",
+            Self::Dash6 => "dash_6",
+            Self::Dash7 => "dash_7",
+            Self::FillColorSpace => "fill_color_space",
+            Self::StrokeColorSpace => "stroke_color_space",
+            Self::TextFont => "text_font",
+            Self::TextSize => "text_size",
+            Self::TextLeading => "text_leading",
+            Self::TextRise => "text_rise",
+            Self::TextRenderMode => "text_render_mode",
+            Self::TextCharSpacing => "text_char_spacing",
+            Self::TextWordSpacing => "text_word_spacing",
+            Self::TextHorizontalScale => "text_horizontal_scale",
+            Self::TextMatrixA => "text_matrix_a",
+            Self::TextMatrixB => "text_matrix_b",
+            Self::TextMatrixC => "text_matrix_c",
+            Self::TextMatrixD => "text_matrix_d",
+            Self::TextMatrixE => "text_matrix_e",
+            Self::TextMatrixF => "text_matrix_f",
+            Self::PathX => "path_x",
+            Self::PathY => "path_y",
+            Self::PathStartX => "path_start_x",
+            Self::PathStartY => "path_start_y",
+            Self::PathSubpathCount => "path_subpath_count",
+            Self::ClipX => "clip_x",
+            Self::ClipY => "clip_y",
+            Self::ClipWidth => "clip_width",
+            Self::ClipHeight => "clip_height",
+            Self::BlendMode => "blend_mode",
+            Self::SoftMask => "soft_mask",
+            Self::Overprint => "overprint",
+            Self::Flatness => "flatness",
+            Self::StrokeAdjust => "stroke_adjust",
+            Self::PageRotation => "page_rotation",
+            Self::DeviceDpi => "device_dpi",
+            Self::PageBoxX => "page_box_x",
+            Self::PageBoxY => "page_box_y",
+            Self::PageBoxWidth => "page_box_width",
+            Self::PageBoxHeight => "page_box_height",
+            Self::OutputIntent => "output_intent",
+            Self::FillCyan => "fill_cyan",
+            Self::FillMagenta => "fill_magenta",
+            Self::FillYellow => "fill_yellow",
+            Self::FillBlack => "fill_black",
+            Self::StrokeCyan => "stroke_cyan",
+            Self::StrokeMagenta => "stroke_magenta",
+            Self::StrokeYellow => "stroke_yellow",
+            Self::StrokeBlack => "stroke_black",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|register| register.name() == name)
+    }
+}
+
+/// Fixed-size numeric host/device register bank with a presence mask.  Only
+/// written slots are serialized, matching [`ContextRegisters`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRegisters {
+    values: [f32; HOST_REGISTER_COUNT],
+    present: u64,
+}
+
+impl Default for HostRegisters {
+    fn default() -> Self {
+        Self {
+            values: [0.0; HOST_REGISTER_COUNT],
+            present: 0,
+        }
+    }
+}
+
+impl HostRegisters {
+    #[must_use]
+    pub fn read(&self, register: HostRegister) -> f32 {
+        self.values[register.index()]
+    }
+
+    pub fn write(&mut self, register: HostRegister, value: f32) {
+        self.values[register.index()] = value;
+        self.present |= 1u64 << register.index();
+    }
+
+    #[must_use]
+    pub fn is_set(&self, register: HostRegister) -> bool {
+        self.present & (1u64 << register.index()) != 0
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[must_use]
+    pub fn present_mask(&self) -> u64 {
+        self.present
+    }
+
+    pub fn iter_set(&self) -> impl Iterator<Item = (HostRegister, f32)> + '_ {
+        HostRegister::ALL
+            .into_iter()
+            .filter(|register| self.is_set(*register))
+            .map(|register| (register, self.read(register)))
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_var_u64(out, self.present);
+        for (_, value) in self.iter_set() {
+            put_u32(out, value.to_bits());
+        }
+    }
+
+    fn decode(reader: &mut CpReader<'_>) -> Result<Self, CheckpointError> {
+        let present = reader.var_u64()?;
+        let allowed = if HOST_REGISTER_COUNT == 64 {
+            u64::MAX
+        } else {
+            (1u64 << HOST_REGISTER_COUNT) - 1
+        };
+        if present & !allowed != 0 {
+            return Err(CheckpointError(
+                "host register mask has unknown bits".to_string(),
+            ));
+        }
+        let mut registers = Self {
+            values: [0.0; HOST_REGISTER_COUNT],
+            present,
+        };
+        for register in HostRegister::ALL {
+            if registers.is_set(register) {
+                registers.values[register.index()] = f32::from_bits(reader.u32()?);
+            }
+        }
+        Ok(registers)
+    }
+}
+
+/// Numeric opcode IDs for the host-command protocol.  Values are part of the
+/// serialized command stream; append new opcodes at the end.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostCommandOpcode {
+    MoveTo = 0,
+    LineTo,
+    CurveTo,
+    ClosePath,
+    Rect,
+    NewPath,
+    Fill,
+    Eofill,
+    Stroke,
+    Clip,
+    BeginText,
+    EndText,
+    ShowText,
+    ShowImage,
+    SetFont,
+    SetTextMatrix,
+    SetPageDevice,
+    ShowPage,
+    Concat,
+    Eoclip,
+}
+
+impl HostCommandOpcode {
+    pub const ALL: [Self; 20] = [
+        Self::MoveTo,
+        Self::LineTo,
+        Self::CurveTo,
+        Self::ClosePath,
+        Self::Rect,
+        Self::NewPath,
+        Self::Fill,
+        Self::Eofill,
+        Self::Stroke,
+        Self::Clip,
+        Self::BeginText,
+        Self::EndText,
+        Self::ShowText,
+        Self::ShowImage,
+        Self::SetFont,
+        Self::SetTextMatrix,
+        Self::SetPageDevice,
+        Self::ShowPage,
+        Self::Concat,
+        Self::Eoclip,
+    ];
+
+    pub fn from_u16(value: u16) -> Option<Self> {
+        Some(match value {
+            0 => Self::MoveTo,
+            1 => Self::LineTo,
+            2 => Self::CurveTo,
+            3 => Self::ClosePath,
+            4 => Self::Rect,
+            5 => Self::NewPath,
+            6 => Self::Fill,
+            7 => Self::Eofill,
+            8 => Self::Stroke,
+            9 => Self::Clip,
+            10 => Self::BeginText,
+            11 => Self::EndText,
+            12 => Self::ShowText,
+            13 => Self::ShowImage,
+            14 => Self::SetFont,
+            15 => Self::SetTextMatrix,
+            16 => Self::SetPageDevice,
+            17 => Self::ShowPage,
+            18 => Self::Concat,
+            19 => Self::Eoclip,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MoveTo => "moveto",
+            Self::LineTo => "lineto",
+            Self::CurveTo => "curveto",
+            Self::ClosePath => "closepath",
+            Self::Rect => "rect",
+            Self::NewPath => "newpath",
+            Self::Fill => "fill",
+            Self::Eofill => "eofill",
+            Self::Stroke => "stroke",
+            Self::Clip => "clip",
+            Self::BeginText => "begin_text",
+            Self::EndText => "end_text",
+            Self::ShowText => "show_text",
+            Self::ShowImage => "show_image",
+            Self::SetFont => "set_font",
+            Self::SetTextMatrix => "set_text_matrix",
+            Self::SetPageDevice => "set_page_device",
+            Self::ShowPage => "showpage",
+            Self::Concat => "concat",
+            Self::Eoclip => "eoclip",
+        }
+    }
+}
+
+/// Numeric command slots carried by a host command.  Unused trailing slots are
+/// zero.
+pub const HOST_COMMAND_ARGS: usize = 8;
+
+/// One numeric host command (opcode + fixed argument slots).  The VM emits a
+/// bounded queue of these instead of calling host code; the host drains and
+/// interprets them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostCommand {
+    pub opcode: u16,
+    pub args: [f32; HOST_COMMAND_ARGS],
+}
+
+impl HostCommand {
+    #[must_use]
+    pub fn new(opcode: HostCommandOpcode, args: &[f32]) -> Self {
+        let mut slots = [0.0; HOST_COMMAND_ARGS];
+        for (index, value) in args.iter().take(HOST_COMMAND_ARGS).enumerate() {
+            slots[index] = *value;
+        }
+        Self {
+            opcode: opcode as u16,
+            args: slots,
+        }
+    }
+
+    #[must_use]
+    pub fn from_raw(opcode: u16, args: [f32; HOST_COMMAND_ARGS]) -> Self {
+        Self { opcode, args }
+    }
+
+    #[must_use]
+    pub fn opcode_name(&self) -> Option<&'static str> {
+        HostCommandOpcode::from_u16(self.opcode).map(HostCommandOpcode::name)
+    }
+}
+
+/// Maximum queued host commands before the VM reports a limit error.
+pub const HOST_COMMAND_LIMIT: usize = 65_536;
 
 /// Maximum retained execution-trace entries (fixed ring buffer, no hot-path
 /// allocation).
@@ -643,6 +1093,11 @@ pub struct VmCheckpoint<G = ()> {
     host: G,
     gstates: Vec<G>,
     context: ContextRegisters,
+    host_registers: HostRegisters,
+    device_flags: u64,
+    numeric_gstates: Vec<NumericGState>,
+    host_commands: Vec<HostCommand>,
+    fonts: Vec<(u32, FontMetrics)>,
     pages_emitted: u32,
     step_limit: u64,
     debug_enabled: bool,
@@ -673,6 +1128,11 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             host: self.host.clone(),
             gstates: self.gstates.clone(),
             context: self.context.clone(),
+            host_registers: self.host_registers.clone(),
+            device_flags: self.device_flags,
+            numeric_gstates: self.numeric_gstates.clone(),
+            host_commands: self.host_commands.clone(),
+            fonts: self.fonts.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
             debug_enabled: self.debug_enabled,
@@ -731,6 +1191,23 @@ impl<G: Clone> VmCheckpoint<G> {
             + dicts
             + saves
             + self.context.estimated_bytes()
+            + self.host_registers.estimated_bytes()
+            + self
+                .numeric_gstates
+                .len()
+                .saturating_mul(std::mem::size_of::<NumericGState>())
+            + self
+                .host_commands
+                .len()
+                .saturating_mul(std::mem::size_of::<HostCommand>())
+            + self
+                .fonts
+                .iter()
+                .map(|(_, metrics)| {
+                    std::mem::size_of::<(u32, FontMetrics)>()
+                        + metrics.widths.len() * std::mem::size_of::<f32>()
+                })
+                .sum::<usize>()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
     }
 }
@@ -840,6 +1317,87 @@ impl<G: Clone> Default for CheckpointCache<G> {
     }
 }
 
+/// Numeric part of one gsave entry (context registers + host registers +
+/// device flags).  Kept separate from the opaque `G` host payload so numeric
+/// state survives without host coupling.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NumericGState {
+    pub context: ContextRegisters,
+    pub host_registers: HostRegisters,
+    pub device_flags: u64,
+}
+
+/// Glyph advance metrics for one host-registered font.  Advances are in text
+/// space units at font size 1 (simple 1-byte encoding); [`Self::width`]
+/// returns `default_width` for codes outside the table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FontMetrics {
+    pub widths: Vec<f32>,
+    pub default_width: f32,
+}
+
+impl FontMetrics {
+    #[must_use]
+    pub fn new(widths: Vec<f32>, default_width: f32) -> Self {
+        Self {
+            widths,
+            default_width,
+        }
+    }
+
+    #[must_use]
+    pub fn width(&self, code: u16) -> f32 {
+        self.widths
+            .get(code as usize)
+            .copied()
+            .unwrap_or(self.default_width)
+    }
+}
+
+fn collect_dict_save_ids(dict: &PsDict, live: &mut Vec<u32>, visited: &mut Vec<usize>) {
+    let identity = dict.identity();
+    if visited.contains(&identity) {
+        return;
+    }
+    visited.push(identity);
+    for value in dict.0.borrow().values() {
+        collect_save_ids(value, live, visited);
+    }
+}
+
+fn collect_save_ids(value: &Value, live: &mut Vec<u32>, visited: &mut Vec<usize>) {
+    match value {
+        Value::Save(id) => {
+            if !live.contains(id) {
+                live.push(*id);
+            }
+        }
+        Value::Array(values) => {
+            let identity = Arc::as_ptr(values) as usize;
+            if visited.contains(&identity) {
+                return;
+            }
+            visited.push(identity);
+            for value in values.borrow().iter() {
+                collect_save_ids(value, live, visited);
+            }
+        }
+        Value::Dict(dict) => collect_dict_save_ids(dict, live, visited),
+        _ => {}
+    }
+}
+
+/// Host-supplied image samples for a numeric image id.  The caller decodes
+/// PDF filter chains before registering; `data` is row-major packed samples
+/// (`components` bytes per pixel, 8-bit).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageSpec {
+    pub width: u32,
+    pub height: u32,
+    pub components: u8,
+    pub data: Vec<u8>,
+}
+
 /// Explicit PostScript-style VM.  `G` is the host graphics/device state that
 /// travels with every checkpoint (Type 4 uses `()`).
 #[derive(Clone, Debug)]
@@ -856,12 +1414,22 @@ pub struct Vm<G = ()> {
     host: G,
     gstates: Vec<G>,
     context: ContextRegisters,
+    host_registers: HostRegisters,
+    device_flags: u64,
+    numeric_gstates: Vec<NumericGState>,
+    host_commands: Vec<HostCommand>,
+    fonts: Vec<(u32, FontMetrics)>,
+    images: Vec<(u32, ImageSpec)>,
     pages_emitted: u32,
     step_limit: u64,
     debug_enabled: bool,
     sample_period: u32,
     breakpoints: Vec<u64>,
     skip_breakpoint: Option<u64>,
+    watch_context: u32,
+    watch_host: u64,
+    watch_context_values: [f32; CONTEXT_REGISTER_COUNT],
+    watch_host_values: [f32; HOST_REGISTER_COUNT],
     debug: DebugRegisters,
 }
 
@@ -894,12 +1462,22 @@ impl<G: Clone> Vm<G> {
             host,
             gstates: Vec::new(),
             context: ContextRegisters::default(),
+            host_registers: HostRegisters::default(),
+            device_flags: 0,
+            numeric_gstates: Vec::new(),
+            host_commands: Vec::new(),
+            fonts: Vec::new(),
+            images: Vec::new(),
             pages_emitted: 0,
             step_limit: 10_000_000,
             debug_enabled: false,
             sample_period: 0,
             breakpoints: Vec::new(),
             skip_breakpoint: None,
+            watch_context: 0,
+            watch_host: 0,
+            watch_context_values: [0.0; CONTEXT_REGISTER_COUNT],
+            watch_host_values: [0.0; HOST_REGISTER_COUNT],
             debug: DebugRegisters::default(),
         }
     }
@@ -946,6 +1524,174 @@ impl<G: Clone> Vm<G> {
         &self.context
     }
 
+    /// Reads one numeric host/device register.
+    #[must_use]
+    pub fn read_host(&self, register: HostRegister) -> f32 {
+        self.host_registers.read(register)
+    }
+
+    /// Writes one numeric host/device register; serialized with checkpoints
+    /// and page snapshots.
+    pub fn write_host(&mut self, register: HostRegister, value: f32) {
+        self.host_registers.write(register, value);
+    }
+
+    pub fn clear_host(&mut self) {
+        self.host_registers.reset();
+    }
+
+    #[must_use]
+    pub fn host_registers(&self) -> &HostRegisters {
+        &self.host_registers
+    }
+
+    #[must_use]
+    pub fn device_flags(&self) -> u64 {
+        self.device_flags
+    }
+
+    pub fn set_device_flags(&mut self, flags: u64) {
+        self.device_flags = flags;
+    }
+
+    #[must_use]
+    pub fn host_command_count(&self) -> usize {
+        self.host_commands.len()
+    }
+
+    #[must_use]
+    pub fn host_commands(&self) -> &[HostCommand] {
+        &self.host_commands
+    }
+
+    /// Drains pending numeric host commands, returning the old buffer.
+    pub fn take_host_commands(&mut self) -> Vec<HostCommand> {
+        std::mem::take(&mut self.host_commands)
+    }
+
+    /// Drains pending numeric host commands into `out`, preserving `out`'s
+    /// allocation for hot-path page rendering.
+    pub fn drain_host_commands(&mut self, out: &mut Vec<HostCommand>) {
+        out.append(&mut self.host_commands);
+    }
+
+    /// Emits one numeric host command; bounded by [`HOST_COMMAND_LIMIT`].
+    pub fn emit_host_command(
+        &mut self,
+        opcode: HostCommandOpcode,
+        args: &[f32],
+    ) -> Result<(), VmError> {
+        self.emit_host_command_raw(HostCommand::new(opcode, args))
+    }
+
+    /// Emits one raw numeric host command; bounded by
+    /// [`HOST_COMMAND_LIMIT`].
+    pub fn emit_host_command_raw(&mut self, command: HostCommand) -> Result<(), VmError> {
+        if self.host_commands.len() >= HOST_COMMAND_LIMIT {
+            return Err(VmError::LimitExceeded);
+        }
+        self.host_commands.push(command);
+        Ok(())
+    }
+
+    /// Number of live `save` frames (for diagnostics/tests).
+    #[must_use]
+    pub fn save_frame_count(&self) -> usize {
+        self.saves.len()
+    }
+
+    /// Reclaims save frames that no reachable save object can restore.
+    ///
+    /// Save objects are ordinary values: a frame whose id is not reachable
+    /// from the operand/dictionary/execution graph can never be a restore
+    /// target.  Frames before the earliest reachable save are dropped; dict
+    /// snapshots of unreachable later frames are released while their undo
+    /// logs stay (they are still needed to restore to an earlier live frame).
+    pub fn gc_saves(&mut self) {
+        let mut live = Vec::new();
+        let mut visited = Vec::new();
+        for value in &self.operands {
+            collect_save_ids(value, &mut live, &mut visited);
+        }
+        for dict in &self.dicts {
+            collect_dict_save_ids(dict, &mut live, &mut visited);
+        }
+        for frame in &self.exec {
+            if let ExecFrame::Forall { items, .. } = frame {
+                for item in items.iter() {
+                    collect_save_ids(item, &mut live, &mut visited);
+                }
+            }
+        }
+        let Some(position) = self.saves.iter().position(|frame| live.contains(&frame.id)) else {
+            self.saves.clear();
+            self.saves.shrink_to_fit();
+            return;
+        };
+        if position > 0 {
+            self.saves.drain(0..position);
+            self.saves.shrink_to_fit();
+        }
+        for frame in &mut self.saves {
+            if !live.contains(&frame.id) {
+                frame.dicts.clear();
+                frame.dicts.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Registers or replaces host-supplied glyph metrics for a numeric font id.
+    pub fn define_font(&mut self, font_id: u32, metrics: FontMetrics) {
+        match self.fonts.binary_search_by_key(&font_id, |(id, _)| *id) {
+            Ok(index) => self.fonts[index].1 = metrics,
+            Err(index) => self.fonts.insert(index, (font_id, metrics)),
+        }
+    }
+
+    pub fn remove_font(&mut self, font_id: u32) {
+        if let Ok(index) = self.fonts.binary_search_by_key(&font_id, |(id, _)| *id) {
+            self.fonts.remove(index);
+        }
+    }
+
+    #[must_use]
+    pub fn font_metrics(&self, font_id: u32) -> Option<&FontMetrics> {
+        self.fonts
+            .binary_search_by_key(&font_id, |(id, _)| *id)
+            .ok()
+            .map(|index| &self.fonts[index].1)
+    }
+
+    pub fn clear_fonts(&mut self) {
+        self.fonts.clear();
+    }
+
+    /// Registers or replaces host-supplied image samples for a numeric id.
+    pub fn define_image(&mut self, image_id: u32, image: ImageSpec) {
+        match self.images.binary_search_by_key(&image_id, |(id, _)| *id) {
+            Ok(index) => self.images[index].1 = image,
+            Err(index) => self.images.insert(index, (image_id, image)),
+        }
+    }
+
+    pub fn remove_image(&mut self, image_id: u32) {
+        if let Ok(index) = self.images.binary_search_by_key(&image_id, |(id, _)| *id) {
+            self.images.remove(index);
+        }
+    }
+
+    #[must_use]
+    pub fn image_spec(&self, image_id: u32) -> Option<&ImageSpec> {
+        self.images
+            .binary_search_by_key(&image_id, |(id, _)| *id)
+            .ok()
+            .map(|index| &self.images[index].1)
+    }
+
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+    }
+
     pub fn push(&mut self, value: Value) {
         self.operands.push(value);
     }
@@ -959,6 +1705,8 @@ impl<G: Clone> Vm<G> {
             ControlRegister::StepLimit => self.step_limit,
             ControlRegister::DebugEnabled => u64::from(self.debug_enabled),
             ControlRegister::SamplePeriod => u64::from(self.sample_period),
+            ControlRegister::HostCommandCount => self.host_commands.len() as u64,
+            ControlRegister::DeviceFlags => self.device_flags,
         }
     }
 
@@ -969,6 +1717,12 @@ impl<G: Clone> Vm<G> {
             ControlRegister::SamplePeriod => {
                 self.sample_period = u32::try_from(value).unwrap_or(u32::MAX)
             }
+            ControlRegister::HostCommandCount => {
+                return Err(VmError::TypeMismatch(
+                    "host_command_count is read-only".to_string(),
+                ))
+            }
+            ControlRegister::DeviceFlags => self.device_flags = value,
         }
         Ok(())
     }
@@ -1085,6 +1839,81 @@ impl<G: Clone> Vm<G> {
             .collect()
     }
 
+    /// Watches a context register; `run`/`step` stop after an instruction
+    /// changes it.  Watchpoints are control-plane state (not serialized).
+    pub fn set_context_watchpoint(&mut self, register: ContextRegister) {
+        self.watch_context |= 1u32 << register.index();
+        self.watch_context_values[register.index()] = self.context.read(register);
+    }
+
+    pub fn clear_context_watchpoint(&mut self, register: ContextRegister) {
+        self.watch_context &= !(1u32 << register.index());
+    }
+
+    /// Watches a host register; `run`/`step` stop after an instruction
+    /// changes it.
+    pub fn set_host_watchpoint(&mut self, register: HostRegister) {
+        self.watch_host |= 1u64 << register.index();
+        self.watch_host_values[register.index()] = self.host_registers.read(register);
+    }
+
+    pub fn clear_host_watchpoint(&mut self, register: HostRegister) {
+        self.watch_host &= !(1u64 << register.index());
+    }
+
+    pub fn clear_watchpoints(&mut self) {
+        self.watch_context = 0;
+        self.watch_host = 0;
+    }
+
+    #[must_use]
+    pub fn context_watchpoints(&self) -> u32 {
+        self.watch_context
+    }
+
+    #[must_use]
+    pub fn host_watchpoints(&self) -> u64 {
+        self.watch_host
+    }
+
+    fn refresh_watch_baseline(&mut self) {
+        for register in ContextRegister::ALL {
+            if self.watch_context & (1u32 << register.index()) != 0 {
+                self.watch_context_values[register.index()] = self.context.read(register);
+            }
+        }
+        for register in HostRegister::ALL {
+            if self.watch_host & (1u64 << register.index()) != 0 {
+                self.watch_host_values[register.index()] = self.host_registers.read(register);
+            }
+        }
+    }
+
+    fn watch_changed(&mut self) -> bool {
+        let mut changed = false;
+        for register in ContextRegister::ALL {
+            let index = register.index();
+            if self.watch_context & (1u32 << index) != 0 {
+                let value = self.context.read(register);
+                if value.to_bits() != self.watch_context_values[index].to_bits() {
+                    self.watch_context_values[index] = value;
+                    changed = true;
+                }
+            }
+        }
+        for register in HostRegister::ALL {
+            let index = register.index();
+            if self.watch_host & (1u64 << index) != 0 {
+                let value = self.host_registers.read(register);
+                if value.to_bits() != self.watch_host_values[index].to_bits() {
+                    self.watch_host_values[index] = value;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Compiles and pushes a program onto the execution stack.
     pub fn push_program(&mut self, tokens: &[PsToken]) {
         let program = compile_program(tokens);
@@ -1140,6 +1969,11 @@ impl<G: Clone> Vm<G> {
             host: self.host.clone(),
             gstates: self.gstates.clone(),
             context: self.context.clone(),
+            host_registers: self.host_registers.clone(),
+            device_flags: self.device_flags,
+            numeric_gstates: self.numeric_gstates.clone(),
+            host_commands: self.host_commands.clone(),
+            fonts: self.fonts.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
             debug_enabled: self.debug_enabled,
@@ -1162,6 +1996,11 @@ impl<G: Clone> Vm<G> {
         self.host = checkpoint.host;
         self.gstates = checkpoint.gstates;
         self.context = checkpoint.context;
+        self.host_registers = checkpoint.host_registers;
+        self.device_flags = checkpoint.device_flags;
+        self.numeric_gstates = checkpoint.numeric_gstates;
+        self.host_commands = checkpoint.host_commands;
+        self.fonts = checkpoint.fonts;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
         self.debug_enabled = checkpoint.debug_enabled;
@@ -1184,6 +2023,7 @@ impl<G: Clone> Vm<G> {
     /// instructions.
     pub fn run_limited(&mut self, limit: u64) -> Result<RunOutcome, VmError> {
         let mut steps = 0u64;
+        self.refresh_watch_baseline();
         loop {
             if steps >= limit {
                 return Err(VmError::LimitExceeded);
@@ -1213,20 +2053,26 @@ impl<G: Clone> Vm<G> {
             if self.execute_fetched(inst)? {
                 return Ok(RunOutcome::PageBoundary);
             }
+            if (self.watch_context != 0 || self.watch_host != 0) && self.watch_changed() {
+                return Ok(RunOutcome::Breakpoint);
+            }
         }
     }
 
-    /// Executes exactly one instruction (ignoring breakpoints).
+    /// Executes exactly one instruction (ignoring PC breakpoints).
     pub fn step(&mut self) -> Result<StepOutcome, VmError> {
         self.skip_breakpoint = None;
+        self.refresh_watch_baseline();
         let Some(inst) = self.next_inst() else {
             return Ok(StepOutcome::Completed);
         };
         if self.execute_fetched(inst)? {
-            Ok(StepOutcome::PageBoundary)
-        } else {
-            Ok(StepOutcome::Executed)
+            return Ok(StepOutcome::PageBoundary);
         }
+        if (self.watch_context != 0 || self.watch_host != 0) && self.watch_changed() {
+            return Ok(StepOutcome::Breakpoint);
+        }
+        Ok(StepOutcome::Executed)
     }
 
     fn rewind_current(&mut self) {
@@ -1494,6 +2340,12 @@ impl<G: Clone> Vm<G> {
                 return self.push_or_exec(value);
             }
         }
+        if name == "showimageid" {
+            return self.execute_show_image();
+        }
+        if let Some(op) = OpCode::from_name(name) {
+            return self.execute_op(op);
+        }
         if self.mode == VmMode::Type4 {
             Ok(false)
         } else {
@@ -1515,6 +2367,21 @@ impl<G: Clone> Vm<G> {
         } else {
             Err(VmError::Undefined(name.to_string()))
         }
+    }
+
+    fn execute_show_image(&mut self) -> Result<bool, VmError> {
+        let image_id = self.pop_number("showimageid")?.max(0.0).trunc() as u32;
+        let a = self.read_context(ContextRegister::MatrixA);
+        let b = self.read_context(ContextRegister::MatrixB);
+        let c = self.read_context(ContextRegister::MatrixC);
+        let d = self.read_context(ContextRegister::MatrixD);
+        let e = self.read_context(ContextRegister::MatrixE);
+        let f = self.read_context(ContextRegister::MatrixF);
+        self.emit_host_command(
+            HostCommandOpcode::ShowImage,
+            &[image_id as f32, a, b, c, d, e, f, 0.0],
+        )?;
+        Ok(false)
     }
 
     fn push_or_exec(&mut self, value: Value) -> Result<bool, VmError> {
@@ -2125,6 +2992,7 @@ impl<G: Clone> Vm<G> {
                 if self.debug_enabled {
                     self.debug.showpages = self.debug.showpages.saturating_add(1);
                 }
+                self.emit_host_command(HostCommandOpcode::ShowPage, &[self.pages_emitted as f32])?;
                 return Ok(true);
             }
             OpCode::Count => {
@@ -2214,16 +3082,497 @@ impl<G: Clone> Vm<G> {
                 let values = vec![Value::Null; count.min(65536)];
                 self.operands.push(Value::array(values));
             }
-            OpCode::Gsave => self.gstates.push(self.host.clone()),
+            OpCode::Gsave => {
+                self.gstates.push(self.host.clone());
+                self.numeric_gstates.push(NumericGState {
+                    context: self.context.clone(),
+                    host_registers: self.host_registers.clone(),
+                    device_flags: self.device_flags,
+                });
+            }
             OpCode::Grestore => {
                 if let Some(host) = self.gstates.pop() {
                     self.host = host;
+                    if let Some(numeric) = self.numeric_gstates.pop() {
+                        self.context = numeric.context;
+                        self.host_registers = numeric.host_registers;
+                        self.device_flags = numeric.device_flags;
+                    }
                 } else if self.mode != VmMode::Type4 {
                     return Err(VmError::StackUnderflow(operator.to_string()));
                 }
             }
+            OpCode::SetLineWidth => {
+                let value = self.pop_number(operator)?;
+                self.write_context(ContextRegister::LineWidth, value);
+            }
+            OpCode::SetMiterLimit => {
+                let value = self.pop_number(operator)?;
+                self.write_context(ContextRegister::MiterLimit, value);
+            }
+            OpCode::SetLineCap => {
+                let value = self.pop_number(operator)?;
+                self.write_host(HostRegister::LineCap, value);
+            }
+            OpCode::SetLineJoin => {
+                let value = self.pop_number(operator)?;
+                self.write_host(HostRegister::LineJoin, value);
+            }
+            OpCode::SetFlat => {
+                let value = self.pop_number(operator)?;
+                self.write_host(HostRegister::Flatness, value);
+            }
+            OpCode::SetStrokeAdjust => {
+                let value = f32::from(u8::from(self.pop_bool(operator)?));
+                self.write_host(HostRegister::StrokeAdjust, value);
+            }
+            OpCode::SetOverprint => {
+                let value = f32::from(u8::from(self.pop_bool(operator)?));
+                self.write_host(HostRegister::Overprint, value);
+            }
+            OpCode::SetGray => {
+                let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
+                self.write_context(ContextRegister::FillRed, gray);
+                self.write_context(ContextRegister::FillGreen, gray);
+                self.write_context(ContextRegister::FillBlue, gray);
+                self.write_context(ContextRegister::StrokeRed, gray);
+                self.write_context(ContextRegister::StrokeGreen, gray);
+                self.write_context(ContextRegister::StrokeBlue, gray);
+                self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_GRAY);
+                self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_GRAY);
+            }
+            OpCode::SetRgbColor => {
+                let blue = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let green = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let red = self.pop_number(operator)?.clamp(0.0, 1.0);
+                self.write_context(ContextRegister::FillRed, red);
+                self.write_context(ContextRegister::FillGreen, green);
+                self.write_context(ContextRegister::FillBlue, blue);
+                self.write_context(ContextRegister::StrokeRed, red);
+                self.write_context(ContextRegister::StrokeGreen, green);
+                self.write_context(ContextRegister::StrokeBlue, blue);
+                self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_RGB);
+                self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_RGB);
+            }
+            OpCode::NewPath => {
+                self.write_host(HostRegister::PathX, 0.0);
+                self.write_host(HostRegister::PathY, 0.0);
+                self.write_host(HostRegister::PathStartX, 0.0);
+                self.write_host(HostRegister::PathStartY, 0.0);
+                self.write_host(HostRegister::PathSubpathCount, 0.0);
+                self.emit_host_command(HostCommandOpcode::NewPath, &[])?;
+            }
+            OpCode::MoveTo => {
+                let y = self.pop_number(operator)?;
+                let x = self.pop_number(operator)?;
+                self.write_host(HostRegister::PathX, x);
+                self.write_host(HostRegister::PathY, y);
+                self.write_host(HostRegister::PathStartX, x);
+                self.write_host(HostRegister::PathStartY, y);
+                let count = self.read_host(HostRegister::PathSubpathCount) + 1.0;
+                self.write_host(HostRegister::PathSubpathCount, count);
+                self.emit_host_command(HostCommandOpcode::MoveTo, &[x, y])?;
+            }
+            OpCode::LineTo => {
+                let y = self.pop_number(operator)?;
+                let x = self.pop_number(operator)?;
+                self.write_host(HostRegister::PathX, x);
+                self.write_host(HostRegister::PathY, y);
+                self.emit_host_command(HostCommandOpcode::LineTo, &[x, y])?;
+            }
+            OpCode::CurveTo => {
+                let y3 = self.pop_number(operator)?;
+                let x3 = self.pop_number(operator)?;
+                let y2 = self.pop_number(operator)?;
+                let x2 = self.pop_number(operator)?;
+                let y1 = self.pop_number(operator)?;
+                let x1 = self.pop_number(operator)?;
+                self.write_host(HostRegister::PathX, x3);
+                self.write_host(HostRegister::PathY, y3);
+                self.emit_host_command(HostCommandOpcode::CurveTo, &[x1, y1, x2, y2, x3, y3])?;
+            }
+            OpCode::ClosePath => {
+                let start_x = self.read_host(HostRegister::PathStartX);
+                let start_y = self.read_host(HostRegister::PathStartY);
+                self.write_host(HostRegister::PathX, start_x);
+                self.write_host(HostRegister::PathY, start_y);
+                self.emit_host_command(HostCommandOpcode::ClosePath, &[])?;
+            }
+            OpCode::Rect => {
+                let height = self.pop_number(operator)?;
+                let width = self.pop_number(operator)?;
+                let y = self.pop_number(operator)?;
+                let x = self.pop_number(operator)?;
+                self.write_host(HostRegister::PathX, x);
+                self.write_host(HostRegister::PathY, y);
+                self.write_host(HostRegister::PathStartX, x);
+                self.write_host(HostRegister::PathStartY, y);
+                let count = self.read_host(HostRegister::PathSubpathCount) + 1.0;
+                self.write_host(HostRegister::PathSubpathCount, count);
+                self.emit_host_command(HostCommandOpcode::Rect, &[x, y, width, height])?;
+            }
+            OpCode::Fill | OpCode::Eofill | OpCode::Stroke | OpCode::Clip | OpCode::Eoclip => {
+                let opcode = match op {
+                    OpCode::Fill => HostCommandOpcode::Fill,
+                    OpCode::Eofill => HostCommandOpcode::Eofill,
+                    OpCode::Stroke => HostCommandOpcode::Stroke,
+                    OpCode::Clip => HostCommandOpcode::Clip,
+                    _ => HostCommandOpcode::Eoclip,
+                };
+                self.emit_host_command(opcode, &[])?;
+            }
+            OpCode::SetDash => {
+                let phase = self.pop_number(operator)?;
+                let dashes = match self.operands.pop() {
+                    Some(Value::Array(array)) => array.borrow().clone(),
+                    Some(_) | None if self.mode == VmMode::Type4 => Vec::new(),
+                    Some(_) | None => return Err(VmError::TypeMismatch(operator.to_string())),
+                };
+                let values: Vec<f32> = dashes
+                    .iter()
+                    .filter_map(Value::as_number)
+                    .map(|value| value.max(0.0))
+                    .collect();
+                self.write_context(ContextRegister::DashPhase, phase);
+                self.write_host(HostRegister::DashCount, values.len() as f32);
+                for (index, register) in [
+                    HostRegister::Dash0,
+                    HostRegister::Dash1,
+                    HostRegister::Dash2,
+                    HostRegister::Dash3,
+                    HostRegister::Dash4,
+                    HostRegister::Dash5,
+                    HostRegister::Dash6,
+                    HostRegister::Dash7,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.write_host(register, values.get(index).copied().unwrap_or(0.0));
+                }
+            }
+            OpCode::SetCmykColor => {
+                let black = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let yellow = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let magenta = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let cyan = self.pop_number(operator)?.clamp(0.0, 1.0);
+                for (register, value) in [
+                    (HostRegister::FillCyan, cyan),
+                    (HostRegister::FillMagenta, magenta),
+                    (HostRegister::FillYellow, yellow),
+                    (HostRegister::FillBlack, black),
+                    (HostRegister::StrokeCyan, cyan),
+                    (HostRegister::StrokeMagenta, magenta),
+                    (HostRegister::StrokeYellow, yellow),
+                    (HostRegister::StrokeBlack, black),
+                ] {
+                    self.write_host(register, value);
+                }
+                self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_CMYK);
+                self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_CMYK);
+            }
+            OpCode::SetCharSpacing => {
+                let value = self.pop_number(operator)?;
+                self.write_host(HostRegister::TextCharSpacing, value);
+            }
+            OpCode::SetWordSpacing => {
+                let value = self.pop_number(operator)?;
+                self.write_host(HostRegister::TextWordSpacing, value);
+            }
+            OpCode::SetHorizontalScale => {
+                let value = self.pop_number(operator)?;
+                self.write_host(HostRegister::TextHorizontalScale, value);
+            }
+            OpCode::CurrentLineWidth => {
+                let value = self.read_context(ContextRegister::LineWidth);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentMiterLimit => {
+                let value = self.read_context(ContextRegister::MiterLimit);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentLineCap => {
+                let value = self.read_host(HostRegister::LineCap);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentLineJoin => {
+                let value = self.read_host(HostRegister::LineJoin);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentFlat => {
+                let value = self.read_host(HostRegister::Flatness);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentStrokeAdjust => {
+                let value = self.read_host(HostRegister::StrokeAdjust) != 0.0;
+                self.operands.push(Value::Bool(value));
+            }
+            OpCode::CurrentOverprint => {
+                let value = self.read_host(HostRegister::Overprint) != 0.0;
+                self.operands.push(Value::Bool(value));
+            }
+            OpCode::CurrentRgbColor => {
+                let red = self.read_context(ContextRegister::FillRed);
+                let green = self.read_context(ContextRegister::FillGreen);
+                let blue = self.read_context(ContextRegister::FillBlue);
+                self.operands.push(Value::Number(red));
+                self.operands.push(Value::Number(green));
+                self.operands.push(Value::Number(blue));
+            }
+            OpCode::CurrentCmykColor => {
+                let cyan = self.read_host(HostRegister::FillCyan);
+                let magenta = self.read_host(HostRegister::FillMagenta);
+                let yellow = self.read_host(HostRegister::FillYellow);
+                let black = self.read_host(HostRegister::FillBlack);
+                self.operands.push(Value::Number(cyan));
+                self.operands.push(Value::Number(magenta));
+                self.operands.push(Value::Number(yellow));
+                self.operands.push(Value::Number(black));
+            }
+            OpCode::CurrentPoint => {
+                let x = self.read_host(HostRegister::PathX);
+                let y = self.read_host(HostRegister::PathY);
+                self.operands.push(Value::Number(x));
+                self.operands.push(Value::Number(y));
+            }
+            OpCode::Concat => {
+                let f = self.pop_number(operator)?;
+                let e = self.pop_number(operator)?;
+                let d = self.pop_number(operator)?;
+                let c = self.pop_number(operator)?;
+                let b = self.pop_number(operator)?;
+                let a = self.pop_number(operator)?;
+                let ctm_a = self.read_context(ContextRegister::MatrixA);
+                let ctm_b = self.read_context(ContextRegister::MatrixB);
+                let ctm_c = self.read_context(ContextRegister::MatrixC);
+                let ctm_d = self.read_context(ContextRegister::MatrixD);
+                let ctm_e = self.read_context(ContextRegister::MatrixE);
+                let ctm_f = self.read_context(ContextRegister::MatrixF);
+                self.write_context(ContextRegister::MatrixA, a * ctm_a + b * ctm_c);
+                self.write_context(ContextRegister::MatrixB, a * ctm_b + b * ctm_d);
+                self.write_context(ContextRegister::MatrixC, c * ctm_a + d * ctm_c);
+                self.write_context(ContextRegister::MatrixD, c * ctm_b + d * ctm_d);
+                self.write_context(ContextRegister::MatrixE, e * ctm_a + f * ctm_c + ctm_e);
+                self.write_context(ContextRegister::MatrixF, e * ctm_b + f * ctm_d + ctm_f);
+                self.emit_host_command(HostCommandOpcode::Concat, &[a, b, c, d, e, f])?;
+            }
+            OpCode::CurrentMatrix => {
+                for register in [
+                    ContextRegister::MatrixA,
+                    ContextRegister::MatrixB,
+                    ContextRegister::MatrixC,
+                    ContextRegister::MatrixD,
+                    ContextRegister::MatrixE,
+                    ContextRegister::MatrixF,
+                ] {
+                    let value = self.read_context(register);
+                    self.operands.push(Value::Number(value));
+                }
+            }
+            OpCode::SetFillGray => {
+                let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
+                self.write_context(ContextRegister::FillRed, gray);
+                self.write_context(ContextRegister::FillGreen, gray);
+                self.write_context(ContextRegister::FillBlue, gray);
+                self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_GRAY);
+            }
+            OpCode::SetStrokeGray => {
+                let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
+                self.write_context(ContextRegister::StrokeRed, gray);
+                self.write_context(ContextRegister::StrokeGreen, gray);
+                self.write_context(ContextRegister::StrokeBlue, gray);
+                self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_GRAY);
+            }
+            OpCode::SetFillRgbColor | OpCode::SetStrokeRgbColor => {
+                let blue = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let green = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let red = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let (red_register, green_register, blue_register) = if op == OpCode::SetFillRgbColor
+                {
+                    (
+                        ContextRegister::FillRed,
+                        ContextRegister::FillGreen,
+                        ContextRegister::FillBlue,
+                    )
+                } else {
+                    (
+                        ContextRegister::StrokeRed,
+                        ContextRegister::StrokeGreen,
+                        ContextRegister::StrokeBlue,
+                    )
+                };
+                self.write_context(red_register, red);
+                self.write_context(green_register, green);
+                self.write_context(blue_register, blue);
+                if op == OpCode::SetFillRgbColor {
+                    self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_RGB);
+                } else {
+                    self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_RGB);
+                }
+            }
+            OpCode::SetFillCmykColor | OpCode::SetStrokeCmykColor => {
+                let black = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let yellow = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let magenta = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let cyan = self.pop_number(operator)?.clamp(0.0, 1.0);
+                let registers = if op == OpCode::SetFillCmykColor {
+                    [
+                        HostRegister::FillCyan,
+                        HostRegister::FillMagenta,
+                        HostRegister::FillYellow,
+                        HostRegister::FillBlack,
+                    ]
+                } else {
+                    [
+                        HostRegister::StrokeCyan,
+                        HostRegister::StrokeMagenta,
+                        HostRegister::StrokeYellow,
+                        HostRegister::StrokeBlack,
+                    ]
+                };
+                for (register, value) in registers.into_iter().zip([cyan, magenta, yellow, black]) {
+                    self.write_host(register, value);
+                }
+                if op == OpCode::SetFillCmykColor {
+                    self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_CMYK);
+                } else {
+                    self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_CMYK);
+                }
+            }
+            OpCode::SetFontId => {
+                let id = self.pop_number(operator)?.max(0.0).trunc();
+                self.write_host(HostRegister::TextFont, id);
+            }
+            OpCode::SetFontSize => {
+                let size = self.pop_number(operator)?.max(0.0);
+                self.write_host(HostRegister::TextSize, size);
+            }
+            OpCode::SetFont => {
+                let font_id = match self.operands.pop() {
+                    Some(Value::Number(id)) => Some(id),
+                    Some(Value::Dict(dict)) => {
+                        dict.get("FontId").and_then(|value| value.as_number())
+                    }
+                    Some(_) if self.mode == VmMode::Type4 => None,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None if self.mode == VmMode::Type4 => None,
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                if let Some(id) = font_id {
+                    self.write_host(HostRegister::TextFont, id.max(0.0).trunc());
+                }
+            }
+            OpCode::Show => {
+                let bytes = match self.operands.pop() {
+                    Some(Value::String(bytes)) => bytes.borrow().clone(),
+                    Some(_) if self.mode == VmMode::Type4 => Vec::new(),
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None if self.mode == VmMode::Type4 => Vec::new(),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let font_id = self.read_host(HostRegister::TextFont).max(0.0).trunc() as u32;
+                let size = if self.host_registers.is_set(HostRegister::TextSize) {
+                    self.read_host(HostRegister::TextSize)
+                } else {
+                    1.0
+                };
+                let scale = if self
+                    .host_registers
+                    .is_set(HostRegister::TextHorizontalScale)
+                {
+                    self.read_host(HostRegister::TextHorizontalScale)
+                } else {
+                    100.0
+                };
+                let char_spacing = self.read_host(HostRegister::TextCharSpacing);
+                let word_spacing = self.read_host(HostRegister::TextWordSpacing);
+                let text_a = if self.host_registers.is_set(HostRegister::TextMatrixA) {
+                    self.read_host(HostRegister::TextMatrixA)
+                } else {
+                    1.0
+                };
+                let text_b = self.read_host(HostRegister::TextMatrixB);
+                let text_c = self.read_host(HostRegister::TextMatrixC);
+                let text_d = if self.host_registers.is_set(HostRegister::TextMatrixD) {
+                    self.read_host(HostRegister::TextMatrixD)
+                } else {
+                    1.0
+                };
+                let mut text_e = self.read_host(HostRegister::TextMatrixE);
+                let mut text_f = self.read_host(HostRegister::TextMatrixF);
+                let metrics = self.font_metrics(font_id).cloned();
+                for byte in bytes {
+                    let code = u16::from(byte);
+                    self.emit_host_command(
+                        HostCommandOpcode::ShowText,
+                        &[
+                            font_id as f32,
+                            text_a,
+                            text_b,
+                            text_c,
+                            text_d,
+                            text_e,
+                            text_f,
+                            f32::from(byte),
+                        ],
+                    )?;
+                    let width = metrics.as_ref().map_or(0.0, |m| m.width(code));
+                    let word = if byte == b' ' { word_spacing } else { 0.0 };
+                    let advance = (width * size + char_spacing + word) * scale / 100.0;
+                    text_e += advance * text_a;
+                    text_f += advance * text_b;
+                }
+                self.write_host(HostRegister::TextMatrixA, text_a);
+                self.write_host(HostRegister::TextMatrixB, text_b);
+                self.write_host(HostRegister::TextMatrixC, text_c);
+                self.write_host(HostRegister::TextMatrixD, text_d);
+                self.write_host(HostRegister::TextMatrixE, text_e);
+                self.write_host(HostRegister::TextMatrixF, text_f);
+            }
+            OpCode::SetTextMatrix => {
+                let f = self.pop_number(operator)?;
+                let e = self.pop_number(operator)?;
+                let d = self.pop_number(operator)?;
+                let c = self.pop_number(operator)?;
+                let b = self.pop_number(operator)?;
+                let a = self.pop_number(operator)?;
+                for (register, value) in [
+                    (HostRegister::TextMatrixA, a),
+                    (HostRegister::TextMatrixB, b),
+                    (HostRegister::TextMatrixC, c),
+                    (HostRegister::TextMatrixD, d),
+                    (HostRegister::TextMatrixE, e),
+                    (HostRegister::TextMatrixF, f),
+                ] {
+                    self.write_host(register, value);
+                }
+            }
         }
         Ok(false)
+    }
+
+    /// Releases per-page execution state and returns its allocations to the
+    /// allocator.  Program, mode, host payload and numeric host state are kept
+    /// for the caller to overwrite/set; use this for page-jump VM reuse.
+    pub fn reset_for_page(&mut self) {
+        self.operands.clear();
+        self.operands.shrink_to_fit();
+        self.exec.clear();
+        self.exec.shrink_to_fit();
+        self.dicts.clear();
+        self.dicts.shrink_to_fit();
+        self.dicts.push(PsDict::new());
+        self.dict_bindings = 0;
+        self.saves.clear();
+        self.saves.shrink_to_fit();
+        self.gstates.clear();
+        self.gstates.shrink_to_fit();
+        self.numeric_gstates.clear();
+        self.numeric_gstates.shrink_to_fit();
+        self.host_commands.clear();
+        self.host_commands.shrink_to_fit();
+        self.next_save = 1;
+        self.pages_emitted = 0;
     }
 
     fn reset_type4_sample(&mut self) {
@@ -3105,14 +4454,37 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
-    /// host/gsave state, page/control state).  Transient debug counters are
-    /// reset on load.  Host state uses the [`CheckpointHostCodec`] impl.
+    /// numeric host/device registers, numeric host-command queue, host/gsave
+    /// state, page/control state).  Transient debug counters are reset on
+    /// load.  Host state uses the [`CheckpointHostCodec`] impl.
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PSVC");
-        put_u32(&mut out, 4);
+        put_u32(&mut out, 6);
         put_u8(&mut out, self.mode as u8);
         self.context.encode(&mut out);
+        self.host_registers.encode(&mut out);
+        put_u64(&mut out, self.device_flags);
+        put_u32(
+            &mut out,
+            u32::try_from(self.host_commands.len())
+                .map_err(|_| CheckpointError("too many host commands".to_string()))?,
+        );
+        for command in &self.host_commands {
+            put_u32(&mut out, u32::from(command.opcode));
+            for arg in command.args {
+                put_u32(&mut out, arg.to_bits());
+            }
+        }
+        put_u32(&mut out, self.fonts.len() as u32);
+        for (id, metrics) in &self.fonts {
+            put_u32(&mut out, *id);
+            put_u32(&mut out, metrics.default_width.to_bits());
+            put_u32(&mut out, metrics.widths.len() as u32);
+            for width in &metrics.widths {
+                put_u32(&mut out, width.to_bits());
+            }
+        }
         put_bytes(&mut out, &self.program.encode()?)?;
         put_u32(&mut out, self.operands.len() as u32);
         for value in &self.operands {
@@ -3157,6 +4529,12 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             state.encode_checkpoint(&mut state_bytes)?;
             put_bytes(&mut out, &state_bytes)?;
         }
+        put_u32(&mut out, self.numeric_gstates.len() as u32);
+        for state in &self.numeric_gstates {
+            state.context.encode(&mut out);
+            state.host_registers.encode(&mut out);
+            put_u64(&mut out, state.device_flags);
+        }
         Ok(out)
     }
 
@@ -3166,7 +4544,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             return Err(CheckpointError("bad checkpoint magic".to_string()));
         }
         let version = reader.u32()?;
-        if version != 3 && version != 4 {
+        if version != 6 {
             return Err(CheckpointError(
                 "unsupported checkpoint version".to_string(),
             ));
@@ -3176,11 +4554,32 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             1 => VmMode::Type4,
             other => return Err(CheckpointError(format!("unknown VM mode {other}"))),
         };
-        let context = if version >= 4 {
-            ContextRegisters::decode(&mut reader)?
-        } else {
-            ContextRegisters::default()
-        };
+        let context = ContextRegisters::decode(&mut reader)?;
+        let host_registers = HostRegisters::decode(&mut reader)?;
+        let device_flags = reader.u64()?;
+        let host_command_count = reader.u32()? as usize;
+        let mut host_commands = Vec::with_capacity(host_command_count);
+        for _ in 0..host_command_count {
+            let opcode = u16::try_from(reader.u32()?)
+                .map_err(|_| CheckpointError("host command opcode overflow".to_string()))?;
+            let mut args = [0.0; HOST_COMMAND_ARGS];
+            for slot in &mut args {
+                *slot = f32::from_bits(reader.u32()?);
+            }
+            host_commands.push(HostCommand::from_raw(opcode, args));
+        }
+        let font_count = reader.u32()? as usize;
+        let mut fonts = Vec::with_capacity(font_count);
+        for _ in 0..font_count {
+            let id = reader.u32()?;
+            let default_width = f32::from_bits(reader.u32()?);
+            let width_count = reader.u32()? as usize;
+            let mut widths = Vec::with_capacity(width_count);
+            for _ in 0..width_count {
+                widths.push(f32::from_bits(reader.u32()?));
+            }
+            fonts.push((id, FontMetrics::new(widths, default_width)));
+        }
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
         let operand_count = reader.u32()? as usize;
@@ -3233,6 +4632,18 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             let state_bytes = reader.bytes()?;
             gstates.push(G::decode_checkpoint(&state_bytes)?);
         }
+        let numeric_gstate_count = reader.u32()? as usize;
+        let mut numeric_gstates = Vec::with_capacity(numeric_gstate_count);
+        for _ in 0..numeric_gstate_count {
+            let context = ContextRegisters::decode(&mut reader)?;
+            let host_registers = HostRegisters::decode(&mut reader)?;
+            let device_flags = reader.u64()?;
+            numeric_gstates.push(NumericGState {
+                context,
+                host_registers,
+                device_flags,
+            });
+        }
         if reader.pos != bytes.len() {
             return Err(CheckpointError("trailing bytes in checkpoint".to_string()));
         }
@@ -3248,6 +4659,11 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             host,
             gstates,
             context,
+            host_registers,
+            device_flags,
+            numeric_gstates,
+            host_commands,
+            fonts,
             pages_emitted,
             step_limit,
             debug_enabled,
@@ -3554,16 +4970,28 @@ mod tests {
     #[test]
     fn gsave_grestore_snapshots_host_state_and_checkpoint() {
         let mut vm = Vm::<u32>::with_host(1);
+        vm.write_context(ContextRegister::LineWidth, 2.0);
+        vm.write_host(HostRegister::TextSize, 10.0);
+        vm.set_device_flags(3);
         vm.push_program(&parse_ps_program("gsave").expect("parse"));
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         *vm.host_mut() = 9;
+        vm.write_context(ContextRegister::LineWidth, 7.0);
+        vm.write_host(HostRegister::TextSize, 24.0);
+        vm.set_device_flags(5);
         let checkpoint = vm.checkpoint();
         vm.push_program(&parse_ps_program("grestore").expect("parse"));
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         assert_eq!(*vm.host(), 1);
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 2.0);
+        assert_eq!(vm.read_host(HostRegister::TextSize), 10.0);
+        assert_eq!(vm.device_flags(), 3);
         *vm.host_mut() = 5;
         vm.restore_checkpoint(checkpoint);
         assert_eq!(*vm.host(), 9);
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 7.0);
+        assert_eq!(vm.read_host(HostRegister::TextSize), 24.0);
+        assert_eq!(vm.device_flags(), 5);
     }
 
     #[test]
@@ -3768,6 +5196,563 @@ mod tests {
     }
 
     #[test]
+    fn save_gc_drops_unreachable_frames_and_keeps_live_targets() {
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&parse_ps_program("save pop").expect("parse"));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.save_frame_count(), 1);
+        vm.gc_saves();
+        assert_eq!(vm.save_frame_count(), 0);
+
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&parse_ps_program("save pop save").expect("parse"));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.save_frame_count(), 2);
+        vm.gc_saves();
+        assert_eq!(vm.save_frame_count(), 1);
+        vm.push_program(&parse_ps_program("restore").expect("parse"));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.save_frame_count(), 0);
+
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&parse_ps_program("save").expect("parse"));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        vm.gc_saves();
+        assert_eq!(vm.save_frame_count(), 1);
+    }
+
+    #[test]
+    fn pdf_text_lowering_uses_resolved_font_metrics() {
+        let content = b"BT /F1 12 Tf 10 20 Td (AB) Tj 5 0 Td (C) Tj ET";
+        let (program, fonts) =
+            compile_pdf_content_with_fonts(content, VmMode::PostScript, |name| {
+                if name != "F1" {
+                    return None;
+                }
+                let mut widths = vec![0.0; 68];
+                widths[65] = 0.5;
+                widths[66] = 0.6;
+                widths[67] = 0.4;
+                Some((7, FontMetrics::new(widths, 0.0)))
+            })
+            .expect("lower text");
+        assert_eq!(fonts.len(), 1);
+        let mut vm = Vm::<()>::default();
+        for (id, metrics) in fonts {
+            vm.define_font(id, metrics);
+        }
+        vm.push_compiled(program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].opcode_name(), Some("show_text"));
+        assert_eq!(commands[0].args[0], 7.0);
+        assert_eq!(commands[0].args[5], 10.0);
+        assert_eq!(commands[0].args[6], 20.0);
+        assert_eq!(commands[0].args[7], 65.0);
+        assert_eq!(commands[1].args[5], 16.0);
+        assert_eq!(commands[1].args[7], 66.0);
+        assert!((commands[2].args[5] - 15.0).abs() < 1e-4);
+        assert_eq!(commands[2].args[7], 67.0);
+
+        let page = PageContent::from_pdf_content_with_fonts(
+            content,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+            |name| {
+                if name != "F1" {
+                    return None;
+                }
+                let mut widths = vec![0.0; 68];
+                widths[65] = 0.5;
+                Some((7, FontMetrics::new(widths, 0.0)))
+            },
+        )
+        .expect("page content");
+        assert_eq!(page.fonts().len(), 1);
+    }
+
+    #[test]
+    fn pdf_page_adapter_builds_content_with_page_fonts() {
+        use torcular_syntax::lopdf::{dictionary, Object, Stream};
+        let mut document = torcular_syntax::Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf (Hi) Tj ET".to_vec(),
+        ));
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources = dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        };
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+            "Resources" => resources,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let content = pdf_page_content(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+        )
+        .expect("pdf page content");
+        assert!(!content.fonts().is_empty());
+        let bytes = content.encode().expect("encode page content");
+        let decoded = PageContent::decode(&bytes).expect("decode page content");
+        let mut vm = Vm::<()>::default();
+        decoded.restore_vm(&mut vm).expect("restore page content");
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert!(vm
+            .host_commands()
+            .iter()
+            .all(|command| command.opcode_name() == Some("show_text")));
+    }
+
+    #[test]
+    fn image_registry_and_pdf_do_emit_show_image() {
+        let mut vm = Vm::<()>::default();
+        vm.define_image(
+            7,
+            ImageSpec {
+                width: 2,
+                height: 2,
+                components: 1,
+                data: vec![0, 64, 128, 255],
+            },
+        );
+        vm.push_program(&parse_ps_program("7 showimageid").expect("parse"));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].opcode_name(), Some("show_image"));
+        assert_eq!(commands[0].args[0], 7.0);
+        assert_eq!(commands[0].args[1], 1.0);
+        assert_eq!(commands[0].args[4], 1.0);
+
+        let content = b"q 100 0 0 100 10 20 cm /Im1 Do Q";
+        let (program, fonts) = compile_pdf_content_with_resources(
+            content,
+            VmMode::PostScript,
+            |_| None,
+            |name| (name == "Im1").then_some(7),
+        )
+        .expect("lower image");
+        assert!(fonts.is_empty());
+        let mut vm = Vm::<()>::default();
+        vm.define_image(
+            7,
+            ImageSpec {
+                width: 2,
+                height: 2,
+                components: 1,
+                data: vec![0, 64, 128, 255],
+            },
+        );
+        vm.push_compiled(program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let page = PageContent::from_vm_minimal(&vm);
+        let bytes = page.encode().expect("encode image content");
+        let decoded = PageContent::decode(&bytes).expect("decode image content");
+        assert_eq!(decoded.images().len(), 1);
+        let mut restored = Vm::<()>::default();
+        decoded
+            .restore_vm(&mut restored)
+            .expect("restore image content");
+        assert_eq!(
+            restored.image_spec(7).expect("image survived").data,
+            vec![0, 64, 128, 255]
+        );
+        let commands = vm.host_commands();
+        let names: Vec<&str> = commands
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(names, vec!["concat", "show_image"]);
+        assert_eq!(commands[1].args[0], 7.0);
+        assert_eq!(commands[1].args[1], 100.0);
+        assert_eq!(commands[1].args[5], 10.0);
+        assert_eq!(commands[1].args[6], 20.0);
+    }
+
+    #[test]
+    fn font_metrics_show_and_text_matrix_roundtrip() {
+        let mut vm = Vm::<()>::default();
+        let mut widths = vec![0.0; 67];
+        widths[65] = 0.5;
+        widths[66] = 1.0;
+        vm.define_font(1, FontMetrics::new(widths, 0.0));
+        let tokens = parse_ps_program("1 setfontid 10 setfontsize (AB) show").expect("parse");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert!(commands
+            .iter()
+            .all(|command| command.opcode_name() == Some("show_text")));
+        assert_eq!(commands[0].args[0], 1.0);
+        assert_eq!(commands[0].args[7], 65.0);
+        assert_eq!(commands[0].args[5], 0.0);
+        assert_eq!(commands[0].args[6], 0.0);
+        assert_eq!(commands[1].args[7], 66.0);
+        assert_eq!(commands[1].args[5], 5.0);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 15.0);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixF), 0.0);
+
+        let checkpoint = vm.checkpoint();
+        let bytes = checkpoint.encode().expect("encode");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(VmCheckpoint::<()>::decode(&bytes).expect("decode"));
+        assert_eq!(
+            restored
+                .font_metrics(1)
+                .expect("font survived checkpoint")
+                .width(65),
+            0.5
+        );
+
+        let snapshot = vm.page_snapshot().expect("snapshot");
+        let mut jumped = Vm::<()>::default();
+        jumped
+            .restore_page_snapshot(&snapshot, vm.program.clone())
+            .expect("restore snapshot");
+        assert_eq!(
+            jumped
+                .font_metrics(1)
+                .expect("font survived snapshot")
+                .width(66),
+            1.0
+        );
+
+        let minimal = PageContent::from_vm_minimal(&vm);
+        let encoded = minimal.encode().expect("encode content");
+        let decoded = PageContent::decode(&encoded).expect("decode content");
+        let mut content_vm = Vm::<()>::default();
+        decoded
+            .restore_vm(&mut content_vm)
+            .expect("restore content");
+        assert_eq!(
+            content_vm
+                .font_metrics(1)
+                .expect("font survived content")
+                .width(65),
+            0.5
+        );
+    }
+
+    #[test]
+    fn host_registers_commands_and_device_flags_roundtrip() {
+        let tokens = parse_ps_program("/x 1 def x showpage").expect("parse");
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+        for (index, register) in HostRegister::ALL.into_iter().enumerate() {
+            assert_eq!(HostRegister::from_name(register.name()), Some(register));
+            vm.write_host(register, index as f32 + 0.5);
+        }
+        vm.set_device_flags(0b101);
+        for (index, opcode) in HostCommandOpcode::ALL.into_iter().enumerate() {
+            assert_eq!(HostCommandOpcode::from_u16(opcode as u16), Some(opcode));
+            let args = [
+                index as f32,
+                opcode.name().len() as f32,
+                3.0,
+                4.0,
+                5.0,
+                6.0,
+                7.0,
+                8.0,
+            ];
+            vm.emit_host_command(opcode, &args).unwrap();
+        }
+        let command_count = HostCommandOpcode::ALL.len();
+        assert_eq!(
+            vm.read_control(ControlRegister::HostCommandCount),
+            command_count as u64
+        );
+        assert_eq!(vm.read_control(ControlRegister::DeviceFlags), 5);
+        assert!(vm
+            .write_control(ControlRegister::HostCommandCount, 0)
+            .is_err());
+        vm.write_control(ControlRegister::DeviceFlags, 7).unwrap();
+        assert_eq!(vm.device_flags(), 7);
+
+        let checkpoint = vm.checkpoint();
+        let bytes = checkpoint.encode().expect("encode checkpoint");
+        let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode checkpoint");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(decoded);
+        for (index, register) in HostRegister::ALL.into_iter().enumerate() {
+            assert_eq!(restored.read_host(register), index as f32 + 0.5);
+        }
+        assert_eq!(restored.device_flags(), 7);
+        assert_eq!(restored.host_command_count(), command_count);
+        for (index, opcode) in HostCommandOpcode::ALL.into_iter().enumerate() {
+            let command = &restored.host_commands()[index];
+            assert_eq!(command.opcode, opcode as u16);
+            assert_eq!(command.args[0], index as f32);
+            assert_eq!(command.args[7], 8.0);
+        }
+
+        let snapshot = vm.page_snapshot().expect("snapshot");
+        let mut jumped = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+        jumped
+            .restore_page_snapshot(&snapshot, Arc::clone(&program))
+            .expect("restore snapshot");
+        for (index, register) in HostRegister::ALL.into_iter().enumerate() {
+            assert_eq!(jumped.read_host(register), index as f32 + 0.5);
+        }
+        assert_eq!(jumped.device_flags(), 7);
+        assert_eq!(jumped.host_command_count(), command_count);
+
+        let minimal = PageContent::from_vm_minimal(&vm);
+        assert_eq!(minimal.host_registers(), vm.host_registers());
+        assert_eq!(minimal.device_flags(), 7);
+        let minimal_bytes = minimal.encode().expect("encode minimal content");
+        let decoded = PageContent::decode(&minimal_bytes).expect("decode minimal content");
+        let mut content_vm = Vm::<()>::default();
+        decoded
+            .restore_vm(&mut content_vm)
+            .expect("restore content");
+        for (index, register) in HostRegister::ALL.into_iter().enumerate() {
+            assert_eq!(content_vm.read_host(register), index as f32 + 0.5);
+        }
+        assert_eq!(content_vm.device_flags(), 7);
+        assert_eq!(content_vm.host_command_count(), 0);
+
+        let full = PageContent::from_vm(&vm).expect("full content");
+        assert_eq!(full.host_registers(), vm.host_registers());
+        assert_eq!(full.device_flags(), 7);
+        let mut out = Vec::new();
+        vm.drain_host_commands(&mut out);
+        assert_eq!(out.len(), command_count);
+        assert_eq!(vm.host_command_count(), 0);
+    }
+
+    #[test]
+    fn graphics_state_operators_write_registers_and_host_commands() {
+        let tokens = parse_ps_program(
+            "0.5 setgray 1 0 0 setrgbcolor 3 setlinewidth 2 setlinecap 1 setlinejoin 4 setflat true setstrokeadjust false setoverprint newpath 1 2 moveto 3 4 lineto 5 6 7 8 9 10 curveto closepath 0 0 10 20 rect fill stroke clip showpage",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::PageBoundary);
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 3.0);
+        assert_eq!(vm.read_context(ContextRegister::FillRed), 1.0);
+        assert_eq!(vm.read_context(ContextRegister::FillGreen), 0.0);
+        assert_eq!(vm.read_context(ContextRegister::FillBlue), 0.0);
+        assert_eq!(vm.read_host(HostRegister::LineCap), 2.0);
+        assert_eq!(vm.read_host(HostRegister::LineJoin), 1.0);
+        assert_eq!(vm.read_host(HostRegister::Flatness), 4.0);
+        assert_eq!(vm.read_host(HostRegister::StrokeAdjust), 1.0);
+        assert_eq!(vm.read_host(HostRegister::Overprint), 0.0);
+        assert_eq!(vm.read_host(HostRegister::PathX), 0.0);
+        assert_eq!(vm.read_host(HostRegister::PathY), 0.0);
+        assert_eq!(vm.read_host(HostRegister::PathSubpathCount), 2.0);
+        let commands = vm.host_commands();
+        let names: Vec<&str> = commands
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "newpath",
+                "moveto",
+                "lineto",
+                "curveto",
+                "closepath",
+                "rect",
+                "fill",
+                "stroke",
+                "clip",
+                "showpage",
+            ]
+        );
+        assert_eq!(commands[1].args[..2], [1.0, 2.0]);
+        assert_eq!(commands[3].args[..6], [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+        assert_eq!(commands[5].args[..4], [0.0, 0.0, 10.0, 20.0]);
+    }
+
+    #[test]
+    fn pdf_content_subset_lowers_to_vm_host_commands() {
+        let content = b"10 20 m 30 40 l 50 60 70 80 90 100 c h 1 2 3 4 re f* n 5 w [1 2] 0 d 2 J 1 j 4 M 1 0 0 1 5 6 cm S";
+        let program = compile_pdf_content(content, VmMode::PostScript).expect("lower");
+        let mut vm = Vm::<()>::default();
+        vm.push_compiled(program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let names: Vec<&str> = vm
+            .host_commands()
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "moveto",
+                "lineto",
+                "curveto",
+                "closepath",
+                "rect",
+                "eofill",
+                "newpath",
+                "concat",
+                "stroke",
+            ]
+        );
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 5.0);
+        assert_eq!(vm.read_host(HostRegister::LineCap), 2.0);
+        assert_eq!(vm.read_host(HostRegister::LineJoin), 1.0);
+        assert_eq!(vm.read_context(ContextRegister::MiterLimit), 4.0);
+        assert_eq!(vm.read_host(HostRegister::DashCount), 2.0);
+        assert_eq!(vm.read_host(HostRegister::Dash0), 1.0);
+        assert_eq!(vm.read_host(HostRegister::Dash1), 2.0);
+
+        let minimal =
+            PageContent::from_pdf_content(content, ContextRegisters::default(), VmMode::PostScript)
+                .expect("page content");
+        let bytes = minimal.encode().expect("encode");
+        let decoded = PageContent::decode(&bytes).expect("decode");
+        assert!(decoded.program_digest() == minimal.program_digest());
+
+        assert!(compile_pdf_content(b"BT /F1 12 Tf ET", VmMode::PostScript).is_err());
+    }
+
+    #[test]
+    fn pdf_color_and_curve_variants_lower_to_vm_state() {
+        let content = b"0.5 g 1 0 0 rg 0.1 0.2 0.3 0.4 k 0.2 G 0 1 0 RG 1 0 0 0 K 10 20 m 30 40 50 60 v 70 80 90 100 y f";
+        let program = compile_pdf_content(content, VmMode::PostScript).expect("lower");
+        let mut vm = Vm::<()>::default();
+        vm.push_compiled(program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.read_host(HostRegister::FillCyan), 0.1);
+        assert_eq!(vm.read_host(HostRegister::FillMagenta), 0.2);
+        assert_eq!(vm.read_host(HostRegister::FillYellow), 0.3);
+        assert_eq!(vm.read_host(HostRegister::FillBlack), 0.4);
+        assert_eq!(vm.read_host(HostRegister::StrokeCyan), 1.0);
+        assert_eq!(vm.read_host(HostRegister::StrokeBlack), 0.0);
+        assert_eq!(vm.read_host(HostRegister::FillColorSpace), COLOR_SPACE_CMYK);
+        assert_eq!(
+            vm.read_host(HostRegister::StrokeColorSpace),
+            COLOR_SPACE_CMYK
+        );
+        assert_eq!(vm.read_context(ContextRegister::StrokeGreen), 1.0);
+        let commands = vm.host_commands();
+        let names: Vec<&str> = commands
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(names, vec!["moveto", "curveto", "curveto", "fill"]);
+        assert_eq!(commands[1].args[..6], [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        assert_eq!(
+            commands[2].args[..6],
+            [70.0, 80.0, 90.0, 100.0, 90.0, 100.0]
+        );
+    }
+
+    #[test]
+    fn pdf_even_odd_clip_maps_to_eoclip() {
+        let program = compile_pdf_content(b"0 0 10 10 re W* n", VmMode::PostScript).expect("lower");
+        let mut vm = Vm::<()>::default();
+        vm.push_compiled(program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let names: Vec<&str> = vm
+            .host_commands()
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(names, vec!["rect", "eoclip", "newpath"]);
+    }
+
+    #[test]
+    fn concat_updates_the_matrix_and_emits_a_host_command() {
+        let tokens =
+            parse_ps_program("2 0 0 2 1 2 concat 1 0 0 1 3 4 concat currentmatrix").expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.write_context(ContextRegister::MatrixA, 1.0);
+        vm.write_context(ContextRegister::MatrixD, 1.0);
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(
+            vm.operands(),
+            &[
+                Value::Number(2.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(2.0),
+                Value::Number(7.0),
+                Value::Number(10.0),
+            ]
+        );
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert!(commands
+            .iter()
+            .all(|command| command.opcode_name() == Some("concat")));
+        assert_eq!(commands[0].args[..6], [2.0, 0.0, 0.0, 2.0, 1.0, 2.0]);
+        assert_eq!(commands[1].args[..6], [1.0, 0.0, 0.0, 1.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn dash_and_text_state_operators_write_numeric_banks() {
+        let tokens = parse_ps_program(
+            "[1 2 3] 4 setdash 0.1 0.2 0.3 0.4 setcmykcolor 5 setcharspacing 6 setwordspacing 90 sethorizontalscale 1 2 3 4 5 6 settextmatrix",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.read_context(ContextRegister::DashPhase), 4.0);
+        assert_eq!(vm.read_host(HostRegister::DashCount), 3.0);
+        assert_eq!(vm.read_host(HostRegister::Dash0), 1.0);
+        assert_eq!(vm.read_host(HostRegister::Dash2), 3.0);
+        assert_eq!(vm.read_host(HostRegister::FillCyan), 0.1);
+        assert_eq!(vm.read_host(HostRegister::FillMagenta), 0.2);
+        assert_eq!(vm.read_host(HostRegister::FillYellow), 0.3);
+        assert_eq!(vm.read_host(HostRegister::FillBlack), 0.4);
+        assert_eq!(vm.read_host(HostRegister::TextCharSpacing), 5.0);
+        assert_eq!(vm.read_host(HostRegister::TextWordSpacing), 6.0);
+        assert_eq!(vm.read_host(HostRegister::TextHorizontalScale), 90.0);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixA), 1.0);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixF), 6.0);
+    }
+
+    #[test]
+    fn gsave_grestore_restores_graphics_state_operators() {
+        let tokens = parse_ps_program(
+            "0 setgray 2 setlinewidth gsave 1 0 0 setrgbcolor 9 setlinewidth grestore showpage",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::PageBoundary);
+        assert_eq!(vm.read_context(ContextRegister::FillRed), 0.0);
+        assert_eq!(vm.read_context(ContextRegister::FillGreen), 0.0);
+        assert_eq!(vm.read_context(ContextRegister::FillBlue), 0.0);
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 2.0);
+    }
+
+    #[test]
     fn minimal_page_content_is_program_plus_context() {
         let tokens = parse_ps_program("/x 1 def x showpage x 10 add").expect("parse");
         let program = compile_program(&tokens);
@@ -3789,7 +5774,7 @@ mod tests {
 
         let bytes = minimal.encode().expect("encode minimal");
         let mut old_version = bytes.clone();
-        old_version[4] = 1;
+        old_version[4] = 2;
         assert!(PageContent::decode(&old_version).is_err());
         let decoded = PageContent::decode(&bytes).expect("decode minimal");
         assert!(decoded.is_minimal());
@@ -3801,6 +5786,66 @@ mod tests {
         assert_eq!(fresh.run().unwrap(), RunOutcome::PageBoundary);
         assert_eq!(fresh.run().unwrap(), RunOutcome::Completed);
         assert_eq!(fresh.operands(), &[Value::Number(1.0), Value::Number(11.0)]);
+    }
+
+    #[test]
+    fn context_and_host_watchpoints_stop_after_a_change() {
+        let tokens = parse_ps_program("3 setlinewidth 5").expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        vm.set_context_watchpoint(ContextRegister::LineWidth);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Breakpoint);
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 3.0);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        vm.clear_watchpoints();
+        assert_eq!(vm.context_watchpoints(), 0);
+
+        let tokens = parse_ps_program("1 2 moveto 3").expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        vm.set_host_watchpoint(HostRegister::PathX);
+        assert_eq!(vm.step().unwrap(), StepOutcome::Executed);
+        assert_eq!(vm.step().unwrap(), StepOutcome::Executed);
+        assert_eq!(vm.step().unwrap(), StepOutcome::Breakpoint);
+        assert_eq!(vm.read_host(HostRegister::PathX), 1.0);
+        assert_eq!(vm.step().unwrap(), StepOutcome::Executed);
+        assert_eq!(vm.step().unwrap(), StepOutcome::Completed);
+    }
+
+    #[test]
+    fn page_source_compiles_to_minimal_page_content() {
+        let mut context = ContextRegisters::default();
+        context.write(ContextRegister::PageIndex, 4.0);
+        context.write(ContextRegister::PageWidth, 612.0);
+        let content = PageContent::from_page_source(
+            "/x 1 def x 2 add showpage",
+            context.clone(),
+            VmMode::PostScript,
+        )
+        .expect("compile page source");
+        assert!(content.is_minimal());
+        assert_eq!(content.context(), &context);
+        let bytes = content.encode().expect("encode");
+        let decoded = PageContent::decode(&bytes).expect("decode");
+        let mut vm = Vm::<()>::default();
+        decoded.restore_vm(&mut vm).expect("restore");
+        assert_eq!(vm.run().unwrap(), RunOutcome::PageBoundary);
+        assert_eq!(vm.operands(), &[Value::Number(3.0)]);
+
+        let spanned = PageContent::from_page_source_spanned(
+            "/x 1 def x 2 add",
+            ContextRegisters::default(),
+            VmMode::PostScript,
+        )
+        .expect("spanned page source");
+        assert!(spanned
+            .program()
+            .instructions(spanned.program().entry())
+            .enumerate()
+            .any(|(pc, _)| spanned
+                .program()
+                .span(spanned.program().entry(), pc as u32)
+                .is_some()));
     }
 
     #[test]
