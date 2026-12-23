@@ -5369,7 +5369,18 @@ mod tests {
         let pages_id = document.new_object_id();
         let content_id = document.add_object(Stream::new(
             dictionary! {},
-            b"BT /F1 12 Tf (Hi) Tj ET".to_vec(),
+            b"q 10 0 0 10 0 0 cm /Im1 Do Q BT /F1 12 Tf (Hi) Tj ET".to_vec(),
+        ));
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            vec![128],
         ));
         let font_id = document.add_object(dictionary! {
             "Type" => "Font",
@@ -5378,6 +5389,7 @@ mod tests {
         });
         let resources = dictionary! {
             "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => image_id },
         };
         let page_id = document.add_object(dictionary! {
             "Type" => "Page",
@@ -5410,13 +5422,17 @@ mod tests {
         assert!(!content.fonts().is_empty());
         let bytes = content.encode().expect("encode page content");
         let decoded = PageContent::decode(&bytes).expect("decode page content");
+        assert_eq!(decoded.images().len(), 1);
         let mut vm = Vm::<()>::default();
         decoded.restore_vm(&mut vm).expect("restore page content");
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
-        assert!(vm
+        let names: Vec<&str> = vm
             .host_commands()
             .iter()
-            .all(|command| command.opcode_name() == Some("show_text")));
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert!(names.contains(&"show_image"));
+        assert!(names.contains(&"show_text"));
     }
 
     #[test]

@@ -18,7 +18,8 @@ use torcular_syntax::{Document, ObjectId};
 
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
-    compile_program, parse_ps_program, ContextRegisters, FontMetrics, PageContent, VmMode,
+    compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec, PageContent,
+    VmMode,
 };
 
 fn operand_number(operator: &str, operand: &Object) -> Result<f32, String> {
@@ -598,10 +599,96 @@ where
     Ok((compile_program(&tokens), fonts))
 }
 
+fn image_components(color_space: Option<&Object>) -> Option<u8> {
+    match color_space {
+        Some(Object::Name(name)) => match name.as_slice() {
+            b"DeviceGray" | b"G" => Some(1),
+            b"DeviceRGB" | b"RGB" => Some(3),
+            b"DeviceCMYK" | b"CMYK" => Some(4),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn page_image_table(document: &Document, page_id: ObjectId) -> Vec<(Vec<u8>, u32, ImageSpec)> {
+    let mut images = Vec::new();
+    let Ok((resource_dict, resource_ids)) = document.get_page_resources(page_id) else {
+        return images;
+    };
+    let mut resources: Vec<&torcular_syntax::Dictionary> = Vec::new();
+    if let Some(dict) = resource_dict {
+        resources.push(dict);
+    }
+    for id in resource_ids {
+        if let Ok(dict) = document.get_dictionary(id) {
+            resources.push(dict);
+        }
+    }
+    let mut next_id = 1u32;
+    for resource in resources {
+        let Ok(xobjects) = resource
+            .get_deref(b"XObject", document)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (name, value) in xobjects.iter() {
+            if images
+                .iter()
+                .any(|(candidate, _, _)| candidate.as_slice() == name.as_slice())
+            {
+                continue;
+            }
+            let stream = match value {
+                Object::Reference(id) => document.get_object(*id).and_then(Object::as_stream).ok(),
+                Object::Stream(stream) => Some(stream),
+                _ => None,
+            };
+            let Some(stream) = stream else { continue };
+            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
+                continue;
+            }
+            let width = stream.dict.get(b"Width").and_then(Object::as_i64).ok();
+            let height = stream.dict.get(b"Height").and_then(Object::as_i64).ok();
+            let bits = stream
+                .dict
+                .get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .unwrap_or(8);
+            let components = image_components(stream.dict.get(b"ColorSpace").ok());
+            let (Some(width), Some(height), 8, Some(components)) =
+                (width, height, bits, components)
+            else {
+                continue;
+            };
+            let Ok(data) = stream.decompressed_content() else {
+                continue;
+            };
+            let expected = width
+                .saturating_mul(height)
+                .saturating_mul(i64::from(components));
+            if expected <= 0 || data.len() < expected as usize {
+                continue;
+            }
+            let image = ImageSpec {
+                width: width as u32,
+                height: height as u32,
+                components,
+                data: data[..expected as usize].to_vec(),
+            };
+            images.push((name.to_vec(), next_id, image));
+            next_id = next_id.saturating_add(1);
+        }
+    }
+    images
+}
+
 /// Builds minimal page content for a PDF page, resolving page `/Font`
 /// resources through the legacy `Font` table and lowering the content stream
-/// to the VM.  Image XObjects and resource colour spaces still reject, so the
-/// caller falls back to the legacy interpreter for those pages.
+/// to the VM.  Simple unfiltered/Flate image XObjects with device colour
+/// spaces are resolved too; unsupported images/resource colour spaces reject
+/// so the caller falls back to the legacy interpreter for those pages.
 pub fn pdf_page_content(
     document: &Document,
     page_id: ObjectId,
@@ -611,24 +698,36 @@ pub fn pdf_page_content(
     let content = document.get_page_content(page_id);
     let page_fonts = crate::interp::page_fonts(document, page_id);
     let mut names = Vec::new();
-    let mut ids = Vec::new();
-    for (name, font) in page_fonts.iter() {
-        let id = ids.len() as u32 + 1;
+    for (index, (name, font)) in page_fonts.iter().enumerate() {
+        let id = index as u32 + 1;
         let mut widths = Vec::with_capacity(256);
         for code in 0..256u32 {
             widths.push((font.width(code) * font.font_matrix_a) as f32);
         }
         names.push((name.clone(), id, FontMetrics::new(widths, 0.0)));
-        ids.push(id);
     }
-    let _ = ids;
     let font_for = |name: &str| {
         names
             .iter()
             .find(|(resource, _, _)| resource.as_slice() == name.as_bytes())
             .map(|(_, id, metrics)| (*id, metrics.clone()))
     };
-    let (source, fonts) = lower_with_fonts(&content, font_for, |_| None)?;
+    let images = page_image_table(document, page_id);
+    let image_for = |name: &str| {
+        images
+            .iter()
+            .find(|(resource, _, _)| resource.as_slice() == name.as_bytes())
+            .map(|(_, id, _)| *id)
+    };
+    let (source, fonts) = lower_with_fonts(&content, font_for, image_for)?;
     let tokens = parse_ps_program(&source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
-    Ok(PageContent::from_page_program(compile_program(&tokens), context, mode).with_fonts(fonts))
+    let page_images: Vec<(u32, ImageSpec)> = images
+        .into_iter()
+        .map(|(_, id, image)| (id, image))
+        .collect();
+    Ok(
+        PageContent::from_page_program(compile_program(&tokens), context, mode)
+            .with_fonts(fonts)
+            .with_images(page_images),
+    )
 }
