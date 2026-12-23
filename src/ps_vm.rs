@@ -18,6 +18,7 @@ use super::interp::PsToken;
 use crate::ps_ir::{self, Inst, InstKind, OpCode, PsProgram, SourceSpan, TokenSpan};
 
 mod pdf;
+pub mod pdf_resources;
 mod snapshot;
 pub use pdf::{
     compile_pdf_content, compile_pdf_content_with_fonts, compile_pdf_content_with_resources,
@@ -636,10 +637,24 @@ pub enum HostCommandOpcode {
     ShowPage,
     Concat,
     Eoclip,
+    SaveState,
+    RestoreState,
+    SetFillColorSpace,
+    SetStrokeColorSpace,
+    SetFillColor,
+    SetStrokeColor,
+    SetLineWidth,
+    SetLineCap,
+    SetLineJoin,
+    SetMiterLimit,
+    SetDash,
+    SetFlat,
+    SetStrokeAdjust,
+    SetOverprint,
 }
 
 impl HostCommandOpcode {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 34] = [
         Self::MoveTo,
         Self::LineTo,
         Self::CurveTo,
@@ -660,6 +675,20 @@ impl HostCommandOpcode {
         Self::ShowPage,
         Self::Concat,
         Self::Eoclip,
+        Self::SaveState,
+        Self::RestoreState,
+        Self::SetFillColorSpace,
+        Self::SetStrokeColorSpace,
+        Self::SetFillColor,
+        Self::SetStrokeColor,
+        Self::SetLineWidth,
+        Self::SetLineCap,
+        Self::SetLineJoin,
+        Self::SetMiterLimit,
+        Self::SetDash,
+        Self::SetFlat,
+        Self::SetStrokeAdjust,
+        Self::SetOverprint,
     ];
 
     pub fn from_u16(value: u16) -> Option<Self> {
@@ -684,10 +713,23 @@ impl HostCommandOpcode {
             17 => Self::ShowPage,
             18 => Self::Concat,
             19 => Self::Eoclip,
+            20 => Self::SaveState,
+            21 => Self::RestoreState,
+            22 => Self::SetFillColorSpace,
+            23 => Self::SetStrokeColorSpace,
+            24 => Self::SetFillColor,
+            25 => Self::SetStrokeColor,
+            26 => Self::SetLineWidth,
+            27 => Self::SetLineCap,
+            28 => Self::SetLineJoin,
+            29 => Self::SetMiterLimit,
+            30 => Self::SetDash,
+            31 => Self::SetFlat,
+            32 => Self::SetStrokeAdjust,
+            33 => Self::SetOverprint,
             _ => return None,
         })
     }
-
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -711,6 +753,20 @@ impl HostCommandOpcode {
             Self::ShowPage => "showpage",
             Self::Concat => "concat",
             Self::Eoclip => "eoclip",
+            Self::SaveState => "save_state",
+            Self::RestoreState => "restore_state",
+            Self::SetFillColorSpace => "set_fill_color_space",
+            Self::SetStrokeColorSpace => "set_stroke_color_space",
+            Self::SetFillColor => "set_fill_color",
+            Self::SetStrokeColor => "set_stroke_color",
+            Self::SetLineWidth => "set_line_width",
+            Self::SetLineCap => "set_line_cap",
+            Self::SetLineJoin => "set_line_join",
+            Self::SetMiterLimit => "set_miter_limit",
+            Self::SetDash => "set_dash",
+            Self::SetFlat => "set_flat",
+            Self::SetStrokeAdjust => "set_stroke_adjust",
+            Self::SetOverprint => "set_overprint",
         }
     }
 }
@@ -1577,6 +1633,49 @@ impl<G: Clone> Vm<G> {
 
     pub fn clear_host(&mut self) {
         self.host_registers.reset();
+    }
+
+    /// Host renderer protocol is emitted in page-execution modes only; Type 4
+    /// is the arithmetic/font mode and keeps a purely numeric command stream so
+    /// JIT-compiled Type 4 programs stay byte-for-byte compatible.
+    fn page_protocol(&self) -> bool {
+        self.mode != VmMode::Type4
+    }
+
+    fn emit_paint_color(
+        &mut self,
+        fill: bool,
+        space: f32,
+        components: &[f32],
+    ) -> Result<(), VmError> {
+        if !self.page_protocol() {
+            return Ok(());
+        }
+        let (space_op, color_op) = if fill {
+            (
+                HostCommandOpcode::SetFillColorSpace,
+                HostCommandOpcode::SetFillColor,
+            )
+        } else {
+            (
+                HostCommandOpcode::SetStrokeColorSpace,
+                HostCommandOpcode::SetStrokeColor,
+            )
+        };
+        self.emit_host_command(space_op, &[space])?;
+        let mut args = [0.0f32; 5];
+        args[0] = space;
+        for (slot, value) in args[1..].iter_mut().zip(components.iter()) {
+            *slot = *value;
+        }
+        self.emit_host_command(color_op, &args)
+    }
+
+    fn emit_line_state(&mut self, opcode: HostCommandOpcode, value: f32) -> Result<(), VmError> {
+        if self.page_protocol() {
+            self.emit_host_command(opcode, &[value])?;
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -3245,6 +3344,9 @@ impl<G: Clone> Vm<G> {
                     host_registers: self.host_registers.clone(),
                     device_flags: self.device_flags,
                 });
+                if self.page_protocol() {
+                    self.emit_host_command(HostCommandOpcode::SaveState, &[])?;
+                }
             }
             OpCode::Grestore => {
                 if let Some(host) = self.gstates.pop() {
@@ -3254,6 +3356,9 @@ impl<G: Clone> Vm<G> {
                         self.host_registers = numeric.host_registers;
                         self.device_flags = numeric.device_flags;
                     }
+                    if self.page_protocol() {
+                        self.emit_host_command(HostCommandOpcode::RestoreState, &[])?;
+                    }
                 } else if self.mode != VmMode::Type4 {
                     return Err(VmError::StackUnderflow(operator.to_string()));
                 }
@@ -3261,30 +3366,37 @@ impl<G: Clone> Vm<G> {
             OpCode::SetLineWidth => {
                 let value = self.pop_number(operator)?;
                 self.write_context(ContextRegister::LineWidth, value);
+                self.emit_line_state(HostCommandOpcode::SetLineWidth, value)?;
             }
             OpCode::SetMiterLimit => {
                 let value = self.pop_number(operator)?;
                 self.write_context(ContextRegister::MiterLimit, value);
+                self.emit_line_state(HostCommandOpcode::SetMiterLimit, value)?;
             }
             OpCode::SetLineCap => {
                 let value = self.pop_number(operator)?;
                 self.write_host(HostRegister::LineCap, value);
+                self.emit_line_state(HostCommandOpcode::SetLineCap, value)?;
             }
             OpCode::SetLineJoin => {
                 let value = self.pop_number(operator)?;
                 self.write_host(HostRegister::LineJoin, value);
+                self.emit_line_state(HostCommandOpcode::SetLineJoin, value)?;
             }
             OpCode::SetFlat => {
                 let value = self.pop_number(operator)?;
                 self.write_host(HostRegister::Flatness, value);
+                self.emit_line_state(HostCommandOpcode::SetFlat, value)?;
             }
             OpCode::SetStrokeAdjust => {
                 let value = f32::from(u8::from(self.pop_bool(operator)?));
                 self.write_host(HostRegister::StrokeAdjust, value);
+                self.emit_line_state(HostCommandOpcode::SetStrokeAdjust, value)?;
             }
             OpCode::SetOverprint => {
                 let value = f32::from(u8::from(self.pop_bool(operator)?));
                 self.write_host(HostRegister::Overprint, value);
+                self.emit_line_state(HostCommandOpcode::SetOverprint, value)?;
             }
             OpCode::SetGray => {
                 let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
@@ -3296,6 +3408,8 @@ impl<G: Clone> Vm<G> {
                 self.write_context(ContextRegister::StrokeBlue, gray);
                 self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_GRAY);
                 self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_GRAY);
+                self.emit_paint_color(true, COLOR_SPACE_GRAY, &[gray])?;
+                self.emit_paint_color(false, COLOR_SPACE_GRAY, &[gray])?;
             }
             OpCode::SetRgbColor => {
                 let blue = self.pop_number(operator)?.clamp(0.0, 1.0);
@@ -3309,6 +3423,8 @@ impl<G: Clone> Vm<G> {
                 self.write_context(ContextRegister::StrokeBlue, blue);
                 self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_RGB);
                 self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_RGB);
+                self.emit_paint_color(true, COLOR_SPACE_RGB, &[red, green, blue])?;
+                self.emit_paint_color(false, COLOR_SPACE_RGB, &[red, green, blue])?;
             }
             OpCode::NewPath => {
                 self.write_host(HostRegister::PathX, 0.0);
@@ -3406,6 +3522,19 @@ impl<G: Clone> Vm<G> {
                 {
                     self.write_host(register, values.get(index).copied().unwrap_or(0.0));
                 }
+                if self.page_protocol() {
+                    let mut args = [0.0f32; HOST_COMMAND_ARGS];
+                    args[0] = phase;
+                    // Up to six dash entries fit after phase+count; longer
+                    // patterns are truncated in the host command while the
+                    // full pattern stays in the numeric register bank.
+                    let carried = values.len().min(6);
+                    args[1] = carried as f32;
+                    for (slot, value) in args[2..].iter_mut().zip(values.iter()) {
+                        *slot = *value;
+                    }
+                    self.emit_host_command(HostCommandOpcode::SetDash, &args)?;
+                }
             }
             OpCode::SetCmykColor => {
                 let black = self.pop_number(operator)?.clamp(0.0, 1.0);
@@ -3426,6 +3555,8 @@ impl<G: Clone> Vm<G> {
                 }
                 self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_CMYK);
                 self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_CMYK);
+                self.emit_paint_color(true, COLOR_SPACE_CMYK, &[cyan, magenta, yellow, black])?;
+                self.emit_paint_color(false, COLOR_SPACE_CMYK, &[cyan, magenta, yellow, black])?;
             }
             OpCode::SetCharSpacing => {
                 let value = self.pop_number(operator)?;
@@ -3531,6 +3662,7 @@ impl<G: Clone> Vm<G> {
                 self.write_context(ContextRegister::FillGreen, gray);
                 self.write_context(ContextRegister::FillBlue, gray);
                 self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_GRAY);
+                self.emit_paint_color(true, COLOR_SPACE_GRAY, &[gray])?;
             }
             OpCode::SetStrokeGray => {
                 let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
@@ -3538,6 +3670,7 @@ impl<G: Clone> Vm<G> {
                 self.write_context(ContextRegister::StrokeGreen, gray);
                 self.write_context(ContextRegister::StrokeBlue, gray);
                 self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_GRAY);
+                self.emit_paint_color(false, COLOR_SPACE_GRAY, &[gray])?;
             }
             OpCode::SetFillRgbColor | OpCode::SetStrokeRgbColor => {
                 let blue = self.pop_number(operator)?.clamp(0.0, 1.0);
@@ -3562,8 +3695,10 @@ impl<G: Clone> Vm<G> {
                 self.write_context(blue_register, blue);
                 if op == OpCode::SetFillRgbColor {
                     self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_RGB);
+                    self.emit_paint_color(true, COLOR_SPACE_RGB, &[red, green, blue])?;
                 } else {
                     self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_RGB);
+                    self.emit_paint_color(false, COLOR_SPACE_RGB, &[red, green, blue])?;
                 }
             }
             OpCode::SetFillCmykColor | OpCode::SetStrokeCmykColor => {
@@ -3591,8 +3726,14 @@ impl<G: Clone> Vm<G> {
                 }
                 if op == OpCode::SetFillCmykColor {
                     self.write_host(HostRegister::FillColorSpace, COLOR_SPACE_CMYK);
+                    self.emit_paint_color(true, COLOR_SPACE_CMYK, &[cyan, magenta, yellow, black])?;
                 } else {
                     self.write_host(HostRegister::StrokeColorSpace, COLOR_SPACE_CMYK);
+                    self.emit_paint_color(
+                        false,
+                        COLOR_SPACE_CMYK,
+                        &[cyan, magenta, yellow, black],
+                    )?;
                 }
             }
             OpCode::SetFontId => {
@@ -5583,11 +5724,14 @@ mod tests {
             .iter()
             .filter_map(HostCommand::opcode_name)
             .collect();
-        assert_eq!(names, vec!["concat", "show_image"]);
-        assert_eq!(commands[1].args[0], 7.0);
-        assert_eq!(commands[1].args[1], 100.0);
-        assert_eq!(commands[1].args[5], 10.0);
-        assert_eq!(commands[1].args[6], 20.0);
+        assert_eq!(
+            names,
+            vec!["save_state", "concat", "show_image", "restore_state"]
+        );
+        assert_eq!(commands[2].args[0], 7.0);
+        assert_eq!(commands[2].args[1], 100.0);
+        assert_eq!(commands[2].args[5], 10.0);
+        assert_eq!(commands[2].args[6], 20.0);
     }
 
     #[test]
@@ -5772,6 +5916,20 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "set_line_width",
+                "set_line_cap",
+                "set_line_join",
+                "set_flat",
+                "set_stroke_adjust",
+                "set_overprint",
                 "newpath",
                 "moveto",
                 "lineto",
@@ -5784,9 +5942,9 @@ mod tests {
                 "showpage",
             ]
         );
-        assert_eq!(commands[1].args[..2], [1.0, 2.0]);
-        assert_eq!(commands[3].args[..6], [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
-        assert_eq!(commands[5].args[..4], [0.0, 0.0, 10.0, 20.0]);
+        assert_eq!(commands[15].args[..2], [1.0, 2.0]);
+        assert_eq!(commands[17].args[..6], [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+        assert_eq!(commands[19].args[..4], [0.0, 0.0, 10.0, 20.0]);
     }
 
     #[test]
@@ -5811,6 +5969,11 @@ mod tests {
                 "rect",
                 "eofill",
                 "newpath",
+                "set_line_width",
+                "set_dash",
+                "set_line_cap",
+                "set_line_join",
+                "set_miter_limit",
                 "concat",
                 "stroke",
             ]
@@ -5857,10 +6020,30 @@ mod tests {
             .iter()
             .filter_map(HostCommand::opcode_name)
             .collect();
-        assert_eq!(names, vec!["moveto", "curveto", "curveto", "fill"]);
-        assert_eq!(commands[1].args[..6], [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
         assert_eq!(
-            commands[2].args[..6],
+            names,
+            vec![
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "moveto",
+                "curveto",
+                "curveto",
+                "fill",
+            ]
+        );
+        assert_eq!(commands[13].args[..6], [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        assert_eq!(
+            commands[14].args[..6],
             [70.0, 80.0, 90.0, 100.0, 90.0, 100.0]
         );
     }
@@ -6092,5 +6275,101 @@ mod tests {
         }
         assert_eq!(out, vec![5.0, 10.0, 1.25]);
         assert_eq!(vm.program_digest, Some(program_digest(&program)));
+    }
+
+    #[test]
+    fn host_protocol_reports_colour_and_line_state_in_order() {
+        let source = "1 0 0 setfillrgbcolor 0.25 setlinewidth newpath 0 0 moveto 10 0 lineto fill \
+            0 1 0 setstrokergbcolor 3 setlinecap 2 setlinejoin [4 2] 1 setdash newpath 0 0 moveto 5 5 lineto stroke";
+        let tokens = parse_ps_program(source).expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let names: Vec<&str> = vm
+            .host_commands()
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_line_width",
+                "newpath",
+                "moveto",
+                "lineto",
+                "fill",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "set_line_cap",
+                "set_line_join",
+                "set_dash",
+                "newpath",
+                "moveto",
+                "lineto",
+                "stroke",
+            ]
+        );
+        let commands = vm.host_commands();
+        assert_eq!(commands[0].args[0], COLOR_SPACE_RGB);
+        assert_eq!(commands[1].args[..4], [COLOR_SPACE_RGB, 1.0, 0.0, 0.0]);
+        assert_eq!(commands[2].args[0], 0.25);
+        assert_eq!(commands[7].args[0], COLOR_SPACE_RGB);
+        assert_eq!(commands[8].args[..4], [COLOR_SPACE_RGB, 0.0, 1.0, 0.0]);
+        assert_eq!(commands[9].args[0], 3.0);
+        assert_eq!(commands[10].args[0], 2.0);
+        assert_eq!(commands[11].args[..4], [1.0, 2.0, 4.0, 2.0]);
+    }
+
+    #[test]
+    fn host_protocol_brackets_state_changes_with_save_and_restore() {
+        let tokens = parse_ps_program(
+            "0.5 setgray gsave 1 0 0 setfillrgbcolor 5 setlinewidth grestore showpage",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::PageBoundary);
+        let names: Vec<&str> = vm
+            .host_commands()
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_stroke_color_space",
+                "set_stroke_color",
+                "save_state",
+                "set_fill_color_space",
+                "set_fill_color",
+                "set_line_width",
+                "restore_state",
+                "showpage",
+            ]
+        );
+        assert_eq!(vm.read_context(ContextRegister::FillRed), 0.5);
+        assert_eq!(vm.read_context(ContextRegister::FillGreen), 0.5);
+        assert_eq!(vm.read_context(ContextRegister::LineWidth), 0.0);
+    }
+
+    #[test]
+    fn type4_mode_keeps_host_command_stream_free_of_state_commands() {
+        let tokens = parse_ps_program(
+            "1 0 0 setfillrgbcolor 2 setlinewidth gsave grestore 0 0 moveto 1 1 lineto stroke",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::new_type4();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let names: Vec<&str> = vm
+            .host_commands()
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(names, vec!["moveto", "lineto", "stroke"]);
     }
 }

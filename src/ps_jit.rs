@@ -22,14 +22,14 @@ use crate::ps_vm::{
 };
 
 use wasm_encoder::{
-    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Ieee32,
-    ImportSection, Instruction, MemArg, MemArgTarget, MemorySection, MemoryType, Module,
-    TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection,
+    GlobalSection, GlobalType, Ieee32, ImportSection, Instruction, MemArg, MemArgTarget,
+    MemorySection, MemoryType, Module, TypeSection, ValType,
 };
 
-/// Total scratch-region bytes the host must supply.  The operand stack uses
-/// the low [`STACK_LIMIT_BYTES`]; the numeric host-state save area takes the
-/// rest.
+/// Operand-stack plus numeric host-state bytes at the start of the
+/// caller-supplied scratch region.  The operand stack uses the low
+/// [`STACK_LIMIT_BYTES`]; the numeric host-state save area takes the rest.
 pub const STACK_BYTES: u32 = 32 * 1024;
 /// Operand-stack bytes available before the numeric host-state region.
 pub const STACK_LIMIT_BYTES: u32 = 12 * 1024;
@@ -138,7 +138,7 @@ pub const INPUT_OFFSET: u32 = 32 * 1024;
 /// stays within [`MEMORY_BYTES`].
 pub const OUTPUT_OFFSET: u32 = 64 * 1024;
 /// Declared linear-memory size.  The eval loop never grows memory.
-pub const MEMORY_PAGES: u32 = 4;
+pub const MEMORY_PAGES: u32 = 12;
 /// `MEMORY_PAGES * 64 KiB`.
 pub const MEMORY_BYTES: u32 = MEMORY_PAGES * 64 * 1024;
 
@@ -202,6 +202,85 @@ const SAMPLE_SLOT: u32 = 14;
 /// Sentinel f32 bit pattern for PostScript `mark` on the numeric JIT stack.
 /// Stack ops copy f32 bits unchanged; counttomark/cleartomark compare bits.
 const MARK_BITS: u32 = 0x7fc0_0001;
+
+// --- Tagged heap representation -------------------------------------------
+//
+// Every operand slot remains one f32 (4 bytes) in linear memory so the
+// existing numeric ABI is unchanged.  Finite numbers use their normal f32 bit
+// pattern; heap data uses quiet-NaN bit patterns:
+//
+//   bits 31..21: 0x7fc0_0000 mask (all tagged words compare equal to TAG_BASE)
+//   bits 21..19: 3-bit type tag
+//   bits 18..0 : 19-bit payload (name/string id, heap offset, save id)
+//
+// Heap offsets are relative to the scratch-relative heap base and must stay
+// below HEAP_BYTES (512 KiB = 0x80000, so a 19-bit payload is sufficient).
+// Object layouts:
+//
+//   array  [kind=1][len][elem0]...       elements are tagged f32 words
+//   string [kind=2][len][byte0]...       bytes stored one per u32 word
+//   dict   [kind=3][count][head_rel]     entries are 12 bytes:
+//          [next_rel][name_id][value]
+//
+// A zero relative offset is the null handle throughout the heap.
+
+const TAG_MASK: u32 = 0x7fc0_0000;
+const TAG_BASE: u32 = 0x7fc0_0000;
+const TAG_TYPE_SHIFT: u32 = 19;
+const TAG_TYPE_MASK: u32 = 7;
+const PAYLOAD_MASK: u32 = 0x0007_ffff;
+
+const TAG_NAME: u32 = 1;
+const TAG_STRING: u32 = 2;
+const TAG_ARRAY: u32 = 3;
+const TAG_DICT: u32 = 4;
+const TAG_SAVE: u32 = 5;
+const TAG_NULL: u32 = 6;
+
+const KIND_ARRAY: u32 = 1;
+const KIND_STRING: u32 = 2;
+const KIND_DICT: u32 = 3;
+
+const TAG_NAME_BASE: u32 = TAG_BASE | (TAG_NAME << TAG_TYPE_SHIFT);
+const TAG_STRING_BASE: u32 = TAG_BASE | (TAG_STRING << TAG_TYPE_SHIFT);
+const TAG_ARRAY_BASE: u32 = TAG_BASE | (TAG_ARRAY << TAG_TYPE_SHIFT);
+const TAG_DICT_BASE: u32 = TAG_BASE | (TAG_DICT << TAG_TYPE_SHIFT);
+const TAG_SAVE_BASE: u32 = TAG_BASE | (TAG_SAVE << TAG_TYPE_SHIFT);
+const NULL_WORD: u32 = TAG_BASE | (TAG_NULL << TAG_TYPE_SHIFT);
+
+/// Heap region offset and size relative to the scratch pointer passed to
+/// `eval`.  The host must supply [`SCRATCH_BYTES`] bytes for any module that
+/// uses the tagged heap; the heap is never addressed at an absolute linear
+/// memory offset, so imported-memory hosts cannot collide with their own
+/// allocations.
+pub const HEAP_OFFSET: u32 = 256 * 1024;
+pub const HEAP_SIZE_BYTES: u32 = 512 * 1024;
+/// Total caller-supplied scratch bytes needed by heap programs.
+pub const SCRATCH_BYTES: u32 = HEAP_OFFSET + HEAP_SIZE_BYTES;
+const HEAP_BYTES: u32 = HEAP_SIZE_BYTES;
+/// Mutable wasm global holding `scratch + HEAP_OFFSET`, set once at `eval`
+/// entry so helpers and literal stores address the caller's heap safely.
+const HEAP_GLOBAL: u32 = 0;
+const NAME_LEN_TABLE: u32 = 1024;
+const HEAP_OBJECT_BASE: u32 = 16 * 1024;
+const MAX_NAME_IDS: u32 = (HEAP_OBJECT_BASE - NAME_LEN_TABLE) / 4;
+
+// Runtime header stored at heap offset 0.  All values are relative heap
+// offsets except the counters.
+const H_TOP: u32 = 0;
+const H_DICT_DEPTH: u32 = 4;
+const H_DICT_HANDLES: u32 = 8;
+const MAX_DICTS: u32 = 64;
+const H_SAVE_DEPTH: u32 = H_DICT_HANDLES + MAX_DICTS * 4;
+const MAX_SAVES: u32 = 32;
+const H_SAVE_FRAMES: u32 = H_SAVE_DEPTH + 4;
+const H_UNDO_HEAD: u32 = H_SAVE_FRAMES + MAX_SAVES * 16;
+const H_SAVE_NEXT: u32 = H_UNDO_HEAD + 4;
+const H_HEADER_END: u32 = H_SAVE_NEXT + 4;
+const _: () = assert!(H_HEADER_END <= NAME_LEN_TABLE);
+const _: () = assert!(NAME_LEN_TABLE + MAX_NAME_IDS * 4 <= HEAP_OBJECT_BASE);
+
+const SAVE_FRAME_BYTES: u32 = 16;
 
 const MATH_SIN: u32 = 0;
 const MATH_COS: u32 = 1;
@@ -375,6 +454,17 @@ pub fn compile_ir_with_options(
             compiler.stack_limit
         )));
     }
+    if compiler.heap_state {
+        let mut name_count = 0u32;
+        while program.name(name_count).is_some() {
+            name_count += 1;
+        }
+        if name_count > MAX_NAME_IDS {
+            return Err(Error::Unsupported(format!(
+                "program has {name_count} names (limit {MAX_NAME_IDS}) for the tagged JIT heap"
+            )));
+        }
+    }
     let pc_map = compiler.pc_map.clone();
     let bytes = compiler.finish()?;
     Ok(Compiled {
@@ -501,6 +591,48 @@ fn program_uses_host_state(program: &PsProgram) -> bool {
     false
 }
 
+fn op_uses_heap(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::Dict
+            | OpCode::Begin
+            | OpCode::End
+            | OpCode::Def
+            | OpCode::Load
+            | OpCode::Where
+            | OpCode::Known
+            | OpCode::Get
+            | OpCode::Put
+            | OpCode::Currentdict
+            | OpCode::Countdictstack
+            | OpCode::Cleardictstack
+            | OpCode::Save
+            | OpCode::Restore
+            | OpCode::Store
+            | OpCode::Undef
+            | OpCode::Maxlength
+            | OpCode::Length
+            | OpCode::LeftArray
+            | OpCode::RightArray
+            | OpCode::LeftDict
+            | OpCode::RightDict
+            | OpCode::Array
+    )
+}
+
+fn program_uses_heap(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            match inst.decode() {
+                InstKind::LiteralName(_) | InstKind::String(_) => return true,
+                InstKind::Op(op) if op_uses_heap(op) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn program_uses_page_state(program: &PsProgram) -> bool {
     for proc in 0..program.proc_count() as u32 {
         for inst in program.instructions(proc) {
@@ -530,13 +662,18 @@ enum Slot {
     Number(Option<f32>),
     Proc(u32),
     Mark,
+    Name(u32),
+    String(u32),
+    Array,
+    Dict,
+    Save,
 }
 
 impl Slot {
     fn number_value(&self) -> Option<f32> {
         match self {
             Self::Number(value) => *value,
-            Self::Proc(_) | Self::Mark => None,
+            _ => None,
         }
     }
 }
@@ -566,6 +703,9 @@ struct Compiler<'a> {
     /// per-sample page/command state must be reset.  Pure numeric Type 4
     /// programs skip those stores.
     page_state: bool,
+    /// True when the program uses tagged names/strings/containers or the
+    /// dictionary/save operators, so the heap and dict stack reset per sample.
+    heap_state: bool,
     /// Operand-stack ceiling.  Programs that touch numeric host state reserve
     /// the top of the scratch region for it; pure numeric programs can use the
     /// whole scratch region as stack.
@@ -603,6 +743,7 @@ impl<'a> Compiler<'a> {
             loop_targets: Vec::new(),
             sample_target: None,
             page_state: program_uses_page_state(program),
+            heap_state: program_uses_heap(program),
             stack_limit: if program_uses_host_state(program) {
                 STACK_LIMIT_BYTES
             } else {
@@ -635,6 +776,37 @@ impl<'a> Compiler<'a> {
         types
             .ty()
             .function([ValType::F32, ValType::F32], [ValType::F32]);
+        // 3: i32 -> i32
+        types.ty().function([ValType::I32], [ValType::I32]);
+        // 4: () -> i32
+        types.ty().function([], [ValType::I32]);
+        // 5: i32, i32 -> i32
+        types
+            .ty()
+            .function([ValType::I32, ValType::I32], [ValType::I32]);
+        // 6: i32, i32, i32 -> i32
+        types
+            .ty()
+            .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]);
+        // 7: five i32 -> ()
+        types.ty().function(
+            [
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+            ],
+            [],
+        );
+        // 8: i32 -> ()
+        types.ty().function([ValType::I32], []);
+        // 9: three i32 -> ()
+        types
+            .ty()
+            .function([ValType::I32, ValType::I32, ValType::I32], []);
+        // 10: () -> ()
+        types.ty().function([], []);
 
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -662,8 +834,12 @@ impl<'a> Compiler<'a> {
             );
         }
 
+        let helpers = build_helpers(self.program);
         let mut functions = FunctionSection::new();
         functions.function(0);
+        for (helper, _) in &helpers {
+            functions.function(helper.ty());
+        }
 
         let mut memories = MemorySection::new();
         if self.memory == MemoryMode::Owned {
@@ -675,6 +851,16 @@ impl<'a> Compiler<'a> {
                 page_size_log2: None,
             });
         }
+
+        let mut globals = GlobalSection::new();
+        globals.global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(0),
+        );
 
         let mut exports = ExportSection::new();
         exports.export("memory", ExportKind::Memory, 0);
@@ -688,6 +874,15 @@ impl<'a> Compiler<'a> {
 
         let mut code = CodeSection::new();
         code.function(&function);
+        for (helper, hb) in helpers {
+            let returns_value = helper.returns_i32();
+            let (locals, body) = hb.finish(returns_value);
+            let mut helper_fn = Function::new(locals);
+            for instruction in &body {
+                helper_fn.instruction(instruction);
+            }
+            code.function(&helper_fn);
+        }
 
         let pc_map = self.pc_map.clone();
         let mut module = Module::new();
@@ -697,6 +892,7 @@ impl<'a> Compiler<'a> {
         if self.memory == MemoryMode::Owned {
             module.section(&memories);
         }
+        module.section(&globals);
         module.section(&exports);
         module.section(&code);
         let mut data = Vec::new();
@@ -732,6 +928,15 @@ impl<'a> Compiler<'a> {
         self.local_set(OP);
         self.i32_const(0);
         self.local_set(SAMPLE);
+
+        // Heap addresses are relative to the caller-supplied scratch pointer.
+        // In Owned mode scratch is normally 0, keeping the historical layout;
+        // imported-memory hosts can supply any aligned scratch buffer of
+        // SCRATCH_BYTES without colliding with the main module's heap.
+        self.local_get(SCRATCH);
+        self.i32_const(HEAP_OFFSET as i32);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::GlobalSet(HEAP_GLOBAL));
 
         if self.instrument {
             self.emit_state_addr(SAMPLE_COUNT_OFFSET);
@@ -776,6 +981,11 @@ impl<'a> Compiler<'a> {
             self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
             self.i32_const(0);
             self.body.push(Instruction::I32Store(mem_arg()));
+        }
+        if self.heap_state {
+            // Type 4 evaluates every sample with a fresh heap and one empty
+            // user dictionary; reset the bump allocator and dict stack.
+            self.emit_call_helper(Helper::Reset);
         }
 
         // The caller compiles the token body after this prologue.
@@ -872,10 +1082,37 @@ impl<'a> Compiler<'a> {
                     state.push(Slot::Proc(proc));
                 }
                 InstKind::Op(op) => self.compile_op(op.name(), state)?,
-                InstKind::LiteralName(_) | InstKind::Name(_) | InstKind::String(_) => {
+                InstKind::LiteralName(id) => {
+                    if id > PAYLOAD_MASK {
+                        return Err(Error::Unsupported(
+                            "literal name id exceeds the tagged payload".to_string(),
+                        ));
+                    }
+                    self.push_word((TAG_NAME_BASE | (id & PAYLOAD_MASK)) as i32);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Name(id));
+                    }
+                }
+                InstKind::String(id) => {
+                    let bytes = program
+                        .string(id)
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!("string literal {id} out of range"))
+                        })?
+                        .to_vec();
+                    if bytes.len() > 4096 {
+                        return Err(Error::Unsupported(
+                            "string literal too large for the Type 4 JIT".to_string(),
+                        ));
+                    }
+                    self.emit_string_literal(&bytes);
+                    if !self.dynamic_stack {
+                        state.push(Slot::String(id));
+                    }
+                }
+                InstKind::Name(_) => {
                     return Err(Error::Unsupported(
-                        "dynamic names, literal names and strings are not supported by the Type 4 JIT"
-                            .to_string(),
+                        "dynamic executable names are not supported by the Type 4 JIT".to_string(),
                     ));
                 }
             }
@@ -1313,7 +1550,13 @@ impl<'a> Compiler<'a> {
                 } else {
                     match state.last() {
                         Some(Slot::Proc(_)) => {}
-                        Some(Slot::Number(_)) | Some(Slot::Mark) => {
+                        Some(Slot::Number(_))
+                        | Some(Slot::Mark)
+                        | Some(Slot::Name(_))
+                        | Some(Slot::String(_))
+                        | Some(Slot::Array)
+                        | Some(Slot::Dict)
+                        | Some(Slot::Save) => {
                             state.pop();
                             self.pop_runtime();
                         }
@@ -2111,11 +2354,428 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            "array" => {
+                self.pop_number(state, operator)?;
+                if self.dynamic_stack {
+                    self.load_at_sp(4);
+                    self.body.push(Instruction::I32TruncSatF32S);
+                    let len = self.alloc_local(ValType::I32);
+                    self.local_set(len);
+                    self.emit_clear_negative_local(len);
+                    self.pop_runtime();
+                    self.local_get(len);
+                } else {
+                    self.load_at_sp(4);
+                    self.body.push(Instruction::I32TruncSatF32S);
+                    let len = self.alloc_local(ValType::I32);
+                    self.local_set(len);
+                    self.emit_clear_negative_local(len);
+                    self.pop_runtime();
+                    self.local_get(len);
+                    state.push(Slot::Array);
+                }
+                self.emit_call_helper(Helper::NewArray);
+                self.emit_push_result_tagged(TAG_ARRAY_BASE);
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "dict" => {
+                self.pop_number(state, operator)?;
+                self.pop_runtime();
+                self.emit_call_helper(Helper::NewDict);
+                self.emit_push_result_tagged(TAG_DICT_BASE);
+                if !self.dynamic_stack {
+                    state.push(Slot::Dict);
+                }
+            }
+            "[" => {
+                self.push_word(MARK_BITS as i32);
+                if !self.dynamic_stack {
+                    state.push(Slot::Mark);
+                }
+            }
+            "]" => {
+                self.local_get(SCRATCH);
+                self.local_get(SP);
+                self.emit_call_helper(Helper::RightArray);
+                self.local_set(SP);
+                if !self.dynamic_stack {
+                    if let Some(position) = state.iter().rposition(|s| matches!(s, Slot::Mark)) {
+                        state.truncate(position);
+                        state.push(Slot::Array);
+                    } else {
+                        state.push(Slot::Array);
+                    }
+                }
+            }
+            "<<" => {
+                self.push_word(MARK_BITS as i32);
+                if !self.dynamic_stack {
+                    state.push(Slot::Mark);
+                }
+            }
+            ">>" => {
+                self.local_get(SCRATCH);
+                self.local_get(SP);
+                self.emit_call_helper(Helper::RightDict);
+                self.local_set(SP);
+                if !self.dynamic_stack {
+                    if let Some(position) = state.iter().rposition(|s| matches!(s, Slot::Mark)) {
+                        state.truncate(position);
+                        state.push(Slot::Dict);
+                    } else {
+                        state.push(Slot::Dict);
+                    }
+                }
+            }
+            "begin" => {
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.emit_call_helper(Helper::PushDict);
+                self.pop_runtime();
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "end" => {
+                self.emit_call_helper(Helper::PopDict);
+            }
+            "def" => {
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(8);
+                self.mask_payload();
+                self.load_bits_at_sp(4);
+                self.emit_call_helper(Helper::Def);
+                self.body.push(Instruction::Drop);
+                self.pop_runtime();
+                self.pop_runtime();
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "load" => {
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.emit_call_helper(Helper::Load);
+                self.pop_runtime();
+                self.emit_push_result_word();
+                if self.dynamic_stack {
+                    state.clear();
+                } else {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "store" => {
+                // Match the interpreter's operand order: `value name store`
+                // pops the key from the top of the stack.
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.load_bits_at_sp(8);
+                self.emit_call_helper(Helper::Store);
+                self.body.push(Instruction::Drop);
+                self.pop_runtime();
+                self.pop_runtime();
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "where" => {
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.emit_call_helper(Helper::Where);
+                let found = self.alloc_local(ValType::I32);
+                self.local_set(found);
+                self.pop_runtime();
+                self.local_get(found);
+                self.body.push(Instruction::I32Eqz);
+                self.body.push(Instruction::If(BlockType::Empty));
+                self.push_number(0.0);
+                self.body.push(Instruction::Else);
+                self.local_get(found);
+                self.i32_const(TAG_DICT_BASE as i32);
+                self.body.push(Instruction::I32Or);
+                self.emit_push_i32_word();
+                self.push_number(1.0);
+                self.body.push(Instruction::End);
+                self.dynamic_stack = true;
+                state.clear();
+            }
+            "known" => {
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(8);
+                self.mask_payload();
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.emit_call_helper(Helper::DictFind);
+                self.i32_const(0);
+                self.body.push(Instruction::I32Ne);
+                self.body.push(Instruction::F32ConvertI32U);
+                self.pop_runtime();
+                self.pop_runtime();
+                self.store_at_sp(0);
+                self.add_sp(4);
+                if self.dynamic_stack {
+                    state.clear();
+                } else {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "get" => {
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(8);
+                self.load_bits_at_sp(4);
+                self.emit_call_helper(Helper::Get);
+                self.pop_runtime();
+                self.pop_runtime();
+                self.emit_push_result_word();
+                if self.dynamic_stack {
+                    state.clear();
+                } else {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "put" => {
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(12);
+                self.load_bits_at_sp(8);
+                self.load_bits_at_sp(4);
+                self.emit_call_helper(Helper::Put);
+                self.pop_runtime();
+                self.pop_runtime();
+                self.pop_runtime();
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "currentdict" => {
+                self.emit_call_helper(Helper::CurrentDict);
+                self.emit_push_result_tagged(TAG_DICT_BASE);
+                if !self.dynamic_stack {
+                    state.push(Slot::Dict);
+                }
+            }
+            "countdictstack" => {
+                self.emit_call_helper(Helper::CountDict);
+                self.body.push(Instruction::F32ConvertI32S);
+                self.store_at_sp(0);
+                self.add_sp(4);
+                if !self.dynamic_stack {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "cleardictstack" => {
+                self.emit_call_helper(Helper::ClearDict);
+            }
+            "save" => {
+                self.emit_call_helper(Helper::Save);
+                self.emit_push_result_tagged(TAG_SAVE_BASE);
+                if !self.dynamic_stack {
+                    state.push(Slot::Save);
+                }
+            }
+            "restore" => {
+                self.pop_any_op(state, operator)?;
+                let word = self.alloc_local(ValType::I32);
+                let id = self.alloc_local(ValType::I32);
+                self.load_bits_at_sp(4);
+                self.local_set(word);
+                self.local_get(word);
+                self.i32_const(TAG_MASK as i32);
+                self.body.push(Instruction::I32And);
+                self.i32_const(TAG_BASE as i32);
+                self.body.push(Instruction::I32Eq);
+                self.local_get(word);
+                self.i32_const(TAG_TYPE_SHIFT as i32);
+                self.body.push(Instruction::I32ShrU);
+                self.i32_const(TAG_TYPE_MASK as i32);
+                self.body.push(Instruction::I32And);
+                self.i32_const(TAG_SAVE as i32);
+                self.body.push(Instruction::I32Eq);
+                self.body.push(Instruction::I32And);
+                self.body
+                    .push(Instruction::If(BlockType::Result(ValType::I32)));
+                self.local_get(word);
+                self.i32_const(PAYLOAD_MASK as i32);
+                self.body.push(Instruction::I32And);
+                self.body.push(Instruction::Else);
+                self.local_get(word);
+                self.body.push(Instruction::F32ReinterpretI32);
+                self.body.push(Instruction::I32TruncSatF32S);
+                self.body.push(Instruction::End);
+                self.local_set(id);
+                self.pop_runtime();
+                self.local_get(id);
+                self.emit_call_helper(Helper::Restore);
+                self.body.push(Instruction::Drop);
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "undef" => {
+                self.pop_any_op(state, operator)?;
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(8);
+                self.mask_payload();
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.emit_call_helper(Helper::DictRemove);
+                self.body.push(Instruction::Drop);
+                self.pop_runtime();
+                self.pop_runtime();
+                if self.dynamic_stack {
+                    state.clear();
+                }
+            }
+            "maxlength" => {
+                self.pop_any_op(state, operator)?;
+                self.load_bits_at_sp(4);
+                self.mask_payload();
+                self.emit_call_helper(Helper::DictLen);
+                self.body.push(Instruction::F32ConvertI32S);
+                self.pop_runtime();
+                self.store_at_sp(0);
+                self.add_sp(4);
+                if self.dynamic_stack {
+                    state.clear();
+                } else {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "length" => {
+                let popped = self.pop_any_op(state, operator)?;
+                if let (false, Some(Slot::Name(id))) = (self.dynamic_stack, popped) {
+                    let len = self
+                        .program
+                        .name(id)
+                        .map(|name| name.chars().count())
+                        .unwrap_or(0) as f32;
+                    self.pop_runtime();
+                    self.push_number(len);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(Some(len)));
+                    }
+                } else {
+                    self.load_bits_at_sp(4);
+                    self.emit_call_helper(Helper::Length);
+                    self.body.push(Instruction::F32ConvertI32S);
+                    self.pop_runtime();
+                    self.store_at_sp(0);
+                    self.add_sp(4);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Number(None));
+                    }
+                }
+            }
             other => {
                 return Err(Error::Unsupported(format!("operator {other:?}")));
             }
         }
         Ok(())
+    }
+
+    fn pop_any_op(
+        &mut self,
+        state: &mut StackState,
+        operator: &str,
+    ) -> Result<Option<Slot>, Error> {
+        if self.dynamic_stack {
+            return Ok(None);
+        }
+        state
+            .pop()
+            .map(Some)
+            .ok_or_else(|| self.underflow(operator))
+    }
+
+    fn load_bits_at_sp(&mut self, offset_from_sp: u32) {
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.i32_const(offset_from_sp as i32);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg()));
+    }
+
+    fn mask_payload(&mut self) {
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+    }
+
+    fn push_word(&mut self, word: i32) {
+        self.i32_const(word);
+        self.body.push(Instruction::F32ReinterpretI32);
+        self.store_at_sp(0);
+        self.add_sp(4);
+    }
+
+    fn emit_push_i32_word(&mut self) {
+        self.body.push(Instruction::F32ReinterpretI32);
+        self.store_at_sp(0);
+        self.add_sp(4);
+    }
+
+    fn emit_push_result_word(&mut self) {
+        self.body.push(Instruction::F32ReinterpretI32);
+        self.store_at_sp(0);
+        self.add_sp(4);
+    }
+
+    fn emit_push_result_tagged(&mut self, tag_base: u32) {
+        self.i32_const(tag_base as i32);
+        self.body.push(Instruction::I32Or);
+        self.emit_push_i32_word();
+    }
+
+    fn emit_clear_negative_local(&mut self, local: u32) {
+        self.local_get(local);
+        self.i32_const(0);
+        self.body.push(Instruction::I32LtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.i32_const(0);
+        self.local_set(local);
+        self.body.push(Instruction::End);
+        self.local_get(local);
+        self.i32_const(65536);
+        self.body.push(Instruction::I32GtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.i32_const(65536);
+        self.local_set(local);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_string_literal(&mut self, bytes: &[u8]) {
+        let raw = self.alloc_local(ValType::I32);
+        self.i32_const(bytes.len() as i32);
+        self.emit_call_helper(Helper::NewString);
+        self.local_set(raw);
+        for (index, byte) in bytes.iter().enumerate() {
+            self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+            self.local_get(raw);
+            self.body.push(Instruction::I32Add);
+            self.i32_const((8 + index as u32 * 4) as i32);
+            self.body.push(Instruction::I32Add);
+            self.i32_const(i32::from(*byte));
+            self.body.push(Instruction::I32Store(mem_arg()));
+        }
+        self.local_get(raw);
+        self.i32_const(TAG_STRING_BASE as i32);
+        self.body.push(Instruction::I32Or);
+        self.emit_push_i32_word();
+    }
+
+    fn emit_call_helper(&mut self, helper: Helper) {
+        self.body.push(Instruction::Call(helper.index()));
     }
 
     fn emit_store_context_local(&mut self, register: ContextRegister, local: u32) {
@@ -3231,6 +3891,1722 @@ impl<'a> Compiler<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Helper {
+    Alloc,
+    NewDict,
+    NewArray,
+    NewString,
+    DictFind,
+    DictUpsert,
+    DictDelete,
+    DictSet,
+    DictRemove,
+    DictGet,
+    DictLen,
+    UndoPush,
+    UndoApply,
+    Get,
+    Put,
+    Length,
+    PushDict,
+    PopDict,
+    CountDict,
+    ClearDict,
+    CurrentDict,
+    Where,
+    Load,
+    Store,
+    Def,
+    Save,
+    Restore,
+    Reset,
+    RightArray,
+    RightDict,
+}
+
+impl Helper {
+    fn index(self) -> u32 {
+        8 + self as u32
+    }
+    fn ty(self) -> u32 {
+        match self {
+            Self::Alloc
+            | Self::NewArray
+            | Self::NewString
+            | Self::DictLen
+            | Self::Length
+            | Self::Where
+            | Self::Load
+            | Self::Restore => 3,
+            Self::NewDict | Self::CountDict | Self::CurrentDict | Self::Save => 4,
+            Self::DictFind
+            | Self::DictDelete
+            | Self::DictRemove
+            | Self::DictGet
+            | Self::Get
+            | Self::Store
+            | Self::Def
+            | Self::RightArray
+            | Self::RightDict => 5,
+            Self::DictSet => 6,
+            Self::UndoPush => 7,
+            Self::UndoApply | Self::PushDict => 8,
+            Self::DictUpsert | Self::Put => 9,
+            Self::PopDict | Self::ClearDict | Self::Reset => 10,
+        }
+    }
+    fn returns_i32(self) -> bool {
+        !matches!(
+            self,
+            Self::DictUpsert
+                | Self::UndoPush
+                | Self::UndoApply
+                | Self::Put
+                | Self::PushDict
+                | Self::PopDict
+                | Self::ClearDict
+                | Self::Reset
+        )
+    }
+}
+
+fn mem_arg_off(offset: u32) -> MemArg {
+    MemArg {
+        offset: offset as u64,
+        align: 2,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
+    }
+}
+
+struct Hb {
+    nparams: u32,
+    locals: Vec<ValType>,
+    body: Vec<Instruction<'static>>,
+}
+
+impl Hb {
+    fn new(nparams: u32) -> Self {
+        Self {
+            nparams,
+            locals: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+    fn local(&mut self, ty: ValType) -> u32 {
+        let index = self.nparams + self.locals.len() as u32;
+        self.locals.push(ty);
+        index
+    }
+    fn get(&mut self, l: u32) {
+        self.body.push(Instruction::LocalGet(l));
+    }
+    fn set(&mut self, l: u32) {
+        self.body.push(Instruction::LocalSet(l));
+    }
+    fn i32c(&mut self, v: i32) {
+        self.body.push(Instruction::I32Const(v));
+    }
+    fn load(&mut self, offset: u32) {
+        self.body.push(Instruction::I32Load(mem_arg_off(offset)));
+    }
+    fn store(&mut self, offset: u32) {
+        self.body.push(Instruction::I32Store(mem_arg_off(offset)));
+    }
+    fn add(&mut self) {
+        self.body.push(Instruction::I32Add);
+    }
+    fn sub(&mut self) {
+        self.body.push(Instruction::I32Sub);
+    }
+    fn mul(&mut self) {
+        self.body.push(Instruction::I32Mul);
+    }
+    fn and(&mut self) {
+        self.body.push(Instruction::I32And);
+    }
+    fn or(&mut self) {
+        self.body.push(Instruction::I32Or);
+    }
+    fn eq(&mut self) {
+        self.body.push(Instruction::I32Eq);
+    }
+    fn ne(&mut self) {
+        self.body.push(Instruction::I32Ne);
+    }
+    fn lt_s(&mut self) {
+        self.body.push(Instruction::I32LtS);
+    }
+    fn lt_u(&mut self) {
+        self.body.push(Instruction::I32LtU);
+    }
+    fn ge_s(&mut self) {
+        self.body.push(Instruction::I32GeS);
+    }
+    fn gt_s(&mut self) {
+        self.body.push(Instruction::I32GtS);
+    }
+    fn le_u(&mut self) {
+        self.body.push(Instruction::I32LeU);
+    }
+    fn shr_u(&mut self) {
+        self.body.push(Instruction::I32ShrU);
+    }
+    fn eqz(&mut self) {
+        self.body.push(Instruction::I32Eqz);
+    }
+    fn block(&mut self) {
+        self.body.push(Instruction::Block(BlockType::Empty));
+    }
+    fn loop_(&mut self) {
+        self.body.push(Instruction::Loop(BlockType::Empty));
+    }
+    fn if_empty(&mut self) {
+        self.body.push(Instruction::If(BlockType::Empty));
+    }
+    fn else_(&mut self) {
+        self.body.push(Instruction::Else);
+    }
+    fn end(&mut self) {
+        self.body.push(Instruction::End);
+    }
+    fn br(&mut self, depth: u32) {
+        self.body.push(Instruction::Br(depth));
+    }
+    fn br_if(&mut self, depth: u32) {
+        self.body.push(Instruction::BrIf(depth));
+    }
+    fn return_(&mut self) {
+        self.body.push(Instruction::Return);
+    }
+    fn unreachable(&mut self) {
+        self.body.push(Instruction::Unreachable);
+    }
+    fn drop_(&mut self) {
+        self.body.push(Instruction::Drop);
+    }
+    fn f32_convert_i32_u(&mut self) {
+        self.body.push(Instruction::F32ConvertI32U);
+    }
+    fn i32_reinterpret_f32(&mut self) {
+        self.body.push(Instruction::I32ReinterpretF32);
+    }
+    fn f32_reinterpret_i32(&mut self) {
+        self.body.push(Instruction::F32ReinterpretI32);
+    }
+    fn i32_trunc_sat_f32_s(&mut self) {
+        self.body.push(Instruction::I32TruncSatF32S);
+    }
+    fn call(&mut self, h: Helper) {
+        self.body.push(Instruction::Call(h.index()));
+    }
+    fn heap_base(&mut self) {
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+    }
+    fn heap_addr(&mut self, offset: u32) {
+        self.heap_base();
+        if offset != 0 {
+            self.i32c(offset as i32);
+            self.add();
+        }
+    }
+    /// Push absolute address of `heap_base + rel` for relative local `rel`.
+    fn rel(&mut self, rel: u32) {
+        self.heap_base();
+        self.get(rel);
+        self.add();
+    }
+    fn header_addr(&mut self, rel: u32) {
+        self.heap_addr(rel);
+    }
+    fn payload_of(&mut self, local: u32) {
+        self.get(local);
+        self.i32c(PAYLOAD_MASK as i32);
+        self.and();
+    }
+    fn is_tagged(&mut self, local: u32) {
+        self.get(local);
+        self.i32c(TAG_MASK as i32);
+        self.and();
+        self.i32c(TAG_BASE as i32);
+        self.eq();
+    }
+    fn is_type(&mut self, local: u32, ty: u32) {
+        self.is_tagged(local);
+        self.get(local);
+        self.i32c(TAG_TYPE_SHIFT as i32);
+        self.shr_u();
+        self.i32c(TAG_TYPE_MASK as i32);
+        self.and();
+        self.i32c(ty as i32);
+        self.eq();
+        self.and();
+    }
+    fn index_from_number(&mut self, word_local: u32, dst: u32) {
+        self.get(word_local);
+        self.body.push(Instruction::F32ReinterpretI32);
+        self.body.push(Instruction::I32TruncSatF32S);
+        self.set(dst);
+        self.get(dst);
+        self.i32c(0);
+        self.lt_s();
+        self.if_empty();
+        self.i32c(0);
+        self.set(dst);
+        self.end();
+    }
+    fn finish(mut self, _returns_value: bool) -> (Vec<(u32, ValType)>, Vec<Instruction<'static>>) {
+        self.body.push(Instruction::End);
+        let locals = self.locals.into_iter().map(|ty| (1u32, ty)).collect();
+        (locals, self.body)
+    }
+}
+
+fn build_helpers(program: &PsProgram) -> Vec<(Helper, Hb)> {
+    use Helper::*;
+    let mut out: Vec<(Helper, Hb)> = Vec::new();
+
+    // Alloc(n_words) -> relative offset
+    {
+        let mut h = Hb::new(1);
+        let top = h.local(ValType::I32);
+        let next = h.local(ValType::I32);
+        h.header_addr(H_TOP);
+        h.load(0);
+        h.set(top);
+        h.get(top);
+        h.get(0);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.set(next);
+        h.get(next);
+        h.i32c(HEAP_BYTES as i32);
+        h.gt_s();
+        h.if_empty();
+        h.unreachable();
+        h.end();
+        h.header_addr(H_TOP);
+        h.get(next);
+        h.store(0);
+        h.get(top);
+        out.push((Alloc, h));
+    }
+    // NewDict() -> relative offset
+    {
+        let mut h = Hb::new(0);
+        let a = h.local(ValType::I32);
+        h.i32c(3);
+        h.call(Alloc);
+        h.set(a);
+        h.rel(a);
+        h.i32c(KIND_DICT as i32);
+        h.store(0);
+        h.rel(a);
+        h.i32c(0);
+        h.store(4);
+        h.rel(a);
+        h.i32c(0);
+        h.store(8);
+        h.get(a);
+        out.push((NewDict, h));
+    }
+    // NewArray(n) -> relative offset
+    {
+        let mut h = Hb::new(1);
+        let a = h.local(ValType::I32);
+        let i = h.local(ValType::I32);
+        h.get(0);
+        h.i32c(2);
+        h.add();
+        h.call(Alloc);
+        h.set(a);
+        h.rel(a);
+        h.i32c(KIND_ARRAY as i32);
+        h.store(0);
+        h.rel(a);
+        h.get(0);
+        h.store(4);
+        h.i32c(0);
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(0);
+        h.ge_s();
+        h.br_if(1);
+        h.rel(a);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.i32c(NULL_WORD as i32);
+        h.store(8);
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(a);
+        out.push((NewArray, h));
+    }
+    // NewString(n) -> relative offset
+    {
+        let mut h = Hb::new(1);
+        let a = h.local(ValType::I32);
+        let i = h.local(ValType::I32);
+        h.get(0);
+        h.i32c(2);
+        h.add();
+        h.call(Alloc);
+        h.set(a);
+        h.rel(a);
+        h.i32c(KIND_STRING as i32);
+        h.store(0);
+        h.rel(a);
+        h.get(0);
+        h.store(4);
+        h.i32c(0);
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(0);
+        h.ge_s();
+        h.br_if(1);
+        h.rel(a);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.i32c(0);
+        h.store(8);
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(a);
+        out.push((NewString, h));
+    }
+    // DictFind(d, name) -> entry rel or 0
+    {
+        let mut h = Hb::new(2);
+        let e = h.local(ValType::I32);
+        h.rel(0);
+        h.load(8);
+        h.set(e);
+        h.block();
+        h.loop_();
+        h.get(e);
+        h.i32c(0);
+        h.eq();
+        h.br_if(1);
+        h.rel(e);
+        h.load(4);
+        h.get(1);
+        h.eq();
+        h.if_empty();
+        h.get(e);
+        h.return_();
+        h.end();
+        h.rel(e);
+        h.load(0);
+        h.set(e);
+        h.br(0);
+        h.end();
+        h.end();
+        h.i32c(0);
+        out.push((DictFind, h));
+    }
+    // DictUpsert(d, name, value) -> ()
+    {
+        let mut h = Hb::new(3);
+        let e = h.local(ValType::I32);
+        h.get(0);
+        h.get(1);
+        h.call(DictFind);
+        h.set(e);
+        h.get(e);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.rel(e);
+        h.get(2);
+        h.store(8);
+        h.else_();
+        h.i32c(3);
+        h.call(Alloc);
+        h.set(e);
+        h.rel(e);
+        h.rel(0);
+        h.load(8);
+        h.store(0);
+        h.rel(e);
+        h.get(1);
+        h.store(4);
+        h.rel(e);
+        h.get(2);
+        h.store(8);
+        h.rel(0);
+        h.get(e);
+        h.store(8);
+        h.rel(0);
+        h.rel(0);
+        h.load(4);
+        h.i32c(1);
+        h.add();
+        h.store(4);
+        h.end();
+        out.push((DictUpsert, h));
+    }
+    // DictDelete(d, name) -> found bool
+    {
+        let mut h = Hb::new(2);
+        let prev = h.local(ValType::I32);
+        let e = h.local(ValType::I32);
+        let next = h.local(ValType::I32);
+        h.i32c(0);
+        h.set(prev);
+        h.rel(0);
+        h.load(8);
+        h.set(e);
+        h.block();
+        h.loop_();
+        h.get(e);
+        h.i32c(0);
+        h.eq();
+        h.br_if(1);
+        h.rel(e);
+        h.load(4);
+        h.get(1);
+        h.eq();
+        h.if_empty();
+        h.rel(e);
+        h.load(0);
+        h.set(next);
+        h.get(prev);
+        h.i32c(0);
+        h.eq();
+        h.if_empty();
+        h.rel(0);
+        h.get(next);
+        h.store(8);
+        h.else_();
+        h.rel(prev);
+        h.get(next);
+        h.store(0);
+        h.end();
+        h.rel(0);
+        h.rel(0);
+        h.load(4);
+        h.i32c(1);
+        h.sub();
+        h.store(4);
+        h.i32c(1);
+        h.return_();
+        h.end();
+        h.get(e);
+        h.set(prev);
+        h.rel(e);
+        h.load(0);
+        h.set(e);
+        h.br(0);
+        h.end();
+        h.end();
+        h.i32c(0);
+        out.push((DictDelete, h));
+    }
+    // DictSet(d, name, value) -> entry/0 (logs undo)
+    {
+        let mut h = Hb::new(3);
+        let e = h.local(ValType::I32);
+        let old = h.local(ValType::I32);
+        let present = h.local(ValType::I32);
+        h.get(0);
+        h.get(1);
+        h.call(DictFind);
+        h.set(e);
+        h.get(e);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.rel(e);
+        h.load(8);
+        h.set(old);
+        h.i32c(1);
+        h.set(present);
+        h.else_();
+        h.i32c(NULL_WORD as i32);
+        h.set(old);
+        h.i32c(0);
+        h.set(present);
+        h.end();
+        h.i32c(2);
+        h.get(0);
+        h.get(1);
+        h.get(old);
+        h.get(present);
+        h.call(UndoPush);
+        h.get(0);
+        h.get(1);
+        h.get(2);
+        h.call(DictUpsert);
+        h.get(e);
+        out.push((DictSet, h));
+    }
+    // DictRemove(d, name) -> found bool (logs undo)
+    {
+        let mut h = Hb::new(2);
+        let e = h.local(ValType::I32);
+        let old = h.local(ValType::I32);
+        h.get(0);
+        h.get(1);
+        h.call(DictFind);
+        h.set(e);
+        h.get(e);
+        h.i32c(0);
+        h.eq();
+        h.if_empty();
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.rel(e);
+        h.load(8);
+        h.set(old);
+        h.i32c(2);
+        h.get(0);
+        h.get(1);
+        h.get(old);
+        h.i32c(1);
+        h.call(UndoPush);
+        h.get(0);
+        h.get(1);
+        h.call(DictDelete);
+        h.drop_();
+        h.i32c(1);
+        out.push((DictRemove, h));
+    }
+    // DictGet(d, name) -> value word or NULL_WORD
+    {
+        let mut h = Hb::new(2);
+        let e = h.local(ValType::I32);
+        h.get(0);
+        h.get(1);
+        h.call(DictFind);
+        h.set(e);
+        h.get(e);
+        h.i32c(0);
+        h.eq();
+        h.if_empty();
+        h.i32c(NULL_WORD as i32);
+        h.return_();
+        h.end();
+        h.rel(e);
+        h.load(8);
+        out.push((DictGet, h));
+    }
+    // DictLen(d) -> count
+    {
+        let mut h = Hb::new(1);
+        h.rel(0);
+        h.load(4);
+        out.push((DictLen, h));
+    }
+    // UndoPush(kind, target, key, old, present)
+    {
+        let mut h = Hb::new(5);
+        let r = h.local(ValType::I32);
+        h.i32c(6);
+        h.call(Alloc);
+        h.set(r);
+        h.rel(r);
+        h.header_addr(H_UNDO_HEAD);
+        h.load(0);
+        h.store(0);
+        h.rel(r);
+        h.get(0);
+        h.store(4);
+        h.rel(r);
+        h.get(1);
+        h.store(8);
+        h.rel(r);
+        h.get(2);
+        h.store(12);
+        h.rel(r);
+        h.get(3);
+        h.store(16);
+        h.rel(r);
+        h.get(4);
+        h.store(20);
+        h.header_addr(H_UNDO_HEAD);
+        h.get(r);
+        h.store(0);
+        out.push((UndoPush, h));
+    }
+    // UndoApply(tail)
+    {
+        let mut h = Hb::new(1);
+        let rec = h.local(ValType::I32);
+        let kind = h.local(ValType::I32);
+        let t = h.local(ValType::I32);
+        let key = h.local(ValType::I32);
+        let old = h.local(ValType::I32);
+        let present = h.local(ValType::I32);
+        h.block();
+        h.loop_();
+        h.header_addr(H_UNDO_HEAD);
+        h.load(0);
+        h.set(rec);
+        h.get(rec);
+        h.i32c(0);
+        h.eq();
+        h.br_if(1);
+        h.get(rec);
+        h.get(0);
+        h.eq();
+        h.br_if(1);
+        h.rel(rec);
+        h.load(4);
+        h.set(kind);
+        h.get(kind);
+        h.i32c(1);
+        h.eq();
+        h.if_empty();
+        h.rel(rec);
+        h.load(8);
+        h.set(t);
+        h.rel(rec);
+        h.load(12);
+        h.set(key);
+        h.rel(rec);
+        h.load(16);
+        h.set(old);
+        h.heap_base();
+        h.get(t);
+        h.add();
+        h.get(key);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(old);
+        h.store(8);
+        h.else_();
+        h.rel(rec);
+        h.load(8);
+        h.set(t);
+        h.rel(rec);
+        h.load(12);
+        h.set(key);
+        h.rel(rec);
+        h.load(16);
+        h.set(old);
+        h.rel(rec);
+        h.load(20);
+        h.set(present);
+        h.get(present);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.get(t);
+        h.get(key);
+        h.get(old);
+        h.call(DictUpsert);
+        h.else_();
+        h.get(t);
+        h.get(key);
+        h.call(DictDelete);
+        h.drop_();
+        h.end();
+        h.end();
+        h.header_addr(H_UNDO_HEAD);
+        h.rel(rec);
+        h.load(0);
+        h.store(0);
+        h.br(0);
+        h.end();
+        h.end();
+        out.push((UndoApply, h));
+    }
+    // Get(container, key) -> value word (0.0 on missing/invalid)
+    {
+        let mut h = Hb::new(2);
+        let typ = h.local(ValType::I32);
+        let idx = h.local(ValType::I32);
+        let len = h.local(ValType::I32);
+        let word = h.local(ValType::I32);
+        h.is_tagged(0);
+        h.eqz();
+        h.if_empty();
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.get(0);
+        h.i32c(TAG_TYPE_SHIFT as i32);
+        h.shr_u();
+        h.i32c(TAG_TYPE_MASK as i32);
+        h.and();
+        h.set(typ);
+        // dict
+        h.get(typ);
+        h.i32c(TAG_DICT as i32);
+        h.eq();
+        h.if_empty();
+        h.is_type(1, TAG_NAME);
+        h.eqz();
+        h.if_empty();
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.payload_of(0);
+        h.payload_of(1);
+        h.call(DictGet);
+        h.set(word);
+        h.get(word);
+        h.i32c(NULL_WORD as i32);
+        h.eq();
+        h.if_empty();
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.get(word);
+        h.return_();
+        h.end();
+        // array / string
+        h.get(typ);
+        h.i32c(TAG_ARRAY as i32);
+        h.eq();
+        h.get(typ);
+        h.i32c(TAG_STRING as i32);
+        h.eq();
+        h.or();
+        h.if_empty();
+        h.index_from_number(1, idx);
+        h.payload_of(0);
+        h.set(word);
+        h.rel(word);
+        h.load(4);
+        h.set(len);
+        h.get(idx);
+        h.get(len);
+        h.lt_u();
+        h.if_empty();
+        h.rel(word);
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(8);
+        h.set(word);
+        h.get(typ);
+        h.i32c(TAG_STRING as i32);
+        h.eq();
+        h.if_empty();
+        h.get(word);
+        h.f32_convert_i32_u();
+        h.i32_reinterpret_f32();
+        h.return_();
+        h.end();
+        h.get(word);
+        h.return_();
+        h.end();
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.i32c(0);
+        out.push((Get, h));
+    }
+    // Put(container, key, value)
+    {
+        let mut h = Hb::new(3);
+        let typ = h.local(ValType::I32);
+        let idx = h.local(ValType::I32);
+        let len = h.local(ValType::I32);
+        let old = h.local(ValType::I32);
+        let byte = h.local(ValType::I32);
+        let word = h.local(ValType::I32);
+        h.is_tagged(0);
+        h.eqz();
+        h.if_empty();
+        h.return_();
+        h.end();
+        h.get(0);
+        h.i32c(TAG_TYPE_SHIFT as i32);
+        h.shr_u();
+        h.i32c(TAG_TYPE_MASK as i32);
+        h.and();
+        h.set(typ);
+        // dict
+        h.get(typ);
+        h.i32c(TAG_DICT as i32);
+        h.eq();
+        h.if_empty();
+        h.is_type(1, TAG_NAME);
+        h.if_empty();
+        h.payload_of(0);
+        h.payload_of(1);
+        h.get(2);
+        h.call(DictSet);
+        h.drop_();
+        h.end();
+        h.return_();
+        h.end();
+        // array
+        h.get(typ);
+        h.i32c(TAG_ARRAY as i32);
+        h.eq();
+        h.if_empty();
+        h.index_from_number(1, idx);
+        h.payload_of(0);
+        h.set(word);
+        h.rel(word);
+        h.load(4);
+        h.set(len);
+        h.get(idx);
+        h.get(len);
+        h.lt_u();
+        h.if_empty();
+        h.rel(word);
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(8);
+        h.set(old);
+        h.i32c(1);
+        h.payload_of(0);
+        h.get(idx);
+        h.get(old);
+        h.i32c(1);
+        h.call(UndoPush);
+        h.rel(word);
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(2);
+        h.store(8);
+        h.end();
+        h.return_();
+        h.end();
+        // string
+        h.get(typ);
+        h.i32c(TAG_STRING as i32);
+        h.eq();
+        h.if_empty();
+        h.is_tagged(2);
+        h.if_empty();
+        h.return_();
+        h.end();
+        h.index_from_number(1, idx);
+        h.payload_of(0);
+        h.set(word);
+        h.rel(word);
+        h.load(4);
+        h.set(len);
+        h.get(idx);
+        h.get(len);
+        h.lt_u();
+        h.if_empty();
+        h.rel(word);
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(8);
+        h.set(old);
+        h.i32c(1);
+        h.payload_of(0);
+        h.get(idx);
+        h.get(old);
+        h.i32c(1);
+        h.call(UndoPush);
+        h.get(2);
+        h.f32_reinterpret_i32();
+        h.i32_trunc_sat_f32_s();
+        h.set(byte);
+        h.get(byte);
+        h.i32c(0);
+        h.lt_s();
+        h.if_empty();
+        h.i32c(0);
+        h.set(byte);
+        h.end();
+        h.get(byte);
+        h.i32c(255);
+        h.gt_s();
+        h.if_empty();
+        h.i32c(255);
+        h.set(byte);
+        h.end();
+        h.rel(word);
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(byte);
+        h.store(8);
+        h.end();
+        h.return_();
+        h.end();
+        out.push((Put, h));
+    }
+    // Length(container) -> integer length
+    {
+        let mut h = Hb::new(1);
+        let typ = h.local(ValType::I32);
+        h.is_tagged(0);
+        h.eqz();
+        h.if_empty();
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.get(0);
+        h.i32c(TAG_TYPE_SHIFT as i32);
+        h.shr_u();
+        h.i32c(TAG_TYPE_MASK as i32);
+        h.and();
+        h.set(typ);
+        h.get(typ);
+        h.i32c(TAG_NAME as i32);
+        h.eq();
+        h.if_empty();
+        h.payload_of(0);
+        h.set(typ);
+        h.heap_addr(NAME_LEN_TABLE);
+        h.get(typ);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.return_();
+        h.end();
+        h.get(typ);
+        h.i32c(TAG_ARRAY as i32);
+        h.eq();
+        h.get(typ);
+        h.i32c(TAG_STRING as i32);
+        h.eq();
+        h.or();
+        h.get(typ);
+        h.i32c(TAG_DICT as i32);
+        h.eq();
+        h.or();
+        h.if_empty();
+        h.payload_of(0);
+        h.set(typ);
+        h.rel(typ);
+        h.load(4);
+        h.return_();
+        h.end();
+        h.i32c(0);
+        out.push((Length, h));
+    }
+    // PushDict(handle)
+    {
+        let mut h = Hb::new(1);
+        let depth = h.local(ValType::I32);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.set(depth);
+        h.get(depth);
+        h.i32c(MAX_DICTS as i32);
+        h.lt_u();
+        h.if_empty();
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(depth);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(0);
+        h.store(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.get(depth);
+        h.i32c(1);
+        h.add();
+        h.store(0);
+        h.end();
+        out.push((PushDict, h));
+    }
+    // PopDict()
+    {
+        let mut h = Hb::new(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.gt_s();
+        h.if_empty();
+        h.header_addr(H_DICT_DEPTH);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.sub();
+        h.store(0);
+        h.end();
+        out.push((PopDict, h));
+    }
+    // CountDict() -> depth + 1
+    {
+        let mut h = Hb::new(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.add();
+        out.push((CountDict, h));
+    }
+    // ClearDict()
+    {
+        let mut h = Hb::new(0);
+        let a = h.local(ValType::I32);
+        h.call(NewDict);
+        h.set(a);
+        h.header_addr(H_DICT_HANDLES);
+        h.get(a);
+        h.store(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.i32c(1);
+        h.store(0);
+        out.push((ClearDict, h));
+    }
+    // CurrentDict() -> handle
+    {
+        let mut h = Hb::new(0);
+        let depth = h.local(ValType::I32);
+        let a = h.local(ValType::I32);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.set(depth);
+        h.get(depth);
+        h.i32c(0);
+        h.eq();
+        h.if_empty();
+        h.call(NewDict);
+        h.set(a);
+        h.header_addr(H_DICT_HANDLES);
+        h.get(a);
+        h.store(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.i32c(1);
+        h.store(0);
+        h.get(a);
+        h.return_();
+        h.end();
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(depth);
+        h.i32c(1);
+        h.sub();
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        out.push((CurrentDict, h));
+    }
+    // Where(name) -> dict rel or 0
+    {
+        let mut h = Hb::new(1);
+        let i = h.local(ValType::I32);
+        let d = h.local(ValType::I32);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.i32c(0);
+        h.lt_s();
+        h.br_if(1);
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(d);
+        h.get(d);
+        h.get(0);
+        h.call(DictFind);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.get(d);
+        h.return_();
+        h.end();
+        h.get(i);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.i32c(0);
+        out.push((Where, h));
+    }
+    // Load(name) -> value word or 0.0
+    {
+        let mut h = Hb::new(1);
+        let i = h.local(ValType::I32);
+        let d = h.local(ValType::I32);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.i32c(0);
+        h.lt_s();
+        h.br_if(1);
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(d);
+        h.get(d);
+        h.get(0);
+        h.call(DictFind);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.get(d);
+        h.get(0);
+        h.call(DictGet);
+        h.return_();
+        h.end();
+        h.get(i);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.i32c(0);
+        out.push((Load, h));
+    }
+    // Store(name, value) -> found bool
+    {
+        let mut h = Hb::new(2);
+        let i = h.local(ValType::I32);
+        let d = h.local(ValType::I32);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.i32c(0);
+        h.lt_s();
+        h.br_if(1);
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(d);
+        h.get(d);
+        h.get(0);
+        h.call(DictFind);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.get(d);
+        h.get(0);
+        h.get(1);
+        h.call(DictSet);
+        h.drop_();
+        h.i32c(1);
+        h.return_();
+        h.end();
+        h.get(i);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.i32c(0);
+        out.push((Store, h));
+    }
+    // Def(name, value) -> 0 (sets current dict, logs undo)
+    {
+        let mut h = Hb::new(2);
+        let d = h.local(ValType::I32);
+        h.call(CurrentDict);
+        h.set(d);
+        h.get(d);
+        h.get(0);
+        h.get(1);
+        h.call(DictSet);
+        h.drop_();
+        h.i32c(0);
+        out.push((Def, h));
+    }
+    // Save() -> save id
+    {
+        let mut h = Hb::new(0);
+        let id = h.local(ValType::I32);
+        let depth = h.local(ValType::I32);
+        let snap = h.local(ValType::I32);
+        let sdepth = h.local(ValType::I32);
+        let i = h.local(ValType::I32);
+        let frame = h.local(ValType::I32);
+        h.header_addr(H_SAVE_NEXT);
+        h.load(0);
+        h.set(id);
+        h.header_addr(H_SAVE_NEXT);
+        h.get(id);
+        h.i32c(1);
+        h.add();
+        h.store(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.load(0);
+        h.set(depth);
+        h.get(depth);
+        h.call(Alloc);
+        h.set(snap);
+        h.i32c(0);
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(depth);
+        h.ge_s();
+        h.br_if(1);
+        h.heap_base();
+        h.get(snap);
+        h.add();
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.store(0);
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.header_addr(H_SAVE_DEPTH);
+        h.load(0);
+        h.set(sdepth);
+        h.heap_addr(H_SAVE_FRAMES);
+        h.get(sdepth);
+        h.i32c(SAVE_FRAME_BYTES as i32);
+        h.mul();
+        h.add();
+        h.set(frame);
+        h.get(frame);
+        h.get(id);
+        h.store(0);
+        h.get(frame);
+        h.get(snap);
+        h.store(4);
+        h.get(frame);
+        h.get(depth);
+        h.store(8);
+        h.get(frame);
+        h.header_addr(H_UNDO_HEAD);
+        h.load(0);
+        h.store(12);
+        h.header_addr(H_SAVE_DEPTH);
+        h.get(sdepth);
+        h.i32c(1);
+        h.add();
+        h.store(0);
+        h.get(id);
+        out.push((Save, h));
+    }
+    // Restore(id) -> 0 ok, -1 not found
+    {
+        let mut h = Hb::new(1);
+        let i = h.local(ValType::I32);
+        let frame = h.local(ValType::I32);
+        let ndepth = h.local(ValType::I32);
+        let snap = h.local(ValType::I32);
+        let j = h.local(ValType::I32);
+        h.header_addr(H_SAVE_DEPTH);
+        h.load(0);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.i32c(0);
+        h.lt_s();
+        h.br_if(1);
+        h.heap_addr(H_SAVE_FRAMES);
+        h.get(i);
+        h.i32c(SAVE_FRAME_BYTES as i32);
+        h.mul();
+        h.add();
+        h.set(frame);
+        h.get(frame);
+        h.load(0);
+        h.get(0);
+        h.eq();
+        h.if_empty();
+        h.get(frame);
+        h.load(12);
+        h.call(UndoApply);
+        h.get(frame);
+        h.load(8);
+        h.set(ndepth);
+        h.get(frame);
+        h.load(4);
+        h.set(snap);
+        h.i32c(0);
+        h.set(j);
+        h.block();
+        h.loop_();
+        h.get(j);
+        h.get(ndepth);
+        h.ge_s();
+        h.br_if(1);
+        h.heap_addr(H_DICT_HANDLES);
+        h.get(j);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.heap_base();
+        h.get(snap);
+        h.add();
+        h.get(j);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.store(0);
+        h.get(j);
+        h.i32c(1);
+        h.add();
+        h.set(j);
+        h.br(0);
+        h.end();
+        h.end();
+        h.header_addr(H_DICT_DEPTH);
+        h.get(ndepth);
+        h.store(0);
+        h.header_addr(H_SAVE_DEPTH);
+        h.get(i);
+        h.store(0);
+        h.i32c(0);
+        h.return_();
+        h.end();
+        h.get(i);
+        h.i32c(1);
+        h.sub();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.i32c(-1);
+        out.push((Restore, h));
+    }
+    // Reset()
+    {
+        let mut h = Hb::new(0);
+        let a = h.local(ValType::I32);
+        let mut name_id = 0u32;
+        while let Some(name) = program.name(name_id) {
+            let length = name.chars().count() as i32;
+            h.heap_addr(NAME_LEN_TABLE + name_id * 4);
+            h.i32c(length);
+            h.store(0);
+            name_id += 1;
+        }
+        h.header_addr(H_TOP);
+        h.i32c(HEAP_OBJECT_BASE as i32);
+        h.store(0);
+        h.header_addr(H_UNDO_HEAD);
+        h.i32c(0);
+        h.store(0);
+        h.header_addr(H_SAVE_DEPTH);
+        h.i32c(0);
+        h.store(0);
+        h.header_addr(H_SAVE_NEXT);
+        h.i32c(1);
+        h.store(0);
+        h.header_addr(H_DICT_DEPTH);
+        h.i32c(1);
+        h.store(0);
+        h.call(NewDict);
+        h.set(a);
+        h.header_addr(H_DICT_HANDLES);
+        h.get(a);
+        h.store(0);
+        out.push((Reset, h));
+    }
+    // RightArray(base, sp) -> new sp
+    {
+        let mut h = Hb::new(2);
+        let pos = h.local(ValType::I32);
+        let mark = h.local(ValType::I32);
+        let count = h.local(ValType::I32);
+        let arr = h.local(ValType::I32);
+        let j = h.local(ValType::I32);
+        let word = h.local(ValType::I32);
+        h.get(1);
+        h.set(pos);
+        h.i32c(-1);
+        h.set(mark);
+        h.block();
+        h.loop_();
+        h.get(pos);
+        h.get(0);
+        h.le_u();
+        h.br_if(1);
+        h.get(pos);
+        h.i32c(4);
+        h.sub();
+        h.set(pos);
+        h.get(0);
+        h.get(pos);
+        h.add();
+        h.load(0);
+        h.set(word);
+        h.get(word);
+        h.i32c(MARK_BITS as i32);
+        h.eq();
+        h.if_empty();
+        h.get(pos);
+        h.set(mark);
+        h.end();
+        h.get(mark);
+        h.i32c(0);
+        h.ge_s();
+        h.br_if(1);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(mark);
+        h.i32c(0);
+        h.ge_s();
+        h.if_empty();
+        h.get(1);
+        h.get(mark);
+        h.sub();
+        h.i32c(4);
+        h.sub();
+        h.i32c(2);
+        h.shr_u();
+        h.set(count);
+        h.get(count);
+        h.call(NewArray);
+        h.set(arr);
+        h.i32c(0);
+        h.set(j);
+        h.block();
+        h.loop_();
+        h.get(j);
+        h.get(count);
+        h.ge_s();
+        h.br_if(1);
+        h.heap_base();
+        h.get(arr);
+        h.add();
+        h.get(j);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(0);
+        h.get(mark);
+        h.add();
+        h.i32c(4);
+        h.add();
+        h.get(j);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.store(8);
+        h.get(j);
+        h.i32c(1);
+        h.add();
+        h.set(j);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(0);
+        h.get(mark);
+        h.add();
+        h.i32c(TAG_ARRAY_BASE as i32);
+        h.get(arr);
+        h.or();
+        h.store(0);
+        h.get(mark);
+        h.i32c(4);
+        h.add();
+        h.return_();
+        h.end();
+        h.i32c(0);
+        h.call(NewArray);
+        h.set(arr);
+        h.get(0);
+        h.get(1);
+        h.add();
+        h.i32c(TAG_ARRAY_BASE as i32);
+        h.get(arr);
+        h.or();
+        h.store(0);
+        h.get(1);
+        h.i32c(4);
+        h.add();
+        out.push((RightArray, h));
+    }
+    // RightDict(base, sp) -> new sp
+    {
+        let mut h = Hb::new(2);
+        let pos = h.local(ValType::I32);
+        let mark = h.local(ValType::I32);
+        let words = h.local(ValType::I32);
+        let d = h.local(ValType::I32);
+        let j = h.local(ValType::I32);
+        let key = h.local(ValType::I32);
+        let val = h.local(ValType::I32);
+        h.get(1);
+        h.set(pos);
+        h.i32c(-1);
+        h.set(mark);
+        h.block();
+        h.loop_();
+        h.get(pos);
+        h.get(0);
+        h.le_u();
+        h.br_if(1);
+        h.get(pos);
+        h.i32c(4);
+        h.sub();
+        h.set(pos);
+        h.get(0);
+        h.get(pos);
+        h.add();
+        h.load(0);
+        h.i32c(MARK_BITS as i32);
+        h.eq();
+        h.if_empty();
+        h.get(pos);
+        h.set(mark);
+        h.end();
+        h.get(mark);
+        h.i32c(0);
+        h.ge_s();
+        h.br_if(1);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(mark);
+        h.i32c(0);
+        h.ge_s();
+        h.if_empty();
+        h.get(1);
+        h.get(mark);
+        h.sub();
+        h.i32c(4);
+        h.sub();
+        h.i32c(2);
+        h.shr_u();
+        h.set(words);
+        h.call(NewDict);
+        h.set(d);
+        h.i32c(0);
+        h.set(j);
+        h.block();
+        h.loop_();
+        h.get(j);
+        h.i32c(1);
+        h.add();
+        h.get(words);
+        h.ge_s();
+        h.br_if(1);
+        h.get(0);
+        h.get(mark);
+        h.add();
+        h.i32c(4);
+        h.add();
+        h.get(j);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(key);
+        h.get(0);
+        h.get(mark);
+        h.add();
+        h.i32c(8);
+        h.add();
+        h.get(j);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(val);
+        h.is_type(key, TAG_NAME);
+        h.if_empty();
+        h.payload_of(key);
+        h.set(key);
+        h.get(d);
+        h.get(key);
+        h.get(val);
+        h.call(DictUpsert);
+        h.end();
+        h.get(j);
+        h.i32c(2);
+        h.add();
+        h.set(j);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(0);
+        h.get(mark);
+        h.add();
+        h.i32c(TAG_DICT_BASE as i32);
+        h.get(d);
+        h.or();
+        h.store(0);
+        h.get(mark);
+        h.i32c(4);
+        h.add();
+        h.return_();
+        h.end();
+        h.call(NewDict);
+        h.set(d);
+        h.get(0);
+        h.get(1);
+        h.add();
+        h.i32c(TAG_DICT_BASE as i32);
+        h.get(d);
+        h.or();
+        h.store(0);
+        h.get(1);
+        h.i32c(4);
+        h.add();
+        out.push((RightDict, h));
+    }
+
+    out
+}
+
 type StackState = Vec<Slot>;
 
 #[derive(Clone, Copy)]
@@ -3260,12 +5636,21 @@ fn mem_arg() -> MemArg {
     }
 }
 
+fn same_slot_kind(left: &Slot, right: &Slot) -> bool {
+    matches!(
+        (left, right),
+        (Slot::Number(_), Slot::Number(_))
+            | (Slot::Mark, Slot::Mark)
+            | (Slot::Name(_), Slot::Name(_))
+            | (Slot::String(_), Slot::String(_))
+            | (Slot::Array, Slot::Array)
+            | (Slot::Dict, Slot::Dict)
+            | (Slot::Save, Slot::Save)
+    )
+}
+
 fn same_shape(left: &[Slot], right: &[Slot]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| matches!((a, b), (Slot::Number(_), Slot::Number(_))))
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_slot_kind(a, b))
 }
 
 fn merge_states(left: &[Slot], right: &[Slot]) -> Result<StackState, Error> {
@@ -3279,5 +5664,16 @@ fn merge_states(left: &[Slot], right: &[Slot]) -> Result<StackState, Error> {
             "branch leaves a procedure on the operand stack".to_string(),
         ));
     }
-    Ok(left.iter().map(|_| Slot::Number(None)).collect())
+    Ok(left
+        .iter()
+        .map(|slot| match slot {
+            Slot::Number(_) => Slot::Number(None),
+            Slot::Proc(_) | Slot::Mark => Slot::Mark,
+            Slot::Name(id) => Slot::Name(*id),
+            Slot::String(id) => Slot::String(*id),
+            Slot::Array => Slot::Array,
+            Slot::Dict => Slot::Dict,
+            Slot::Save => Slot::Save,
+        })
+        .collect())
 }

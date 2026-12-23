@@ -1,12 +1,12 @@
-//! Narrow PDF content-stream lowering to the shared PostScript VM.
+//! PDF content-stream lowering to the shared PostScript VM.
 //!
-//! This is the Phase-3 slice: path construction/painting, graphics-state
-//! stack, line state, dash, matrix concatenation, device colours and simple
-//! (one-byte) text with host-supplied glyph metrics.  Text uses the VM's
-//! `setfontid`/`setfontsize`/`show` operators and its `ShowText` host command.
-//! Resource colour spaces/ExtGState, images, XObjects, forms, CID fonts and
-//! font files are deliberately rejected so the caller keeps the legacy
-//! interpreter for those pages.
+//! Supports path construction/painting, graphics-state stack, line state,
+//! dash, matrix concatenation, device colours, resource colour spaces
+//! (`cs`/`CS`/`sc`/`scn`/`SC`/`SCN`), ExtGState (`gs`), simple (one-byte)
+//! text with host-supplied glyph metrics, image XObjects and Form XObjects
+//! (inlined with an implicit `q`/`Q`).  Alpha and blend-mode ExtGState entries
+//! are parsed but not lowerable because the shared IR has no operator for
+//! them; those pages still lower with the other ExtGState fields applied.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -16,10 +16,13 @@ use torcular_syntax::lopdf::Object;
 
 use torcular_syntax::{Document, ObjectId};
 
+use super::pdf_resources::{
+    build_page_resources, ExtGState, PdfColorSpace, PdfForm, PdfResourceProvider,
+};
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
-    compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageFilter, ImageSpec,
-    PageContent, VmMode,
+    compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec, PageContent,
+    VmMode,
 };
 
 fn operand_number(operator: &str, operand: &Object) -> Result<f32, String> {
@@ -60,6 +63,17 @@ fn operand_string(operator: &str, operand: &Object) -> Result<Vec<u8>, String> {
         Object::String(value, _) => Ok(value.as_slice().to_vec()),
         other => Err(format!(
             "pdf operator {operator:?} expects a string, got {other:?}"
+        )),
+    }
+}
+
+fn operand_name(operator: &str, operand: &Object) -> Result<String, String> {
+    match operand {
+        Object::Name(name) => std::str::from_utf8(name)
+            .map(str::to_string)
+            .map_err(|_| format!("pdf operator {operator:?} has a non-UTF-8 name")),
+        other => Err(format!(
+            "pdf operator {operator:?} expects a name, got {other:?}"
         )),
     }
 }
@@ -188,41 +202,17 @@ impl TextState {
         out.push_str(" show\n");
         self.advance(bytes)
     }
-
-    fn show_adjusted(
-        &mut self,
-        bytes: &[u8],
-        adjustment: f32,
-        out: &mut String,
-    ) -> Result<(), String> {
-        self.show(bytes, out)?;
-        let tx = -adjustment / 1000.0 * self.size * self.scale / 100.0;
-        self.e += tx * self.a;
-        self.f += tx * self.b;
-        Ok(())
-    }
 }
 
-fn font_name(operand: &Object, operator: &str) -> Result<String, String> {
-    match operand {
-        Object::Name(name) => std::str::from_utf8(name)
-            .map(str::to_string)
-            .map_err(|_| format!("pdf operator {operator:?} has a non-UTF-8 font name")),
-        other => Err(format!(
-            "pdf operator {operator:?} expects a font name, got {other:?}"
-        )),
-    }
-}
-
-fn lower_text_operation<F>(
+fn lower_text_operation<P>(
     operation: &Operation,
     state: &mut TextState,
     fonts: &mut Vec<(u32, FontMetrics)>,
-    font_for: &F,
+    provider: &P,
     out: &mut String,
 ) -> Result<bool, String>
 where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
+    P: PdfResourceProvider + ?Sized,
 {
     let operator = operation.operator.as_ref();
     match operator {
@@ -238,9 +228,10 @@ where
             let [name, size] = operation.operands.as_slice() else {
                 return Err("pdf operator \"Tf\" expects name size".to_string());
             };
-            let name = font_name(name, operator)?;
+            let name = operand_name(operator, name)?;
             let size = operand_number(operator, size)?.max(0.0);
-            let (id, metrics) = font_for(&name)
+            let (id, metrics) = provider
+                .font(&name)
                 .ok_or_else(|| format!("pdf font resource {name:?} is not resolved"))?;
             if !fonts.iter().any(|(candidate, _)| *candidate == id) {
                 fonts.push((id, metrics.clone()));
@@ -355,33 +346,194 @@ where
     Ok(true)
 }
 
-fn lower_operation<F, I>(
-    operation: &Operation,
-    state: &mut TextState,
-    fonts: &mut Vec<(u32, FontMetrics)>,
-    font_for: &F,
-    image_for: &I,
+struct LowerState {
+    text: TextState,
+    fill_space: PdfColorSpace,
+    stroke_space: PdfColorSpace,
+    space_stack: Vec<(PdfColorSpace, PdfColorSpace)>,
+    fonts: Vec<(u32, FontMetrics)>,
+    form_depth: u8,
+}
+
+impl Default for LowerState {
+    fn default() -> Self {
+        Self {
+            text: TextState::default(),
+            fill_space: PdfColorSpace::Gray,
+            stroke_space: PdfColorSpace::Gray,
+            space_stack: Vec::new(),
+            fonts: Vec::new(),
+            form_depth: 0,
+        }
+    }
+}
+
+impl LowerState {
+    fn color_space<P>(&self, name: &str, provider: &P) -> Result<PdfColorSpace, String>
+    where
+        P: PdfResourceProvider + ?Sized,
+    {
+        provider
+            .color_space(name)
+            .or_else(|| PdfColorSpace::from_name(name.as_bytes()))
+            .ok_or_else(|| format!("pdf colour space resource {name:?} is not resolved"))
+    }
+}
+
+fn write_color_operator(out: &mut String, space: &PdfColorSpace, values: &[f32], stroke: bool) {
+    let (count, operator) = match space {
+        PdfColorSpace::Gray => (
+            1,
+            if stroke {
+                "setstrokegray\n"
+            } else {
+                "setfillgray\n"
+            },
+        ),
+        PdfColorSpace::Rgb => (
+            3,
+            if stroke {
+                "setstrokergbcolor\n"
+            } else {
+                "setfillrgbcolor\n"
+            },
+        ),
+        PdfColorSpace::Cmyk => (
+            4,
+            if stroke {
+                "setstrokecmykcolor\n"
+            } else {
+                "setfillcmykcolor\n"
+            },
+        ),
+        PdfColorSpace::Indexed { .. } => return,
+    };
+    write_numbers(out, &values[..count.min(values.len())]);
+    out.push_str(operator);
+}
+
+fn emit_ext_gstate(state: &ExtGState, out: &mut String) {
+    if let Some(value) = state.line_width {
+        write_numbers(out, &[value]);
+        out.push_str("setlinewidth\n");
+    }
+    if let Some(value) = state.line_cap {
+        write_numbers(out, &[value]);
+        out.push_str("setlinecap\n");
+    }
+    if let Some(value) = state.line_join {
+        write_numbers(out, &[value]);
+        out.push_str("setlinejoin\n");
+    }
+    if let Some(value) = state.miter_limit {
+        write_numbers(out, &[value]);
+        out.push_str("setmiterlimit\n");
+    }
+    if let Some((dashes, phase)) = &state.dash {
+        out.push('[');
+        write_numbers(out, dashes);
+        out.push_str("] ");
+        write_numbers(out, &[*phase]);
+        out.push_str("setdash\n");
+    }
+    if let Some(overprint) = state.overprint {
+        out.push_str(if overprint { "true " } else { "false " });
+        out.push_str("setoverprint\n");
+    }
+}
+
+fn lower_operations<P>(
+    data: &[u8],
+    provider: &P,
+    state: &mut LowerState,
     out: &mut String,
 ) -> Result<(), String>
 where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-    I: Fn(&str) -> Option<u32>,
+    P: PdfResourceProvider + ?Sized,
+{
+    let content = Content::decode(data).map_err(|error| format!("pdf content decode: {error}"))?;
+    for operation in &content.operations {
+        lower_operation(operation, provider, state, out)?;
+    }
+    Ok(())
+}
+
+fn lower_operation<P>(
+    operation: &Operation,
+    provider: &P,
+    state: &mut LowerState,
+    out: &mut String,
+) -> Result<(), String>
+where
+    P: PdfResourceProvider + ?Sized,
 {
     let operator = operation.operator.as_ref();
     // Text operators are disjoint from path/state operators.
     match operator {
         "BT" | "ET" | "Tf" | "Tc" | "Tw" | "Tz" | "TL" | "Tm" | "Td" | "TD" | "T*" | "Tj"
         | "TJ" | "'" | "\"" => {
-            return lower_text_operation(operation, state, fonts, font_for, out).map(|_| ());
+            return lower_text_operation(
+                operation,
+                &mut state.text,
+                &mut state.fonts,
+                provider,
+                out,
+            )
+            .map(|_| ());
         }
         _ => {}
     }
     match operator {
-        "q" => out.push_str("gsave\n"),
-        "Q" => out.push_str("grestore\n"),
+        "q" => {
+            exact(operator, &operation.operands, 0)?;
+            state
+                .space_stack
+                .push((state.fill_space.clone(), state.stroke_space.clone()));
+            out.push_str("gsave\n");
+        }
+        "Q" => {
+            exact(operator, &operation.operands, 0)?;
+            if let Some((fill, stroke)) = state.space_stack.pop() {
+                state.fill_space = fill;
+                state.stroke_space = stroke;
+            }
+            out.push_str("grestore\n");
+        }
         "cm" => {
             write_numbers(out, &exact(operator, &operation.operands, 6)?);
             out.push_str("concat\n");
+        }
+        "cs" => {
+            let [value] = operation.operands.as_slice() else {
+                return Err("pdf operator \"cs\" expects one name".to_string());
+            };
+            let name = operand_name(operator, value)?;
+            state.fill_space = state.color_space(&name, provider)?;
+        }
+        "CS" => {
+            let [value] = operation.operands.as_slice() else {
+                return Err("pdf operator \"CS\" expects one name".to_string());
+            };
+            let name = operand_name(operator, value)?;
+            state.stroke_space = state.color_space(&name, provider)?;
+        }
+        "sc" | "scn" | "SC" | "SCN" => {
+            let stroke = operator.starts_with('S');
+            let values = numbers(operator, &operation.operands)?;
+            let space = if stroke {
+                state.stroke_space.clone()
+            } else {
+                state.fill_space.clone()
+            };
+            let (base, components) = space.resolve(&values)?;
+            if components.len() != base.components() {
+                return Err(format!(
+                    "pdf operator {operator:?} resolved {} components, expected {}",
+                    components.len(),
+                    base.components()
+                ));
+            }
+            write_color_operator(out, &base, &components, stroke);
         }
         "g" => {
             write_numbers(out, &exact(operator, &operation.operands, 1)?);
@@ -406,6 +558,16 @@ where
         "K" => {
             write_numbers(out, &exact(operator, &operation.operands, 4)?);
             out.push_str("setstrokecmykcolor\n");
+        }
+        "gs" => {
+            let [value] = operation.operands.as_slice() else {
+                return Err("pdf operator \"gs\" expects one name".to_string());
+            };
+            let name = operand_name(operator, value)?;
+            let gstate = provider
+                .ext_gstate(&name)
+                .ok_or_else(|| format!("pdf ExtGState resource {name:?} is not resolved"))?;
+            emit_ext_gstate(&gstate, out);
         }
         "w" => {
             write_numbers(out, &exact(operator, &operation.operands, 1)?);
@@ -497,11 +659,15 @@ where
             let [value] = operation.operands.as_slice() else {
                 return Err("pdf operator \"Do\" expects an XObject name".to_string());
             };
-            let name = font_name(value, operator)?;
-            let id = image_for(&name)
-                .ok_or_else(|| format!("pdf image XObject {name:?} is not resolved"))?;
-            write_numbers(out, &[id as f32]);
-            out.push_str("showimageid\n");
+            let name = operand_name(operator, value)?;
+            if let Some(form) = provider.form(&name) {
+                lower_form(form, state, out)?;
+            } else if let Some(id) = provider.image(&name) {
+                write_numbers(out, &[id as f32]);
+                out.push_str("showimageid\n");
+            } else {
+                return Err(format!("pdf XObject {name:?} is not resolved"));
+            }
         }
         other => {
             return Err(format!(
@@ -510,6 +676,73 @@ where
         }
     }
     Ok(())
+}
+
+fn lower_form(form: &PdfForm, state: &mut LowerState, out: &mut String) -> Result<(), String> {
+    if state.form_depth >= 8 {
+        return Err("pdf Form XObject nesting is too deep".to_string());
+    }
+    state.form_depth += 1;
+    state
+        .space_stack
+        .push((state.fill_space.clone(), state.stroke_space.clone()));
+    out.push_str("gsave\n");
+    if let Some(matrix) = form.matrix {
+        write_numbers(out, &matrix);
+        out.push_str("concat\n");
+    }
+    if let Some([x0, y0, x1, y1]) = form.bbox {
+        write_numbers(out, &[x0, y0, x1 - x0, y1 - y0]);
+        out.push_str("rect clip newpath\n");
+    }
+    let result = lower_operations(&form.content, &form.resources, state, out);
+    out.push_str("grestore\n");
+    if let Some((fill, stroke)) = state.space_stack.pop() {
+        state.fill_space = fill;
+        state.stroke_space = stroke;
+    }
+    state.form_depth -= 1;
+    result
+}
+
+struct ClosureProvider<F, I> {
+    font_for: F,
+    image_for: I,
+}
+
+impl<F, I> PdfResourceProvider for ClosureProvider<F, I>
+where
+    F: Fn(&str) -> Option<(u32, FontMetrics)>,
+    I: Fn(&str) -> Option<u32>,
+{
+    fn font(&self, name: &str) -> Option<(u32, FontMetrics)> {
+        (self.font_for)(name)
+    }
+    fn image(&self, name: &str) -> Option<u32> {
+        (self.image_for)(name)
+    }
+    fn color_space(&self, name: &str) -> Option<PdfColorSpace> {
+        PdfColorSpace::from_name(name.as_bytes())
+    }
+    fn ext_gstate(&self, _name: &str) -> Option<ExtGState> {
+        None
+    }
+    fn form(&self, _name: &str) -> Option<&PdfForm> {
+        None
+    }
+}
+
+fn lower_with_provider<P>(
+    data: &[u8],
+    provider: &P,
+) -> Result<(String, Vec<(u32, FontMetrics)>), String>
+where
+    P: PdfResourceProvider + ?Sized,
+{
+    let mut state = LowerState::default();
+    let mut out = String::new();
+    lower_operations(data, provider, &mut state, &mut out)?;
+    Ok((out, state.fonts))
 }
 
 fn lower_with_fonts<F, I>(
@@ -521,16 +754,11 @@ where
     F: Fn(&str) -> Option<(u32, FontMetrics)>,
     I: Fn(&str) -> Option<u32>,
 {
-    let content = Content::decode(data).map_err(|error| format!("pdf content decode: {error}"))?;
-    let mut out = String::new();
-    let mut state = TextState::default();
-    let mut fonts = Vec::new();
-    for operation in &content.operations {
-        lower_operation(
-            operation, &mut state, &mut fonts, &font_for, &image_for, &mut out,
-        )?;
-    }
-    Ok((out, fonts))
+    let provider = ClosureProvider {
+        font_for,
+        image_for,
+    };
+    lower_with_provider(data, &provider)
 }
 
 /// Lowers a PDF content stream's path/state subset to PostScript source.
@@ -599,119 +827,9 @@ where
     Ok((compile_program(&tokens), fonts))
 }
 
-fn image_components(color_space: Option<&Object>) -> Option<u8> {
-    match color_space {
-        Some(Object::Name(name)) => match name.as_slice() {
-            b"DeviceGray" | b"G" => Some(1),
-            b"DeviceRGB" | b"RGB" => Some(3),
-            b"DeviceCMYK" | b"CMYK" => Some(4),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn page_image_table(document: &Document, page_id: ObjectId) -> Vec<(Vec<u8>, u32, ImageSpec)> {
-    let mut images = Vec::new();
-    let Ok((resource_dict, resource_ids)) = document.get_page_resources(page_id) else {
-        return images;
-    };
-    let mut resources: Vec<&torcular_syntax::Dictionary> = Vec::new();
-    if let Some(dict) = resource_dict {
-        resources.push(dict);
-    }
-    for id in resource_ids {
-        if let Ok(dict) = document.get_dictionary(id) {
-            resources.push(dict);
-        }
-    }
-    let mut next_id = 1u32;
-    for resource in resources {
-        let Ok(xobjects) = resource
-            .get_deref(b"XObject", document)
-            .and_then(Object::as_dict)
-        else {
-            continue;
-        };
-        for (name, value) in xobjects.iter() {
-            if images
-                .iter()
-                .any(|(candidate, _, _)| candidate.as_slice() == name.as_slice())
-            {
-                continue;
-            }
-            let stream = match value {
-                Object::Reference(id) => document.get_object(*id).and_then(Object::as_stream).ok(),
-                Object::Stream(stream) => Some(stream),
-                _ => None,
-            };
-            let Some(stream) = stream else { continue };
-            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
-                continue;
-            }
-            let width = stream.dict.get(b"Width").and_then(Object::as_i64).ok();
-            let height = stream.dict.get(b"Height").and_then(Object::as_i64).ok();
-            let bits = stream
-                .dict
-                .get(b"BitsPerComponent")
-                .and_then(Object::as_i64)
-                .unwrap_or(8);
-            let components = image_components(stream.dict.get(b"ColorSpace").ok());
-            let (Some(width), Some(height), 8, Some(components)) =
-                (width, height, bits, components)
-            else {
-                continue;
-            };
-            let filters = stream.filters().unwrap_or_default();
-            let filter = if filters.iter().any(|name| *name == b"DCTDecode") {
-                ImageFilter::Dct
-            } else if filters.iter().any(|name| *name == b"JPXDecode") {
-                ImageFilter::Jpx
-            } else if filters.iter().any(|name| *name == b"CCITTFaxDecode") {
-                ImageFilter::Ccitt
-            } else if filters.iter().any(|name| *name == b"JBIG2Decode") {
-                ImageFilter::Jbig2
-            } else {
-                ImageFilter::Raw
-            };
-            let data = if filter == ImageFilter::Raw {
-                let Ok(data) = stream.decompressed_content() else {
-                    continue;
-                };
-                data
-            } else {
-                let Ok(data) = stream.decompressed_before_image_filter() else {
-                    continue;
-                };
-                data
-            };
-            if filter == ImageFilter::Raw {
-                let expected = width
-                    .saturating_mul(height)
-                    .saturating_mul(i64::from(components));
-                if expected <= 0 || data.len() < expected as usize {
-                    continue;
-                }
-            }
-            let image = ImageSpec {
-                width: width as u32,
-                height: height as u32,
-                components,
-                filter,
-                data,
-            };
-            images.push((name.to_vec(), next_id, image));
-            next_id = next_id.saturating_add(1);
-        }
-    }
-    images
-}
-
-/// Builds minimal page content for a PDF page, resolving page `/Font`
-/// resources through the legacy `Font` table and lowering the content stream
-/// to the VM.  Simple unfiltered/Flate image XObjects with device colour
-/// spaces are resolved too; unsupported images/resource colour spaces reject
-/// so the caller falls back to the legacy interpreter for those pages.
+/// Builds page content for a PDF page using the page's full resource
+/// dictionaries: fonts, images (including form-scoped images), resource
+/// colour spaces, ExtGState and Form XObjects.
 pub fn pdf_page_content(
     document: &Document,
     page_id: ObjectId,
@@ -719,38 +837,280 @@ pub fn pdf_page_content(
     mode: VmMode,
 ) -> Result<PageContent, String> {
     let content = document.get_page_content(page_id);
-    let page_fonts = crate::interp::page_fonts(document, page_id);
-    let mut names = Vec::new();
-    for (index, (name, font)) in page_fonts.iter().enumerate() {
-        let id = index as u32 + 1;
-        let mut widths = Vec::with_capacity(256);
-        for code in 0..256u32 {
-            widths.push((font.width(code) * font.font_matrix_a) as f32);
-        }
-        names.push((name.clone(), id, FontMetrics::new(widths, 0.0)));
-    }
-    let font_for = |name: &str| {
-        names
-            .iter()
-            .find(|(resource, _, _)| resource.as_slice() == name.as_bytes())
-            .map(|(_, id, metrics)| (*id, metrics.clone()))
-    };
-    let images = page_image_table(document, page_id);
-    let image_for = |name: &str| {
-        images
-            .iter()
-            .find(|(resource, _, _)| resource.as_slice() == name.as_bytes())
-            .map(|(_, id, _)| *id)
-    };
-    let (source, fonts) = lower_with_fonts(&content, font_for, image_for)?;
+    let (resources, fonts, images) = build_page_resources(document, page_id);
+    let (source, _) = lower_with_provider(&content, &resources)?;
     let tokens = parse_ps_program(&source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
-    let page_images: Vec<(u32, ImageSpec)> = images
-        .into_iter()
-        .map(|(_, id, image)| (id, image))
-        .collect();
     Ok(
         PageContent::from_page_program(compile_program(&tokens), context, mode)
             .with_fonts(fonts)
-            .with_images(page_images),
+            .with_images(images),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ps_vm::{HostCommand, HostCommandOpcode, RunOutcome, Vm};
+    use torcular_syntax::lopdf::{dictionary, Stream};
+
+    fn run_source(source: &str) -> Vm<()> {
+        let tokens = parse_ps_program(source).expect("parse lowered pdf");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        vm
+    }
+
+    fn opcode_names(vm: &Vm<()>) -> Vec<&'static str> {
+        vm.host_commands()
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect()
+    }
+
+    #[test]
+    fn resource_colour_spaces_lower_to_device_operators() {
+        let mut resources = super::super::pdf_resources::ResourceMaps::default();
+        resources
+            .color_spaces
+            .insert(b"CS1".to_vec(), PdfColorSpace::Rgb);
+        resources
+            .color_spaces
+            .insert(b"CS2".to_vec(), PdfColorSpace::Cmyk);
+        resources.color_spaces.insert(
+            b"Idx".to_vec(),
+            PdfColorSpace::Indexed {
+                base: Box::new(PdfColorSpace::Rgb),
+                hival: 1,
+                lookup: vec![255, 0, 0, 0, 0, 255],
+            },
+        );
+        resources
+            .color_spaces
+            .insert(b"Icc".to_vec(), PdfColorSpace::Gray);
+        let content =
+            b"/CS1 cs 1 0 0 sc /CS2 CS 0 0 0 1 SC /Idx cs 1 sc /Icc CS 0.5 SCN 0 0 10 10 re f";
+        let source = lower_with_provider(content, &resources).expect("lower").0;
+        assert!(source.contains("1 0 0 setfillrgbcolor"), "{source}");
+        assert!(source.contains("0 0 0 1 setstrokecmykcolor"), "{source}");
+        assert!(source.contains("0 0 1 setfillrgbcolor"), "{source}");
+        assert!(source.contains("0.5 setstrokegray"), "{source}");
+        let vm = run_source(&source);
+        let names = opcode_names(&vm);
+        assert!(names.contains(&"set_fill_color"));
+        assert!(names.contains(&"set_stroke_color"));
+        assert!(names.contains(&"rect"));
+        assert!(names.contains(&"fill"));
+    }
+
+    #[test]
+    fn ext_gstate_emits_line_and_dash_operators_and_keeps_alpha_parseable() {
+        let mut resources = super::super::pdf_resources::ResourceMaps::default();
+        resources.ext_gstates.insert(
+            b"GS1".to_vec(),
+            ExtGState {
+                line_width: Some(2.5),
+                line_cap: Some(1.0),
+                line_join: Some(2.0),
+                miter_limit: Some(8.0),
+                dash: Some((vec![3.0, 1.0], 0.5)),
+                overprint: Some(true),
+                fill_alpha: Some(0.5),
+                stroke_alpha: Some(0.25),
+                blend_mode: Some(b"Multiply".to_vec()),
+            },
+        );
+        let source = lower_with_provider(b"/GS1 gs 0 0 m 10 10 l S", &resources)
+            .expect("lower")
+            .0;
+        assert!(source.contains("2.5 setlinewidth"), "{source}");
+        assert!(source.contains("1 setlinecap"), "{source}");
+        assert!(source.contains("2 setlinejoin"), "{source}");
+        assert!(source.contains("8 setmiterlimit"), "{source}");
+        assert!(source.contains("[3 1 ] 0.5 setdash"), "{source}");
+        assert!(source.contains("true setoverprint"), "{source}");
+        let vm = run_source(&source);
+        assert_eq!(
+            vm.read_context(crate::ps_vm::ContextRegister::LineWidth),
+            2.5
+        );
+        assert_eq!(vm.read_host(crate::ps_vm::HostRegister::LineCap), 1.0);
+        assert_eq!(vm.read_host(crate::ps_vm::HostRegister::DashCount), 2.0);
+        let names = opcode_names(&vm);
+        assert_eq!(
+            names,
+            vec![
+                "set_line_width",
+                "set_line_cap",
+                "set_line_join",
+                "set_miter_limit",
+                "set_dash",
+                "set_overprint",
+                "moveto",
+                "lineto",
+                "stroke",
+            ]
+        );
+    }
+
+    #[test]
+    fn form_xobject_is_inlined_between_implicit_save_and_restore() {
+        let mut resources = super::super::pdf_resources::ResourceMaps::default();
+        let mut inner = super::super::pdf_resources::ResourceMaps::default();
+        inner
+            .color_spaces
+            .insert(b"CS".to_vec(), PdfColorSpace::Rgb);
+        resources.forms.insert(
+            b"Fm1".to_vec(),
+            PdfForm {
+                content: b"/CS cs 1 0 0 sc 1 1 3 3 re f".to_vec(),
+                matrix: Some([2.0, 0.0, 0.0, 2.0, 5.0, 6.0]),
+                resources: inner,
+                bbox: Some([0.0, 0.0, 10.0, 20.0]),
+            },
+        );
+        let source = lower_with_provider(b"/Fm1 Do", &resources)
+            .expect("lower")
+            .0;
+        assert!(source.starts_with("gsave\n"), "{source}");
+        assert!(source.contains("2 0 0 2 5 6 concat"), "{source}");
+        assert!(source.contains("0 0 10 20 rect clip newpath"), "{source}");
+        assert!(source.contains("1 0 0 setfillrgbcolor"), "{source}");
+        assert!(source.trim_end().ends_with("grestore"), "{source}");
+        let vm = run_source(&source);
+        let names = opcode_names(&vm);
+        assert_eq!(
+            names,
+            vec![
+                "save_state",
+                "concat",
+                "rect",
+                "clip",
+                "newpath",
+                "set_fill_color_space",
+                "set_fill_color",
+                "rect",
+                "fill",
+                "restore_state",
+            ]
+        );
+    }
+
+    #[test]
+    fn pdf_page_resources_resolve_icc_colour_space_extgstate_and_form() {
+        let mut document = torcular_syntax::Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"/CS1 cs 1 0 0 sc /GS1 gs /Fm1 Do /Im1 Do 0 0 10 10 re f".to_vec(),
+        ));
+        let icc = Stream::new(dictionary! { "N" => 3 }, Vec::new());
+        let icc_object = Object::Array(vec![Object::Name("ICCBased".into()), Object::Stream(icc)]);
+        let form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 4.into(), 4.into()],
+                "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 2.into(), 2.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "FCS" => "DeviceCMYK" }
+                },
+            },
+            b"/FCS cs 0 0 0 1 sc 0 0 4 4 re f".to_vec(),
+        ));
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            vec![128],
+        ));
+        let resources = dictionary! {
+            "ColorSpace" => dictionary! { "CS1" => icc_object },
+            "ExtGState" => dictionary! {
+                "GS1" => dictionary! {
+                    "LW" => 2,
+                    "LC" => 1,
+                    "LJ" => 1,
+                    "D" => vec![vec![3.into(), 1.into()].into(), 0.into()],
+                }
+            },
+            "XObject" => dictionary! { "Fm1" => form_id, "Im1" => image_id },
+        };
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+            "Resources" => resources,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let content = pdf_page_content(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+        )
+        .expect("pdf page content");
+        assert_eq!(content.images().len(), 1);
+        let bytes = content.encode().expect("encode page content");
+        let decoded = PageContent::decode(&bytes).expect("decode page content");
+        let mut vm = Vm::<()>::default();
+        decoded.restore_vm(&mut vm).expect("restore page content");
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        let names: Vec<&str> = commands
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        let fill_colors: Vec<&HostCommand> = names
+            .iter()
+            .zip(commands.iter())
+            .filter_map(|(name, command)| (*name == "set_fill_color").then_some(command))
+            .collect();
+        assert_eq!(fill_colors.len(), 2);
+        assert_eq!(
+            fill_colors[0].args[..4],
+            [crate::ps_vm::COLOR_SPACE_RGB, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            fill_colors[1].args[..5],
+            [crate::ps_vm::COLOR_SPACE_CMYK, 0.0, 0.0, 0.0, 1.0]
+        );
+        assert!(names.contains(&"set_line_width"));
+        assert!(names.contains(&"set_line_cap"));
+        assert!(names.contains(&"set_line_join"));
+        assert!(names.contains(&"set_dash"));
+        assert!(names.contains(&"show_image"));
+        assert!(names.contains(&"save_state"));
+        assert!(names.contains(&"restore_state"));
+        assert_eq!(vm.read_context(crate::ps_vm::ContextRegister::FillRed), 1.0);
+        assert_eq!(
+            vm.read_context(crate::ps_vm::ContextRegister::LineWidth),
+            2.0
+        );
+        assert_eq!(vm.read_host(crate::ps_vm::HostRegister::FillCyan), 0.0);
+    }
+
+    #[test]
+    fn unresolved_resource_colour_space_rejects_the_page() {
+        assert!(lower_pdf_content_to_ps(b"/Missing cs 0 0 0 sc 0 0 m 1 1 l S").is_err());
+    }
 }
