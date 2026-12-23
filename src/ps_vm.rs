@@ -2343,6 +2343,9 @@ impl<G: Clone> Vm<G> {
         if name == "showimageid" {
             return self.execute_show_image();
         }
+        if name == "image" {
+            return self.execute_image();
+        }
         if let Some(op) = OpCode::from_name(name) {
             return self.execute_op(op);
         }
@@ -2367,6 +2370,93 @@ impl<G: Clone> Vm<G> {
         } else {
             Err(VmError::Undefined(name.to_string()))
         }
+    }
+
+    fn execute_image(&mut self) -> Result<bool, VmError> {
+        let value = match self.operands.pop() {
+            Some(Value::Dict(dict)) => dict,
+            Some(_) | None if self.mode == VmMode::Type4 => return Ok(false),
+            Some(_) => return Err(VmError::TypeMismatch("image".to_string())),
+            None => return Err(VmError::StackUnderflow("image".to_string())),
+        };
+        let width = value
+            .get("Width")
+            .and_then(|value| value.as_number())
+            .map_or(1, |value| value.max(1.0) as u32);
+        let height = value
+            .get("Height")
+            .and_then(|value| value.as_number())
+            .map_or(1, |value| value.max(1.0) as u32);
+        let bits = value
+            .get("BitsPerComponent")
+            .and_then(|value| value.as_number())
+            .unwrap_or(8.0);
+        if bits != 8.0 {
+            return Err(VmError::TypeMismatch(
+                "image bits per component".to_string(),
+            ));
+        }
+        let data = match value.get("DataSource") {
+            Some(Value::String(bytes)) => bytes.borrow().clone(),
+            Some(_) => {
+                return Err(VmError::TypeMismatch(
+                    "image DataSource must be a string".to_string(),
+                ))
+            }
+            None => return Err(VmError::Undefined("image DataSource".to_string())),
+        };
+        let components = if width == 0 || height == 0 {
+            1
+        } else {
+            (data.len() as u32 / (width * height)).clamp(1, 4) as u8
+        };
+        let matrix = value
+            .get("ImageMatrix")
+            .and_then(|value| match value {
+                Value::Array(array) => Some(
+                    array
+                        .borrow()
+                        .iter()
+                        .filter_map(Value::as_number)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .filter(|matrix| matrix.len() == 6)
+            .unwrap_or_else(|| {
+                vec![
+                    self.read_context(ContextRegister::MatrixA),
+                    self.read_context(ContextRegister::MatrixB),
+                    self.read_context(ContextRegister::MatrixC),
+                    self.read_context(ContextRegister::MatrixD),
+                    self.read_context(ContextRegister::MatrixE),
+                    self.read_context(ContextRegister::MatrixF),
+                ]
+            });
+        let image_id = self.images.last().map_or(1, |(id, _)| id.saturating_add(1));
+        self.define_image(
+            image_id,
+            ImageSpec {
+                width,
+                height,
+                components,
+                data,
+            },
+        );
+        self.emit_host_command(
+            HostCommandOpcode::ShowImage,
+            &[
+                image_id as f32,
+                matrix[0],
+                matrix[1],
+                matrix[2],
+                matrix[3],
+                matrix[4],
+                matrix[5],
+                0.0,
+            ],
+        )?;
+        Ok(false)
     }
 
     fn execute_show_image(&mut self) -> Result<bool, VmError> {
@@ -5327,6 +5417,27 @@ mod tests {
             .host_commands()
             .iter()
             .all(|command| command.opcode_name() == Some("show_text")));
+    }
+
+    #[test]
+    fn ps_image_dictionary_registers_and_emits_show_image() {
+        let tokens = parse_ps_program(
+            "<< /Width 2 /Height 2 /BitsPerComponent 8 /DataSource (abcd) /ImageMatrix [1 2 3 4 5 6] >> image",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].opcode_name(), Some("show_image"));
+        assert_eq!(commands[0].args[0], 1.0);
+        assert_eq!(commands[0].args[1], 1.0);
+        assert_eq!(commands[0].args[6], 6.0);
+        assert_eq!(
+            vm.image_spec(1).expect("registered image").data,
+            b"abcd".to_vec()
+        );
     }
 
     #[test]

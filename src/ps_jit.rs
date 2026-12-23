@@ -62,9 +62,20 @@ pub const STATE_COMMAND_COUNT_OFFSET: u32 =
 pub const STATE_COMMAND_BASE_OFFSET: u32 = STATE_COMMAND_COUNT_OFFSET + 4;
 /// Bytes per queued host command: opcode/argument-count word + eight f32 args.
 pub const HOST_COMMAND_BYTES: u32 = 40;
+/// Instrumented-sampling area at the top of the state region.
+pub const STATE_SAMPLE_BASE_OFFSET: u32 = STATE_REGION_BYTES - 2048;
+/// Runtime sampling period (`u32`, 0 = off) for instrumented modules.
+pub const SAMPLE_PERIOD_OFFSET: u32 = STATE_SAMPLE_BASE_OFFSET;
+/// Executed-instruction counter (`u32`) for instrumented modules.
+pub const SAMPLE_COUNT_OFFSET: u32 = SAMPLE_PERIOD_OFFSET + 4;
+/// Number of recorded samples (`u32`).
+pub const SAMPLE_RING_COUNT_OFFSET: u32 = SAMPLE_COUNT_OFFSET + 4;
+/// Ring of PC-map indices (`u32` each).
+pub const SAMPLE_RING_OFFSET: u32 = SAMPLE_RING_COUNT_OFFSET + 4;
+pub const SAMPLE_RING_CAPACITY: u32 = 256;
 /// Maximum queued JIT host commands (the VM queue is much larger).
 pub const JIT_HOST_COMMAND_CAPACITY: u32 =
-    (STATE_REGION_BYTES - STATE_COMMAND_BASE_OFFSET) / HOST_COMMAND_BYTES;
+    (STATE_SAMPLE_BASE_OFFSET - STATE_COMMAND_BASE_OFFSET) / HOST_COMMAND_BYTES;
 /// State base relative to the scratch pointer passed to `eval`.
 pub const STATE_BASE_OFFSET: u32 = STACK_LIMIT_BYTES;
 
@@ -102,6 +113,23 @@ pub fn host_command_count_addr(scratch: u32) -> u32 {
 #[must_use]
 pub fn host_command_addr(scratch: u32, index: u32) -> u32 {
     scratch + STATE_BASE_OFFSET + STATE_COMMAND_BASE_OFFSET + index * HOST_COMMAND_BYTES
+}
+
+#[must_use]
+pub fn sample_period_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + SAMPLE_PERIOD_OFFSET
+}
+#[must_use]
+pub fn sample_count_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + SAMPLE_COUNT_OFFSET
+}
+#[must_use]
+pub fn sample_ring_count_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + SAMPLE_RING_COUNT_OFFSET
+}
+#[must_use]
+pub fn sample_ring_addr(scratch: u32, index: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + SAMPLE_RING_OFFSET + index * 4
 }
 
 /// Input arrays start here (after the operand stack and state region).
@@ -168,6 +196,8 @@ const AVAIL: u32 = 9;
 const START: u32 = 10;
 const IDX: u32 = 11;
 const TMP2_F32: u32 = 12;
+const SAMPLE_TMP: u32 = 13;
+const SAMPLE_SLOT: u32 = 14;
 
 /// Sentinel f32 bit pattern for PostScript `mark` on the numeric JIT stack.
 /// Stack ops copy f32 bits unchanged; counttomark/cleartomark compare bits.
@@ -290,6 +320,27 @@ pub fn compile_ir_with(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<Compiled, Error> {
+    compile_ir_with_options(program, inputs, outputs, memory, false)
+}
+
+/// Compiles a module with per-instruction sampling instrumentation.  Hosts set
+/// `sample_period_addr(scratch)` and read the ring with `sample_*_addr`.
+pub fn compile_ir_instrumented(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+) -> Result<Compiled, Error> {
+    compile_ir_with_options(program, inputs, outputs, memory, true)
+}
+
+pub fn compile_ir_with_options(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    instrument: bool,
+) -> Result<Compiled, Error> {
     if inputs == 0 || inputs > 32 {
         return Err(Error::BadArity(format!(
             "inputs must be 1..=32, got {inputs}"
@@ -302,6 +353,7 @@ pub fn compile_ir_with(
     }
 
     let mut compiler = Compiler::new(program, inputs, outputs, memory);
+    compiler.instrument = instrument;
     let mut state = vec![Slot::Number(None); inputs];
     compiler.emit_program();
     compiler.compile_proc(program.entry(), &mut state)?;
@@ -518,6 +570,8 @@ struct Compiler<'a> {
     /// the top of the scratch region for it; pure numeric programs can use the
     /// whole scratch region as stack.
     stack_limit: u32,
+    /// Emit per-instruction sampling counters/ring.
+    instrument: bool,
     pc_map: Vec<PcMapEntry>,
 }
 
@@ -533,6 +587,8 @@ impl<'a> Compiler<'a> {
             ValType::I32, // START
             ValType::I32, // IDX
             ValType::F32, // TMP2_F32
+            ValType::I32, // SAMPLE_TMP
+            ValType::I32, // SAMPLE_SLOT
         ];
         Self {
             program,
@@ -552,6 +608,7 @@ impl<'a> Compiler<'a> {
             } else {
                 STACK_BYTES
             },
+            instrument: false,
             pc_map: Vec::new(),
         }
     }
@@ -676,6 +733,14 @@ impl<'a> Compiler<'a> {
         self.i32_const(0);
         self.local_set(SAMPLE);
 
+        if self.instrument {
+            self.emit_state_addr(SAMPLE_COUNT_OFFSET);
+            self.i32_const(0);
+            self.body.push(Instruction::I32Store(mem_arg()));
+            self.emit_state_addr(SAMPLE_RING_COUNT_OFFSET);
+            self.i32_const(0);
+            self.body.push(Instruction::I32Store(mem_arg()));
+        }
         self.body.push(Instruction::Block(BlockType::Empty));
         self.body.push(Instruction::Loop(BlockType::Empty));
         self.local_get(SAMPLE);
@@ -813,6 +878,10 @@ impl<'a> Compiler<'a> {
                             .to_string(),
                     ));
                 }
+            }
+            if self.instrument {
+                let sample_index = self.pc_map.len().saturating_sub(1) as u32;
+                self.emit_sample_tick(sample_index);
             }
             if self.dynamic_stack {
                 self.max_depth = self.stack_limit as usize / 4;
@@ -2272,6 +2341,51 @@ impl<'a> Compiler<'a> {
         self.local_get(TMP_F32);
         self.body.push(Instruction::F32Store(mem_arg()));
         self.add_sp(4);
+    }
+
+    fn emit_sample_tick(&mut self, pc_index: u32) {
+        self.emit_state_addr(SAMPLE_COUNT_OFFSET);
+        self.emit_state_addr(SAMPLE_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.emit_state_addr(SAMPLE_PERIOD_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(SAMPLE_TMP);
+        self.local_get(SAMPLE_TMP);
+        self.i32_const(0);
+        self.body.push(Instruction::I32GtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.emit_state_addr(SAMPLE_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_get(SAMPLE_TMP);
+        self.body.push(Instruction::I32RemS);
+        self.i32_const(0);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.emit_state_addr(SAMPLE_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_get(SAMPLE_TMP);
+        self.body.push(Instruction::I32DivS);
+        self.i32_const((SAMPLE_RING_CAPACITY - 1) as i32);
+        self.body.push(Instruction::I32And);
+        self.local_set(SAMPLE_SLOT);
+        self.emit_state_addr(SAMPLE_RING_OFFSET);
+        self.local_get(SAMPLE_SLOT);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.i32_const(pc_index as i32);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.emit_state_addr(SAMPLE_RING_COUNT_OFFSET);
+        self.emit_state_addr(SAMPLE_RING_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
     }
 
     fn emit_state_addr(&mut self, offset: u32) {
