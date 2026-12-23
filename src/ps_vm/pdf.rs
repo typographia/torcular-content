@@ -17,7 +17,8 @@ use torcular_syntax::lopdf::Object;
 use torcular_syntax::{Document, ObjectId};
 
 use super::pdf_resources::{
-    build_page_resources, ExtGState, PdfColorSpace, PdfForm, PdfResourceProvider,
+    build_page_resources, inline_image_spec, resolve_inline_color_space, ExtGState, PdfColorSpace,
+    PdfForm, PdfResourceProvider,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
@@ -352,6 +353,8 @@ struct LowerState {
     stroke_space: PdfColorSpace,
     space_stack: Vec<(PdfColorSpace, PdfColorSpace)>,
     fonts: Vec<(u32, FontMetrics)>,
+    images: Vec<(u32, ImageSpec)>,
+    next_image_id: u32,
     form_depth: u8,
 }
 
@@ -363,6 +366,8 @@ impl Default for LowerState {
             stroke_space: PdfColorSpace::Gray,
             space_stack: Vec::new(),
             fonts: Vec::new(),
+            images: Vec::new(),
+            next_image_id: 1,
             form_depth: 0,
         }
     }
@@ -406,7 +411,7 @@ fn write_color_operator(out: &mut String, space: &PdfColorSpace, values: &[f32],
                 "setfillcmykcolor\n"
             },
         ),
-        PdfColorSpace::Indexed { .. } => return,
+        _ => return,
     };
     write_numbers(out, &values[..count.min(values.len())]);
     out.push_str(operator);
@@ -442,6 +447,18 @@ fn emit_ext_gstate(state: &ExtGState, out: &mut String) {
     }
 }
 
+fn inline_colorspace_components<P>(object: &Object, provider: &P) -> Option<usize>
+where
+    P: PdfResourceProvider + ?Sized,
+{
+    let lookup = |name: &[u8]| -> Option<PdfColorSpace> {
+        std::str::from_utf8(name)
+            .ok()
+            .and_then(|name| provider.color_space(name))
+    };
+    resolve_inline_color_space(object, &lookup).map(|space| space.components())
+}
+
 fn lower_operations<P>(
     data: &[u8],
     provider: &P,
@@ -451,7 +468,9 @@ fn lower_operations<P>(
 where
     P: PdfResourceProvider + ?Sized,
 {
-    let content = Content::decode(data).map_err(|error| format!("pdf content decode: {error}"))?;
+    let resolver = |object: &Object| inline_colorspace_components(object, provider);
+    let content = Content::decode_with_inline_colorspaces(data, &resolver)
+        .map_err(|error| format!("pdf content decode: {error}"))?;
     for operation in &content.operations {
         lower_operation(operation, provider, state, out)?;
     }
@@ -655,6 +674,22 @@ where
             exact(operator, &operation.operands, 0)?;
             out.push_str("eoclip\n");
         }
+        "BI" => {
+            let [Object::Stream(stream)] = operation.operands.as_slice() else {
+                return Err("pdf inline image BI has no decoded stream".to_string());
+            };
+            let lookup = |name: &[u8]| -> Option<PdfColorSpace> {
+                std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|name| provider.color_space(name))
+            };
+            let image = inline_image_spec(stream, &lookup)?;
+            let id = state.next_image_id;
+            state.next_image_id = state.next_image_id.saturating_add(1);
+            state.images.push((id, image));
+            write_numbers(out, &[id as f32]);
+            out.push_str("showimageid\n");
+        }
         "Do" => {
             let [value] = operation.operands.as_slice() else {
                 return Err("pdf operator \"Do\" expects an XObject name".to_string());
@@ -732,6 +767,27 @@ where
     }
 }
 
+struct LowerOutput {
+    source: String,
+    fonts: Vec<(u32, FontMetrics)>,
+    images: Vec<(u32, ImageSpec)>,
+}
+
+fn lower_full<P>(data: &[u8], provider: &P, next_image_id: u32) -> Result<LowerOutput, String>
+where
+    P: PdfResourceProvider + ?Sized,
+{
+    let mut state = LowerState::default();
+    state.next_image_id = next_image_id;
+    let mut out = String::new();
+    lower_operations(data, provider, &mut state, &mut out)?;
+    Ok(LowerOutput {
+        source: out,
+        fonts: state.fonts,
+        images: state.images,
+    })
+}
+
 fn lower_with_provider<P>(
     data: &[u8],
     provider: &P,
@@ -739,10 +795,7 @@ fn lower_with_provider<P>(
 where
     P: PdfResourceProvider + ?Sized,
 {
-    let mut state = LowerState::default();
-    let mut out = String::new();
-    lower_operations(data, provider, &mut state, &mut out)?;
-    Ok((out, state.fonts))
+    lower_full(data, provider, 1).map(|lowered| (lowered.source, lowered.fonts))
 }
 
 fn lower_with_fonts<F, I>(
@@ -837,9 +890,17 @@ pub fn pdf_page_content(
     mode: VmMode,
 ) -> Result<PageContent, String> {
     let content = document.get_page_content(page_id);
-    let (resources, fonts, images) = build_page_resources(document, page_id);
-    let (source, _) = lower_with_provider(&content, &resources)?;
-    let tokens = parse_ps_program(&source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
+    let (resources, fonts, mut images) = build_page_resources(document, page_id);
+    let next_image_id = images
+        .iter()
+        .map(|(id, _)| *id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let lowered = lower_full(&content, &resources, next_image_id)?;
+    images.extend(lowered.images);
+    let tokens =
+        parse_ps_program(&lowered.source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
     Ok(
         PageContent::from_page_program(compile_program(&tokens), context, mode)
             .with_fonts(fonts)
@@ -850,6 +911,7 @@ pub fn pdf_page_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ps_vm::pdf_resources::resolve_color_space;
     use crate::ps_vm::{HostCommand, HostCommandOpcode, RunOutcome, Vm};
     use torcular_syntax::lopdf::{dictionary, Stream};
 
@@ -1112,5 +1174,315 @@ mod tests {
     #[test]
     fn unresolved_resource_colour_space_rejects_the_page() {
         assert!(lower_pdf_content_to_ps(b"/Missing cs 0 0 0 sc 0 0 m 1 1 l S").is_err());
+    }
+
+    #[test]
+    fn lab_separation_and_device_n_resolve_to_device_components() {
+        let document = torcular_syntax::Document::with_version("1.7");
+        let lab = Object::Array(vec![
+            Object::Name("Lab".into()),
+            Object::Dictionary(dictionary! {
+                "WhitePoint" => vec![0.9505.into(), 1.0.into(), 1.089.into()],
+                "Range" => vec![
+                    (-100).into(),
+                    100.into(),
+                    (-100).into(),
+                    100.into()
+                ],
+            }),
+        ]);
+        let lab_space = resolve_color_space(&document, &lab, 0).expect("Lab space");
+        assert!(matches!(lab_space, PdfColorSpace::Lab));
+        let (space, components) = lab_space
+            .resolve(&[50.0, 0.0, 0.0])
+            .expect("Lab resolves to RGB");
+        assert!(matches!(space, PdfColorSpace::Rgb));
+        let expected = crate::interp::lab_to_rgba(&[50.0, 0.0, 0.0]);
+        for (got, want) in components.iter().zip(expected.iter().take(3)) {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+
+        let separation = Object::Array(vec![
+            Object::Name("Separation".into()),
+            Object::Name("Spot".into()),
+            Object::Name("DeviceCMYK".into()),
+            Object::Dictionary(dictionary! {
+                "FunctionType" => 2,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+                "C1" => vec![1.into(), 0.into(), 0.into(), 0.into()],
+                "N" => 1,
+            }),
+        ]);
+        let separation_space =
+            resolve_color_space(&document, &separation, 0).expect("Separation space");
+        assert_eq!(separation_space.components(), 1);
+        let (space, components) = separation_space
+            .resolve(&[0.5])
+            .expect("Separation alternate resolves");
+        assert!(matches!(space, PdfColorSpace::Cmyk));
+        assert_eq!(components, vec![0.5, 0.0, 0.0, 0.0]);
+
+        let mut document = torcular_syntax::Document::with_version("1.7");
+        let function_id = document.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 4,
+                "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+                "Range" => vec![
+                    0.into(),
+                    1.into(),
+                    0.into(),
+                    1.into(),
+                    0.into(),
+                    1.into(),
+                    0.into(),
+                    1.into()
+                ],
+            },
+            b"{ pop pop 0.25 0.5 0.25 0.5 }".to_vec(),
+        ));
+        let device_n = Object::Array(vec![
+            Object::Name("DeviceN".into()),
+            Object::Array(vec![
+                Object::Name("Cyan".into()),
+                Object::Name("Magenta".into()),
+            ]),
+            Object::Name("DeviceCMYK".into()),
+            Object::Reference(function_id),
+        ]);
+        let device_n_space = resolve_color_space(&document, &device_n, 0).expect("DeviceN space");
+        assert_eq!(device_n_space.components(), 2);
+        let (space, components) = device_n_space
+            .resolve(&[0.25, 0.75])
+            .expect("DeviceN alternate resolves");
+        assert!(matches!(space, PdfColorSpace::Cmyk));
+        assert_eq!(components, vec![0.25, 0.5, 0.25, 0.5]);
+    }
+
+    #[test]
+    fn extgstate_fill_overprint_is_not_masked_by_false_stroke_overprint() {
+        use super::super::pdf_resources::parse_ext_gstate;
+        let document = torcular_syntax::Document::with_version("1.7");
+        let object = Object::Dictionary(dictionary! { "OP" => false, "op" => true });
+        assert_eq!(parse_ext_gstate(&document, &object).overprint, Some(true));
+        let object = Object::Dictionary(dictionary! { "OP" => true, "op" => false });
+        assert_eq!(parse_ext_gstate(&document, &object).overprint, Some(true));
+        let object = Object::Dictionary(dictionary! { "OP" => false, "op" => false });
+        assert_eq!(parse_ext_gstate(&document, &object).overprint, Some(false));
+    }
+
+    #[test]
+    fn inline_images_raw_flate_dct_jpx_and_indexed_register_and_emit_show_image() {
+        let resources = super::super::pdf_resources::ResourceMaps::default();
+
+        let raw = lower_full(
+            b"q 10 0 0 10 5 6 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff\x00\x00 EI Q",
+            &resources,
+            1,
+        )
+        .expect("raw inline image");
+        assert_eq!(raw.images.len(), 1);
+        let (id, spec) = &raw.images[0];
+        assert_eq!(*id, 1);
+        assert_eq!((spec.width, spec.height, spec.components), (1, 1, 3));
+        assert_eq!(spec.filter, crate::ps_vm::ImageFilter::Raw);
+        assert_eq!(spec.data, vec![255, 0, 0]);
+        let low_level_vm = run_source(&raw.source);
+        let names = opcode_names(&low_level_vm);
+        assert_eq!(
+            names,
+            vec!["save_state", "concat", "show_image", "restore_state"]
+        );
+        let show = low_level_vm
+            .host_commands()
+            .iter()
+            .find(|command| command.opcode_name() == Some("show_image"))
+            .expect("show_image command");
+        assert_eq!(show.args[0], 1.0);
+        assert_eq!(show.args[1..7], [10.0, 0.0, 0.0, 10.0, 5.0, 6.0]);
+
+        let flate = lower_full(
+            b"BI /W 2 /H 1 /BPC 8 /CS /G /F /Fl ID \x78\x01\x01\x02\x00\xfd\xff\x80\xff\x02\x01\x01\x80 EI",
+            &resources,
+            1,
+        )
+        .expect("flate inline image");
+        assert_eq!(flate.images.len(), 1);
+        assert_eq!(flate.images[0].1.filter, crate::ps_vm::ImageFilter::Raw);
+        assert_eq!(flate.images[0].1.data, vec![128, 255]);
+
+        let dct = lower_full(
+            b"BI /W 1 /H 1 /BPC 8 /CS /RGB /F /DCT ID \xff\xd8\xff\xd9 EI",
+            &resources,
+            1,
+        )
+        .expect("dct inline image");
+        assert_eq!(dct.images.len(), 1);
+        assert_eq!(dct.images[0].1.filter, crate::ps_vm::ImageFilter::Dct);
+        assert_eq!(dct.images[0].1.components, 3);
+        assert_eq!(dct.images[0].1.data, vec![0xff, 0xd8, 0xff, 0xd9]);
+
+        let jpx = lower_full(
+            b"BI /W 1 /H 1 /BPC 8 /CS /RGB /F /JPX ID \x00\x00\x00\x0c\x6a\x50\x00 EI",
+            &resources,
+            1,
+        )
+        .expect("jpx inline image");
+        assert_eq!(jpx.images.len(), 1);
+        assert_eq!(jpx.images[0].1.filter, crate::ps_vm::ImageFilter::Jpx);
+        assert_eq!(jpx.images[0].1.components, 3);
+        assert_eq!(
+            jpx.images[0].1.data,
+            vec![0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x00]
+        );
+
+        let indexed = lower_full(
+            b"BI /W 2 /H 1 /BPC 8 /CS [/Indexed /RGB 1 <FF00000000FF>] ID \x00\x01 EI",
+            &resources,
+            1,
+        )
+        .expect("indexed inline image");
+        assert_eq!(indexed.images.len(), 1);
+        assert_eq!(indexed.images[0].1.components, 3);
+        assert_eq!(indexed.images[0].1.data, vec![255, 0, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn inline_image_uses_resource_colour_space_name() {
+        let mut resources = super::super::pdf_resources::ResourceMaps::default();
+        resources
+            .color_spaces
+            .insert(b"CS1".to_vec(), PdfColorSpace::Rgb);
+        let lowered = lower_full(
+            b"BI /W 1 /H 1 /BPC 8 /CS /CS1 ID \x00\xff\x00 EI",
+            &resources,
+            1,
+        )
+        .expect("inline image with resource colour space");
+        assert_eq!(lowered.images.len(), 1);
+        let spec = &lowered.images[0].1;
+        assert_eq!((spec.width, spec.height, spec.components), (1, 1, 3));
+        assert_eq!(spec.data, vec![0, 255, 0]);
+    }
+
+    #[test]
+    fn pdf_page_content_registers_inline_and_xobject_image_ids_without_collision() {
+        let (document, page_id) = {
+            let mut document = torcular_syntax::Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let image_id = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                vec![64],
+            ));
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x80 EI /Im1 Do".to_vec(),
+            ));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => content_id,
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image_id } },
+            });
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = document.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            document.trailer.set("Root", catalog_id);
+            (document, page_id)
+        };
+        let content = pdf_page_content(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+        )
+        .expect("page content");
+        assert_eq!(content.images().len(), 2);
+        let mut ids: Vec<u32> = content.images().iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+        let bytes = content.encode().expect("encode");
+        let decoded = PageContent::decode(&bytes).expect("decode");
+        let mut vm = Vm::<()>::default();
+        decoded.restore_vm(&mut vm).expect("restore");
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let show_ids: Vec<u32> = vm
+            .host_commands()
+            .iter()
+            .filter(|command| command.opcode_name() == Some("show_image"))
+            .map(|command| command.args[0] as u32)
+            .collect();
+        assert_eq!(show_ids.len(), 2);
+        let mut sorted = show_ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![1, 2]);
+    }
+
+    #[test]
+    fn xobject_image_resolves_resource_colour_space_and_icc_components() {
+        let icc = Stream::new(dictionary! { "N" => 3 }, Vec::new());
+        let icc_object = Object::Array(vec![Object::Name("ICCBased".into()), Object::Stream(icc)]);
+        let (document, page_id) = {
+            let mut document = torcular_syntax::Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let image_id = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "CS1",
+                    "BitsPerComponent" => 8,
+                },
+                vec![10, 20, 30],
+            ));
+            let content_id = document.add_object(Stream::new(dictionary! {}, b"/Im1 Do".to_vec()));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => content_id,
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "CS1" => icc_object },
+                    "XObject" => dictionary! { "Im1" => image_id },
+                },
+            });
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = document.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            document.trailer.set("Root", catalog_id);
+            (document, page_id)
+        };
+        let (resources, _, images) = build_page_resources(&document, page_id);
+        assert!(resources.images.contains_key(b"Im1".as_slice()));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].1.components, 3);
+        assert_eq!(images[0].1.data, vec![10, 20, 30]);
     }
 }

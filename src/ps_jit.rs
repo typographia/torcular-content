@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::ps_ir::{InstKind, OpCode, SourceSpan};
 use crate::ps_vm::{
     ContextRegister, ContextRegisters, HostCommandOpcode, HostRegister, JitPageState, PageContent,
-    COLOR_SPACE_CMYK, COLOR_SPACE_GRAY, COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT,
+    VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY, COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT,
     HOST_REGISTER_COUNT,
 };
 
@@ -40,7 +40,7 @@ const HOST_BYTES: u32 = HOST_REGISTER_COUNT as u32 * 4;
 const DEVICE_FLAGS_BYTES: u32 = 8;
 /// One saved numeric gsave entry: context + host registers + device flags,
 /// rounded to 8 bytes.
-pub const STATE_GSTATE_BYTES: u32 = 304;
+pub const STATE_GSTATE_BYTES: u32 = (CONTEXT_BYTES + HOST_BYTES + DEVICE_FLAGS_BYTES + 7) & !7;
 /// Offset of the current context/host register bank relative to the state base.
 pub const STATE_CONTEXT_OFFSET: u32 = 0;
 /// Offset of the current host register bank relative to the state base.
@@ -306,6 +306,52 @@ pub enum MemoryMode {
     Imported,
 }
 
+/// Explicit compilation options for the JIT emitter.
+///
+/// `mode` selects the host-command protocol.  [`VmMode::Type4`] preserves the
+/// original numeric Type 4 contract (no graphics-state commands, matching the
+/// VM's Type 4 suppression); [`VmMode::PostScript`] emits the same appended
+/// state commands (`SaveState`/`RestoreState`, colour space/colour, line
+/// state and `SetDash`) as the VM in PostScript mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub memory: MemoryMode,
+    pub instrument: bool,
+    pub mode: VmMode,
+}
+
+impl CompileOptions {
+    #[must_use]
+    pub const fn type4(memory: MemoryMode) -> Self {
+        Self {
+            memory,
+            instrument: false,
+            mode: VmMode::Type4,
+        }
+    }
+
+    #[must_use]
+    pub const fn postscript(memory: MemoryMode) -> Self {
+        Self {
+            memory,
+            instrument: false,
+            mode: VmMode::PostScript,
+        }
+    }
+
+    #[must_use]
+    pub const fn instrumented(mut self) -> Self {
+        self.instrument = true;
+        self
+    }
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self::type4(MemoryMode::Owned)
+    }
+}
+
 /// A compiled module plus the arity and memory mode it was emitted for.
 #[derive(Clone, Debug)]
 pub struct Compiled {
@@ -367,10 +413,21 @@ pub fn compile_with(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<Compiled, Error> {
+    compile_with_mode(source, inputs, outputs, memory, VmMode::Type4)
+}
+
+/// Parse source and emit a module with an explicit host-command protocol.
+pub fn compile_with_mode(
+    source: &str,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    mode: VmMode,
+) -> Result<Compiled, Error> {
     let (tokens, spans) = crate::ps_vm::parse_ps_program_spanned(source)
         .map_err(|error| Error::Parse(error.to_string()))?;
     let program = crate::ps_ir::compile_tokens_with_spans(&tokens, Some(&spans)).optimize();
-    compile_ir_with(&program, inputs, outputs, memory)
+    compile_ir_for_mode(&program, inputs, outputs, memory, mode)
 }
 
 /// Emit a module for already parsed tokens by compiling the shared IR first.
@@ -384,8 +441,18 @@ pub fn compile_tokens_with(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<Compiled, Error> {
+    compile_tokens_with_mode(tokens, inputs, outputs, memory, VmMode::Type4)
+}
+
+pub fn compile_tokens_with_mode(
+    tokens: &[Token],
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    mode: VmMode,
+) -> Result<Compiled, Error> {
     let program = crate::ps_ir::compile_tokens(tokens).optimize();
-    compile_ir_with(&program, inputs, outputs, memory)
+    compile_ir_for_mode(&program, inputs, outputs, memory, mode)
 }
 
 /// Emit a module directly from a shared [`PsProgram`] IR.
@@ -399,7 +466,29 @@ pub fn compile_ir_with(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<Compiled, Error> {
-    compile_ir_with_options(program, inputs, outputs, memory, false)
+    compile_ir_for_mode(program, inputs, outputs, memory, VmMode::Type4)
+}
+
+/// Emit a module for a shared program with an explicit host-command mode.
+/// [`VmMode::Type4`] keeps the numeric function contract; [`VmMode::PostScript`]
+/// emits the page state command stream.
+pub fn compile_ir_for_mode(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    mode: VmMode,
+) -> Result<Compiled, Error> {
+    compile_ir_with_compile_options(
+        program,
+        inputs,
+        outputs,
+        CompileOptions {
+            memory,
+            instrument: false,
+            mode,
+        },
+    )
 }
 
 /// Compiles a module with per-instruction sampling instrumentation.  Hosts set
@@ -420,6 +509,27 @@ pub fn compile_ir_with_options(
     memory: MemoryMode,
     instrument: bool,
 ) -> Result<Compiled, Error> {
+    compile_ir_with_compile_options(
+        program,
+        inputs,
+        outputs,
+        CompileOptions {
+            memory,
+            instrument,
+            mode: VmMode::Type4,
+        },
+    )
+}
+
+/// Emit a module from explicit [`CompileOptions`] (memory, instrumentation
+/// and host-command mode).  Existing helpers delegate here with Type 4 mode.
+pub fn compile_ir_with_compile_options(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    options: CompileOptions,
+) -> Result<Compiled, Error> {
+    let memory = options.memory;
     if inputs == 0 || inputs > 32 {
         return Err(Error::BadArity(format!(
             "inputs must be 1..=32, got {inputs}"
@@ -431,8 +541,7 @@ pub fn compile_ir_with_options(
         )));
     }
 
-    let mut compiler = Compiler::new(program, inputs, outputs, memory);
-    compiler.instrument = instrument;
+    let mut compiler = Compiler::new(program, inputs, outputs, options);
     let mut state = vec![Slot::Number(None); inputs];
     compiler.emit_program();
     compiler.compile_proc(program.entry(), &mut state)?;
@@ -465,6 +574,12 @@ pub fn compile_ir_with_options(
             )));
         }
     }
+    if compiler.command_sites > JIT_HOST_COMMAND_CAPACITY {
+        return Err(Error::Unsupported(format!(
+            "program can emit {} host commands (JIT queue capacity {JIT_HOST_COMMAND_CAPACITY})",
+            compiler.command_sites
+        )));
+    }
     let pc_map = compiler.pc_map.clone();
     let bytes = compiler.finish()?;
     Ok(Compiled {
@@ -488,7 +603,22 @@ pub fn compile_page_content(
     memory: MemoryMode,
     context: ContextRegisters,
 ) -> Result<PageContent, Error> {
-    let compiled = compile_ir_with(&program, inputs, outputs, memory)?;
+    compile_page_content_with_mode(program, inputs, outputs, memory, context, VmMode::Type4)
+}
+
+/// Compiles JIT-target [`PageContent`] with an explicit host-command mode.
+/// The embedded wasm bytes keep the emitted protocol across serialization;
+/// lazy `PageContent` recompilation still defaults to Type 4 because the
+/// serialized `JitPageState` does not carry a mode field yet.
+pub fn compile_page_content_with_mode(
+    program: Arc<PsProgram>,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    context: ContextRegisters,
+    mode: VmMode,
+) -> Result<PageContent, Error> {
+    let compiled = compile_ir_for_mode(&program, inputs, outputs, memory, mode)?;
     let state = JitPageState::new(
         inputs,
         outputs,
@@ -546,6 +676,7 @@ fn op_uses_host_state(op: OpCode) -> bool {
             | OpCode::SetFlat
             | OpCode::SetStrokeAdjust
             | OpCode::SetOverprint
+            | OpCode::SetDash
             | OpCode::SetGray
             | OpCode::SetRgbColor
             | OpCode::SetCmykColor
@@ -657,6 +788,50 @@ fn program_uses_page_state(program: &PsProgram) -> bool {
     false
 }
 
+fn op_emits_state_command(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::Gsave
+            | OpCode::Grestore
+            | OpCode::SetLineWidth
+            | OpCode::SetMiterLimit
+            | OpCode::SetLineCap
+            | OpCode::SetLineJoin
+            | OpCode::SetFlat
+            | OpCode::SetStrokeAdjust
+            | OpCode::SetOverprint
+            | OpCode::SetGray
+            | OpCode::SetRgbColor
+            | OpCode::SetCmykColor
+            | OpCode::SetFillGray
+            | OpCode::SetStrokeGray
+            | OpCode::SetFillRgbColor
+            | OpCode::SetStrokeRgbColor
+            | OpCode::SetFillCmykColor
+            | OpCode::SetStrokeCmykColor
+            | OpCode::SetDash
+    )
+}
+
+fn program_uses_state_commands(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Op(op) = inst.decode() {
+                if op_emits_state_command(op) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommandArg {
+    Const(f32),
+    Local(u32),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Slot {
     Number(Option<f32>),
@@ -712,11 +887,18 @@ struct Compiler<'a> {
     stack_limit: u32,
     /// Emit per-instruction sampling counters/ring.
     instrument: bool,
+    /// Host-command protocol selected at compile time.
+    mode: VmMode,
+    /// Statically emitted host-command sites; bounded by the queue capacity.
+    command_sites: u32,
     pc_map: Vec<PcMapEntry>,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(program: &'a PsProgram, inputs: usize, outputs: usize, memory: MemoryMode) -> Self {
+    fn new(program: &'a PsProgram, inputs: usize, outputs: usize, options: CompileOptions) -> Self {
+        let memory = options.memory;
+        let mode = options.mode;
+        let page_protocol = mode != VmMode::Type4;
         let locals = vec![
             ValType::I32, // IP
             ValType::I32, // OP
@@ -742,16 +924,23 @@ impl<'a> Compiler<'a> {
             nesting: 0,
             loop_targets: Vec::new(),
             sample_target: None,
-            page_state: program_uses_page_state(program),
+            page_state: program_uses_page_state(program)
+                || (page_protocol && program_uses_state_commands(program)),
             heap_state: program_uses_heap(program),
             stack_limit: if program_uses_host_state(program) {
                 STACK_LIMIT_BYTES
             } else {
                 STACK_BYTES
             },
-            instrument: false,
+            instrument: options.instrument,
+            mode,
+            command_sites: 0,
             pc_map: Vec::new(),
         }
+    }
+
+    fn page_protocol(&self) -> bool {
+        self.mode != VmMode::Type4
     }
 
     fn alloc_local(&mut self, ty: ValType) -> u32 {
@@ -807,6 +996,10 @@ impl<'a> Compiler<'a> {
             .function([ValType::I32, ValType::I32, ValType::I32], []);
         // 10: () -> ()
         types.ty().function([], []);
+        // 11: four i32 -> ()
+        types
+            .ty()
+            .function([ValType::I32, ValType::I32, ValType::I32, ValType::I32], []);
 
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -1587,12 +1780,14 @@ impl<'a> Compiler<'a> {
                 let body_len = self.body.len();
                 let locals_len = self.locals.len();
                 let pc_map_len = self.pc_map.len();
+                let command_sites_before = self.command_sites;
                 let mut dry_state = base.clone();
                 self.compile_proc(body, &mut dry_state)?;
                 let same = same_shape(&base, &dry_state);
                 self.body.truncate(body_len);
                 self.locals.truncate(locals_len);
                 self.pc_map.truncate(pc_map_len);
+                self.command_sites = command_sites_before;
                 if !same {
                     // A constant count can be unrolled; a runtime count is
                     // compiled as a loop and leaves the stack shape dynamic
@@ -1639,6 +1834,12 @@ impl<'a> Compiler<'a> {
                     self.body.push(Instruction::BrIf(1));
                     let mut loop_state = base.clone();
                     self.compile_proc(body, &mut loop_state)?;
+                    if self.command_sites > command_sites_before {
+                        return Err(Error::Unsupported(
+                            "host commands inside a runtime repeat body cannot fit the JIT command queue"
+                                .to_string(),
+                        ));
+                    }
                     self.local_get(counter);
                     self.i32_const(1);
                     self.body.push(Instruction::I32Sub);
@@ -1680,6 +1881,16 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::BrIf(1));
                 let mut loop_state = base.clone();
                 self.compile_proc(body, &mut loop_state)?;
+                let body_commands = self.command_sites.saturating_sub(command_sites_before);
+                if body_commands > 0 {
+                    let iterations = count_value
+                        .map(|value| (value.max(0.0) as usize).min(10_000))
+                        .unwrap_or(10_000);
+                    // The body was emitted once; account for its worst-case
+                    // remaining iterations in the static queue budget.
+                    let extra = body_commands.saturating_mul(iterations.saturating_sub(1) as u32);
+                    self.command_sites = self.command_sites.saturating_add(extra);
+                }
                 self.local_get(counter);
                 self.i32_const(1);
                 self.body.push(Instruction::I32Sub);
@@ -1708,8 +1919,15 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::Loop(BlockType::Empty));
                 self.nesting += 1;
                 self.loop_targets.push(target);
+                let command_sites_before = self.command_sites;
                 let mut loop_state = base.clone();
                 self.compile_proc(body, &mut loop_state)?;
+                if self.command_sites > command_sites_before {
+                    return Err(Error::Unsupported(
+                        "host commands inside loop cannot be bounded for the JIT command queue"
+                            .to_string(),
+                    ));
+                }
                 self.body.push(Instruction::Br(0));
                 self.body.push(Instruction::End);
                 self.body.push(Instruction::End);
@@ -1824,9 +2042,16 @@ impl<'a> Compiler<'a> {
                 self.local_get(step);
                 self.body.push(Instruction::F32Add);
                 self.local_set(current);
+                let command_sites_before = self.command_sites;
                 let mut loop_state = base.clone();
                 loop_state.push(Slot::Number(None));
                 self.compile_proc(body, &mut loop_state)?;
+                if self.command_sites > command_sites_before {
+                    return Err(Error::Unsupported(
+                        "host commands inside for cannot be bounded for the JIT command queue"
+                            .to_string(),
+                    ));
+                }
                 self.body.push(Instruction::Br(0));
                 self.body.push(Instruction::End);
                 self.body.push(Instruction::End);
@@ -1888,6 +2113,17 @@ impl<'a> Compiler<'a> {
                 self.emit_state_addr(offset);
                 self.local_get(TMP_F32);
                 self.body.push(Instruction::F32Store(mem_arg()));
+                if self.page_protocol() {
+                    let opcode = match operator {
+                        "setlinewidth" => HostCommandOpcode::SetLineWidth,
+                        "setmiterlimit" => HostCommandOpcode::SetMiterLimit,
+                        "setlinecap" => HostCommandOpcode::SetLineCap,
+                        "setlinejoin" => HostCommandOpcode::SetLineJoin,
+                        "setflat" => HostCommandOpcode::SetFlat,
+                        _ => HostCommandOpcode::SetOverprint,
+                    };
+                    self.emit_command(opcode, &[CommandArg::Local(TMP_F32)]);
+                }
             }
             "setstrokeadjust" => {
                 self.pop_number(state, operator)?;
@@ -1899,6 +2135,12 @@ impl<'a> Compiler<'a> {
                 self.emit_state_addr(offset);
                 self.local_get(TMP_F32);
                 self.body.push(Instruction::F32Store(mem_arg()));
+                if self.page_protocol() {
+                    self.emit_command(
+                        HostCommandOpcode::SetStrokeAdjust,
+                        &[CommandArg::Local(TMP_F32)],
+                    );
+                }
             }
             "setgray" => {
                 self.pop_number(state, operator)?;
@@ -1919,6 +2161,10 @@ impl<'a> Compiler<'a> {
                     self.local_get(TMP_F32);
                     self.body.push(Instruction::F32Store(mem_arg()));
                 }
+                self.emit_store_host_const(HostRegister::FillColorSpace, COLOR_SPACE_GRAY);
+                self.emit_store_host_const(HostRegister::StrokeColorSpace, COLOR_SPACE_GRAY);
+                self.emit_paint_color_commands(true, COLOR_SPACE_GRAY, &[TMP_F32]);
+                self.emit_paint_color_commands(false, COLOR_SPACE_GRAY, &[TMP_F32]);
             }
             "setrgbcolor" => {
                 self.pop_number(state, operator)?;
@@ -1952,6 +2198,10 @@ impl<'a> Compiler<'a> {
                     self.local_get(local);
                     self.body.push(Instruction::F32Store(mem_arg()));
                 }
+                self.emit_store_host_const(HostRegister::FillColorSpace, COLOR_SPACE_RGB);
+                self.emit_store_host_const(HostRegister::StrokeColorSpace, COLOR_SPACE_RGB);
+                self.emit_paint_color_commands(true, COLOR_SPACE_RGB, &[red, green, blue]);
+                self.emit_paint_color_commands(false, COLOR_SPACE_RGB, &[red, green, blue]);
             }
             "newpath" => {
                 for register in [
@@ -2104,6 +2354,37 @@ impl<'a> Compiler<'a> {
                     (HostRegister::StrokeBlack, locals[3]),
                 ] {
                     self.emit_store_host_local(register, local);
+                }
+                self.emit_store_host_const(HostRegister::FillColorSpace, COLOR_SPACE_CMYK);
+                self.emit_store_host_const(HostRegister::StrokeColorSpace, COLOR_SPACE_CMYK);
+                self.emit_paint_color_commands(true, COLOR_SPACE_CMYK, &locals);
+                self.emit_paint_color_commands(false, COLOR_SPACE_CMYK, &locals);
+            }
+            "setdash" => {
+                self.pop_number(state, operator)?;
+                let dashes = self.pop_any_op(state, operator)?;
+                if self.page_protocol() {
+                    if let Some(slot) = dashes {
+                        if !matches!(slot, Slot::Array) {
+                            return Err(Error::Unsupported(
+                                "setdash expects an array in PostScript mode".to_string(),
+                            ));
+                        }
+                    }
+                }
+                // Stack is [dashes, phase]; phase is the f32 top word.
+                self.local_get(SCRATCH);
+                self.load_bits_at_sp(8);
+                self.load_bits_at_sp(4);
+                self.i32_const(i32::from(self.page_protocol()));
+                self.emit_call_helper(Helper::SetDash);
+                self.pop_runtime();
+                self.pop_runtime();
+                if self.page_protocol() {
+                    self.command_sites = self.command_sites.saturating_add(1);
+                }
+                if self.dynamic_stack {
+                    state.clear();
                 }
             }
             "setcharspacing" | "setwordspacing" | "sethorizontalscale" => {
@@ -2324,8 +2605,8 @@ impl<'a> Compiler<'a> {
                 self.emit_grestore();
             }
             "showpage" => {
-                self.emit_command_from_locals(HostCommandOpcode::ShowPage, &[]);
-                self.emit_page_count();
+                let page = self.emit_page_count();
+                self.emit_command(HostCommandOpcode::ShowPage, &[CommandArg::Local(page)]);
                 let target = self.sample_target.ok_or_else(|| {
                     Error::Unsupported("showpage outside the eval sample".to_string())
                 })?;
@@ -2820,6 +3101,7 @@ impl<'a> Compiler<'a> {
             },
             COLOR_SPACE_GRAY,
         );
+        self.emit_paint_color_commands(fill, COLOR_SPACE_GRAY, &[TMP_F32]);
         Ok(())
     }
 
@@ -2856,7 +3138,7 @@ impl<'a> Compiler<'a> {
                 ContextRegister::StrokeBlue,
             ]
         };
-        for (register, local) in registers.into_iter().zip(locals) {
+        for (register, local) in registers.into_iter().zip(locals.iter().copied()) {
             self.emit_store_context_local(register, local);
         }
         self.emit_store_host_const(
@@ -2867,6 +3149,7 @@ impl<'a> Compiler<'a> {
             },
             COLOR_SPACE_RGB,
         );
+        self.emit_paint_color_commands(fill, COLOR_SPACE_RGB, &locals);
         Ok(())
     }
 
@@ -2905,7 +3188,7 @@ impl<'a> Compiler<'a> {
                 HostRegister::StrokeBlack,
             ]
         };
-        for (register, local) in registers.into_iter().zip(locals) {
+        for (register, local) in registers.into_iter().zip(locals.iter().copied()) {
             self.emit_store_host_local(register, local);
         }
         self.emit_store_host_const(
@@ -2916,7 +3199,35 @@ impl<'a> Compiler<'a> {
             },
             COLOR_SPACE_CMYK,
         );
+        self.emit_paint_color_commands(fill, COLOR_SPACE_CMYK, &locals);
         Ok(())
+    }
+
+    fn emit_paint_color_commands(&mut self, fill: bool, space: f32, components: &[u32]) {
+        if !self.page_protocol() {
+            return;
+        }
+        let (space_op, color_op) = if fill {
+            (
+                HostCommandOpcode::SetFillColorSpace,
+                HostCommandOpcode::SetFillColor,
+            )
+        } else {
+            (
+                HostCommandOpcode::SetStrokeColorSpace,
+                HostCommandOpcode::SetStrokeColor,
+            )
+        };
+        self.emit_command(space_op, &[CommandArg::Const(space)]);
+        let mut args = Vec::with_capacity(5);
+        args.push(CommandArg::Const(space));
+        for local in components {
+            args.push(CommandArg::Local(*local));
+        }
+        while args.len() < 5 {
+            args.push(CommandArg::Const(0.0));
+        }
+        self.emit_command(color_op, &args);
     }
 
     fn clamp_unit_f32(&mut self) {
@@ -2958,6 +3269,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_command_from_locals(&mut self, opcode: HostCommandOpcode, locals: &[u32]) {
+        let args: Vec<CommandArg> = locals.iter().copied().map(CommandArg::Local).collect();
+        self.emit_command(opcode, &args);
+    }
+
+    fn emit_command(&mut self, opcode: HostCommandOpcode, args: &[CommandArg]) {
+        debug_assert!(args.len() <= 8);
+        self.command_sites = self.command_sites.saturating_add(1);
         let count = self.alloc_local(ValType::I32);
         let base = self.alloc_local(ValType::I32);
         self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
@@ -2974,13 +3292,23 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::I32Add);
         self.local_set(base);
         self.local_get(base);
-        self.i32_const((opcode as u32 | (locals.len() as u32) << 16) as i32);
+        self.i32_const((opcode as u32 | (args.len() as u32) << 16) as i32);
         self.body.push(Instruction::I32Store(mem_arg()));
-        for (index, local) in locals.iter().enumerate() {
+        for (index, arg) in args.iter().enumerate() {
             self.local_get(base);
             self.i32_const(4 + index as i32 * 4);
             self.body.push(Instruction::I32Add);
-            self.local_get(*local);
+            match arg {
+                CommandArg::Const(value) => self.f32_const(*value),
+                CommandArg::Local(local) => self.local_get(*local),
+            }
+            self.body.push(Instruction::F32Store(mem_arg()));
+        }
+        for index in args.len()..8 {
+            self.local_get(base);
+            self.i32_const(4 + index as i32 * 4);
+            self.body.push(Instruction::I32Add);
+            self.f32_const(0.0);
             self.body.push(Instruction::F32Store(mem_arg()));
         }
         self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
@@ -3110,6 +3438,9 @@ impl<'a> Compiler<'a> {
         self.i32_const(1);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::I32Store(mem_arg()));
+        if self.page_protocol() {
+            self.emit_command(HostCommandOpcode::SaveState, &[]);
+        }
         self.body.push(Instruction::End);
     }
 
@@ -3140,16 +3471,25 @@ impl<'a> Compiler<'a> {
         self.emit_state_addr(STATE_DEPTH_OFFSET);
         self.local_get(depth);
         self.body.push(Instruction::I32Store(mem_arg()));
+        if self.page_protocol() {
+            self.emit_command(HostCommandOpcode::RestoreState, &[]);
+        }
         self.body.push(Instruction::End);
     }
 
-    fn emit_page_count(&mut self) {
+    fn emit_page_count(&mut self) -> u32 {
+        let page = self.alloc_local(ValType::F32);
         self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
         self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
         self.body.push(Instruction::I32Load(mem_arg()));
         self.i32_const(1);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::I32Store(mem_arg()));
+        self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.body.push(Instruction::F32ConvertI32S);
+        self.local_set(page);
+        page
     }
 
     fn emit_runtime_counttomark(&mut self) {
@@ -3924,6 +4264,7 @@ enum Helper {
     Reset,
     RightArray,
     RightDict,
+    SetDash,
 }
 
 impl Helper {
@@ -3955,6 +4296,7 @@ impl Helper {
             Self::UndoApply | Self::PushDict => 8,
             Self::DictUpsert | Self::Put => 9,
             Self::PopDict | Self::ClearDict | Self::Reset => 10,
+            Self::SetDash => 11,
         }
     }
     fn returns_i32(self) -> bool {
@@ -3968,6 +4310,7 @@ impl Helper {
                 | Self::PopDict
                 | Self::ClearDict
                 | Self::Reset
+                | Self::SetDash
         )
     }
 }
@@ -4014,6 +4357,15 @@ impl Hb {
     }
     fn store(&mut self, offset: u32) {
         self.body.push(Instruction::I32Store(mem_arg_off(offset)));
+    }
+    fn f32c(&mut self, value: f32) {
+        self.body.push(Instruction::F32Const(Ieee32::from(value)));
+    }
+    fn f32_store(&mut self, offset: u32) {
+        self.body.push(Instruction::F32Store(mem_arg_off(offset)));
+    }
+    fn f32_gt(&mut self) {
+        self.body.push(Instruction::F32Gt);
     }
     fn add(&mut self) {
         self.body.push(Instruction::I32Add);
@@ -5602,6 +5954,256 @@ fn build_helpers(program: &PsProgram) -> Vec<(Helper, Hb)> {
         h.i32c(4);
         h.add();
         out.push((RightDict, h));
+    }
+    // SetDash(scratch, dashes_word, phase_bits, emit_command)
+    {
+        let mut h = Hb::new(4);
+        let arr = h.local(ValType::I32);
+        let len = h.local(ValType::I32);
+        let idx = h.local(ValType::I32);
+        let count = h.local(ValType::I32);
+        let base = h.local(ValType::I32);
+        let qcount = h.local(ValType::I32);
+        let word = h.local(ValType::I32);
+        let value = h.local(ValType::F32);
+        let clamped = h.local(ValType::F32);
+
+        // Dash phase context register (raw f32 bits).
+        h.get(0);
+        h.i32c(
+            (STATE_BASE_OFFSET
+                + STATE_CONTEXT_OFFSET
+                + ContextRegister::DashPhase.index() as u32 * 4) as i32,
+        );
+        h.add();
+        h.get(2);
+        h.store(0);
+
+        // Clear the eight dash length registers.
+        h.i32c(0);
+        h.set(idx);
+        h.block();
+        h.loop_();
+        h.get(idx);
+        h.i32c(8);
+        h.ge_s();
+        h.br_if(1);
+        h.get(0);
+        h.i32c(
+            (STATE_BASE_OFFSET + STATE_HOST_OFFSET + HostRegister::Dash0.index() as u32 * 4) as i32,
+        );
+        h.add();
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.i32c(0);
+        h.store(0);
+        h.get(idx);
+        h.i32c(1);
+        h.add();
+        h.set(idx);
+        h.br(0);
+        h.end();
+        h.end();
+
+        h.i32c(0);
+        h.set(arr);
+        h.i32c(0);
+        h.set(len);
+
+        h.get(1);
+        h.i32c(TAG_MASK as i32);
+        h.and();
+        h.i32c(TAG_BASE as i32);
+        h.eq();
+        h.get(1);
+        h.i32c(TAG_TYPE_SHIFT as i32);
+        h.shr_u();
+        h.i32c(TAG_TYPE_MASK as i32);
+        h.and();
+        h.i32c(TAG_ARRAY as i32);
+        h.eq();
+        h.and();
+        h.if_empty();
+        h.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        h.get(1);
+        h.i32c(PAYLOAD_MASK as i32);
+        h.and();
+        h.add();
+        h.set(arr);
+        h.get(arr);
+        h.load(4);
+        h.set(len);
+        h.end();
+
+        h.i32c(0);
+        h.set(base);
+        h.get(3);
+        h.if_empty();
+        h.get(0);
+        h.i32c((STATE_BASE_OFFSET + STATE_COMMAND_COUNT_OFFSET) as i32);
+        h.add();
+        h.load(0);
+        h.set(qcount);
+        h.get(qcount);
+        h.i32c(JIT_HOST_COMMAND_CAPACITY as i32);
+        h.lt_u();
+        h.if_empty();
+        h.get(0);
+        h.i32c((STATE_BASE_OFFSET + STATE_COMMAND_BASE_OFFSET) as i32);
+        h.add();
+        h.get(qcount);
+        h.i32c(HOST_COMMAND_BYTES as i32);
+        h.mul();
+        h.add();
+        h.set(base);
+        h.get(base);
+        h.i32c((HostCommandOpcode::SetDash as u32 | 8u32 << 16) as i32);
+        h.store(0);
+        h.get(base);
+        h.get(2);
+        h.store(4);
+        for offset in 1..8u32 {
+            h.get(base);
+            h.i32c(0);
+            h.store(4 + offset * 4);
+        }
+        h.get(0);
+        h.i32c((STATE_BASE_OFFSET + STATE_COMMAND_COUNT_OFFSET) as i32);
+        h.add();
+        h.get(qcount);
+        h.i32c(1);
+        h.add();
+        h.store(0);
+        h.else_();
+        h.body.push(Instruction::Unreachable);
+        h.end();
+        h.end();
+
+        h.get(arr);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.i32c(0);
+        h.set(idx);
+        h.i32c(0);
+        h.set(count);
+        h.block();
+        h.loop_();
+        h.get(idx);
+        h.get(len);
+        h.ge_s();
+        h.br_if(1);
+        h.get(arr);
+        h.i32c(8);
+        h.add();
+        h.get(idx);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(word);
+        h.get(word);
+        h.i32c(TAG_MASK as i32);
+        h.and();
+        h.i32c(TAG_BASE as i32);
+        h.ne();
+        h.if_empty();
+        h.get(word);
+        h.body.push(Instruction::F32ReinterpretI32);
+        h.set(value);
+        h.get(value);
+        h.f32c(0.0);
+        h.f32_gt();
+        h.body
+            .push(Instruction::If(BlockType::Result(ValType::F32)));
+        h.get(value);
+        h.else_();
+        h.f32c(0.0);
+        h.end();
+        h.set(clamped);
+        h.get(count);
+        h.i32c(8);
+        h.lt_s();
+        h.if_empty();
+        h.get(0);
+        h.i32c(
+            (STATE_BASE_OFFSET + STATE_HOST_OFFSET + HostRegister::Dash0.index() as u32 * 4) as i32,
+        );
+        h.add();
+        h.get(count);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(clamped);
+        h.f32_store(0);
+        h.end();
+        h.get(base);
+        h.i32c(0);
+        h.ne();
+        h.get(count);
+        h.i32c(6);
+        h.lt_s();
+        h.and();
+        h.if_empty();
+        h.get(base);
+        h.i32c(12);
+        h.add();
+        h.get(count);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(clamped);
+        h.f32_store(0);
+        h.end();
+        h.get(count);
+        h.i32c(1);
+        h.add();
+        h.set(count);
+        h.end();
+        h.get(idx);
+        h.i32c(1);
+        h.add();
+        h.set(idx);
+        h.br(0);
+        h.end();
+        h.end();
+        h.end();
+
+        // Host DashCount register.
+        h.get(0);
+        h.i32c(
+            (STATE_BASE_OFFSET + STATE_HOST_OFFSET + HostRegister::DashCount.index() as u32 * 4)
+                as i32,
+        );
+        h.add();
+        h.get(count);
+        h.body.push(Instruction::F32ConvertI32S);
+        h.f32_store(0);
+
+        // Command budget carries min(count, 6) in args[1].
+        h.get(base);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.get(base);
+        h.i32c(8);
+        h.add();
+        h.get(count);
+        h.i32c(6);
+        h.lt_s();
+        h.body
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
+        h.get(count);
+        h.else_();
+        h.i32c(6);
+        h.end();
+        h.body.push(Instruction::F32ConvertI32S);
+        h.f32_store(0);
+        h.end();
+
+        out.push((SetDash, h));
     }
 
     out

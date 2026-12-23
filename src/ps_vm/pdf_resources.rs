@@ -8,11 +8,13 @@
 //! reject the page, leaving it to the legacy interpreter.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
 use super::{FontMetrics, ImageFilter, ImageSpec};
+use crate::interp::ShadingFunction;
 
 fn deref<'a>(document: &'a Document, object: &'a Object) -> &'a Object {
     document
@@ -39,18 +41,37 @@ fn name_bytes(operand: &Object) -> Option<Vec<u8>> {
 }
 
 /// A resolved PDF colour space.  Device spaces keep their native component
-/// model; ICC/Cal/Separation spaces degrade to the nearest device model, and
-/// `/Indexed` spaces keep their lookup table so `sc`/`scn` can resolve to
-/// concrete base components at lowering time.
-#[derive(Clone, Debug, PartialEq)]
+/// model; ICC/Cal spaces degrade to the nearest device model, `/Lab` converts
+/// to sRGB at component-resolution time, `/Indexed` keeps its palette or raw
+/// lookup table, and `/Separation`/`/DeviceN` carry their tint transform and
+/// alternate space so tints can resolve to device components.  Spaces that
+/// cannot be evaluated degrade to a gray tint (Separation) or the average
+/// tint (DeviceN) rather than rejecting the page.
+#[derive(Clone, Debug)]
 pub enum PdfColorSpace {
     Gray,
     Rgb,
     Cmyk,
+    Lab,
     Indexed {
         base: Box<PdfColorSpace>,
         hival: u32,
         lookup: Vec<u8>,
+    },
+    /// `/Indexed` palette already decoded to base-space component values
+    /// (needed when the base is `Lab`, whose ranges are not 0..1).
+    IndexedPalette {
+        base: Box<PdfColorSpace>,
+        palette: Arc<[Vec<f32>]>,
+    },
+    Separation {
+        alternate: Box<PdfColorSpace>,
+        tint: Option<Arc<ShadingFunction>>,
+    },
+    DeviceN {
+        count: usize,
+        alternate: Box<PdfColorSpace>,
+        tint: Option<Arc<ShadingFunction>>,
     },
 }
 
@@ -59,7 +80,7 @@ impl PdfColorSpace {
     /// compatibility name).
     pub fn from_name(name: &[u8]) -> Option<Self> {
         match name {
-            b"DeviceGray" | b"G" | b"CalGray" => Some(Self::Gray),
+            b"DeviceGray" | b"G" | b"CalGray" | b"Gray" => Some(Self::Gray),
             b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Self::Rgb),
             b"DeviceCMYK" | b"CMYK" => Some(Self::Cmyk),
             _ => None,
@@ -72,15 +93,15 @@ impl PdfColorSpace {
     pub fn components(&self) -> usize {
         match self {
             Self::Gray => 1,
-            Self::Rgb => 3,
+            Self::Rgb | Self::Lab => 3,
             Self::Cmyk => 4,
-            Self::Indexed { .. } => 1,
+            Self::Indexed { .. } | Self::IndexedPalette { .. } | Self::Separation { .. } => 1,
+            Self::DeviceN { count, .. } => *count,
         }
     }
 
     /// Resolves `sc`/`scn` operands to a concrete device space and component
-    /// values in `0..=1`.  `Indexed` spaces are expanded through their lookup
-    /// table; the returned space is never `Indexed`.
+    /// values in `0..=1`.
     pub fn resolve(&self, operands: &[f32]) -> Result<(Self, Vec<f32>), String> {
         match self {
             Self::Gray | Self::Rgb | Self::Cmyk => {
@@ -93,6 +114,23 @@ impl PdfColorSpace {
                 }
                 Ok((self.clone(), operands.to_vec()))
             }
+            Self::Lab => {
+                let [lightness, a, b] = operands else {
+                    return Err(format!(
+                        "pdf Lab colour space expects 3 components, got {}",
+                        operands.len()
+                    ));
+                };
+                let rgba = crate::interp::lab_to_rgba(&[*lightness, *a, *b]);
+                Ok((
+                    Self::Rgb,
+                    vec![
+                        rgba[0].clamp(0.0, 1.0),
+                        rgba[1].clamp(0.0, 1.0),
+                        rgba[2].clamp(0.0, 1.0),
+                    ],
+                ))
+            }
             Self::Indexed {
                 base,
                 hival,
@@ -104,7 +142,7 @@ impl PdfColorSpace {
                         operands.len()
                     ));
                 };
-                if matches!(**base, Self::Indexed { .. }) {
+                if matches!(**base, Self::Indexed { .. } | Self::IndexedPalette { .. }) {
                     return Err("pdf nested Indexed colour space is unsupported".to_string());
                 }
                 let index = value.max(0.0).round().min(*hival as f32) as usize;
@@ -116,13 +154,273 @@ impl PdfColorSpace {
                     ));
                 };
                 let values = bytes.iter().map(|byte| f32::from(*byte) / 255.0).collect();
-                Ok(((**base).clone(), values))
+                self.resolve_lookup_value(base, values)
             }
+            Self::IndexedPalette { base, palette } => {
+                let [value] = operands else {
+                    return Err(format!(
+                        "pdf Indexed colour space expects 1 index operand, got {}",
+                        operands.len()
+                    ));
+                };
+                let index = value.max(0.0).round() as usize;
+                let Some(values) = palette.get(index).cloned() else {
+                    return Err(format!(
+                        "pdf Indexed palette has no entry for index {index}"
+                    ));
+                };
+                self.resolve_lookup_value(base, values)
+            }
+            Self::Separation { alternate, tint } => {
+                let [tint_value] = operands else {
+                    return Err(format!(
+                        "pdf Separation colour space expects 1 tint operand, got {}",
+                        operands.len()
+                    ));
+                };
+                let input = tint_value.clamp(0.0, 1.0);
+                let converted = tint
+                    .as_ref()
+                    .map(|function| function.eval(input))
+                    .unwrap_or_else(|| vec![input]);
+                match alternate.resolve(&converted) {
+                    Ok(resolved) => Ok(resolved),
+                    Err(_) => Ok((Self::Gray, vec![input])),
+                }
+            }
+            Self::DeviceN {
+                count,
+                alternate,
+                tint,
+            } => {
+                if operands.len() != *count {
+                    return Err(format!(
+                        "pdf DeviceN colour space expects {count} tint operands, got {}",
+                        operands.len()
+                    ));
+                }
+                let inputs: Vec<f32> = operands.iter().map(|value| value.clamp(0.0, 1.0)).collect();
+                let converted = tint
+                    .as_ref()
+                    .map(|function| function.eval_inputs(&inputs))
+                    .unwrap_or_else(|| inputs.clone());
+                match alternate.resolve(&converted) {
+                    Ok(resolved) => Ok(resolved),
+                    Err(_) => {
+                        let total = inputs
+                            .iter()
+                            .fold(0.0f32, |accumulator, value| accumulator + *value);
+                        let average = if inputs.is_empty() {
+                            0.0
+                        } else {
+                            total / inputs.len() as f32
+                        };
+                        Ok((Self::Gray, vec![average.clamp(0.0, 1.0)]))
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_lookup_value(
+        &self,
+        base: &PdfColorSpace,
+        values: Vec<f32>,
+    ) -> Result<(Self, Vec<f32>), String> {
+        let (resolved_base, components) = base.resolve(&values)?;
+        match resolved_base {
+            Self::Gray | Self::Rgb | Self::Cmyk => Ok((resolved_base, components)),
+            other => Ok((other, components)),
         }
     }
 }
 
-/// Resolves a colour-space object (name, array or stream) to a device space.
+/// Converts a parsed interpreter colour space into the lowering model.
+fn from_interp_space(space: &crate::interp::PdfColorSpace) -> Option<PdfColorSpace> {
+    Some(match space {
+        crate::interp::PdfColorSpace::Gray { .. } => PdfColorSpace::Gray,
+        crate::interp::PdfColorSpace::Rgb { .. } | crate::interp::PdfColorSpace::CalRgb { .. } => {
+            PdfColorSpace::Rgb
+        }
+        crate::interp::PdfColorSpace::Cmyk { .. } => PdfColorSpace::Cmyk,
+        crate::interp::PdfColorSpace::Lab => PdfColorSpace::Lab,
+        crate::interp::PdfColorSpace::Indexed { base, palette } => PdfColorSpace::IndexedPalette {
+            base: Box::new(from_interp_space(base)?),
+            palette: Arc::from(palette.as_ref().clone()),
+        },
+        crate::interp::PdfColorSpace::Separation { alternate, tint } => PdfColorSpace::Separation {
+            alternate: Box::new(from_interp_space(alternate)?),
+            tint: tint.clone().map(Arc::new),
+        },
+        crate::interp::PdfColorSpace::DeviceN {
+            count,
+            alternate,
+            tint,
+        } => PdfColorSpace::DeviceN {
+            count: *count,
+            alternate: Box::new(from_interp_space(alternate)?),
+            tint: tint.clone().map(Arc::new),
+        },
+    })
+}
+
+/// Parses a FunctionType 2 (exponential interpolation) dictionary without a
+/// document, which is what inline images can carry.
+fn parse_inline_exponential_function(object: &Object) -> Option<Arc<ShadingFunction>> {
+    let dict = match object {
+        Object::Dictionary(dict) => dict,
+        _ => return None,
+    };
+    let function_type = dict
+        .get(b"FunctionType")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(2);
+    if function_type != 2 {
+        return None;
+    }
+    let vector = |key: &[u8], default: f32| -> Option<Vec<f32>> {
+        match dict.get(key) {
+            Ok(Object::Array(items)) => items
+                .iter()
+                .map(|item| number("function", item))
+                .collect::<Result<Vec<_>, _>>()
+                .ok(),
+            Ok(value) => Some(vec![number("function", value).ok()?]),
+            Err(_) => Some(vec![default]),
+        }
+    };
+    let c0 = vector(b"C0", 0.0)?;
+    let c1 = vector(b"C1", 1.0)?;
+    if c0.len() != c1.len() {
+        return None;
+    }
+    let n = dict
+        .get(b"N")
+        .ok()
+        .and_then(|value| value.as_float().ok())
+        .unwrap_or(1.0);
+    Some(Arc::new(ShadingFunction::Exponential { c0, c1, n }))
+}
+
+/// Resolves an inline-image colour-space object (name or array) without a
+/// document.  Resource names go through `lookup`; the rest uses the inline
+/// grammar (device names, Indexed, ICCBased streams, CalGray/CalRGB, Lab,
+/// Separation/DeviceN with FunctionType 2 tint transforms).
+pub fn resolve_inline_color_space(
+    object: &Object,
+    lookup: &dyn Fn(&[u8]) -> Option<PdfColorSpace>,
+) -> Option<PdfColorSpace> {
+    match object {
+        Object::Name(name) => {
+            if let Some(space) = lookup(name.as_slice()) {
+                return Some(space);
+            }
+            PdfColorSpace::from_name(name.as_slice())
+        }
+        Object::Array(items) => {
+            let kind = items.first()?.as_name().ok()?;
+            resolve_inline_color_space_array(kind, items, lookup)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_inline_color_space_array(
+    kind: &[u8],
+    items: &[Object],
+    lookup: &dyn Fn(&[u8]) -> Option<PdfColorSpace>,
+) -> Option<PdfColorSpace> {
+    match kind {
+        b"DeviceGray" | b"G" | b"CalGray" | b"Gray" => Some(PdfColorSpace::Gray),
+        b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(PdfColorSpace::Rgb),
+        b"DeviceCMYK" | b"CMYK" => Some(PdfColorSpace::Cmyk),
+        b"Lab" => Some(PdfColorSpace::Lab),
+        b"ICCBased" => {
+            let n = match items.get(1)? {
+                Object::Stream(stream) => stream
+                    .dict
+                    .get(b"N")
+                    .ok()
+                    .and_then(|value| value.as_i64().ok())
+                    .unwrap_or(0),
+                _ => return None,
+            };
+            match n {
+                1 => Some(PdfColorSpace::Gray),
+                3 => Some(PdfColorSpace::Rgb),
+                4 => Some(PdfColorSpace::Cmyk),
+                _ => None,
+            }
+        }
+        b"Indexed" | b"I" => {
+            let base = resolve_inline_color_space(items.get(1)?, lookup)?;
+            let hival = items
+                .get(2)?
+                .as_i64()
+                .ok()
+                .and_then(|value| u32::try_from(value).ok())?;
+            let lookup_bytes = match items.get(3)? {
+                Object::String(bytes, _) => bytes.as_slice().to_vec(),
+                _ => return None,
+            };
+            match &base {
+                PdfColorSpace::Gray | PdfColorSpace::Rgb | PdfColorSpace::Cmyk => {
+                    Some(PdfColorSpace::Indexed {
+                        base: Box::new(base),
+                        hival,
+                        lookup: lookup_bytes,
+                    })
+                }
+                PdfColorSpace::Lab => {
+                    let components = 3usize;
+                    let entries = ((hival as usize) + 1).min(lookup_bytes.len() / components);
+                    let mut palette = Vec::with_capacity(entries);
+                    for chunk in lookup_bytes.chunks_exact(components).take(entries) {
+                        palette.push(vec![
+                            f32::from(chunk[0]) / 255.0 * 100.0,
+                            f32::from(chunk[1]) - 128.0,
+                            f32::from(chunk[2]) - 128.0,
+                        ]);
+                    }
+                    Some(PdfColorSpace::IndexedPalette {
+                        base: Box::new(base),
+                        palette: Arc::from(palette),
+                    })
+                }
+                _ => None,
+            }
+        }
+        b"Separation" => {
+            let alternate = resolve_inline_color_space(items.get(2)?, lookup)?;
+            let tint = items.get(3).and_then(parse_inline_exponential_function);
+            Some(PdfColorSpace::Separation {
+                alternate: Box::new(alternate),
+                tint,
+            })
+        }
+        b"DeviceN" => {
+            let count = match items.get(1)? {
+                Object::Array(names) => names.len(),
+                _ => return None,
+            };
+            let alternate = resolve_inline_color_space(items.get(2)?, lookup)?;
+            let tint = items.get(3).and_then(parse_inline_exponential_function);
+            Some(PdfColorSpace::DeviceN {
+                count,
+                alternate: Box::new(alternate),
+                tint,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a colour-space object (name, array or stream) to the lowering
+/// model.  The interpreter's colour-space parser is consulted first, so
+/// Lab, ICCBased/CalRGB alternates, Indexed palettes and Separation/DeviceN
+/// tint transforms share one implementation; a small fallback covers PDF
+/// abbreviations such as `/I` and `/G`.
 pub fn resolve_color_space(
     document: &Document,
     object: &Object,
@@ -133,53 +431,96 @@ pub fn resolve_color_space(
     }
     match deref(document, object) {
         Object::Name(name) => PdfColorSpace::from_name(name.as_slice()),
-        Object::Array(items) => {
-            let first = items.first().and_then(name_bytes)?;
-            match first.as_slice() {
-                b"DeviceGray" | b"G" | b"CalGray" => Some(PdfColorSpace::Gray),
-                b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(PdfColorSpace::Rgb),
-                b"DeviceCMYK" | b"CMYK" => Some(PdfColorSpace::Cmyk),
-                b"ICCBased" => {
-                    let stream = items.get(1).map(|item| deref(document, item))?;
-                    let n = stream
-                        .as_stream()
-                        .ok()
-                        .and_then(|stream| stream.dict.get(b"N").ok())
-                        .and_then(|value| value.as_i64().ok())
-                        .unwrap_or(0);
-                    match n {
-                        1 => Some(PdfColorSpace::Gray),
-                        3 => Some(PdfColorSpace::Rgb),
-                        4 => Some(PdfColorSpace::Cmyk),
-                        _ => None,
-                    }
+        Object::Array(_) => {
+            if let Some(space) = crate::interp::parse_color_space(document, object) {
+                if let Some(converted) = from_interp_space(&space) {
+                    return Some(converted);
                 }
-                b"Indexed" | b"I" => {
-                    let base = resolve_color_space(document, items.get(1)?, depth + 1)?;
-                    if matches!(base, PdfColorSpace::Indexed { .. }) {
-                        return None;
-                    }
-                    let hival = items
-                        .get(2)
-                        .and_then(|value| deref(document, value).as_i64().ok())
-                        .and_then(|value| u32::try_from(value).ok())?;
-                    let lookup = match deref(document, items.get(3)?) {
-                        Object::String(bytes, _) => bytes.as_slice().to_vec(),
-                        Object::Stream(stream) => stream.decompressed_content().ok()?,
-                        _ => return None,
-                    };
+            }
+            resolve_color_space_fallback(document, object, depth)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_color_space_fallback(
+    document: &Document,
+    object: &Object,
+    depth: u8,
+) -> Option<PdfColorSpace> {
+    let Object::Array(items) = deref(document, object) else {
+        return None;
+    };
+    let first = items.first().and_then(name_bytes)?;
+    if first == b"I" {
+        let mut renamed = items.clone();
+        renamed[0] = Object::Name("Indexed".into());
+        if let Some(space) = crate::interp::parse_color_space(document, &Object::Array(renamed)) {
+            if let Some(converted) = from_interp_space(&space) {
+                return Some(converted);
+            }
+        }
+        return None;
+    }
+    match first.as_slice() {
+        b"DeviceGray" | b"G" | b"CalGray" | b"Gray" => Some(PdfColorSpace::Gray),
+        b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(PdfColorSpace::Rgb),
+        b"DeviceCMYK" | b"CMYK" => Some(PdfColorSpace::Cmyk),
+        b"Lab" => Some(PdfColorSpace::Lab),
+        b"ICCBased" => {
+            let stream = items.get(1).map(|item| deref(document, item))?;
+            let n = stream
+                .as_stream()
+                .ok()
+                .and_then(|stream| stream.dict.get(b"N").ok())
+                .and_then(|value| value.as_i64().ok())
+                .unwrap_or(0);
+            match n {
+                1 => Some(PdfColorSpace::Gray),
+                3 => Some(PdfColorSpace::Rgb),
+                4 => Some(PdfColorSpace::Cmyk),
+                _ => None,
+            }
+        }
+        b"Indexed" => {
+            let base = resolve_color_space(document, items.get(1)?, depth + 1)?;
+            let hival = items
+                .get(2)
+                .and_then(|value| deref(document, value).as_i64().ok())
+                .and_then(|value| u32::try_from(value).ok())?;
+            let lookup = match deref(document, items.get(3)?) {
+                Object::String(bytes, _) => bytes.as_slice().to_vec(),
+                Object::Stream(stream) => stream.decompressed_content().ok()?,
+                _ => return None,
+            };
+            match &base {
+                PdfColorSpace::Gray | PdfColorSpace::Rgb | PdfColorSpace::Cmyk => {
                     Some(PdfColorSpace::Indexed {
                         base: Box::new(base),
                         hival,
                         lookup,
                     })
                 }
-                b"Separation" => Some(PdfColorSpace::Gray),
-                b"DeviceN" => Some(PdfColorSpace::Gray),
-                b"Pattern" => None,
+                PdfColorSpace::Lab => {
+                    let entries = ((hival as usize) + 1).min(lookup.len() / 3);
+                    let mut palette = Vec::with_capacity(entries);
+                    for chunk in lookup.chunks_exact(3).take(entries) {
+                        palette.push(vec![
+                            f32::from(chunk[0]) / 255.0 * 100.0,
+                            f32::from(chunk[1]) - 128.0,
+                            f32::from(chunk[2]) - 128.0,
+                        ]);
+                    }
+                    Some(PdfColorSpace::IndexedPalette {
+                        base: Box::new(base),
+                        palette: Arc::from(palette),
+                    })
+                }
                 _ => None,
             }
         }
+        b"Separation" | b"DeviceN" => Some(PdfColorSpace::Gray),
+        b"Pattern" => None,
         _ => None,
     }
 }
@@ -234,7 +575,13 @@ pub fn parse_ext_gstate(document: &Document, object: &Object) -> ExtGState {
     state.miter_limit = float(b"ML");
     state.fill_alpha = float(b"ca");
     state.stroke_alpha = float(b"CA");
-    state.overprint = boolean(b"OP").or_else(|| boolean(b"op"));
+    // OP covers stroking and op covers non-stroking; the VM has one overprint
+    // flag, so either being true wins.  A false OP must not mask a true op.
+    state.overprint = match (boolean(b"OP"), boolean(b"op")) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        _ => None,
+    };
     if let Ok(value) = dict.get_deref(b"BM", document) {
         match value {
             Object::Name(name) => state.blend_mode = Some(name.as_slice().to_vec()),
@@ -393,7 +740,12 @@ impl<'a> Builder<'a> {
             }
             self.collect_color_spaces(dict, &mut maps.color_spaces);
             self.collect_ext_gstates(dict, &mut maps.ext_gstates);
-            self.collect_images(dict, &mut maps.images);
+        }
+        for dict in dicts {
+            let color_spaces = &maps.color_spaces;
+            self.collect_images(dict, &mut maps.images, color_spaces);
+        }
+        for dict in dicts {
             self.collect_forms(dict, &mut maps.forms, dicts, depth);
         }
         maps
@@ -455,7 +807,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn collect_images(&mut self, dict: &Dictionary, out: &mut BTreeMap<Vec<u8>, u32>) {
+    fn collect_images(
+        &mut self,
+        dict: &Dictionary,
+        out: &mut BTreeMap<Vec<u8>, u32>,
+        color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
+    ) {
         let Ok(xobjects) = dict
             .get_deref(b"XObject", self.document)
             .and_then(Object::as_dict)
@@ -479,7 +836,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             }
-            if let Some(image) = image_spec(stream) {
+            if let Some(image) = image_spec(self.document, stream, color_spaces) {
                 let id = self.next_image_id;
                 self.next_image_id = self.next_image_id.saturating_add(1);
                 if let Some(object_id) = object_id {
@@ -591,19 +948,49 @@ fn bbox_from_stream(stream: &torcular_syntax::lopdf::Stream) -> Option<[f32; 4]>
     Some(bbox)
 }
 
-fn image_components(color_space: Option<&Object>) -> Option<u8> {
-    match color_space {
-        Some(Object::Name(name)) => match name.as_slice() {
-            b"DeviceGray" | b"G" => Some(1),
-            b"DeviceRGB" | b"RGB" => Some(3),
-            b"DeviceCMYK" | b"CMYK" => Some(4),
-            _ => None,
-        },
+fn device_components(space: &PdfColorSpace) -> Option<u8> {
+    match space {
+        PdfColorSpace::Gray => Some(1),
+        PdfColorSpace::Rgb => Some(3),
+        PdfColorSpace::Cmyk => Some(4),
         _ => None,
     }
 }
 
-fn image_spec(stream: &torcular_syntax::lopdf::Stream) -> Option<ImageSpec> {
+fn image_filter_from_names(names: &[&[u8]]) -> ImageFilter {
+    if names.iter().any(|name| *name == b"DCTDecode") {
+        ImageFilter::Dct
+    } else if names.iter().any(|name| *name == b"JPXDecode") {
+        ImageFilter::Jpx
+    } else if names.iter().any(|name| *name == b"CCITTFaxDecode") {
+        ImageFilter::Ccitt
+    } else if names.iter().any(|name| *name == b"JBIG2Decode") {
+        ImageFilter::Jbig2
+    } else {
+        ImageFilter::Raw
+    }
+}
+
+fn image_space(
+    document: &Document,
+    object: &Object,
+    color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
+) -> Option<PdfColorSpace> {
+    match deref(document, object) {
+        Object::Name(name) => color_spaces
+            .get(name.as_slice())
+            .cloned()
+            .or_else(|| PdfColorSpace::from_name(name.as_slice()))
+            .or_else(|| resolve_color_space(document, object, 0)),
+        _ => resolve_color_space(document, object, 0),
+    }
+}
+
+fn image_spec(
+    document: &Document,
+    stream: &torcular_syntax::lopdf::Stream,
+    color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
+) -> Option<ImageSpec> {
     let width = stream.dict.get(b"Width").and_then(Object::as_i64).ok()?;
     let height = stream.dict.get(b"Height").and_then(Object::as_i64).ok()?;
     let bits = stream
@@ -611,22 +998,13 @@ fn image_spec(stream: &torcular_syntax::lopdf::Stream) -> Option<ImageSpec> {
         .get(b"BitsPerComponent")
         .and_then(Object::as_i64)
         .unwrap_or(8);
-    let components = image_components(stream.dict.get(b"ColorSpace").ok())?;
+    let color_space = stream.dict.get(b"ColorSpace").ok()?;
+    let space = image_space(document, color_space, color_spaces)?;
+    let components = device_components(&space)?;
     if bits != 8 {
         return None;
     }
-    let filters = stream.filters().unwrap_or_default();
-    let filter = if filters.iter().any(|name| *name == b"DCTDecode") {
-        ImageFilter::Dct
-    } else if filters.iter().any(|name| *name == b"JPXDecode") {
-        ImageFilter::Jpx
-    } else if filters.iter().any(|name| *name == b"CCITTFaxDecode") {
-        ImageFilter::Ccitt
-    } else if filters.iter().any(|name| *name == b"JBIG2Decode") {
-        ImageFilter::Jbig2
-    } else {
-        ImageFilter::Raw
-    };
+    let filter = image_filter_from_names(&stream.filters().unwrap_or_default());
     let data = if filter == ImageFilter::Raw {
         stream.decompressed_content().ok()?
     } else {
@@ -647,4 +1025,134 @@ fn image_spec(stream: &torcular_syntax::lopdf::Stream) -> Option<ImageSpec> {
         filter,
         data,
     })
+}
+
+/// Decodes one inline image's stream (created by the reader from a `BI`/`ID`/
+/// `EI` sequence) into an [`ImageSpec`].  Device colour spaces keep their raw
+/// samples; non-device spaces (Indexed/Lab/Separation/DeviceN) are converted
+/// to device components per pixel for raw/Flate payloads.  DCT/JPX/CCITT/
+/// JBIG2 payloads are passed through untouched and require a device colour
+/// space.  Image masks and non-8-bit samples reject.
+pub fn inline_image_spec(
+    stream: &torcular_syntax::lopdf::Stream,
+    lookup: &dyn Fn(&[u8]) -> Option<PdfColorSpace>,
+) -> Result<ImageSpec, String> {
+    let dict = &stream.dict;
+    if matches!(dict.get(b"ImageMask").ok(), Some(Object::Boolean(true))) {
+        return Err("pdf inline image mask is not lowered".to_string());
+    }
+    let width = dict
+        .get(b"Width")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .ok_or_else(|| "pdf inline image has no Width".to_string())?;
+    let height = dict
+        .get(b"Height")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .ok_or_else(|| "pdf inline image has no Height".to_string())?;
+    let bits = dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(8);
+    if bits != 8 {
+        return Err(format!(
+            "pdf inline image {width}x{height} uses {bits} bits per component"
+        ));
+    }
+    let color_space = dict
+        .get(b"ColorSpace")
+        .or_else(|_| dict.get(b"CS"))
+        .map_err(|_| "pdf inline image has no ColorSpace".to_string())?;
+    let space = resolve_inline_color_space(color_space, lookup)
+        .ok_or_else(|| "pdf inline image colour space is not resolved".to_string())?;
+    let filter = image_filter_from_names(&stream.filters().unwrap_or_default());
+    if filter != ImageFilter::Raw {
+        let components = device_components(&space).ok_or_else(|| {
+            "pdf inline image with an image filter needs a device colour space".to_string()
+        })?;
+        let data = stream
+            .decompressed_before_image_filter()
+            .map_err(|error| format!("pdf inline image decode: {error}"))?;
+        return Ok(ImageSpec {
+            width: width as u32,
+            height: height as u32,
+            components,
+            filter,
+            data,
+        });
+    }
+    let data = stream
+        .decompressed_content()
+        .map_err(|error| format!("pdf inline image decode: {error}"))?;
+    let source_components = space.components();
+    let expected = width
+        .saturating_mul(height)
+        .saturating_mul(source_components as i64);
+    if expected <= 0 || data.len() < expected as usize {
+        return Err(format!(
+            "pdf inline image data is {} bytes, expected {expected}",
+            data.len()
+        ));
+    }
+    if let Some(components) = device_components(&space) {
+        return Ok(ImageSpec {
+            width: width as u32,
+            height: height as u32,
+            components,
+            filter,
+            data,
+        });
+    }
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let mut converted = Vec::with_capacity(pixels.saturating_mul(4));
+    let mut output_components: Option<usize> = None;
+    let indexed = matches!(
+        space,
+        PdfColorSpace::Indexed { .. } | PdfColorSpace::IndexedPalette { .. }
+    );
+    for pixel in 0..pixels {
+        let offset = pixel * source_components;
+        let raw = &data[offset..offset + source_components];
+        let values: Vec<f32> = if indexed {
+            vec![f32::from(raw[0])]
+        } else if matches!(space, PdfColorSpace::Lab) {
+            vec![
+                f32::from(raw[0]) / 255.0 * 100.0,
+                f32::from(raw[1]) - 128.0,
+                f32::from(raw[2]) - 128.0,
+            ]
+        } else {
+            raw.iter().map(|byte| f32::from(*byte) / 255.0).collect()
+        };
+        let (base, components) = space.resolve(&values).map_err(inline_image_colour_error)?;
+        let Some(count) = device_components(&base) else {
+            return Err(
+                "pdf inline image colour space does not reduce to a device space".to_string(),
+            );
+        };
+        if let Some(existing) = output_components {
+            if existing != count as usize {
+                return Err("pdf inline image colour conversion has inconsistent arity".to_string());
+            }
+        } else {
+            output_components = Some(count as usize);
+        }
+        for value in components.iter().take(count as usize) {
+            converted.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+    Ok(ImageSpec {
+        width: width as u32,
+        height: height as u32,
+        components: output_components.unwrap_or(1) as u8,
+        filter,
+        data: converted,
+    })
+}
+
+#[cold]
+fn inline_image_colour_error(error: String) -> String {
+    format!("pdf inline image colour conversion: {error}")
 }
