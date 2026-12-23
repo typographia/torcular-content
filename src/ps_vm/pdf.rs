@@ -18,8 +18,8 @@ use torcular_syntax::{Document, ObjectId};
 
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
-    compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec, PageContent,
-    VmMode,
+    compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageFilter, ImageSpec,
+    PageContent, VmMode,
 };
 
 fn operand_number(operator: &str, operand: &Object) -> Result<f32, String> {
@@ -662,20 +662,43 @@ fn page_image_table(document: &Document, page_id: ObjectId) -> Vec<(Vec<u8>, u32
             else {
                 continue;
             };
-            let Ok(data) = stream.decompressed_content() else {
-                continue;
+            let filters = stream.filters().unwrap_or_default();
+            let filter = if filters.iter().any(|name| *name == b"DCTDecode") {
+                ImageFilter::Dct
+            } else if filters.iter().any(|name| *name == b"JPXDecode") {
+                ImageFilter::Jpx
+            } else if filters.iter().any(|name| *name == b"CCITTFaxDecode") {
+                ImageFilter::Ccitt
+            } else if filters.iter().any(|name| *name == b"JBIG2Decode") {
+                ImageFilter::Jbig2
+            } else {
+                ImageFilter::Raw
             };
-            let expected = width
-                .saturating_mul(height)
-                .saturating_mul(i64::from(components));
-            if expected <= 0 || data.len() < expected as usize {
-                continue;
+            let data = if filter == ImageFilter::Raw {
+                let Ok(data) = stream.decompressed_content() else {
+                    continue;
+                };
+                data
+            } else {
+                let Ok(data) = stream.decompressed_before_image_filter() else {
+                    continue;
+                };
+                data
+            };
+            if filter == ImageFilter::Raw {
+                let expected = width
+                    .saturating_mul(height)
+                    .saturating_mul(i64::from(components));
+                if expected <= 0 || data.len() < expected as usize {
+                    continue;
+                }
             }
             let image = ImageSpec {
                 width: width as u32,
                 height: height as u32,
                 components,
-                data: data[..expected as usize].to_vec(),
+                filter,
+                data,
             };
             images.push((name.to_vec(), next_id, image));
             next_id = next_id.saturating_add(1);

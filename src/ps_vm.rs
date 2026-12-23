@@ -1387,14 +1387,53 @@ fn collect_save_ids(value: &Value, live: &mut Vec<u32>, visited: &mut Vec<usize>
     }
 }
 
-/// Host-supplied image samples for a numeric image id.  The caller decodes
-/// PDF filter chains before registering; `data` is row-major packed samples
-/// (`components` bytes per pixel, 8-bit).
+/// Terminal image codec of [`ImageSpec::data`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFilter {
+    #[default]
+    Raw = 0,
+    Dct = 1,
+    Jpx = 2,
+    Ccitt = 3,
+    Jbig2 = 4,
+}
+
+impl ImageFilter {
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Raw,
+            1 => Self::Dct,
+            2 => Self::Jpx,
+            3 => Self::Ccitt,
+            4 => Self::Jbig2,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Dct => "dct",
+            Self::Jpx => "jpx",
+            Self::Ccitt => "ccitt",
+            Self::Jbig2 => "jbig2",
+        }
+    }
+}
+
+/// Host-supplied image samples for a numeric image id.  For [`ImageFilter::Raw`]
+/// `data` is row-major packed 8-bit samples (`components` bytes per pixel);
+/// for DCT/JPX/CCITT/JBIG2 it is the codec payload after general-purpose
+/// filters, for the host rasteriser to decode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageSpec {
     pub width: u32,
     pub height: u32,
     pub components: u8,
+    pub filter: ImageFilter,
     pub data: Vec<u8>,
 }
 
@@ -2405,8 +2444,34 @@ impl<G: Clone> Vm<G> {
             }
             None => return Err(VmError::Undefined("image DataSource".to_string())),
         };
+        let filter = value
+            .get("Filter")
+            .and_then(|value| match value {
+                Value::Name(name) => Some(name.to_string()),
+                _ => None,
+            })
+            .map_or(ImageFilter::Raw, |name| match name.as_str() {
+                "DCTDecode" | "DCT" => ImageFilter::Dct,
+                "JPXDecode" => ImageFilter::Jpx,
+                "CCITTFaxDecode" | "CCF" => ImageFilter::Ccitt,
+                "JBIG2Decode" => ImageFilter::Jbig2,
+                _ => ImageFilter::Raw,
+            });
         let components = if width == 0 || height == 0 {
             1
+        } else if filter != ImageFilter::Raw {
+            value
+                .get("ColorSpace")
+                .and_then(|value| match value {
+                    Value::Name(name) => match name.as_ref() {
+                        "DeviceGray" => Some(1),
+                        "DeviceRGB" => Some(3),
+                        "DeviceCMYK" => Some(4),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or(1)
         } else {
             (data.len() as u32 / (width * height)).clamp(1, 4) as u8
         };
@@ -2440,6 +2505,7 @@ impl<G: Clone> Vm<G> {
                 width,
                 height,
                 components,
+                filter: ImageFilter::Raw,
                 data,
             },
         );
@@ -5465,6 +5531,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 components: 1,
+                filter: ImageFilter::Raw,
                 data: vec![0, 64, 128, 255],
             },
         );
@@ -5493,6 +5560,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 components: 1,
+                filter: ImageFilter::Raw,
                 data: vec![0, 64, 128, 255],
             },
         );

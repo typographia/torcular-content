@@ -23,8 +23,8 @@ use std::sync::Arc;
 use super::{
     program_digest, put_bytes, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
     CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FontMetrics, HostCommand,
-    HostRegisters, ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo, Value, Vm, VmMode,
-    HOST_COMMAND_ARGS,
+    HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo,
+    Value, Vm, VmMode, HOST_COMMAND_ARGS,
 };
 
 /// Content identity of the program a page snapshot belongs to.
@@ -1374,7 +1374,7 @@ impl JitPageState {
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 5;
+const CONTENT_VERSION: u8 = 6;
 
 /// Serializable page content for either execution target.
 ///
@@ -1654,7 +1654,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v5 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v6 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1681,6 +1681,7 @@ impl PageContent {
             put_var_u32(&mut out, image.width);
             put_var_u32(&mut out, image.height);
             out.push(image.components);
+            out.push(image.filter as u8);
             put_bytes(&mut out, &image.data)?;
         }
         match self.target {
@@ -1710,7 +1711,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v5 page content blob.
+    /// Decodes a `PSPC` v6 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1777,6 +1778,8 @@ impl PageContent {
             let width = reader.var_u32()?;
             let height = reader.var_u32()?;
             let components = reader.u8()?;
+            let filter = ImageFilter::from_u8(reader.u8()?)
+                .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
             let data = reader.bytes()?;
             images.push((
                 id,
@@ -1784,6 +1787,7 @@ impl PageContent {
                     width,
                     height,
                     components,
+                    filter,
                     data,
                 },
             ));
