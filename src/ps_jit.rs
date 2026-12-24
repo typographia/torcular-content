@@ -1253,7 +1253,7 @@ fn referenced_proc_ids(program: &PsProgram) -> Vec<u32> {
     ids
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DictField {
     KnownNumber(f32),
     Other,
@@ -3829,9 +3829,9 @@ impl<'a> Compiler<'a> {
 
     fn compile_setfont(&mut self, state: &mut StackState) -> Result<(), Error> {
         if self.dynamic_stack {
-            return Err(Error::Unsupported(
-                "operator \"setfont\" requires a statically known font operand".to_string(),
-            ));
+            self.emit_runtime_setfont();
+            state.clear();
+            return Ok(());
         }
         let operand = state
             .pop()
@@ -3850,60 +3850,73 @@ impl<'a> Compiler<'a> {
                 self.emit_mark_text_present(host_text_bit(HostRegister::TextFont));
                 Ok(())
             }
-            Slot::Dict(Some(spec)) => {
-                self.pop_runtime();
-                let font_value = match spec.font_id {
-                    Some(DictField::KnownNumber(value)) => Some(value),
-                    Some(DictField::Dynamic) => {
-                        return Err(Error::Unsupported(
-                            "setfont /FontId must be a compile-time constant".to_string(),
-                        ))
-                    }
-                    Some(DictField::Other) | None => None,
-                };
-                let Some(font_value) = font_value else {
-                    return Ok(());
-                };
-                let id = font_value.max(0.0).trunc();
-                let font_id = id as u32;
-                let Some(index) = self.fonts.iter().position(|font| font.id == font_id) else {
-                    return Err(Error::Unsupported(format!(
-                        "setfont references unbaked font {font_id}"
-                    )));
-                };
-                self.emit_store_host_const(HostRegister::TextFont, id);
-                self.emit_mark_text_present(host_text_bit(HostRegister::TextFont));
-                let code_field = match (&spec.code_bytes, &spec.code_length) {
-                    (Some(field), _) => Some(field),
-                    (None, Some(field)) => Some(field),
-                    _ => None,
-                };
-                match code_field {
-                    Some(DictField::Dynamic) => Err(Error::Unsupported(
-                        "setfont /CodeBytes must be a compile-time constant".to_string(),
-                    )),
-                    Some(DictField::KnownNumber(raw)) => {
-                        let code_bytes = raw.max(0.0).trunc() as u8;
-                        if matches!(code_bytes, 1 | 2) {
-                            let global = FONT_CODE_GLOBAL_BASE + index as u32;
-                            self.body.push(Instruction::I32Const(i32::from(code_bytes)));
-                            self.body.push(Instruction::GlobalSet(global));
-                        }
-                        Ok(())
-                    }
-                    Some(DictField::Other) | None => Ok(()),
-                }
+            Slot::Number(None) => {
+                self.emit_runtime_setfont();
+                Ok(())
             }
-            Slot::Dict(None) => Err(Error::Unsupported(
-                "setfont dictionary is not statically known".to_string(),
-            )),
-            Slot::Number(None) => Err(Error::Unsupported(
-                "setfont font id is not a compile-time constant".to_string(),
-            )),
+            Slot::Dict(Some(spec)) => match spec.font_id {
+                Some(DictField::KnownNumber(font_value)) => {
+                    let id = font_value.max(0.0).trunc();
+                    let font_id = id as u32;
+                    let Some(index) = self.fonts.iter().position(|font| font.id == font_id) else {
+                        return Err(Error::Unsupported(format!(
+                            "setfont references unbaked font {font_id}"
+                        )));
+                    };
+                    let code_field = match (&spec.code_bytes, &spec.code_length) {
+                        (Some(DictField::Dynamic), _) | (None, Some(DictField::Dynamic)) => {
+                            Some(DictField::Dynamic)
+                        }
+                        (Some(field), _) => Some(field.clone()),
+                        (None, Some(field)) => Some(field.clone()),
+                        _ => None,
+                    };
+                    if matches!(code_field, Some(DictField::Dynamic)) {
+                        self.emit_runtime_setfont();
+                        return Ok(());
+                    }
+                    self.pop_runtime();
+                    self.emit_store_host_const(HostRegister::TextFont, id);
+                    self.emit_mark_text_present(host_text_bit(HostRegister::TextFont));
+                    match code_field {
+                        Some(DictField::KnownNumber(raw)) => {
+                            let code_bytes = raw.max(0.0).trunc() as u8;
+                            if matches!(code_bytes, 1 | 2) {
+                                let global = FONT_CODE_GLOBAL_BASE + index as u32;
+                                self.body.push(Instruction::I32Const(i32::from(code_bytes)));
+                                self.body.push(Instruction::GlobalSet(global));
+                            }
+                            Ok(())
+                        }
+                        Some(DictField::Other) | Some(DictField::Dynamic) | None => Ok(()),
+                    }
+                }
+                Some(DictField::Dynamic) => {
+                    self.emit_runtime_setfont();
+                    Ok(())
+                }
+                Some(DictField::Other) | None => {
+                    self.pop_runtime();
+                    Ok(())
+                }
+            },
+            Slot::Dict(None) => {
+                self.emit_runtime_setfont();
+                Ok(())
+            }
             _ => Err(Error::Unsupported(
                 "setfont expects a numeric font id or dictionary".to_string(),
             )),
         }
+    }
+
+    fn emit_runtime_setfont(&mut self) {
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.i32_const(i32::from(self.page_protocol()));
+        self.emit_call_helper(Helper::SetFont);
+        self.local_set(SP);
+        self.emit_check_stop_and_error();
     }
 
     fn emit_exec_word(&mut self, word: u32) {
@@ -5913,6 +5926,7 @@ enum Helper {
     FontWidth,
     Show,
     ShowImage,
+    SetFont,
     ExecDynamicName,
     CallProc,
 }
@@ -5949,6 +5963,7 @@ impl Helper {
             | Self::ExecName
             | Self::Show
             | Self::ShowImage
+            | Self::SetFont
             | Self::ExecDynamicName => 6,
             Self::UndoPush => 7,
             Self::UndoApply | Self::PushDict => 8,
@@ -8377,6 +8392,7 @@ fn build_helpers(
     out.push((FontWidth, build_font_width_helper(fonts)));
     out.push((Show, build_show_helper()));
     out.push((ShowImage, build_show_image_helper()));
+    out.push((SetFont, build_setfont_helper(program, fonts)));
     out.push((
         ExecDynamicName,
         build_exec_name_helper(program, op_targets, page_protocol, true),
@@ -8637,6 +8653,210 @@ fn build_show_image_helper() -> Hb {
 
 fn host_state_f32_offset(register: HostRegister) -> u32 {
     STATE_HOST_OFFSET + register.index() as u32 * 4
+}
+
+fn helper_program_name_id(program: &PsProgram, target: &str) -> Option<u32> {
+    let mut name_id = 0u32;
+    while let Some(name) = program.name(name_id) {
+        if name == target {
+            return Some(name_id);
+        }
+        name_id += 1;
+    }
+    None
+}
+
+fn emit_helper_positive_trunc_f32(h: &mut Hb, source: u32, destination: u32) {
+    h.get(source);
+    h.f32c(0.0);
+    h.f32_gt();
+    h.body
+        .push(Instruction::If(BlockType::Result(ValType::F32)));
+    h.get(source);
+    h.else_();
+    h.f32c(0.0);
+    h.end();
+    h.f32_trunc();
+    h.set(destination);
+}
+
+fn emit_helper_store_text_font(h: &mut Hb, id_f32: u32) {
+    let host_offset =
+        STATE_BASE_OFFSET + STATE_HOST_OFFSET + HostRegister::TextFont.index() as u32 * 4;
+    h.get(0);
+    h.i32c(host_offset as i32);
+    h.add();
+    h.get(id_f32);
+    h.f32_store(0);
+    let presence_offset = STATE_BASE_OFFSET + STATE_TEXT_PRESENCE_OFFSET;
+    h.get(0);
+    h.i32c(presence_offset as i32);
+    h.add();
+    h.get(0);
+    h.i32c(presence_offset as i32);
+    h.add();
+    h.load(0);
+    h.i32c(host_text_bit(HostRegister::TextFont) as i32);
+    h.or();
+    h.store(0);
+}
+
+fn build_setfont_helper(program: &PsProgram, fonts: &[BakedFont]) -> Hb {
+    let mut h = Hb::new(3);
+    let sp = h.local(ValType::I32);
+    let word = h.local(ValType::I32);
+    let id_f32 = h.local(ValType::F32);
+    let id_u32 = h.local(ValType::I32);
+    let dict_rel = h.local(ValType::I32);
+    let entry = h.local(ValType::I32);
+    let code_entry = h.local(ValType::I32);
+    let code_f32 = h.local(ValType::F32);
+    let code_i = h.local(ValType::I32);
+    let font_id_name = helper_program_name_id(program, "FontId");
+    let code_bytes_name = helper_program_name_id(program, "CodeBytes");
+    let code_length_name = helper_program_name_id(program, "CodeLength");
+
+    h.get(1);
+    h.set(sp);
+
+    h.get(sp);
+    h.i32c(4);
+    h.lt_u();
+    h.if_empty();
+    h.get(2);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.end();
+    h.get(sp);
+    h.return_();
+    h.end();
+
+    h.get(sp);
+    h.i32c(4);
+    h.sub();
+    h.set(sp);
+    h.get(0);
+    h.get(sp);
+    h.add();
+    h.load(0);
+    h.set(word);
+
+    h.is_numeric_word(word);
+    h.if_empty();
+    h.get(word);
+    h.f32_reinterpret_i32();
+    h.set(id_f32);
+    emit_helper_positive_trunc_f32(&mut h, id_f32, id_f32);
+    emit_helper_store_text_font(&mut h, id_f32);
+    h.get(sp);
+    h.return_();
+    h.end();
+
+    h.is_type(word, TAG_DICT);
+    h.if_empty();
+    h.payload_of(word);
+    h.set(dict_rel);
+    if let Some(font_id_name) = font_id_name {
+        h.get(dict_rel);
+        h.i32c(font_id_name as i32);
+        h.call(Helper::DictFind);
+        h.set(entry);
+        h.get(entry);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.heap_base();
+        h.get(entry);
+        h.add();
+        h.load(8);
+        h.set(word);
+        h.is_numeric_word(word);
+        h.if_empty();
+        h.get(word);
+        h.f32_reinterpret_i32();
+        h.set(id_f32);
+        emit_helper_positive_trunc_f32(&mut h, id_f32, id_f32);
+        emit_helper_store_text_font(&mut h, id_f32);
+        h.get(id_f32);
+        h.i32_trunc_sat_f32_u();
+        h.set(id_u32);
+        h.i32c(0);
+        h.set(code_entry);
+        if let Some(code_bytes_name) = code_bytes_name {
+            h.get(dict_rel);
+            h.i32c(code_bytes_name as i32);
+            h.call(Helper::DictFind);
+            h.set(code_entry);
+        }
+        if let Some(code_length_name) = code_length_name {
+            h.get(code_entry);
+            h.i32c(0);
+            h.eq();
+            h.if_empty();
+            h.get(dict_rel);
+            h.i32c(code_length_name as i32);
+            h.call(Helper::DictFind);
+            h.set(code_entry);
+            h.end();
+        }
+        h.get(code_entry);
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.heap_base();
+        h.get(code_entry);
+        h.add();
+        h.load(8);
+        h.set(word);
+        h.is_numeric_word(word);
+        h.if_empty();
+        h.get(word);
+        h.f32_reinterpret_i32();
+        h.set(code_f32);
+        emit_helper_positive_trunc_f32(&mut h, code_f32, code_f32);
+        h.get(code_f32);
+        h.i32_trunc_sat_f32_u();
+        h.set(code_i);
+        h.get(code_i);
+        h.i32c(1);
+        h.eq();
+        h.get(code_i);
+        h.i32c(2);
+        h.eq();
+        h.or();
+        h.if_empty();
+        for (index, font) in fonts.iter().enumerate() {
+            h.get(id_u32);
+            h.i32c(font.id as i32);
+            h.eq();
+            h.if_empty();
+            h.get(code_i);
+            h.body
+                .push(Instruction::GlobalSet(FONT_CODE_GLOBAL_BASE + index as u32));
+            h.end();
+        }
+        h.end();
+        h.end();
+        h.end();
+        h.end();
+        h.end();
+    }
+    h.get(sp);
+    h.return_();
+    h.end();
+
+    h.get(2);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.end();
+    h.get(sp);
+    h
 }
 
 fn build_font_info_helper(fonts: &[BakedFont]) -> Hb {
