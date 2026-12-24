@@ -11,14 +11,15 @@
 //! and the wasm ABI.  The caller keeps the old interpreter as the ground
 //! truth for every rejected program.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::ps_ir::{InstKind, OpCode, SourceSpan};
 use crate::ps_vm::{
-    ContextRegister, ContextRegisters, HostCommandOpcode, HostRegister, JitPageState, PageContent,
-    VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY, COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT,
-    HOST_REGISTER_COUNT,
+    ContextRegister, ContextRegisters, FontMetrics, HostCommandOpcode, HostRegister, JitPageState,
+    PageContent, VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY, COLOR_SPACE_RGB,
+    CONTEXT_REGISTER_COUNT, HOST_REGISTER_COUNT,
 };
 
 use wasm_encoder::{
@@ -47,8 +48,13 @@ pub const STATE_CONTEXT_OFFSET: u32 = 0;
 pub const STATE_HOST_OFFSET: u32 = STATE_CONTEXT_OFFSET + CONTEXT_BYTES;
 /// Offset of the low/high device-flag words relative to the state base.
 pub const STATE_DEVICE_FLAGS_OFFSET: u32 = STATE_HOST_OFFSET + HOST_BYTES;
+/// Offset of the `u32` text-register presence mask relative to the state base.
+/// It uses the four bytes of alignment padding inside the saved gsave state
+/// entry, so `gsave`/`grestore` copy it along with the register banks.
+pub const STATE_TEXT_PRESENCE_OFFSET: u32 = STATE_DEVICE_FLAGS_OFFSET + DEVICE_FLAGS_BYTES;
 /// Offset of the current gsave depth (`u32`) relative to the state base.
 pub const STATE_DEPTH_OFFSET: u32 = STATE_DEVICE_FLAGS_OFFSET + DEVICE_FLAGS_BYTES + 4;
+const _: () = assert!(STATE_TEXT_PRESENCE_OFFSET + 4 == STATE_DEPTH_OFFSET);
 /// Offset of the per-sample page counter (`u32`) relative to the state base.
 pub const STATE_PAGE_COUNT_OFFSET: u32 = STATE_DEPTH_OFFSET + 4;
 const STATE_HEADER_BYTES: u32 = STATE_PAGE_COUNT_OFFSET + 4;
@@ -107,6 +113,13 @@ pub fn page_count_addr(scratch: u32) -> u32 {
 #[must_use]
 pub fn host_command_count_addr(scratch: u32) -> u32 {
     scratch + STATE_BASE_OFFSET + STATE_COMMAND_COUNT_OFFSET
+}
+
+/// Address of the text-register presence mask (`u32`) used for VM-compatible
+/// defaults when `show` reads unset text registers.
+#[must_use]
+pub fn text_presence_addr(scratch: u32) -> u32 {
+    scratch + STATE_BASE_OFFSET + STATE_TEXT_PRESENCE_OFFSET
 }
 
 /// Address of one queued JIT host command (`{opcode:u16, argc:u16, args:[f32;8]}`).
@@ -373,6 +386,80 @@ impl Default for CompileOptions {
     }
 }
 
+/// Maximum number of non-default width runs baked into one module's code.
+/// Font tables beyond this budget are rejected at compile time so the caller
+/// keeps the VM fallback instead of emitting an enormous module.
+const MAX_BAKED_FONT_RUNS: usize = 8192;
+const MAX_FONT_CODE_ENTRIES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug)]
+struct WidthRun {
+    start: u16,
+    end: u32,
+    width_bits: u32,
+}
+
+#[derive(Clone, Debug)]
+struct BakedFont {
+    id: u32,
+    code_bytes: u8,
+    vertical: bool,
+    default_bits: u32,
+    runs: Vec<WidthRun>,
+}
+
+fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
+    let mut by_id = BTreeMap::new();
+    for (id, metrics) in fonts {
+        by_id.insert(*id, metrics);
+    }
+    let mut baked = Vec::with_capacity(by_id.len());
+    let mut total_runs = 0usize;
+    for (id, metrics) in by_id {
+        if !(1..=4).contains(&metrics.code_bytes) {
+            return Err(Error::Unsupported(format!(
+                "font {id} uses unsupported code shape {} (expected 1..=4)",
+                metrics.code_bytes
+            )));
+        }
+        let default_bits = metrics.default_width.to_bits();
+        let limit = metrics.widths.len().min(MAX_FONT_CODE_ENTRIES);
+        let mut runs = Vec::new();
+        let mut code = 0usize;
+        while code < limit {
+            let bits = metrics.widths[code].to_bits();
+            if bits == default_bits {
+                code += 1;
+                continue;
+            }
+            let start = code;
+            code += 1;
+            while code < limit && metrics.widths[code].to_bits() == bits {
+                code += 1;
+            }
+            runs.push(WidthRun {
+                start: start as u16,
+                end: code as u32,
+                width_bits: bits,
+            });
+        }
+        total_runs = total_runs.saturating_add(runs.len());
+        if total_runs > MAX_BAKED_FONT_RUNS {
+            return Err(Error::Unsupported(format!(
+                "baked font width tables need more than {MAX_BAKED_FONT_RUNS} non-default runs"
+            )));
+        }
+        baked.push(BakedFont {
+            id,
+            code_bytes: metrics.code_bytes,
+            vertical: metrics.vertical,
+            default_bits,
+            runs,
+        });
+    }
+    Ok(baked)
+}
+
 /// A compiled module plus the arity and memory mode it was emitted for.
 #[derive(Clone, Debug)]
 pub struct Compiled {
@@ -445,10 +532,34 @@ pub fn compile_with_mode(
     memory: MemoryMode,
     mode: VmMode,
 ) -> Result<Compiled, Error> {
+    compile_with_mode_and_fonts(source, inputs, outputs, memory, mode, &[])
+}
+
+/// Parse source and emit a module with baked font metrics for `show`.
+pub fn compile_with_fonts(
+    source: &str,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
+    compile_with_mode_and_fonts(source, inputs, outputs, memory, VmMode::Type4, fonts)
+}
+
+/// Parse source and emit a module with an explicit host-command protocol and
+/// baked font metrics for `show`.
+pub fn compile_with_mode_and_fonts(
+    source: &str,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    mode: VmMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
     let (tokens, spans) = crate::ps_vm::parse_ps_program_spanned(source)
         .map_err(|error| Error::Parse(error.to_string()))?;
     let program = crate::ps_ir::compile_tokens_with_spans(&tokens, Some(&spans)).optimize();
-    compile_ir_for_mode(&program, inputs, outputs, memory, mode)
+    compile_ir_for_mode_with_fonts(&program, inputs, outputs, memory, mode, fonts)
 }
 
 /// Emit a module for already parsed tokens by compiling the shared IR first.
@@ -472,8 +583,32 @@ pub fn compile_tokens_with_mode(
     memory: MemoryMode,
     mode: VmMode,
 ) -> Result<Compiled, Error> {
+    compile_tokens_with_mode_and_fonts(tokens, inputs, outputs, memory, mode, &[])
+}
+
+/// Emit a module for parsed tokens with baked font metrics for `show`.
+pub fn compile_tokens_with_fonts(
+    tokens: &[Token],
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
+    compile_tokens_with_mode_and_fonts(tokens, inputs, outputs, memory, VmMode::Type4, fonts)
+}
+
+/// Emit a module for parsed tokens with an explicit host-command protocol and
+/// baked font metrics for `show`.
+pub fn compile_tokens_with_mode_and_fonts(
+    tokens: &[Token],
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    mode: VmMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
     let program = crate::ps_ir::compile_tokens(tokens).optimize();
-    compile_ir_for_mode(&program, inputs, outputs, memory, mode)
+    compile_ir_for_mode_with_fonts(&program, inputs, outputs, memory, mode, fonts)
 }
 
 /// Emit a module directly from a shared [`PsProgram`] IR.
@@ -490,6 +625,17 @@ pub fn compile_ir_with(
     compile_ir_for_mode(program, inputs, outputs, memory, VmMode::Type4)
 }
 
+/// Emit a module for a shared program with baked font metrics for `show`.
+pub fn compile_ir_with_fonts(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
+    compile_ir_for_mode_with_fonts(program, inputs, outputs, memory, VmMode::Type4, fonts)
+}
+
 /// Emit a module for a shared program with an explicit host-command mode.
 /// [`VmMode::Type4`] keeps the numeric function contract; [`VmMode::PostScript`]
 /// emits the page state command stream.
@@ -500,7 +646,20 @@ pub fn compile_ir_for_mode(
     memory: MemoryMode,
     mode: VmMode,
 ) -> Result<Compiled, Error> {
-    compile_ir_with_compile_options(
+    compile_ir_for_mode_with_fonts(program, inputs, outputs, memory, mode, &[])
+}
+
+/// Emit a module for a shared program with an explicit host-command mode and
+/// baked font metrics for `show`.
+pub fn compile_ir_for_mode_with_fonts(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    mode: VmMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
+    compile_ir_with_compile_options_and_fonts(
         program,
         inputs,
         outputs,
@@ -509,6 +668,7 @@ pub fn compile_ir_for_mode(
             instrument: false,
             mode,
         },
+        fonts,
     )
 }
 
@@ -550,6 +710,19 @@ pub fn compile_ir_with_compile_options(
     outputs: usize,
     options: CompileOptions,
 ) -> Result<Compiled, Error> {
+    compile_ir_with_compile_options_and_fonts(program, inputs, outputs, options, &[])
+}
+
+/// Emit a module from explicit options while baking host-resolved font metrics
+/// for `show`.  Font definitions reachable through `setfont` remain rejected
+/// at compile time so the caller falls back to the VM.
+pub fn compile_ir_with_compile_options_and_fonts(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    options: CompileOptions,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<Compiled, Error> {
     let memory = options.memory;
     if inputs == 0 || inputs > 32 {
         return Err(Error::BadArity(format!(
@@ -561,9 +734,25 @@ pub fn compile_ir_with_compile_options(
             "outputs must be 1..=32, got {outputs}"
         )));
     }
+    if program_uses_setfont(program) {
+        return Err(Error::Unsupported(
+            "operator \"setfont\" (dynamic font definitions cannot be baked)".to_string(),
+        ));
+    }
+    let baked = if program_uses_show(program) {
+        if fonts.is_empty() {
+            return Err(Error::Unsupported(
+                "operator \"show\" requires baked font metrics".to_string(),
+            ));
+        }
+        bake_fonts(fonts)?
+    } else {
+        Vec::new()
+    };
 
-    let mut compiler = Compiler::new(program, inputs, outputs, options);
+    let mut compiler = Compiler::new(program, inputs, outputs, options, &baked);
     let mut state = vec![Slot::Number(None); inputs];
+
     compiler.emit_program();
     compiler.compile_proc(program.entry(), &mut state)?;
     compiler.emit_loop_tail();
@@ -633,7 +822,43 @@ pub fn compile_page_content_with_mode(
     context: ContextRegisters,
     mode: VmMode,
 ) -> Result<PageContent, Error> {
-    let compiled = compile_ir_for_mode(&program, inputs, outputs, memory, mode)?;
+    compile_page_content_with_mode_and_fonts(program, inputs, outputs, memory, context, mode, &[])
+}
+
+/// Compiles a JIT-target [`PageContent`] with baked font metrics for `show`
+/// in the default Type 4 mode.
+pub fn compile_page_content_with_fonts(
+    program: Arc<PsProgram>,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    context: ContextRegisters,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<PageContent, Error> {
+    compile_page_content_with_mode_and_fonts(
+        program,
+        inputs,
+        outputs,
+        memory,
+        context,
+        VmMode::Type4,
+        fonts,
+    )
+}
+
+/// Compiles a JIT-target [`PageContent`] with an explicit host-command mode
+/// and baked font metrics.  The fonts are stored on the returned content so a
+/// lazy restore can recompile from the embedded IR.
+pub fn compile_page_content_with_mode_and_fonts(
+    program: Arc<PsProgram>,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+    context: ContextRegisters,
+    mode: VmMode,
+    fonts: &[(u32, FontMetrics)],
+) -> Result<PageContent, Error> {
+    let compiled = compile_ir_for_mode_with_fonts(&program, inputs, outputs, memory, mode, fonts)?;
     let state = JitPageState::new(
         inputs,
         outputs,
@@ -641,13 +866,31 @@ pub fn compile_page_content_with_mode(
         Some(compiled.bytes),
     )
     .map_err(|error| Error::BadArity(error.0))?;
-    Ok(PageContent::from_jit_with_mode(
-        program, context, state, mode,
-    ))
+    Ok(PageContent::from_jit_with_mode(program, context, state, mode).with_fonts(fonts.to_vec()))
+}
+
+/// Compiles JIT-target page content from an existing [`PageContent`]'s
+/// program, mode, context and font table.
+pub fn compile_page_content_from_content(
+    content: &PageContent,
+    inputs: usize,
+    outputs: usize,
+    memory: MemoryMode,
+) -> Result<PageContent, Error> {
+    compile_page_content_with_mode_and_fonts(
+        Arc::clone(content.program()),
+        inputs,
+        outputs,
+        memory,
+        content.context().clone(),
+        content.mode(),
+        content.fonts(),
+    )
 }
 
 /// Restores a JIT-target [`PageContent`].  Uses the embedded compiled wasm
-/// bytes when present; otherwise recompiles from the embedded shared IR.
+/// bytes when present; otherwise recompiles from the embedded shared IR and
+/// the content's font table.
 pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
     let state = content
         .jit_state()
@@ -666,12 +909,13 @@ pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
             pc_map: Vec::new(),
         });
     }
-    compile_ir_for_mode(
+    compile_ir_for_mode_with_fonts(
         content.program(),
         state.inputs(),
         state.outputs(),
         memory,
         content.mode(),
+        content.fonts(),
     )
 }
 
@@ -742,7 +986,7 @@ fn program_uses_host_state(program: &PsProgram) -> bool {
             }
         }
     }
-    false
+    program_names_any(program, op_uses_host_state)
 }
 
 fn op_uses_heap(op: OpCode) -> bool {
@@ -787,12 +1031,50 @@ fn program_uses_heap(program: &PsProgram) -> bool {
     false
 }
 
+fn program_names_any(program: &PsProgram, predicate: impl Fn(OpCode) -> bool) -> bool {
+    let mut name_id = 0u32;
+    while let Some(name) = program.name(name_id) {
+        if OpCode::from_name(name).is_some_and(&predicate) {
+            return true;
+        }
+        name_id += 1;
+    }
+    false
+}
+
+fn program_uses_show(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Op(op) = inst.decode() {
+                if op == OpCode::Show {
+                    return true;
+                }
+            }
+        }
+    }
+    program_names_any(program, |op| op == OpCode::Show)
+}
+
+fn program_uses_setfont(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Op(op) = inst.decode() {
+                if op == OpCode::SetFont {
+                    return true;
+                }
+            }
+        }
+    }
+    program_names_any(program, |op| op == OpCode::SetFont)
+}
+
 fn program_uses_page_state(program: &PsProgram) -> bool {
     for proc in 0..program.proc_count() as u32 {
         for inst in program.instructions(proc) {
             if let InstKind::Op(op) = inst.decode() {
                 match op {
                     OpCode::Showpage
+                    | OpCode::Show
                     | OpCode::NewPath
                     | OpCode::MoveTo
                     | OpCode::LineTo
@@ -808,7 +1090,43 @@ fn program_uses_page_state(program: &PsProgram) -> bool {
             }
         }
     }
-    false
+    program_names_any(program, op_uses_page_state_op)
+}
+
+fn op_uses_page_state_op(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::Showpage
+            | OpCode::Show
+            | OpCode::NewPath
+            | OpCode::MoveTo
+            | OpCode::LineTo
+            | OpCode::CurveTo
+            | OpCode::ClosePath
+            | OpCode::Rect
+            | OpCode::Fill
+            | OpCode::Eofill
+            | OpCode::Stroke
+            | OpCode::Clip
+    )
+}
+
+fn host_text_bit(register: HostRegister) -> u32 {
+    debug_assert!(register.index() < 32);
+    1u32 << register.index()
+}
+
+fn text_matrix_presence_mask() -> u32 {
+    [
+        HostRegister::TextMatrixA,
+        HostRegister::TextMatrixB,
+        HostRegister::TextMatrixC,
+        HostRegister::TextMatrixD,
+        HostRegister::TextMatrixE,
+        HostRegister::TextMatrixF,
+    ]
+    .into_iter()
+    .fold(0, |mask, register| mask | host_text_bit(register))
 }
 
 fn op_emits_state_command(op: OpCode) -> bool {
@@ -904,6 +1222,7 @@ impl Slot {
 
 struct Compiler<'a> {
     program: &'a PsProgram,
+    fonts: &'a [BakedFont],
     inputs: usize,
     outputs: usize,
     memory: MemoryMode,
@@ -948,7 +1267,13 @@ struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(program: &'a PsProgram, inputs: usize, outputs: usize, options: CompileOptions) -> Self {
+    fn new(
+        program: &'a PsProgram,
+        inputs: usize,
+        outputs: usize,
+        options: CompileOptions,
+        fonts: &'a [BakedFont],
+    ) -> Self {
         let memory = options.memory;
         let mode = options.mode;
         let page_protocol = mode != VmMode::Type4;
@@ -967,6 +1292,7 @@ impl<'a> Compiler<'a> {
         ];
         Self {
             program,
+            fonts,
             inputs,
             outputs,
             memory,
@@ -1014,6 +1340,7 @@ impl<'a> Compiler<'a> {
                 instrument: false,
                 mode: self.mode,
             },
+            self.fonts,
         );
         child.dynamic_stack = true;
         child.is_proc_helper = true;
@@ -1046,6 +1373,7 @@ impl<'a> Compiler<'a> {
                 instrument: false,
                 mode: self.mode,
             },
+            self.fonts,
         );
         child.dynamic_stack = true;
         child.is_proc_helper = true;
@@ -1118,6 +1446,10 @@ impl<'a> Compiler<'a> {
         types
             .ty()
             .function([ValType::I32, ValType::I32, ValType::I32, ValType::I32], []);
+        // 12: i32, i32 -> f32 (baked font width lookup)
+        types
+            .ty()
+            .function([ValType::I32, ValType::I32], [ValType::F32]);
 
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -1182,6 +1514,7 @@ impl<'a> Compiler<'a> {
             &proc_targets,
             &op_targets,
             self.page_protocol(),
+            self.fonts,
         );
         let mut functions = FunctionSection::new();
         functions.function(0);
@@ -2521,6 +2854,7 @@ impl<'a> Compiler<'a> {
                     HostRegister::TextSize
                 };
                 self.emit_store_host_local(register, TMP_F32);
+                self.emit_mark_text_present(host_text_bit(register));
             }
             "setcmykcolor" => {
                 for _ in 0..4 {
@@ -2592,6 +2926,7 @@ impl<'a> Compiler<'a> {
                     _ => HostRegister::TextHorizontalScale,
                 };
                 self.emit_store_host_local(register, TMP_F32);
+                self.emit_mark_text_present(host_text_bit(register));
             }
             "settextmatrix" => {
                 for _ in 0..6 {
@@ -2618,6 +2953,23 @@ impl<'a> Compiler<'a> {
                 for (register, local) in registers.into_iter().zip(locals) {
                     self.emit_store_host_local(register, local);
                 }
+                self.emit_mark_text_present(text_matrix_presence_mask());
+            }
+            "show" => {
+                if !self.dynamic_stack {
+                    let _ = state.pop();
+                }
+                self.local_get(SCRATCH);
+                self.local_get(SP);
+                self.i32_const(i32::from(self.page_protocol()));
+                self.emit_call_helper(Helper::Show);
+                self.local_set(SP);
+                self.emit_check_stop_and_error();
+            }
+            "setfont" => {
+                return Err(Error::Unsupported(
+                    "operator \"setfont\" (dynamic font definitions cannot be baked)".to_string(),
+                ));
             }
             "currentlinewidth"
             | "currentmiterlimit"
@@ -4354,6 +4706,15 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Store(mem_arg()));
     }
 
+    fn emit_mark_text_present(&mut self, mask: u32) {
+        self.emit_state_addr(STATE_TEXT_PRESENCE_OFFSET);
+        self.emit_state_addr(STATE_TEXT_PRESENCE_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.i32_const(mask as i32);
+        self.body.push(Instruction::I32Or);
+        self.body.push(Instruction::I32Store(mem_arg()));
+    }
+
     fn emit_command_from_locals(&mut self, opcode: HostCommandOpcode, locals: &[u32]) {
         let args: Vec<CommandArg> = locals.iter().copied().map(CommandArg::Local).collect();
         self.emit_command(opcode, &args);
@@ -5347,6 +5708,9 @@ enum Helper {
     LoopProc,
     ExecName,
     DeepSnapshot,
+    FontInfo,
+    FontWidth,
+    Show,
     CallProc,
 }
 
@@ -5364,7 +5728,8 @@ impl Helper {
             | Self::Where
             | Self::Load
             | Self::Restore
-            | Self::DeepSnapshot => 3,
+            | Self::DeepSnapshot
+            | Self::FontInfo => 3,
             Self::NewDict | Self::CountDict | Self::CurrentDict | Self::Save => 4,
             Self::DictFind
             | Self::DictDelete
@@ -5375,12 +5740,13 @@ impl Helper {
             | Self::Def
             | Self::RightArray
             | Self::RightDict => 5,
-            Self::DictSet | Self::CallProc | Self::LoopProc | Self::ExecName => 6,
+            Self::DictSet | Self::CallProc | Self::LoopProc | Self::ExecName | Self::Show => 6,
             Self::UndoPush => 7,
             Self::UndoApply | Self::PushDict => 8,
             Self::DictUpsert | Self::Put => 9,
             Self::PopDict | Self::ClearDict | Self::Reset => 10,
             Self::SetDash | Self::SelectOutputs => 11,
+            Self::FontWidth => 12,
         }
     }
     fn returns_i32(self) -> bool {
@@ -5443,8 +5809,14 @@ impl Hb {
     fn store(&mut self, offset: u32) {
         self.body.push(Instruction::I32Store(mem_arg_off(offset)));
     }
+    fn f32_load(&mut self, offset: u32) {
+        self.body.push(Instruction::F32Load(mem_arg_off(offset)));
+    }
     fn f32c(&mut self, value: f32) {
         self.body.push(Instruction::F32Const(Ieee32::from(value)));
+    }
+    fn f32_bits(&mut self, bits: u32) {
+        self.body.push(Instruction::F32Const(Ieee32::new(bits)));
     }
     fn f32_store(&mut self, offset: u32) {
         self.body.push(Instruction::F32Store(mem_arg_off(offset)));
@@ -5488,8 +5860,14 @@ impl Hb {
     fn le_u(&mut self) {
         self.body.push(Instruction::I32LeU);
     }
+    fn le_s(&mut self) {
+        self.body.push(Instruction::I32LeS);
+    }
     fn shr_u(&mut self) {
         self.body.push(Instruction::I32ShrU);
+    }
+    fn shl(&mut self) {
+        self.body.push(Instruction::I32Shl);
     }
     fn eqz(&mut self) {
         self.body.push(Instruction::I32Eqz);
@@ -5526,6 +5904,30 @@ impl Hb {
     }
     fn f32_convert_i32_u(&mut self) {
         self.body.push(Instruction::F32ConvertI32U);
+    }
+    fn i32_trunc_sat_f32_u(&mut self) {
+        self.body.push(Instruction::I32TruncSatF32U);
+    }
+    fn f32_max(&mut self) {
+        self.body.push(Instruction::F32Max);
+    }
+    fn f32_trunc(&mut self) {
+        self.body.push(Instruction::F32Trunc);
+    }
+    fn f32_add(&mut self) {
+        self.body.push(Instruction::F32Add);
+    }
+    fn f32_mul(&mut self) {
+        self.body.push(Instruction::F32Mul);
+    }
+    fn f32_div(&mut self) {
+        self.body.push(Instruction::F32Div);
+    }
+    fn f32_eq(&mut self) {
+        self.body.push(Instruction::F32Eq);
+    }
+    fn select(&mut self) {
+        self.body.push(Instruction::Select);
     }
     fn i32_reinterpret_f32(&mut self) {
         self.body.push(Instruction::I32ReinterpretF32);
@@ -5624,6 +6026,7 @@ fn build_helpers(
     proc_targets: &[u32],
     op_targets: &[(u32, u32)],
     page_protocol: bool,
+    fonts: &[BakedFont],
 ) -> Vec<(Helper, Hb)> {
     use Helper::*;
     let mut out: Vec<(Helper, Hb)> = Vec::new();
@@ -7812,6 +8215,10 @@ fn build_helpers(
         h.get(word);
         out.push((DeepSnapshot, h));
     }
+    out.push((FontInfo, build_font_info_helper(fonts)));
+    out.push((FontWidth, build_font_width_helper(fonts)));
+    out.push((Show, build_show_helper()));
+
     // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.
     {
@@ -7859,6 +8266,564 @@ fn build_helpers(
     }
 
     out
+}
+
+fn host_state_f32_offset(register: HostRegister) -> u32 {
+    STATE_HOST_OFFSET + register.index() as u32 * 4
+}
+
+fn build_font_info_helper(fonts: &[BakedFont]) -> Hb {
+    let mut h = Hb::new(1);
+    for (index, font) in fonts.iter().enumerate() {
+        let packed = (((index as u32) + 1) << 8)
+            | ((font.vertical as u32) << 3)
+            | u32::from(font.code_bytes);
+        h.get(0);
+        h.i32c(font.id as i32);
+        h.eq();
+        h.if_empty();
+        h.i32c(packed as i32);
+        h.return_();
+        h.end();
+    }
+    h.i32c(1);
+    h
+}
+
+fn build_font_width_helper(fonts: &[BakedFont]) -> Hb {
+    let mut h = Hb::new(2);
+    for (index, font) in fonts.iter().enumerate() {
+        h.get(0);
+        h.i32c((index + 1) as i32);
+        h.eq();
+        h.if_empty();
+        for run in &font.runs {
+            h.get(1);
+            h.i32c(i32::from(run.start));
+            h.ge_s();
+            h.get(1);
+            h.i32c(run.end as i32);
+            h.lt_s();
+            h.and();
+            h.if_empty();
+            h.f32_bits(run.width_bits);
+            h.return_();
+            h.end();
+        }
+        h.f32_bits(font.default_bits);
+        h.return_();
+        h.end();
+    }
+    h.f32c(0.0);
+    h
+}
+
+fn emit_state_f32(h: &mut Hb, state: u32, destination: u32, offset: u32) {
+    h.get(state);
+    h.f32_load(offset);
+    h.set(destination);
+}
+
+fn emit_defaulted_state_f32(
+    h: &mut Hb,
+    state: u32,
+    presence: u32,
+    destination: u32,
+    offset: u32,
+    bit: u32,
+    default: f32,
+) {
+    emit_state_f32(h, state, destination, offset);
+    h.get(presence);
+    h.i32c(bit as i32);
+    h.and();
+    h.eqz();
+    h.get(destination);
+    h.f32c(0.0);
+    h.f32_eq();
+    h.and();
+    h.if_empty();
+    h.f32c(default);
+    h.set(destination);
+    h.end();
+}
+
+fn build_show_helper() -> Hb {
+    let mut h = Hb::new(3);
+    let state = h.local(ValType::I32);
+    let word = h.local(ValType::I32);
+    let string_rel = h.local(ValType::I32);
+    let len = h.local(ValType::I32);
+    let pos = h.local(ValType::I32);
+    let byte = h.local(ValType::I32);
+    let chunk_len = h.local(ValType::I32);
+    let code = h.local(ValType::I32);
+    let low = h.local(ValType::I32);
+    let packed = h.local(ValType::I32);
+    let font_lookup = h.local(ValType::I32);
+    let font_index = h.local(ValType::I32);
+    let code_bytes = h.local(ValType::I32);
+    let vertical = h.local(ValType::I32);
+    let presence = h.local(ValType::I32);
+    let command_count = h.local(ValType::I32);
+    let command_base = h.local(ValType::I32);
+    let font_command = h.local(ValType::F32);
+    let size = h.local(ValType::F32);
+    let scale = h.local(ValType::F32);
+    let char_spacing = h.local(ValType::F32);
+    let word_spacing = h.local(ValType::F32);
+    let matrix_a = h.local(ValType::F32);
+    let matrix_b = h.local(ValType::F32);
+    let matrix_c = h.local(ValType::F32);
+    let matrix_d = h.local(ValType::F32);
+    let matrix_e = h.local(ValType::F32);
+    let matrix_f = h.local(ValType::F32);
+    let width = h.local(ValType::F32);
+    let advance = h.local(ValType::F32);
+    let extra = h.local(ValType::F32);
+
+    h.get(0);
+    h.i32c(STATE_BASE_OFFSET as i32);
+    h.add();
+    h.set(state);
+
+    h.get(state);
+    h.load(STATE_TEXT_PRESENCE_OFFSET);
+    h.set(presence);
+
+    h.i32c(0);
+    h.set(word);
+    h.get(1);
+    h.i32c(4);
+    h.ge_s();
+    h.if_empty();
+    h.get(1);
+    h.i32c(4);
+    h.sub();
+    h.set(1);
+    h.get(0);
+    h.get(1);
+    h.add();
+    h.load(0);
+    h.set(word);
+    h.end();
+
+    // PostScript mode rejects non-string operands; Type 4 treats them as an
+    // empty string, matching the VM.
+    h.is_type(word, TAG_STRING);
+    h.eqz();
+    h.get(2);
+    h.i32c(0);
+    h.ne();
+    h.and();
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.get(1);
+    h.return_();
+    h.end();
+
+    h.i32c(0);
+    h.set(string_rel);
+    h.i32c(0);
+    h.set(len);
+    h.is_type(word, TAG_STRING);
+    h.if_empty();
+    h.payload_of(word);
+    h.set(string_rel);
+    h.heap_base();
+    h.get(string_rel);
+    h.add();
+    h.load(4);
+    h.set(len);
+    h.end();
+
+    emit_defaulted_state_f32(
+        &mut h,
+        state,
+        presence,
+        size,
+        host_state_f32_offset(HostRegister::TextSize),
+        host_text_bit(HostRegister::TextSize),
+        1.0,
+    );
+    h.get(state);
+    h.f32_load(host_state_f32_offset(HostRegister::TextFont));
+    h.f32c(0.0);
+    h.f32_max();
+    h.f32_trunc();
+    h.i32_trunc_sat_f32_u();
+    h.set(font_lookup);
+    h.get(font_lookup);
+    h.f32_convert_i32_u();
+    h.set(font_command);
+    h.get(font_lookup);
+    h.call(Helper::FontInfo);
+    h.set(packed);
+    h.get(packed);
+    h.i32c(8);
+    h.shr_u();
+    h.set(font_index);
+    h.get(packed);
+    h.i32c(7);
+    h.and();
+    h.set(code_bytes);
+    h.get(packed);
+    h.i32c(3);
+    h.shr_u();
+    h.i32c(1);
+    h.and();
+    h.set(vertical);
+
+    emit_defaulted_state_f32(
+        &mut h,
+        state,
+        presence,
+        scale,
+        host_state_f32_offset(HostRegister::TextHorizontalScale),
+        host_text_bit(HostRegister::TextHorizontalScale),
+        100.0,
+    );
+    emit_state_f32(
+        &mut h,
+        state,
+        char_spacing,
+        host_state_f32_offset(HostRegister::TextCharSpacing),
+    );
+    emit_state_f32(
+        &mut h,
+        state,
+        word_spacing,
+        host_state_f32_offset(HostRegister::TextWordSpacing),
+    );
+    emit_defaulted_state_f32(
+        &mut h,
+        state,
+        presence,
+        matrix_a,
+        host_state_f32_offset(HostRegister::TextMatrixA),
+        host_text_bit(HostRegister::TextMatrixA),
+        1.0,
+    );
+    emit_state_f32(
+        &mut h,
+        state,
+        matrix_b,
+        host_state_f32_offset(HostRegister::TextMatrixB),
+    );
+    emit_state_f32(
+        &mut h,
+        state,
+        matrix_c,
+        host_state_f32_offset(HostRegister::TextMatrixC),
+    );
+    emit_defaulted_state_f32(
+        &mut h,
+        state,
+        presence,
+        matrix_d,
+        host_state_f32_offset(HostRegister::TextMatrixD),
+        host_text_bit(HostRegister::TextMatrixD),
+        1.0,
+    );
+    emit_state_f32(
+        &mut h,
+        state,
+        matrix_e,
+        host_state_f32_offset(HostRegister::TextMatrixE),
+    );
+    emit_state_f32(
+        &mut h,
+        state,
+        matrix_f,
+        host_state_f32_offset(HostRegister::TextMatrixF),
+    );
+
+    h.i32c(0);
+    h.set(pos);
+    h.block();
+    h.loop_();
+    h.get(pos);
+    h.get(len);
+    h.ge_s();
+    h.br_if(1);
+
+    h.heap_base();
+    h.get(string_rel);
+    h.add();
+    h.i32c(8);
+    h.add();
+    h.get(pos);
+    h.i32c(4);
+    h.mul();
+    h.add();
+    h.load(0);
+    h.i32c(0xff);
+    h.and();
+    h.set(byte);
+
+    h.i32c(1);
+    h.set(chunk_len);
+    h.get(code_bytes);
+    h.i32c(2);
+    h.eq();
+    h.if_empty();
+    h.i32c(2);
+    h.set(chunk_len);
+    h.else_();
+    h.get(code_bytes);
+    h.i32c(3);
+    h.eq();
+    h.if_empty();
+    h.get(byte);
+    h.i32c(0x81);
+    h.ge_s();
+    h.get(byte);
+    h.i32c(0x9f);
+    h.le_s();
+    h.and();
+    h.get(byte);
+    h.i32c(0xe0);
+    h.ge_s();
+    h.get(byte);
+    h.i32c(0xfc);
+    h.le_s();
+    h.and();
+    h.or();
+    h.if_empty();
+    h.i32c(2);
+    h.set(chunk_len);
+    h.end();
+    h.else_();
+    h.get(code_bytes);
+    h.i32c(4);
+    h.eq();
+    h.if_empty();
+    h.get(byte);
+    h.i32c(0x81);
+    h.ge_s();
+    h.get(byte);
+    h.i32c(0xfe);
+    h.le_s();
+    h.and();
+    h.if_empty();
+    h.i32c(2);
+    h.set(chunk_len);
+    h.end();
+    h.end();
+    h.end();
+    h.end();
+
+    h.i32c(0);
+    h.set(code);
+    h.get(chunk_len);
+    h.i32c(2);
+    h.eq();
+    h.if_empty();
+    h.get(pos);
+    h.i32c(1);
+    h.add();
+    h.get(len);
+    h.lt_u();
+    h.if_empty();
+    h.heap_base();
+    h.get(string_rel);
+    h.add();
+    h.i32c(8);
+    h.add();
+    h.get(pos);
+    h.i32c(1);
+    h.add();
+    h.i32c(4);
+    h.mul();
+    h.add();
+    h.load(0);
+    h.i32c(0xff);
+    h.and();
+    h.set(low);
+    h.get(byte);
+    h.i32c(8);
+    h.shl();
+    h.get(low);
+    h.or();
+    h.set(code);
+    h.get(pos);
+    h.i32c(2);
+    h.add();
+    h.set(pos);
+    h.else_();
+    h.get(byte);
+    h.i32c(8);
+    h.shl();
+    h.get(byte);
+    h.get(code_bytes);
+    h.i32c(2);
+    h.eq();
+    h.select();
+    h.set(code);
+    h.get(pos);
+    h.i32c(1);
+    h.add();
+    h.set(pos);
+    h.end();
+    h.else_();
+    h.get(byte);
+    h.set(code);
+    h.get(pos);
+    h.i32c(1);
+    h.add();
+    h.set(pos);
+    h.end();
+
+    h.get(font_index);
+    h.get(code);
+    h.call(Helper::FontWidth);
+    h.set(width);
+    h.f32c(0.0);
+    h.set(extra);
+    h.get(code_bytes);
+    h.i32c(1);
+    h.eq();
+    h.get(code);
+    h.i32c(0x20);
+    h.eq();
+    h.and();
+    h.if_empty();
+    h.get(word_spacing);
+    h.set(extra);
+    h.end();
+
+    h.get(width);
+    h.get(size);
+    h.f32_mul();
+    h.get(char_spacing);
+    h.f32_add();
+    h.get(extra);
+    h.f32_add();
+    h.set(advance);
+    h.get(vertical);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.else_();
+    h.get(advance);
+    h.get(scale);
+    h.f32_mul();
+    h.f32c(100.0);
+    h.f32_div();
+    h.set(advance);
+    h.end();
+
+    h.get(state);
+    h.load(STATE_COMMAND_COUNT_OFFSET);
+    h.set(command_count);
+    h.get(command_count);
+    h.i32c(JIT_HOST_COMMAND_CAPACITY as i32);
+    h.lt_u();
+    h.if_empty();
+    h.get(state);
+    h.i32c(STATE_COMMAND_BASE_OFFSET as i32);
+    h.add();
+    h.get(command_count);
+    h.i32c(HOST_COMMAND_BYTES as i32);
+    h.mul();
+    h.add();
+    h.set(command_base);
+    h.get(command_base);
+    h.i32c((u32::from(HostCommandOpcode::ShowText as u16) | (8u32 << 16)) as i32);
+    h.store(0);
+    h.get(command_base);
+    h.get(font_command);
+    h.f32_store(4);
+    h.get(command_base);
+    h.get(matrix_a);
+    h.f32_store(8);
+    h.get(command_base);
+    h.get(matrix_b);
+    h.f32_store(12);
+    h.get(command_base);
+    h.get(matrix_c);
+    h.f32_store(16);
+    h.get(command_base);
+    h.get(matrix_d);
+    h.f32_store(20);
+    h.get(command_base);
+    h.get(matrix_e);
+    h.f32_store(24);
+    h.get(command_base);
+    h.get(matrix_f);
+    h.f32_store(28);
+    h.get(command_base);
+    h.get(code);
+    h.f32_convert_i32_u();
+    h.f32_store(32);
+    h.get(state);
+    h.get(command_count);
+    h.i32c(1);
+    h.add();
+    h.store(STATE_COMMAND_COUNT_OFFSET);
+    h.else_();
+    h.i32c(EVAL_ERROR_COMMAND_QUEUE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.get(1);
+    h.return_();
+    h.end();
+
+    h.get(vertical);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.get(matrix_e);
+    h.get(advance);
+    h.get(matrix_c);
+    h.f32_mul();
+    h.f32_add();
+    h.set(matrix_e);
+    h.get(matrix_f);
+    h.get(advance);
+    h.get(matrix_d);
+    h.f32_mul();
+    h.f32_add();
+    h.set(matrix_f);
+    h.else_();
+    h.get(matrix_e);
+    h.get(advance);
+    h.get(matrix_a);
+    h.f32_mul();
+    h.f32_add();
+    h.set(matrix_e);
+    h.get(matrix_f);
+    h.get(advance);
+    h.get(matrix_b);
+    h.f32_mul();
+    h.f32_add();
+    h.set(matrix_f);
+    h.end();
+
+    h.br(0);
+    h.end();
+    h.end();
+
+    for (register, local) in [
+        (HostRegister::TextMatrixA, matrix_a),
+        (HostRegister::TextMatrixB, matrix_b),
+        (HostRegister::TextMatrixC, matrix_c),
+        (HostRegister::TextMatrixD, matrix_d),
+        (HostRegister::TextMatrixE, matrix_e),
+        (HostRegister::TextMatrixF, matrix_f),
+    ] {
+        h.get(state);
+        h.get(local);
+        h.f32_store(host_state_f32_offset(register));
+    }
+    h.get(state);
+    h.get(state);
+    h.load(STATE_TEXT_PRESENCE_OFFSET);
+    h.i32c(text_matrix_presence_mask() as i32);
+    h.or();
+    h.store(STATE_TEXT_PRESENCE_OFFSET);
+    h.get(1);
+    h
 }
 
 type StackState = Vec<Slot>;
