@@ -552,7 +552,6 @@ struct LowerState {
     form_depth: u8,
     type3_depth: u8,
     pattern_depth: u8,
-    in_pattern_cell: bool,
     soft_mask_depth: u8,
 }
 
@@ -575,7 +574,6 @@ impl Default for LowerState {
             form_depth: 0,
             type3_depth: 0,
             pattern_depth: 0,
-            in_pattern_cell: false,
             soft_mask_depth: 0,
         }
     }
@@ -1090,6 +1088,7 @@ where
                             name,
                             components,
                             &pattern,
+                            page_maps,
                         )?;
                     }
                 }
@@ -1142,9 +1141,6 @@ where
                 return Err(format!(
                     "pdf ExtGState resource {name:?} uses an unsupported soft mask"
                 ));
-            }
-            if gstate.soft_mask_specified && state.in_pattern_cell {
-                return Err("soft masks inside tiling pattern cells are not supported".to_string());
             }
             if gstate.soft_mask_specified && state.soft_mask_depth >= 4 {
                 return Err("nested soft masks are too deep".to_string());
@@ -1456,6 +1452,7 @@ fn lower_tiling_pattern(
     name: &str,
     components: &[Object],
     pattern: &PdfTilingPattern,
+    page_maps: Option<&ResourceMaps>,
 ) -> Result<(), String> {
     if state.pattern_depth >= 8 {
         return Err("tiling pattern nesting is too deep".to_string());
@@ -1487,9 +1484,15 @@ fn lower_tiling_pattern(
         }
         write_color_operator(out, &resolved, &resolved_values, stroke);
     }
-    let (tile, fonts, images, shadings, patterns, next_image_id) =
-        capture_tiling_pattern(pattern, state.next_image_id, state.pattern_depth + 1)
-            .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
+    let (tile, fonts, images, shadings, patterns, soft_masks, next_soft_mask_id, next_image_id) =
+        capture_tiling_pattern(
+            pattern,
+            state.next_image_id,
+            state.next_soft_mask_id,
+            state.pattern_depth + 1,
+            page_maps,
+        )
+        .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
     for (id, metrics) in fonts {
         state.record_font(id, &metrics);
     }
@@ -1518,6 +1521,12 @@ fn lower_tiling_pattern(
     if let Some(reason) = pattern_error {
         return Err(pattern_resource_error(name, reason));
     }
+    for (id, mask) in soft_masks {
+        if !state.soft_masks.iter().any(|(existing, _)| *existing == id) {
+            state.soft_masks.push((id, mask));
+        }
+    }
+    state.next_soft_mask_id = state.next_soft_mask_id.max(next_soft_mask_id);
     state.next_image_id = state.next_image_id.max(next_image_id);
     state.record_pattern(pattern.id, &tile)?;
     let combined = Matrix::new(
@@ -1552,7 +1561,9 @@ fn lower_tiling_pattern(
 fn capture_tiling_pattern(
     pattern: &PdfTilingPattern,
     next_image_id: u32,
+    next_soft_mask_id: u32,
     pattern_depth: u8,
+    page_maps: Option<&ResourceMaps>,
 ) -> Result<
     (
         VmPattern,
@@ -1560,14 +1571,16 @@ fn capture_tiling_pattern(
         Vec<(u32, ImageSpec)>,
         BTreeMap<u32, VmShading>,
         BTreeMap<u32, VmPattern>,
+        Vec<(u32, VmSoftMask)>,
+        u32,
         u32,
     ),
     String,
 > {
     let mut cell_state = LowerState::default();
-    cell_state.in_pattern_cell = true;
     cell_state.pattern_depth = pattern_depth;
     cell_state.next_image_id = next_image_id;
+    cell_state.next_soft_mask_id = next_soft_mask_id;
     let mut source = String::new();
     source.push_str("gsave\n");
     let [left, bottom, right, top] = pattern.bbox;
@@ -1576,7 +1589,7 @@ fn capture_tiling_pattern(
     lower_operations(
         &pattern.form.content,
         &pattern.form.resources,
-        None,
+        page_maps,
         &mut cell_state,
         &mut source,
         None,
@@ -1617,7 +1630,9 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SetFillShading
                     | HostCommandOpcode::SetStrokeShading
                     | HostCommandOpcode::SetFillPattern
-                    | HostCommandOpcode::SetStrokePattern => Some(false),
+                    | HostCommandOpcode::SetStrokePattern
+                    | HostCommandOpcode::SetSoftMask
+                    | HostCommandOpcode::ClearSoftMask => Some(false),
                     HostCommandOpcode::Fill
                     | HostCommandOpcode::Eofill
                     | HostCommandOpcode::Stroke
@@ -1646,11 +1661,6 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SetFlat
                     | HostCommandOpcode::SetStrokeAdjust
                     | HostCommandOpcode::SetOverprint => None,
-                    HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
-                        return Err(
-                            "soft masks inside a tiling pattern cell are not supported".to_string()
-                        );
-                    }
                     HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                         return Err(
                             "page-device commands inside a tiling pattern cell are not supported"
@@ -1704,6 +1714,8 @@ fn capture_tiling_pattern(
         cell_state.images,
         cell_state.shadings,
         cell_state.patterns,
+        cell_state.soft_masks,
+        cell_state.next_soft_mask_id,
         cell_state.next_image_id,
     ))
 }

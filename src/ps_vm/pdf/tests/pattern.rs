@@ -767,3 +767,52 @@ fn tiling_pattern_cells_allow_nested_patterns() {
         .iter()
         .any(|command| command.opcode_name() == Some("set_fill_pattern")));
 }
+
+#[test]
+fn tiling_pattern_cells_allow_soft_masks() {
+    let mask_form = Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Group" => dictionary! { "S" => "Transparency" },
+        },
+        b"0.5 g 0 0 10 10 re f".to_vec(),
+    ));
+    let pattern = tiling_pattern_stream(
+        1,
+        b"/GS1 gs 0 0 10 10 re f".to_vec(),
+        None,
+        Some(dictionary! {
+            "ExtGState" => dictionary! {
+                "GS1" => dictionary! {
+                    "SMask" => dictionary! {
+                        "S" => "Alpha",
+                        "G" => mask_form,
+                    },
+                },
+            },
+        }),
+    );
+    let resources = dictionary! {
+        "Pattern" => dictionary! { "P" => pattern },
+    };
+    let (document, page_id) =
+        pattern_page_document(b"/Pattern cs /P scn 0 0 10 10 re f".to_vec(), resources);
+    let (content, _vm) = run_page(&document, page_id);
+    assert_eq!(content.patterns().len(), 1);
+    assert_eq!(content.soft_masks().len(), 1);
+    let mask_id = content.soft_masks()[0].0;
+    let pattern = &content.patterns()[0].1;
+    let select = pattern
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::SetSoftMask as u16)
+        .expect("set_soft_mask command in cell");
+    assert!(select.style.is_none());
+    assert_eq!(select.args[0] as u32, mask_id);
+    assert!(pattern
+        .commands
+        .iter()
+        .any(|command| command.opcode == HostCommandOpcode::Fill as u16));
+}
