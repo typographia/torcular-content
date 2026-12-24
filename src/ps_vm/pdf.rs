@@ -1434,7 +1434,6 @@ fn tile_vm_error(error: impl std::fmt::Display) -> String {
 }
 
 #[cold]
-#[cold]
 fn pattern_resource_error(name: &str, reason: String) -> String {
     format!("pdf Pattern resource {name:?}: {reason}")
 }
