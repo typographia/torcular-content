@@ -1391,21 +1391,35 @@ pub struct NumericGState {
 }
 
 /// Glyph advance metrics for one host-registered font.  Advances are in text
-/// space units at font size 1 (simple 1-byte encoding); [`Self::width`]
-/// returns `default_width` for codes outside the table.
+/// space units at font size 1; [`Self::width`] returns `default_width` for
+/// codes outside the table.  `code_bytes` is the fixed source-code width
+/// (`1` for simple fonts, `2` for CID/Identity two-byte fonts).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FontMetrics {
     pub widths: Vec<f32>,
     pub default_width: f32,
+    pub code_bytes: u8,
 }
 
 impl FontMetrics {
     #[must_use]
     pub fn new(widths: Vec<f32>, default_width: f32) -> Self {
+        Self::new_with_code_bytes(widths, default_width, 1)
+    }
+
+    #[must_use]
+    pub fn new_with_code_bytes(widths: Vec<f32>, default_width: f32, code_bytes: u8) -> Self {
         Self {
             widths,
             default_width,
+            code_bytes: code_bytes.clamp(1, 2),
         }
+    }
+
+    /// The fixed source-code width in bytes, always 1 or 2.
+    #[must_use]
+    pub fn code_bytes(&self) -> u8 {
+        self.code_bytes.clamp(1, 2)
     }
 
     #[must_use]
@@ -1415,6 +1429,23 @@ impl FontMetrics {
             .copied()
             .unwrap_or(self.default_width)
     }
+}
+
+/// Splits a PostScript/PDF string into fixed-width big-endian source codes.
+/// A trailing odd byte in two-byte mode contributes its high byte only.
+pub(crate) fn font_codes(bytes: &[u8], code_bytes: u8) -> impl Iterator<Item = u16> + '_ {
+    let stride = usize::from(code_bytes.clamp(1, 2));
+    bytes.chunks(stride).map(move |chunk| {
+        if stride == 2 {
+            match chunk {
+                [high, low] => u16::from_be_bytes([*high, *low]),
+                [high] => u16::from(*high) << 8,
+                _ => 0,
+            }
+        } else {
+            u16::from(chunk[0])
+        }
+    })
 }
 
 fn collect_dict_save_ids(dict: &PsDict, live: &mut Vec<u32>, visited: &mut Vec<usize>) {
@@ -3791,18 +3822,33 @@ impl<G: Clone> Vm<G> {
                 self.write_host(HostRegister::TextSize, size);
             }
             OpCode::SetFont => {
-                let font_id = match self.operands.pop() {
-                    Some(Value::Number(id)) => Some(id),
+                let (font_id, code_bytes) = match self.operands.pop() {
+                    Some(Value::Number(id)) => (Some(id), None),
                     Some(Value::Dict(dict)) => {
-                        dict.get("FontId").and_then(|value| value.as_number())
+                        let id = dict.get("FontId").and_then(|value| value.as_number());
+                        let code_bytes = dict
+                            .get("CodeBytes")
+                            .or_else(|| dict.get("CodeLength"))
+                            .and_then(|value| value.as_number())
+                            .map(|value| value.max(0.0).trunc() as u8)
+                            .filter(|value| matches!(value, 1 | 2));
+                        (id, code_bytes)
                     }
-                    Some(_) if self.mode == VmMode::Type4 => None,
+                    Some(_) if self.mode == VmMode::Type4 => (None, None),
                     Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
-                    None if self.mode == VmMode::Type4 => None,
+                    None if self.mode == VmMode::Type4 => (None, None),
                     None => return Err(VmError::StackUnderflow(operator.to_string())),
                 };
                 if let Some(id) = font_id {
-                    self.write_host(HostRegister::TextFont, id.max(0.0).trunc());
+                    let id = id.max(0.0).trunc();
+                    self.write_host(HostRegister::TextFont, id);
+                    if let Some(code_bytes) = code_bytes {
+                        let font_id = id as u32;
+                        if let Ok(index) = self.fonts.binary_search_by_key(&font_id, |(id, _)| *id)
+                        {
+                            self.fonts[index].1.code_bytes = code_bytes;
+                        }
+                    }
                 }
             }
             OpCode::Show => {
@@ -3844,8 +3890,8 @@ impl<G: Clone> Vm<G> {
                 let mut text_e = self.read_host(HostRegister::TextMatrixE);
                 let mut text_f = self.read_host(HostRegister::TextMatrixF);
                 let metrics = self.font_metrics(font_id).cloned();
-                for byte in bytes {
-                    let code = u16::from(byte);
+                let code_bytes = metrics.as_ref().map_or(1, FontMetrics::code_bytes);
+                for code in font_codes(&bytes, code_bytes) {
                     self.emit_host_command(
                         HostCommandOpcode::ShowText,
                         &[
@@ -3856,11 +3902,15 @@ impl<G: Clone> Vm<G> {
                             text_d,
                             text_e,
                             text_f,
-                            f32::from(byte),
+                            f32::from(code),
                         ],
                     )?;
                     let width = metrics.as_ref().map_or(0.0, |m| m.width(code));
-                    let word = if byte == b' ' { word_spacing } else { 0.0 };
+                    let word = if code_bytes == 1 && code == 0x20 {
+                        word_spacing
+                    } else {
+                        0.0
+                    };
                     let advance = (width * size + char_spacing + word) * scale / 100.0;
                     text_e += advance * text_a;
                     text_f += advance * text_b;
@@ -4803,7 +4853,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PSVC");
-        put_u32(&mut out, 6);
+        put_u32(&mut out, 7);
         put_u8(&mut out, self.mode as u8);
         self.context.encode(&mut out);
         self.host_registers.encode(&mut out);
@@ -4823,6 +4873,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
         for (id, metrics) in &self.fonts {
             put_u32(&mut out, *id);
             put_u32(&mut out, metrics.default_width.to_bits());
+            put_u8(&mut out, metrics.code_bytes());
             put_u32(&mut out, metrics.widths.len() as u32);
             for width in &metrics.widths {
                 put_u32(&mut out, width.to_bits());
@@ -4887,7 +4938,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             return Err(CheckpointError("bad checkpoint magic".to_string()));
         }
         let version = reader.u32()?;
-        if version != 6 {
+        if version != 7 {
             return Err(CheckpointError(
                 "unsupported checkpoint version".to_string(),
             ));
@@ -4916,12 +4967,16 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
         for _ in 0..font_count {
             let id = reader.u32()?;
             let default_width = f32::from_bits(reader.u32()?);
+            let code_bytes = reader.u8()?;
             let width_count = reader.u32()? as usize;
             let mut widths = Vec::with_capacity(width_count);
             for _ in 0..width_count {
                 widths.push(f32::from_bits(reader.u32()?));
             }
-            fonts.push((id, FontMetrics::new(widths, default_width)));
+            fonts.push((
+                id,
+                FontMetrics::new_with_code_bytes(widths, default_width, code_bytes),
+            ));
         }
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
@@ -5843,6 +5898,108 @@ mod tests {
                 .width(65),
             0.5
         );
+    }
+
+    #[test]
+    fn two_byte_show_emits_big_endian_codes_and_advances() {
+        let mut vm = Vm::<()>::default();
+        let mut widths = vec![0.0; 65536];
+        widths[0x0102] = 0.25;
+        widths[0x0041] = 0.5;
+        widths[0x0020] = 0.75;
+        vm.define_font(1, FontMetrics::new_with_code_bytes(widths, 0.0, 2));
+        let tokens =
+            parse_ps_program("1 setfontid 10 setfontsize (\\001\\002\\000A) show").expect("parse");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].args[7], 0x0102 as f32);
+        assert_eq!(commands[1].args[7], 0x0041 as f32);
+        assert_eq!(commands[0].args[5], 0.0);
+        assert_eq!(commands[1].args[5], 2.5);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 7.5);
+
+        let mut vm = Vm::<()>::default();
+        let mut widths = vec![0.0; 65536];
+        widths[0x0020] = 0.75;
+        vm.define_font(1, FontMetrics::new_with_code_bytes(widths, 0.0, 2));
+        let tokens =
+            parse_ps_program("1 setfontid 10 setfontsize 100 setwordspacing (\\000\\040) show")
+                .expect("parse");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args[7], 0x0020 as f32);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 7.5);
+    }
+
+    #[test]
+    fn setfont_dictionary_can_switch_to_two_byte_codes() {
+        let mut vm = Vm::<()>::default();
+        vm.define_font(1, FontMetrics::new(vec![0.0; 256], 7.0));
+        let tokens = parse_ps_program(
+            "1 setfontid 10 setfontsize << /FontId 1 /CodeBytes 2 >> setfont (\\001\\002) show",
+        )
+        .expect("parse");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args[7], 0x0102 as f32);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 70.0);
+        assert_eq!(vm.font_metrics(1).unwrap().code_bytes(), 2);
+    }
+
+    #[test]
+    fn two_byte_font_metrics_roundtrip_serialization() {
+        let tokens = parse_ps_program("/x 1 def").expect("parse");
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+        vm.define_font(7, FontMetrics::new_with_code_bytes(vec![0.1, 0.2], 0.3, 2));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+
+        let checkpoint = vm.checkpoint();
+        let bytes = checkpoint.encode().expect("encode checkpoint");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(VmCheckpoint::<()>::decode(&bytes).expect("decode"));
+        let metrics = restored.font_metrics(7).expect("font checkpoint");
+        assert_eq!(metrics.code_bytes(), 2);
+        assert_eq!(metrics.width(0), 0.1);
+        assert_eq!(metrics.default_width, 0.3);
+
+        let snapshot = vm.page_snapshot().expect("snapshot");
+        let mut jumped = Vm::<()>::default();
+        jumped
+            .restore_page_snapshot(&snapshot, Arc::clone(&program))
+            .expect("restore page snapshot");
+        let metrics = jumped.font_metrics(7).expect("font snapshot");
+        assert_eq!(metrics.code_bytes(), 2);
+        assert_eq!(metrics.width(1), 0.2);
+
+        let page = PageContent::from_vm_minimal(&vm);
+        let encoded = page.encode().expect("encode page content");
+        let decoded = PageContent::decode(&encoded).expect("decode page content");
+        let mut content_vm = Vm::<()>::default();
+        decoded.restore_vm(&mut content_vm).expect("restore page");
+        let metrics = content_vm.font_metrics(7).expect("font page content");
+        assert_eq!(metrics.code_bytes(), 2);
+        assert_eq!(metrics.default_width, 0.3);
+    }
+
+    #[cfg(feature = "ps-jit")]
+    #[test]
+    fn jit_still_rejects_show_for_both_code_widths() {
+        for source in ["1 setfontid 10 setfontsize (AB) show", "(\\001\\002) show"] {
+            let program = compile_program(&parse_ps_program(source).expect("parse"));
+            let error =
+                crate::ps_jit::compile_ir(&program, 1, 1).expect_err("JIT must reject show");
+            assert!(
+                matches!(error, crate::ps_jit::Error::Unsupported(_)),
+                "{source}: {error:?}"
+            );
+        }
     }
 
     #[test]

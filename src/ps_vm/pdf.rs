@@ -182,9 +182,10 @@ impl TextState {
         let Some((_, metrics)) = &self.font else {
             return Err("pdf text uses show before a resolved Tf".to_string());
         };
-        for byte in bytes {
-            let width = metrics.width(u16::from(*byte));
-            let word = if *byte == b' ' {
+        let code_bytes = metrics.code_bytes();
+        for code in crate::ps_vm::font_codes(bytes, code_bytes) {
+            let width = metrics.width(code);
+            let word = if code_bytes == 1 && code == 0x20 {
                 self.word_spacing
             } else {
                 0.0

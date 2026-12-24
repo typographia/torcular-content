@@ -1048,3 +1048,85 @@ fn inline_device_abbreviation_is_not_shadowed_by_a_resource_name() {
     assert_eq!((spec.width, spec.height, spec.components), (1, 1, 3));
     assert_eq!(spec.data, vec![255, 0, 0]);
 }
+
+#[test]
+fn pdf_cid_font_metrics_and_two_byte_show() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestCID",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Identity",
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+        "W" => vec![
+            Object::Integer(1),
+            Object::Array(vec![Object::Integer(500)]),
+        ],
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestCID",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <0001> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("CID page content");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("CID font metrics");
+    assert_eq!(metrics.code_bytes(), 2);
+    assert_eq!(metrics.widths.len(), 65536);
+    assert!((metrics.width(1) - 0.5).abs() < 1e-4);
+    assert!((metrics.width(2) - 1.0).abs() < 1e-4);
+
+    let bytes = page.encode().expect("encode CID page");
+    let decoded = PageContent::decode(&bytes).expect("decode CID page");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore CID page");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let commands = vm.host_commands();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].opcode_name(), Some("show_text"));
+    assert_eq!(commands[0].args[0], 1.0);
+    assert_eq!(commands[0].args[7], 1.0);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 5.0).abs() < 1e-4);
+}

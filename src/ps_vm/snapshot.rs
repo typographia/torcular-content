@@ -31,7 +31,7 @@ use super::{
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-const SNAPSHOT_VERSION: u8 = 3;
+const SNAPSHOT_VERSION: u8 = 4;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -844,6 +844,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         for (id, metrics) in &self.fonts {
             put_var_u32(&mut body, *id);
             put_u32(&mut body, metrics.default_width.to_bits());
+            body.push(metrics.code_bytes());
             put_var_len(&mut body, metrics.widths.len())?;
             for width in &metrics.widths {
                 put_u32(&mut body, width.to_bits());
@@ -1272,6 +1273,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
     for _ in 0..font_count {
         let id = reader.var_u32()?;
         let default_width = f32::from_bits(reader.u32()?);
+        let code_bytes = reader.u8()?;
         let width_count = reader.var_u32()? as usize;
         if width_count > bytes.len() {
             return Err(CheckpointError(
@@ -1282,7 +1284,10 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         for _ in 0..width_count {
             widths.push(f32::from_bits(reader.u32()?));
         }
-        fonts.push((id, FontMetrics::new(widths, default_width)));
+        fonts.push((
+            id,
+            FontMetrics::new_with_code_bytes(widths, default_width, code_bytes),
+        ));
     }
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
@@ -1374,7 +1379,7 @@ impl JitPageState {
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 6;
+const CONTENT_VERSION: u8 = 7;
 
 /// Serializable page content for either execution target.
 ///
@@ -1666,7 +1671,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v6 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v7 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1682,6 +1687,7 @@ impl PageContent {
         for (id, metrics) in &self.fonts {
             put_var_u32(&mut out, *id);
             put_u32(&mut out, metrics.default_width.to_bits());
+            out.push(metrics.code_bytes());
             put_var_len(&mut out, metrics.widths.len())?;
             for width in &metrics.widths {
                 put_u32(&mut out, width.to_bits());
@@ -1723,7 +1729,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v6 page content blob.
+    /// Decodes a `PSPC` v7 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1766,6 +1772,7 @@ impl PageContent {
         for _ in 0..font_count {
             let id = reader.var_u32()?;
             let default_width = f32::from_bits(reader.u32()?);
+            let code_bytes = reader.u8()?;
             let width_count = reader.var_u32()? as usize;
             if width_count > bytes.len() {
                 return Err(CheckpointError(
@@ -1776,7 +1783,10 @@ impl PageContent {
             for _ in 0..width_count {
                 widths.push(f32::from_bits(reader.u32()?));
             }
-            fonts.push((id, FontMetrics::new(widths, default_width)));
+            fonts.push((
+                id,
+                FontMetrics::new_with_code_bytes(widths, default_width, code_bytes),
+            ));
         }
         let image_count = reader.var_u32()? as usize;
         if image_count > bytes.len() {

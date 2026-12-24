@@ -728,11 +728,27 @@ fn build_page_resources_inner(
 }
 
 fn font_metrics(font: &crate::Font) -> FontMetrics {
-    let mut widths = Vec::with_capacity(256);
-    for code in 0..256u32 {
-        widths.push((font.width(code) * font.font_matrix_a) as f32);
+    // Fixed two-byte codes cover CID/Identity fonts.  Variable-length legacy
+    // encodings (Shift-JIS/GBK) and embedded CMaps with mixed codespace widths
+    // cannot be represented by the VM's fixed stride; they keep the one-byte
+    // table and reject visually rather than silently mis-advancing.
+    let two_byte = font.composite
+        && font.code_len >= 2
+        && !font.shift_jis
+        && !font.gbk
+        && font.embedded_cmap.is_none();
+    let code_bytes = if two_byte { 2 } else { 1 };
+    let count = 1usize << (usize::from(code_bytes) * 8);
+    let mut widths = Vec::with_capacity(count);
+    for code in 0..count {
+        widths.push((font.width(code as u32) * font.font_matrix_a) as f32);
     }
-    FontMetrics::new(widths, 0.0)
+    let default_width = if two_byte {
+        (font.default_width * font.font_matrix_a) as f32
+    } else {
+        0.0
+    };
+    FontMetrics::new_with_code_bytes(widths, default_width, code_bytes)
 }
 
 fn page_resource_dicts(document: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
