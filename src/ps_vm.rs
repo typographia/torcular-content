@@ -1574,7 +1574,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v9/v6/v9 layouts.
+    /// width table in the current v10/v7/v10 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -1800,6 +1800,11 @@ pub struct ImageSpec {
     pub data: Vec<u8>,
 }
 
+/// Upper bound on texels retained for a raster (sampled/mesh) shading.  The
+/// PDF parser already caps its sampling lattices (513x513 for type 1,
+/// 512x512 for mesh); this guard also bounds serialized payloads.
+pub(crate) const SHADING_RASTER_MAX_PIXELS: usize = 1 << 20;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum VmShadingKind {
     Axial {
@@ -1811,6 +1816,17 @@ pub enum VmShadingKind {
         start_radius: f32,
         end: [f32; 2],
         end_radius: f32,
+    },
+    /// An image-backed shading (PDF types 1 and 4-7).  `bounds` and the
+    /// shading's `matrix` are in shading space (points); `pixels` are
+    /// row-major RGBA8 samples.  Row 0 is the bottom of `bounds` when
+    /// `bottom_up` is true, otherwise the top.
+    Raster {
+        width: u32,
+        height: u32,
+        bottom_up: bool,
+        bounds: [f32; 4],
+        pixels: Arc<[u8]>,
     },
 }
 
@@ -5152,6 +5168,22 @@ fn put_shading(shading: &VmShading, out: &mut Vec<u8>) -> Result<(), CheckpointE
                 put_u32(out, value.to_bits());
             }
         }
+        VmShadingKind::Raster {
+            width,
+            height,
+            bottom_up,
+            bounds,
+            pixels,
+        } => {
+            out.push(4);
+            put_u32(out, *width);
+            put_u32(out, *height);
+            out.push(u8::from(*bottom_up));
+            for value in bounds {
+                put_u32(out, value.to_bits());
+            }
+            out.extend_from_slice(pixels);
+        }
     }
     for value in shading.matrix {
         put_u32(out, value.to_bits());
@@ -5202,6 +5234,47 @@ fn get_shading(reader: &mut CpReader<'_>) -> Result<VmShading, CheckpointError> 
                 start_radius,
                 end,
                 end_radius,
+            }
+        }
+        4 => {
+            let width = reader.u32()?;
+            let height = reader.u32()?;
+            let pixel_count = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or_else(|| CheckpointError("shading raster size overflow".to_string()))?;
+            if width == 0 || height == 0 || pixel_count > SHADING_RASTER_MAX_PIXELS {
+                return Err(CheckpointError(
+                    "shading raster dimensions are invalid".to_string(),
+                ));
+            }
+            let bottom_up = match reader.u8()? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(CheckpointError(
+                        "shading raster row order is invalid".to_string(),
+                    ))
+                }
+            };
+            let mut bounds = [0.0f32; 4];
+            for value in &mut bounds {
+                *value = f32::from_bits(reader.u32()?);
+            }
+            if !bounds.iter().all(|value| value.is_finite()) {
+                return Err(CheckpointError(
+                    "shading raster bounds are invalid".to_string(),
+                ));
+            }
+            let byte_len = pixel_count
+                .checked_mul(4)
+                .ok_or_else(|| CheckpointError("shading raster size overflow".to_string()))?;
+            let bytes = reader.take(byte_len)?;
+            VmShadingKind::Raster {
+                width,
+                height,
+                bottom_up,
+                bounds,
+                pixels: Arc::from(bytes),
             }
         }
         tag => return Err(CheckpointError(format!("unknown shading kind tag {tag}"))),
@@ -5263,7 +5336,7 @@ fn get_shading(reader: &mut CpReader<'_>) -> Result<VmShading, CheckpointError> 
 }
 
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v9, PSPS v6 and PSPC v9.
+/// in PSVC v10, PSPS v7 and PSPC v10.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -5497,6 +5570,8 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
+const CHECKPOINT_VERSION: u32 = 10;
+
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
     /// numeric host/device registers, numeric host-command queue, host/gsave
@@ -5505,7 +5580,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PSVC");
-        put_u32(&mut out, 9);
+        put_u32(&mut out, CHECKPOINT_VERSION);
         put_u8(&mut out, self.mode as u8);
         self.context.encode(&mut out);
         self.host_registers.encode(&mut out);
@@ -5596,7 +5671,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             return Err(CheckpointError("bad checkpoint magic".to_string()));
         }
         let version = reader.u32()?;
-        if version != 9 {
+        if version != CHECKPOINT_VERSION {
             return Err(CheckpointError(
                 "unsupported checkpoint version".to_string(),
             ));
@@ -6793,7 +6868,7 @@ mod tests {
         assert_eq!(&bytes[..4], b"PSVC");
         assert_eq!(
             u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            9
+            CHECKPOINT_VERSION
         );
         let checkpoint = VmCheckpoint::<()>::decode(&bytes).expect("decode checkpoint");
         let mut restored = Vm::<()>::default();
@@ -6802,7 +6877,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 6);
+        assert_eq!(snapshot.as_bytes()[4], 7);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -6812,7 +6887,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 9);
+        assert_eq!(encoded[4], 10);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -6901,11 +6976,28 @@ mod tests {
             background: None,
             bbox: None,
         };
+        let raster = VmShading {
+            kind: VmShadingKind::Raster {
+                width: 2,
+                height: 2,
+                bottom_up: false,
+                bounds: [0.0, 0.0, 10.0, 20.0],
+                pixels: Arc::from(vec![
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 255, 255, 255, 0,
+                ]),
+            },
+            matrix: [1.0, 0.0, 0.0, -1.0, 0.0, 20.0],
+            stops: Vec::new(),
+            extend: [false, false],
+            background: Some([0.1, 0.2, 0.3, 1.0]),
+            bbox: Some([0.0, 0.0, 10.0, 20.0]),
+        };
         let mut vm = Vm::<()>::default();
         vm.define_shading(1, axial.clone());
         vm.define_shading(2, radial.clone());
+        vm.define_shading(3, raster.clone());
         assert_eq!(vm.shading_spec(1), Some(&axial));
-        assert_eq!(vm.shadings().len(), 2);
+        assert_eq!(vm.shadings().len(), 3);
         vm.push_program(
             &parse_ps_program(
                 "1 2 0 0 2 10 20 setfillshading 2 0 1 1 0 3 4 setstrokeshading                  2 0 0 2 10 20 concat 2 showshading",
@@ -6943,28 +7035,30 @@ mod tests {
                 checkpoint_bytes[6],
                 checkpoint_bytes[7],
             ]),
-            9
+            CHECKPOINT_VERSION
         );
         let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode checkpoint");
         let mut restored = Vm::<()>::default();
         restored.restore_checkpoint(checkpoint);
         assert_eq!(restored.shading_spec(1), Some(&axial));
         assert_eq!(restored.shading_spec(2), Some(&radial));
+        assert_eq!(restored.shading_spec(3), Some(&raster));
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 6);
+        assert_eq!(snapshot.as_bytes()[4], 7);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
             .expect("restore page snapshot");
         assert_eq!(jumped.shading_spec(1), Some(&axial));
         assert_eq!(jumped.shading_spec(2), Some(&radial));
+        assert_eq!(jumped.shading_spec(3), Some(&raster));
 
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 9);
+        assert_eq!(encoded[4], 10);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();
@@ -6973,16 +7067,66 @@ mod tests {
             .expect("restore content");
         assert_eq!(content_vm.shading_spec(1), Some(&axial));
         assert_eq!(content_vm.shading_spec(2), Some(&radial));
+        assert_eq!(content_vm.shading_spec(3), Some(&raster));
 
         let mut old_checkpoint = checkpoint_bytes.clone();
-        old_checkpoint[4..8].copy_from_slice(&8u32.to_le_bytes());
+        old_checkpoint[4..8].copy_from_slice(&9u32.to_le_bytes());
         assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
         let mut old_snapshot = snapshot.as_bytes().to_vec();
-        old_snapshot[4] = 5;
+        old_snapshot[4] = 6;
         assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
         let mut old_content = encoded.clone();
-        old_content[4] = 8;
+        old_content[4] = 9;
         assert!(PageContent::decode(&old_content).is_err());
+    }
+
+    #[test]
+    fn raster_shading_codec_rejects_invalid_payloads() {
+        let shading = VmShading {
+            kind: VmShadingKind::Raster {
+                width: 2,
+                height: 1,
+                bottom_up: true,
+                bounds: [0.0, 0.0, 1.0, 1.0],
+                pixels: Arc::from(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            },
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            stops: Vec::new(),
+            extend: [false, false],
+            background: None,
+            bbox: Some([0.0, 0.0, 1.0, 1.0]),
+        };
+        let mut bytes = Vec::new();
+        put_shading(&shading, &mut bytes).expect("encode raster shading");
+        let decoded = get_shading(&mut CpReader {
+            bytes: &bytes,
+            pos: 0,
+        })
+        .expect("decode raster shading");
+        assert_eq!(decoded, shading);
+
+        let mut huge = bytes.clone();
+        huge[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(get_shading(&mut CpReader {
+            bytes: &huge,
+            pos: 0
+        })
+        .is_err());
+
+        let mut bad_row_order = bytes.clone();
+        bad_row_order[9] = 2;
+        assert!(get_shading(&mut CpReader {
+            bytes: &bad_row_order,
+            pos: 0
+        })
+        .is_err());
+
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(get_shading(&mut CpReader {
+            bytes: truncated,
+            pos: 0
+        })
+        .is_err());
     }
 
     #[test]

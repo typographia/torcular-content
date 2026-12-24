@@ -32,7 +32,7 @@ use super::{
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-const SNAPSHOT_VERSION: u8 = 6;
+const SNAPSHOT_VERSION: u8 = 7;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -1399,7 +1399,7 @@ impl JitPageState {
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 9;
+const CONTENT_VERSION: u8 = 10;
 
 /// Serializable page content for either execution target.
 ///
@@ -1639,7 +1639,13 @@ impl PageContent {
         let shadings = 4 + self
             .shadings
             .iter()
-            .map(|(_, shading)| 4 + 1 + 24 + 4 + shading.stops.len() * 20 + 2 + 4 + 4)
+            .map(|(_, shading)| {
+                let raster = match &shading.kind {
+                    super::VmShadingKind::Raster { pixels, .. } => 4 + 4 + 1 + 16 + pixels.len(),
+                    _ => 0,
+                };
+                4 + 1 + 24 + raster + 4 + shading.stops.len() * 20 + 2 + 4 + 4
+            })
             .sum::<usize>();
         6 + 1 + 2 + program + context + host + fonts + images + shadings + payload
     }
@@ -1720,7 +1726,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v9 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v10 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1784,7 +1790,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v9 page content blob.
+    /// Decodes a `PSPC` v10 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {

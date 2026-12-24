@@ -14,7 +14,10 @@ use torcular_display::{Bpc, ImageRasterizer, ShadingData, ShadingKind};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
-use super::{CodespaceRange, FontMetrics, ImageFilter, ImageSpec, VmShading, VmShadingKind};
+use super::{
+    CodespaceRange, FontMetrics, ImageFilter, ImageSpec, VmShading, VmShadingKind,
+    SHADING_RASTER_MAX_PIXELS,
+};
 use crate::interp::{
     image_xobject_data, parse_default_color_spaces, DefaultColorSpaces, ShadingFunction,
 };
@@ -683,41 +686,93 @@ fn matrix_values(document: &Document, object: &Object) -> Option<[f32; 6]> {
     Some(matrix)
 }
 
-fn vm_shading_from_data(data: &ShadingData) -> Option<VmShading> {
-    let kind = match &data.kind {
-        ShadingKind::Axial { start, end } => VmShadingKind::Axial {
-            start: *start,
-            end: *end,
-        },
+fn rect_to_points(rect: &torcular_layout::Rect) -> [f32; 4] {
+    [
+        rect.left as f32 / 1_000_000.0,
+        rect.bottom as f32 / 1_000_000.0,
+        rect.right as f32 / 1_000_000.0,
+        rect.top as f32 / 1_000_000.0,
+    ]
+}
+
+fn vm_shading_from_data(data: &ShadingData, sampled_domain: Option<[f32; 4]>) -> Option<VmShading> {
+    match &data.kind {
+        ShadingKind::Axial { start, end } => Some(VmShading {
+            kind: VmShadingKind::Axial {
+                start: *start,
+                end: *end,
+            },
+            matrix: data.matrix,
+            stops: data.stops.clone(),
+            extend: data.extend,
+            background: data.background,
+            bbox: data.bbox.as_ref().map(rect_to_points),
+        }),
         ShadingKind::Radial {
             start,
             start_radius,
             end,
             end_radius,
-        } => VmShadingKind::Radial {
-            start: *start,
-            start_radius: *start_radius,
-            end: *end,
-            end_radius: *end_radius,
-        },
-        ShadingKind::Sampled { .. } => return None,
-    };
-    let bbox = data.bbox.map(|rect| {
-        [
-            rect.left as f32 / 1_000_000.0,
-            rect.bottom as f32 / 1_000_000.0,
-            rect.right as f32 / 1_000_000.0,
-            rect.top as f32 / 1_000_000.0,
-        ]
-    });
-    Some(VmShading {
-        kind,
-        matrix: data.matrix,
-        stops: data.stops.clone(),
-        extend: data.extend,
-        background: data.background,
-        bbox,
-    })
+        } => Some(VmShading {
+            kind: VmShadingKind::Radial {
+                start: *start,
+                start_radius: *start_radius,
+                end: *end,
+                end_radius: *end_radius,
+            },
+            matrix: data.matrix,
+            stops: data.stops.clone(),
+            extend: data.extend,
+            background: data.background,
+            bbox: data.bbox.as_ref().map(rect_to_points),
+        }),
+        ShadingKind::Sampled {
+            bounds,
+            clip,
+            background,
+            width,
+            height,
+            bottom_up,
+            pixels,
+        } => {
+            let pixels_len = (*width as usize)
+                .checked_mul(*height as usize)
+                .and_then(|count| count.checked_mul(4))?;
+            if *width == 0
+                || *height == 0
+                || pixels_len / 4 > SHADING_RASTER_MAX_PIXELS
+                || pixels.len() != pixels_len
+            {
+                return None;
+            }
+            let bounds = sampled_domain.unwrap_or_else(|| rect_to_points(bounds));
+            if !bounds.iter().all(|value| value.is_finite())
+                || bounds[0] == bounds[2]
+                || bounds[1] == bounds[3]
+                || !data.matrix.iter().all(|value| value.is_finite())
+            {
+                return None;
+            }
+            let bbox = clip.as_ref().map(rect_to_points);
+            if bbox.is_some_and(|bbox| !bbox.iter().all(|value| value.is_finite())) {
+                return None;
+            }
+            Some(VmShading {
+                kind: VmShadingKind::Raster {
+                    width: *width,
+                    height: *height,
+                    bottom_up: *bottom_up,
+                    bounds,
+                    pixels: Arc::from(pixels.as_slice()),
+                },
+                matrix: data.matrix,
+                stops: Vec::new(),
+                extend: data.extend,
+                background: data.background.or(*background),
+                bbox,
+            })
+        }
+    }
 }
 
 /// The resource dictionary categories needed by the lowering.
@@ -1259,29 +1314,33 @@ impl<'a, 'r> Builder<'a, 'r> {
         let Some(shading_type) = shading_type else {
             return PdfShadingResource::Unsupported("pdf shading has no ShadingType".to_string());
         };
-        if shading_type == 1 {
-            return PdfShadingResource::Unsupported(
-                "pdf sampled shading (ShadingType 1) is not lowered".to_string(),
-            );
-        }
-        if matches!(shading_type, 4..=7) {
-            return PdfShadingResource::Unsupported(format!(
-                "pdf mesh shading (ShadingType {shading_type}) is not lowered"
-            ));
-        }
-        if shading_type != 2 && shading_type != 3 {
+        if !(1..=7).contains(&shading_type) {
             return PdfShadingResource::Unsupported(format!(
                 "pdf shading type {shading_type} is not supported"
             ));
         }
         let Some(data) = crate::interp::parse_shading(self.document, dict, stream) else {
-            return PdfShadingResource::Unsupported(
-                "pdf shading dictionary could not be parsed".to_string(),
-            );
+            let reason = match shading_type {
+                1 => "pdf sampled shading (ShadingType 1) could not be parsed".to_string(),
+                4..=7 => {
+                    format!("pdf mesh shading (ShadingType {shading_type}) could not be parsed")
+                }
+                _ => "pdf shading dictionary could not be parsed".to_string(),
+            };
+            return PdfShadingResource::Unsupported(reason);
         };
-        let Some(shading) = vm_shading_from_data(&data) else {
+        let sampled_domain = if shading_type == 1 {
+            let values = dict
+                .get_opt(b"Domain")
+                .and_then(|object| crate::interp::numeric_array(self.document, object))
+                .unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
+            (values.len() >= 4).then(|| [values[0], values[2], values[1], values[3]])
+        } else {
+            None
+        };
+        let Some(shading) = vm_shading_from_data(&data, sampled_domain) else {
             return PdfShadingResource::Unsupported(
-                "pdf shading geometry is not axial or radial".to_string(),
+                "pdf shading raster is invalid or too large".to_string(),
             );
         };
         let id = self.next_shading_id;
