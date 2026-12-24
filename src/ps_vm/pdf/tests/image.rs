@@ -618,7 +618,7 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
             checkpoint_bytes[6],
             checkpoint_bytes[7]
         ]),
-        12
+        13
     );
     let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
@@ -628,7 +628,7 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 9);
+    assert_eq!(snapshot.as_bytes()[4], 10);
     let mut restored = Vm::<()>::default();
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -639,7 +639,7 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
     let content = PageContent::from_vm(&vm).expect("PSPC full");
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 11);
+    assert_eq!(bytes[4], 12);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     assert_eq!(decoded.images(), content.images());
     let mut restored = Vm::<()>::default();
@@ -1159,7 +1159,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
     assert_eq!(vm.run().expect("run ps image"), RunOutcome::Completed);
     let snapshot = vm.page_snapshot().expect("psps");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 9);
+    assert_eq!(snapshot.as_bytes()[4], 10);
     let mut restored = Vm::<()>::default();
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -1171,7 +1171,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
     assert_eq!(&bytes[..4], b"PSVC");
     assert_eq!(
         u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        12
+        13
     );
     let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode psvc");
     let mut restored = Vm::<()>::default();
@@ -1180,7 +1180,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
 
     let content = PageContent::from_vm(&vm).expect("pspc");
     let bytes = content.encode().expect("encode pspc");
-    assert_eq!(bytes[4], 11);
+    assert_eq!(bytes[4], 12);
     let decoded = PageContent::decode(&bytes).expect("decode pspc");
     let mut restored = Vm::<()>::default();
     decoded.restore_vm(&mut restored).expect("restore pspc");

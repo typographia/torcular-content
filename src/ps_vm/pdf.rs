@@ -13,20 +13,22 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use torcular_syntax::lopdf::content::{Content, Operation};
-use torcular_syntax::lopdf::{Dictionary, Object};
-
+use torcular_syntax::lopdf::Object;
 use torcular_syntax::{Document, ObjectId};
 
+#[cfg(test)]
+use super::pdf_resources::build_page_resources;
 use super::pdf_resources::{
-    build_page_resources, build_page_resources_with_annotations, inline_image_spec,
-    merged_page_resources, rasterizer_inline_image, resolve_inline_color_space, ExtGState,
-    PdfAnnotationAppearance, PdfColorSpace, PdfForm, PdfPatternResource, PdfResourceProvider,
-    PdfShadingResource, PdfType3Font,
+    build_page_resources_with_annotations, inline_image_spec, merged_page_resources,
+    rasterizer_inline_image, resolve_inline_color_space, ExtGState, PdfAnnotationAppearance,
+    PdfColorSpace, PdfForm, PdfPatternResource, PdfResourceProvider, PdfShadingResource,
+    PdfTilingPattern, PdfType3Font,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
-    blend_mode_code, compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec,
-    PageContent, VmMode, VmShading,
+    blend_mode_code, compile_program, parse_ps_program, ContextRegisters, FontMetrics,
+    HostCommandOpcode, ImageSpec, PageContent, StepOutcome, Vm, VmMode, VmPattern, VmShading,
+    VmTileCommand, VmTileStyle, TILE_PATTERN_MAX_COMMANDS,
 };
 use crate::Matrix;
 use torcular_display::ImageRasterizer;
@@ -529,11 +531,13 @@ struct LowerState {
     ctm: Matrix,
     stream_ctm: Matrix,
     shadings: BTreeMap<u32, VmShading>,
+    patterns: BTreeMap<u32, VmPattern>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     next_image_id: u32,
     form_depth: u8,
     type3_depth: u8,
+    in_pattern_cell: bool,
 }
 
 impl Default for LowerState {
@@ -546,11 +550,13 @@ impl Default for LowerState {
             ctm: Matrix::IDENTITY,
             stream_ctm: Matrix::IDENTITY,
             shadings: BTreeMap::new(),
+            patterns: BTreeMap::new(),
             fonts: Vec::new(),
             images: Vec::new(),
             next_image_id: 1,
             form_depth: 0,
             type3_depth: 0,
+            in_pattern_cell: false,
         }
     }
 }
@@ -573,6 +579,17 @@ impl LowerState {
             }
         } else {
             self.shadings.insert(id, shading.clone());
+        }
+        Ok(())
+    }
+
+    fn record_pattern(&mut self, id: u32, pattern: &VmPattern) -> Result<(), String> {
+        if let Some(existing) = self.patterns.get(&id) {
+            if existing != pattern {
+                return Err(format!("pdf tiling pattern id {id} is registered twice"));
+            }
+        } else {
+            self.patterns.insert(id, pattern.clone());
         }
         Ok(())
     }
@@ -727,6 +744,7 @@ impl LowerState {
             fonts: self.fonts,
             images: self.images,
             shadings: self.shadings.into_iter().collect(),
+            patterns: self.patterns.into_iter().collect(),
         }
     }
 
@@ -972,7 +990,7 @@ where
             } else {
                 state.fill_space.clone()
             };
-            if matches!(space, PdfColorSpace::Pattern { .. }) {
+            if let PdfColorSpace::Pattern { base } = &space {
                 if matches!(operator, "sc" | "SC") {
                     return Err(format!(
                         "pdf operator {operator:?} cannot select a pattern; use scn/SCN"
@@ -988,9 +1006,6 @@ where
                         "pdf operator {operator:?} with a Pattern colour space expects a pattern name"
                     ));
                 };
-                if !components.is_empty() {
-                    let _ = numbers(operator, components)?;
-                }
                 let name = std::str::from_utf8(name)
                     .map_err(|_| "pdf pattern name is not UTF-8".to_string())?;
                 let pattern = provider
@@ -1001,6 +1016,9 @@ where
                         return Err(format!("pdf Pattern resource {name:?}: {reason}"));
                     }
                     PdfPatternResource::Shading(pattern) => {
+                        if !components.is_empty() {
+                            let _ = numbers(operator, components)?;
+                        }
                         state.record_shading(pattern.shading.id, &pattern.shading.shading)?;
                         let combined = Matrix::new(
                             f64::from(pattern.matrix[0]),
@@ -1028,6 +1046,18 @@ where
                         } else {
                             "setfillshading\n"
                         });
+                    }
+                    PdfPatternResource::Tiling(pattern) => {
+                        lower_tiling_pattern(
+                            state,
+                            out,
+                            operator,
+                            stroke,
+                            base.as_deref(),
+                            name,
+                            components,
+                            &pattern,
+                        )?;
                     }
                 }
                 return Ok(());
@@ -1297,6 +1327,7 @@ struct LowerOutput {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    patterns: Vec<(u32, VmPattern)>,
 }
 
 fn lower_full<P>(
@@ -1542,419 +1573,236 @@ fn build_pdf_page_content(
         PageContent::from_page_program(compile_program(&tokens), context, mode)
             .with_fonts(fonts)
             .with_images(images)
-            .with_shadings(lowered.shadings),
+            .with_shadings(lowered.shadings)
+            .with_patterns(lowered.patterns),
     )
 }
+
+#[cold]
+fn tile_vm_error(error: impl std::fmt::Display) -> String {
+    format!("tiling pattern cell VM: {error}")
+}
+
+#[cold]
+fn tile_opcode_error(opcode: u16) -> String {
+    format!("tiling pattern cell emitted unknown opcode {opcode}")
+}
+
+fn lower_tiling_pattern(
+    state: &mut LowerState,
+    out: &mut String,
+    operator: &str,
+    stroke: bool,
+    base: Option<&PdfColorSpace>,
+    name: &str,
+    components: &[Object],
+    pattern: &PdfTilingPattern,
+) -> Result<(), String> {
+    if state.in_pattern_cell {
+        return Err("nested tiling patterns inside pattern cells are not supported".to_string());
+    }
+    if pattern.colored {
+        if !components.is_empty() {
+            let _ = numbers(operator, components)?;
+        }
+    } else {
+        let Some(base) = base else {
+            return Err(format!(
+                "pdf Pattern resource {name:?}: uncolored tiling pattern requires a /Pattern base colour space"
+            ));
+        };
+        let values = numbers(operator, components)?;
+        let (resolved, resolved_values) = base.resolve(&values)?;
+        if resolved_values.len() != resolved.components() {
+            return Err(format!(
+                "pdf operator {operator:?} resolved {} components, expected {}",
+                resolved_values.len(),
+                resolved.components()
+            ));
+        }
+        if !matches!(
+            resolved,
+            PdfColorSpace::Gray | PdfColorSpace::Rgb | PdfColorSpace::Cmyk
+        ) {
+            return Err("pdf tiling pattern tint colour space is not lowered".to_string());
+        }
+        write_color_operator(out, &resolved, &resolved_values, stroke);
+    }
+    let tile = capture_tiling_pattern(pattern)
+        .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
+    state.record_pattern(pattern.id, &tile)?;
+    let combined = Matrix::new(
+        f64::from(pattern.matrix[0]),
+        f64::from(pattern.matrix[1]),
+        f64::from(pattern.matrix[2]),
+        f64::from(pattern.matrix[3]),
+        f64::from(pattern.matrix[4]),
+        f64::from(pattern.matrix[5]),
+    )
+    .then(state.stream_ctm);
+    write_numbers(
+        out,
+        &[
+            pattern.id as f32,
+            combined.a as f32,
+            combined.b as f32,
+            combined.c as f32,
+            combined.d as f32,
+            combined.e as f32,
+            combined.f as f32,
+        ],
+    );
+    out.push_str(if stroke {
+        "setstrokepattern\n"
+    } else {
+        "setfillpattern\n"
+    });
+    Ok(())
+}
+
+fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, String> {
+    let mut cell_state = LowerState::default();
+    cell_state.in_pattern_cell = true;
+    let mut source = String::new();
+    source.push_str("gsave\n");
+    let [left, bottom, right, top] = pattern.bbox;
+    write_numbers(&mut source, &[left, bottom, right - left, top - bottom]);
+    source.push_str("rect clip newpath\n");
+    lower_operations(
+        &pattern.form.content,
+        &pattern.form.resources,
+        &mut cell_state,
+        &mut source,
+        None,
+    )?;
+    source.push_str("grestore\n");
+    if !cell_state.images.is_empty() {
+        return Err("inline images inside a tiling pattern cell are not supported".to_string());
+    }
+    let tokens =
+        parse_ps_program(&source).map_err(|error| format!("tiling pattern cell PS: {error}"))?;
+    let program = compile_program(&tokens);
+    let mut vm = Vm::<()>::default();
+    for (id, metrics) in &cell_state.fonts {
+        vm.define_font(*id, metrics.clone());
+    }
+    vm.push_compiled(program);
+    let mut commands = Vec::new();
+    let mut steps = 0u64;
+    loop {
+        let outcome = vm.step().map_err(tile_vm_error)?;
+        steps = steps.saturating_add(1);
+        if steps > 1_000_000 {
+            return Err("tiling pattern cell exceeded its step limit".to_string());
+        }
+        let emitted = vm.take_host_commands();
+        if !emitted.is_empty() {
+            let mut cached_style: Option<VmTileStyle> = None;
+            for command in emitted {
+                let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
+                    return Err(tile_opcode_error(command.opcode));
+                };
+                let needs_style = match opcode {
+                    HostCommandOpcode::MoveTo
+                    | HostCommandOpcode::LineTo
+                    | HostCommandOpcode::CurveTo
+                    | HostCommandOpcode::ClosePath
+                    | HostCommandOpcode::Rect
+                    | HostCommandOpcode::NewPath
+                    | HostCommandOpcode::SaveState
+                    | HostCommandOpcode::RestoreState => Some(false),
+                    HostCommandOpcode::Fill
+                    | HostCommandOpcode::Eofill
+                    | HostCommandOpcode::Stroke
+                    | HostCommandOpcode::Clip
+                    | HostCommandOpcode::Eoclip
+                    | HostCommandOpcode::ShowText
+                    | HostCommandOpcode::ShowTextWide
+                    | HostCommandOpcode::ShowImage => Some(true),
+                    HostCommandOpcode::BeginText
+                    | HostCommandOpcode::EndText
+                    | HostCommandOpcode::SetFont
+                    | HostCommandOpcode::SetTextMatrix
+                    | HostCommandOpcode::Concat
+                    | HostCommandOpcode::SetFillColorSpace
+                    | HostCommandOpcode::SetStrokeColorSpace
+                    | HostCommandOpcode::SetFillColor
+                    | HostCommandOpcode::SetStrokeColor
+                    | HostCommandOpcode::SetLineWidth
+                    | HostCommandOpcode::SetLineCap
+                    | HostCommandOpcode::SetLineJoin
+                    | HostCommandOpcode::SetMiterLimit
+                    | HostCommandOpcode::SetDash
+                    | HostCommandOpcode::SetFlat
+                    | HostCommandOpcode::SetStrokeAdjust
+                    | HostCommandOpcode::SetOverprint => None,
+                    HostCommandOpcode::ShowShading
+                    | HostCommandOpcode::SetFillShading
+                    | HostCommandOpcode::SetStrokeShading => {
+                        return Err(
+                            "shadings inside a tiling pattern cell are not supported".to_string()
+                        );
+                    }
+                    HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
+                        return Err("nested tiling patterns are not supported".to_string());
+                    }
+                    HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
+                        return Err(
+                            "page-device commands inside a tiling pattern cell are not supported"
+                                .to_string(),
+                        );
+                    }
+                };
+                let Some(needs_style) = needs_style else {
+                    continue;
+                };
+                let style = if needs_style {
+                    Some(
+                        cached_style
+                            .get_or_insert_with(|| vm.tile_style_snapshot())
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                commands.push(VmTileCommand {
+                    opcode: opcode as u16,
+                    args: command.args,
+                    style,
+                });
+                if commands.len() > TILE_PATTERN_MAX_COMMANDS {
+                    return Err("tiling pattern cell has too many commands".to_string());
+                }
+            }
+        }
+        match outcome {
+            StepOutcome::Executed => {}
+            StepOutcome::Completed => break,
+            StepOutcome::PageBoundary => {
+                return Err("showpage inside a tiling pattern cell is not supported".to_string())
+            }
+            StepOutcome::Breakpoint => {
+                return Err("tiling pattern cell stopped at a breakpoint".to_string())
+            }
+        }
+    }
+    Ok(VmPattern {
+        matrix: pattern.matrix,
+        bbox: pattern.bbox,
+        x_step: pattern.x_step,
+        y_step: pattern.y_step,
+        colored: pattern.colored,
+        commands,
+    })
+}
+
+pub(crate) mod annotations;
+pub(crate) use annotations::{
+    annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
+    annotation_need_appearances, annotation_needs_generated_appearance,
+    annotation_normal_appearance_stream, annotation_rect, annotation_stream_matrix, find_font_dict,
+    page_rotation, transform_annotation_bbox,
+};
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) fn find_font_dict<'a>(
-    document: &'a Document,
-    dicts: &[&'a Dictionary],
-    name: &[u8],
-) -> Option<&'a Dictionary> {
-    for dict in dicts {
-        let Ok(fonts_object) = dict.get_deref(b"Font", document) else {
-            continue;
-        };
-        let Ok(fonts) = fonts_object.as_dict() else {
-            continue;
-        };
-        let Some(entry) = fonts.get_opt(name) else {
-            continue;
-        };
-        if let Ok(dict) = document
-            .dereference(entry)
-            .map(|(_, object)| object)
-            .unwrap_or(entry)
-            .as_dict()
-        {
-            return Some(dict);
-        }
-    }
-    None
-}
-
-pub(crate) fn annotation_need_appearances(document: &Document) -> bool {
-    document
-        .catalog()
-        .ok()
-        .and_then(|catalog| catalog.get_deref(b"AcroForm", document).ok())
-        .and_then(|object| object.as_dict().ok())
-        .and_then(|acroform| acroform.get_opt(b"NeedAppearances"))
-        .and_then(|object| object.as_bool().ok())
-        .unwrap_or(false)
-}
-
-pub(crate) fn annotation_rect(
-    document: &Document,
-    annotation: &Dictionary,
-) -> Option<torcular_layout::Rect> {
-    let array = annotation
-        .get_deref(b"Rect", document)
-        .ok()?
-        .as_array()
-        .ok()?;
-    let values = array
-        .iter()
-        .filter_map(|value| {
-            document
-                .dereference(value)
-                .ok()
-                .and_then(|(_, value)| value.as_float().ok())
-        })
-        .collect::<Vec<_>>();
-    if values.len() != 4 {
-        return None;
-    }
-    let left = f64::from(values[0].min(values[2]));
-    let bottom = f64::from(values[1].min(values[3]));
-    let right = f64::from(values[0].max(values[2]));
-    let top = f64::from(values[1].max(values[3]));
-    Some(torcular_layout::Rect::new(
-        crate::to_micro(left),
-        crate::to_micro(bottom),
-        crate::to_micro(right),
-        crate::to_micro(top),
-    ))
-}
-
-pub(crate) fn annotation_bbox(
-    document: &Document,
-    stream: &torcular_syntax::lopdf::Stream,
-) -> Option<[f32; 4]> {
-    let values = stream
-        .dict
-        .get_deref(b"BBox", document)
-        .ok()?
-        .as_array()
-        .ok()?;
-    if values.len() != 4 {
-        return None;
-    }
-    let mut bbox = [0.0f32; 4];
-    for (slot, value) in bbox.iter_mut().zip(values.iter()) {
-        *slot = document
-            .dereference(value)
-            .ok()
-            .and_then(|(_, value)| value.as_float().ok())?;
-    }
-    Some(bbox)
-}
-
-pub(crate) fn annotation_stream_matrix(
-    document: &Document,
-    stream: &torcular_syntax::lopdf::Stream,
-) -> Option<[f32; 6]> {
-    let values = stream
-        .dict
-        .get_deref(b"Matrix", document)
-        .ok()?
-        .as_array()
-        .ok()?;
-    if values.len() != 6 {
-        return None;
-    }
-    let mut matrix = [0.0f32; 6];
-    for (slot, value) in matrix.iter_mut().zip(values.iter()) {
-        *slot = document
-            .dereference(value)
-            .ok()
-            .and_then(|(_, value)| value.as_float().ok())?;
-    }
-    Some(matrix)
-}
-
-pub(crate) fn page_rotation(document: &Document, page_id: ObjectId) -> i32 {
-    let mut current = Some(page_id);
-    let mut depth = 0;
-    while let Some(id) = current {
-        if depth > 64 {
-            break;
-        }
-        depth += 1;
-        let Ok(page) = document.get_dictionary(id) else {
-            break;
-        };
-        if let Ok(rotate) = page.get_deref(b"Rotate", document) {
-            if let Ok(value) = rotate.as_i64() {
-                let normalized = value.rem_euclid(360);
-                return if normalized % 90 == 0 {
-                    normalized as i32
-                } else {
-                    0
-                };
-            }
-        }
-        current = page
-            .get_opt(b"Parent")
-            .and_then(|object| object.as_reference().ok());
-    }
-    0
-}
-
-pub(crate) fn transform_annotation_bbox(
-    bbox: torcular_layout::Rect,
-    matrix: crate::Matrix,
-) -> torcular_layout::Rect {
-    let corners = [
-        matrix.apply(torcular_layout::Point::new(bbox.left, bbox.bottom)),
-        matrix.apply(torcular_layout::Point::new(bbox.left, bbox.top)),
-        matrix.apply(torcular_layout::Point::new(bbox.right, bbox.bottom)),
-        matrix.apply(torcular_layout::Point::new(bbox.right, bbox.top)),
-    ];
-    let mut left = f64::INFINITY;
-    let mut bottom = f64::INFINITY;
-    let mut right = f64::NEG_INFINITY;
-    let mut top = f64::NEG_INFINITY;
-    for (x, y) in corners {
-        left = left.min(x);
-        bottom = bottom.min(y);
-        right = right.max(x);
-        top = top.max(y);
-    }
-    torcular_layout::Rect::new(
-        crate::round_to_i64(left),
-        crate::round_to_i64(bottom),
-        crate::round_to_i64(right),
-        crate::round_to_i64(top),
-    )
-}
-
-fn annotation_field_type<'a>(
-    document: &'a Document,
-    annotation: &'a Dictionary,
-) -> Option<&'a [u8]> {
-    let mut current = Some(annotation);
-    for _ in 0..32 {
-        let dict = current?;
-        if let Some(name) = dict.get_opt(b"FT").and_then(|object| object.as_name().ok()) {
-            return Some(name);
-        }
-        current = dict
-            .get_deref(b"Parent", document)
-            .ok()
-            .and_then(|object| object.as_dict().ok());
-    }
-    None
-}
-
-pub(crate) fn annotation_has_generated_widget(
-    document: &Document,
-    annotation: &Dictionary,
-) -> bool {
-    annotation_field_type(document, annotation).is_some_and(|field_type| {
-        field_type == b"Tx" || field_type == b"Btn" || field_type == b"Ch"
-    })
-}
-
-pub(crate) fn annotation_needs_generated_appearance(
-    document: &Document,
-    annotation: &Dictionary,
-) -> bool {
-    if annotation_has_generated_widget(document, annotation) {
-        return true;
-    }
-    let subtype = annotation
-        .get_opt(b"Subtype")
-        .and_then(|object| object.as_name().ok());
-    subtype.is_some_and(|subtype| {
-        subtype == b"Text"
-            || subtype == b"FreeText"
-            || subtype == b"Ink"
-            || subtype == b"Redact"
-            || subtype == b"Highlight"
-            || subtype == b"Underline"
-            || subtype == b"Squiggly"
-            || subtype == b"StrikeOut"
-            || subtype == b"Square"
-            || subtype == b"Circle"
-    })
-}
-
-fn annotation_appearance_state(document: &Document, annotation: &Dictionary) -> Option<Vec<u8>> {
-    if let Some(name) = annotation
-        .get_opt(b"AS")
-        .and_then(|object| object.as_name().ok())
-    {
-        if !name.is_empty() {
-            return Some(name.to_vec());
-        }
-    }
-    let mut current = Some(annotation);
-    for _ in 0..8 {
-        let Some(dict) = current else {
-            break;
-        };
-        match dict.get(b"V") {
-            Ok(Object::Name(name)) if !name.is_empty() => return Some(name.to_vec()),
-            Ok(Object::String(bytes, _)) if !bytes.is_empty() => return Some(bytes.to_vec()),
-            _ => {}
-        }
-        current = dict
-            .get_deref(b"Parent", document)
-            .ok()
-            .and_then(|object| object.as_dict().ok());
-    }
-    None
-}
-
-fn annotation_deref_stream<'a>(
-    document: &'a Document,
-    object: &'a Object,
-) -> Option<&'a torcular_syntax::lopdf::Stream> {
-    match object {
-        Object::Stream(stream) => Some(stream),
-        Object::Reference(id) => document.get_object(*id).and_then(Object::as_stream).ok(),
-        _ => None,
-    }
-}
-
-pub(crate) fn annotation_normal_appearance_stream<'a>(
-    document: &'a Document,
-    annotation: &'a Dictionary,
-) -> Option<&'a torcular_syntax::lopdf::Stream> {
-    let appearance = annotation.get_deref(b"AP", document).ok()?.as_dict().ok()?;
-    let normal = appearance.get_deref(b"N", document).ok()?;
-    match normal {
-        Object::Dictionary(states) => match annotation_appearance_state(document, annotation) {
-            Some(state) => states
-                .get(state.as_slice())
-                .ok()
-                .and_then(|value| annotation_deref_stream(document, value)),
-            None => states
-                .get_opt(b"Off")
-                .and_then(|value| annotation_deref_stream(document, value))
-                .or_else(|| {
-                    states
-                        .iter()
-                        .find_map(|(_, value)| annotation_deref_stream(document, value))
-                }),
-        },
-        _ => annotation_deref_stream(document, normal),
-    }
-}
-
-pub(crate) fn annotation_hidden_by_oc(
-    document: &Document,
-    annotation: &Dictionary,
-    states: &BTreeMap<ObjectId, bool>,
-    hidden_names: &std::collections::BTreeSet<Vec<u8>>,
-) -> bool {
-    let Some(object) = annotation.get_opt(b"OC") else {
-        return false;
-    };
-    !annotation_oc_visible(document, object, states, hidden_names, 0)
-}
-
-fn annotation_oc_visible(
-    document: &Document,
-    object: &Object,
-    states: &BTreeMap<ObjectId, bool>,
-    hidden_names: &std::collections::BTreeSet<Vec<u8>>,
-    level: usize,
-) -> bool {
-    if level > 32 {
-        return true;
-    }
-    if let Object::Array(array) = object {
-        return annotation_ve_visible(document, array, states, hidden_names, level + 1);
-    }
-    let id = object.as_reference().ok();
-    let resolved = match object {
-        Object::Reference(_) => document.dereference(object).ok().map(|(_, value)| value),
-        other => Some(other),
-    };
-    let Some(resolved) = resolved else {
-        return true;
-    };
-    let Ok(dict) = resolved.as_dict() else {
-        return true;
-    };
-    let node_type = dict
-        .get_opt(b"Type")
-        .and_then(|object| object.as_name().ok());
-    if node_type == Some(b"OCMD") {
-        if let Some(expression) = dict
-            .get_opt(b"VE")
-            .and_then(|object| object.as_array().ok())
-        {
-            return annotation_ve_visible(document, expression, states, hidden_names, level + 1);
-        }
-        let policy = dict
-            .get_opt(b"P")
-            .and_then(|object| object.as_name().ok())
-            .unwrap_or(b"AnyOn");
-        let member_states = dict
-            .get_opt(b"OCGs")
-            .and_then(|object| object.as_array().ok())
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(|object| object.as_reference().ok())
-                    .map(|member| states.get(&member).copied().unwrap_or(true))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if member_states.is_empty() {
-            return true;
-        }
-        let any_on = member_states.iter().any(|on| *on);
-        let all_on = member_states.iter().all(|on| *on);
-        return match policy {
-            b"AllOn" => all_on,
-            b"AnyOff" => member_states.iter().any(|on| !*on),
-            b"AllOff" => member_states.iter().all(|on| !*on),
-            _ => any_on,
-        };
-    }
-    if let Some(id) = id {
-        if let Some(visible) = states.get(&id) {
-            return *visible;
-        }
-    }
-    if let Some(name) = dict
-        .get_opt(b"Name")
-        .and_then(|object| object.as_str().ok())
-    {
-        if hidden_names.contains(name) {
-            return false;
-        }
-    }
-    true
-}
-
-fn annotation_ve_visible(
-    document: &Document,
-    expression: &[Object],
-    states: &BTreeMap<ObjectId, bool>,
-    hidden_names: &std::collections::BTreeSet<Vec<u8>>,
-    level: usize,
-) -> bool {
-    if level > 32 {
-        return false;
-    }
-    let Some(operator) = expression.first().and_then(|object| object.as_name().ok()) else {
-        return false;
-    };
-    if operator == b"Not" {
-        return expression
-            .get(1)
-            .map(|item| !annotation_oc_visible(document, item, states, hidden_names, level + 1))
-            .unwrap_or(false);
-    }
-    if operator != b"Or" && operator != b"And" {
-        return false;
-    }
-    let mut value = None;
-    for item in &expression[1..] {
-        let visible = annotation_oc_visible(document, item, states, hidden_names, level + 1);
-        value = Some(match value {
-            None => visible,
-            Some(current) if operator == b"Or" => current || visible,
-            Some(current) => current && visible,
-        });
-    }
-    value.unwrap_or(false)
-}

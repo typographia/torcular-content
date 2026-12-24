@@ -10,7 +10,7 @@
 //! registers.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -681,10 +681,12 @@ pub enum HostCommandOpcode {
     SetFillShading,
     SetStrokeShading,
     ShowTextWide,
+    SetFillPattern,
+    SetStrokePattern,
 }
 
 impl HostCommandOpcode {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::MoveTo,
         Self::LineTo,
         Self::CurveTo,
@@ -723,6 +725,8 @@ impl HostCommandOpcode {
         Self::SetFillShading,
         Self::SetStrokeShading,
         Self::ShowTextWide,
+        Self::SetFillPattern,
+        Self::SetStrokePattern,
     ];
 
     pub fn from_u16(value: u16) -> Option<Self> {
@@ -765,6 +769,8 @@ impl HostCommandOpcode {
             35 => Self::SetFillShading,
             36 => Self::SetStrokeShading,
             37 => Self::ShowTextWide,
+            38 => Self::SetFillPattern,
+            39 => Self::SetStrokePattern,
             _ => return None,
         })
     }
@@ -809,6 +815,8 @@ impl HostCommandOpcode {
             Self::SetFillShading => "set_fill_shading",
             Self::SetStrokeShading => "set_stroke_shading",
             Self::ShowTextWide => "show_text_wide",
+            Self::SetFillPattern => "set_fill_pattern",
+            Self::SetStrokePattern => "set_stroke_pattern",
         }
     }
 }
@@ -1805,6 +1813,7 @@ pub struct VmCheckpoint<G = ()> {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    patterns: Vec<(u32, VmPattern)>,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -1844,6 +1853,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             fonts: self.fonts.clone(),
             images: self.images.clone(),
             shadings: self.shadings.clone(),
+            patterns: self.patterns.clone(),
             files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -1937,6 +1947,11 @@ impl<G: Clone> VmCheckpoint<G> {
                     std::mem::size_of::<(u32, VmShading)>()
                         + shading.stops.len() * std::mem::size_of::<(f32, [f32; 4])>()
                 })
+                .sum::<usize>()
+            + self
+                .patterns
+                .iter()
+                .map(|(_, pattern)| pattern.estimated_bytes())
                 .sum::<usize>()
             + self.files.estimated_bytes()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
@@ -2216,7 +2231,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v12/v9/v11 layouts.
+    /// width table in the current v13/v10/v12 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -2488,6 +2503,61 @@ pub struct VmShading {
     pub bbox: Option<[f32; 4]>,
 }
 
+/// Upper bound on painted commands retained inside one tiling-pattern cell.
+pub(crate) const TILE_PATTERN_MAX_COMMANDS: usize = 65_536;
+
+/// Graphics state attached to a tiling-pattern cell paint command.  The field
+/// layout mirrors the JS render-bridge state snapshot so the Canvas2D tile
+/// renderer can consume serialized commands directly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VmTileStyle {
+    pub ctm: [f32; 6],
+    pub fill: [f32; 8],
+    pub stroke: [f32; 8],
+    pub line_width: f32,
+    pub miter_limit: f32,
+    pub line_cap: f32,
+    pub line_join: f32,
+    pub dash_phase: f32,
+    pub dash_count: u8,
+    pub dash: [f32; 8],
+    pub fill_alpha: f32,
+    pub stroke_alpha: f32,
+    pub blend_mode: f32,
+    pub text: [f32; 13],
+}
+
+/// One host command of a tiling-pattern cell.  Path construction and
+/// save/restore carry no style; paint, clip, text and image commands carry the
+/// register snapshot captured at the VM instruction that emitted them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VmTileCommand {
+    pub opcode: u16,
+    pub args: [f32; 8],
+    pub style: Option<VmTileStyle>,
+}
+
+/// A `/PatternType 1` tiling pattern lowered for the VM host: the cell's
+/// paint commands are in pattern space, and `matrix` is the pattern `/Matrix`
+/// that maps pattern space to the content stream's starting user space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VmPattern {
+    pub matrix: [f32; 6],
+    pub bbox: [f32; 4],
+    pub x_step: f32,
+    pub y_step: f32,
+    pub colored: bool,
+    pub commands: Vec<VmTileCommand>,
+}
+
+impl VmPattern {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.commands.len()
+                * (std::mem::size_of::<VmTileCommand>() + std::mem::size_of::<VmTileStyle>())
+    }
+}
+
 /// Explicit PostScript-style VM.  `G` is the host graphics/device state that
 /// travels with every checkpoint (Type 4 uses `()`).
 #[derive(Clone, Debug)]
@@ -2511,6 +2581,7 @@ pub struct Vm<G = ()> {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    patterns: Vec<(u32, VmPattern)>,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -2561,6 +2632,7 @@ impl<G: Clone> Vm<G> {
             fonts: Vec::new(),
             images: Vec::new(),
             shadings: Vec::new(),
+            patterns: Vec::new(),
             files: FileTable::new(),
             pages_emitted: 0,
             step_limit: 10_000_000,
@@ -2867,6 +2939,46 @@ impl<G: Clone> Vm<G> {
 
     pub(crate) fn restore_shadings(&mut self, shadings: Vec<(u32, VmShading)>) {
         self.shadings = shadings;
+    }
+
+    pub fn define_pattern(&mut self, pattern_id: u32, pattern: VmPattern) {
+        match self
+            .patterns
+            .binary_search_by_key(&pattern_id, |(id, _)| *id)
+        {
+            Ok(index) => self.patterns[index].1 = pattern,
+            Err(index) => self.patterns.insert(index, (pattern_id, pattern)),
+        }
+    }
+
+    pub fn remove_pattern(&mut self, pattern_id: u32) {
+        if let Ok(index) = self
+            .patterns
+            .binary_search_by_key(&pattern_id, |(id, _)| *id)
+        {
+            self.patterns.remove(index);
+        }
+    }
+
+    #[must_use]
+    pub fn pattern_spec(&self, pattern_id: u32) -> Option<&VmPattern> {
+        self.patterns
+            .binary_search_by_key(&pattern_id, |(id, _)| *id)
+            .ok()
+            .map(|index| &self.patterns[index].1)
+    }
+
+    #[must_use]
+    pub fn patterns(&self) -> &[(u32, VmPattern)] {
+        &self.patterns
+    }
+
+    pub fn clear_patterns(&mut self) {
+        self.patterns.clear();
+    }
+
+    pub(crate) fn restore_patterns(&mut self, patterns: Vec<(u32, VmPattern)>) {
+        self.patterns = patterns;
     }
 
     /// Registers or replaces a sandboxed virtual file.  PostScript `file`
@@ -3242,6 +3354,7 @@ impl<G: Clone> Vm<G> {
             fonts: self.fonts.clone(),
             images: self.images.clone(),
             shadings: self.shadings.clone(),
+            patterns: self.patterns.clone(),
             files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -3272,6 +3385,7 @@ impl<G: Clone> Vm<G> {
         self.fonts = checkpoint.fonts;
         self.images = checkpoint.images;
         self.shadings = checkpoint.shadings;
+        self.patterns = checkpoint.patterns;
         self.files = checkpoint.files;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
@@ -3629,6 +3743,12 @@ impl<G: Clone> Vm<G> {
         }
         if name == "setstrokeshading" {
             return self.execute_set_shading_pattern(false);
+        }
+        if name == "setfillpattern" {
+            return self.execute_set_pattern(true);
+        }
+        if name == "setstrokepattern" {
+            return self.execute_set_pattern(false);
         }
         if name == "image" {
             return self.execute_image();
@@ -4076,6 +4196,101 @@ impl<G: Clone> Vm<G> {
             &[shading_id as f32, a, b, c, d, e, f, 0.0],
         )?;
         Ok(false)
+    }
+
+    fn execute_set_pattern(&mut self, fill: bool) -> Result<bool, VmError> {
+        let operator = if fill {
+            "setfillpattern"
+        } else {
+            "setstrokepattern"
+        };
+        let f = self.pop_number(operator)?;
+        let e = self.pop_number(operator)?;
+        let d = self.pop_number(operator)?;
+        let c = self.pop_number(operator)?;
+        let b = self.pop_number(operator)?;
+        let a = self.pop_number(operator)?;
+        let pattern_id = self.pop_number(operator)?.max(0.0).trunc() as u32;
+        let opcode = if fill {
+            HostCommandOpcode::SetFillPattern
+        } else {
+            HostCommandOpcode::SetStrokePattern
+        };
+        self.emit_host_command(opcode, &[pattern_id as f32, a, b, c, d, e, f, 1.0])?;
+        Ok(false)
+    }
+
+    /// Captures the graphics-state subset a tiling-pattern cell needs at the
+    /// current instruction.  The serialized command list uses the same field
+    /// names as the JS render bridge state snapshot.
+    pub(crate) fn tile_style_snapshot(&self) -> VmTileStyle {
+        let context = |register: ContextRegister| self.read_context(register);
+        let host = |register: HostRegister| self.read_host(register);
+        let dash_count = host(HostRegister::DashCount).max(0.0).min(8.0) as u8;
+        VmTileStyle {
+            ctm: [
+                context(ContextRegister::MatrixA),
+                context(ContextRegister::MatrixB),
+                context(ContextRegister::MatrixC),
+                context(ContextRegister::MatrixD),
+                context(ContextRegister::MatrixE),
+                context(ContextRegister::MatrixF),
+            ],
+            fill: [
+                context(ContextRegister::FillRed),
+                context(ContextRegister::FillGreen),
+                context(ContextRegister::FillBlue),
+                host(HostRegister::FillColorSpace),
+                host(HostRegister::FillCyan),
+                host(HostRegister::FillMagenta),
+                host(HostRegister::FillYellow),
+                host(HostRegister::FillBlack),
+            ],
+            stroke: [
+                context(ContextRegister::StrokeRed),
+                context(ContextRegister::StrokeGreen),
+                context(ContextRegister::StrokeBlue),
+                host(HostRegister::StrokeColorSpace),
+                host(HostRegister::StrokeCyan),
+                host(HostRegister::StrokeMagenta),
+                host(HostRegister::StrokeYellow),
+                host(HostRegister::StrokeBlack),
+            ],
+            line_width: context(ContextRegister::LineWidth),
+            miter_limit: context(ContextRegister::MiterLimit),
+            line_cap: host(HostRegister::LineCap),
+            line_join: host(HostRegister::LineJoin),
+            dash_phase: context(ContextRegister::DashPhase),
+            dash_count,
+            dash: [
+                host(HostRegister::Dash0),
+                host(HostRegister::Dash1),
+                host(HostRegister::Dash2),
+                host(HostRegister::Dash3),
+                host(HostRegister::Dash4),
+                host(HostRegister::Dash5),
+                host(HostRegister::Dash6),
+                host(HostRegister::Dash7),
+            ],
+            fill_alpha: context(ContextRegister::FillAlpha),
+            stroke_alpha: context(ContextRegister::StrokeAlpha),
+            blend_mode: host(HostRegister::BlendMode),
+            text: [
+                host(HostRegister::TextFont),
+                host(HostRegister::TextSize),
+                host(HostRegister::TextRenderMode),
+                host(HostRegister::TextCharSpacing),
+                host(HostRegister::TextWordSpacing),
+                host(HostRegister::TextHorizontalScale),
+                host(HostRegister::TextRise),
+                host(HostRegister::TextMatrixA),
+                host(HostRegister::TextMatrixB),
+                host(HostRegister::TextMatrixC),
+                host(HostRegister::TextMatrixD),
+                host(HostRegister::TextMatrixE),
+                host(HostRegister::TextMatrixF),
+            ],
+        }
     }
 
     fn execute_set_shading_pattern(&mut self, fill: bool) -> Result<bool, VmError> {
@@ -6642,8 +6857,262 @@ fn get_shading(reader: &mut CpReader<'_>) -> Result<VmShading, CheckpointError> 
     })
 }
 
+fn put_tile_style(style: &VmTileStyle, out: &mut Vec<u8>) {
+    for value in style.ctm {
+        put_u32(out, value.to_bits());
+    }
+    for value in style.fill {
+        put_u32(out, value.to_bits());
+    }
+    for value in style.stroke {
+        put_u32(out, value.to_bits());
+    }
+    for value in [
+        style.line_width,
+        style.miter_limit,
+        style.line_cap,
+        style.line_join,
+        style.dash_phase,
+    ] {
+        put_u32(out, value.to_bits());
+    }
+    out.push(style.dash_count);
+    for value in style.dash {
+        put_u32(out, value.to_bits());
+    }
+    for value in [style.fill_alpha, style.stroke_alpha, style.blend_mode] {
+        put_u32(out, value.to_bits());
+    }
+    for value in style.text {
+        put_u32(out, value.to_bits());
+    }
+}
+
+fn read_finite_f32(reader: &mut CpReader<'_>) -> Result<f32, CheckpointError> {
+    let value = f32::from_bits(reader.u32()?);
+    if !value.is_finite() {
+        return Err(CheckpointError(
+            "tiling pattern style has a non-finite value".to_string(),
+        ));
+    }
+    Ok(value)
+}
+
+fn get_tile_style(reader: &mut CpReader<'_>) -> Result<VmTileStyle, CheckpointError> {
+    let mut ctm = [0.0f32; 6];
+    for value in &mut ctm {
+        *value = read_finite_f32(reader)?;
+    }
+    let mut fill = [0.0f32; 8];
+    for value in &mut fill {
+        *value = read_finite_f32(reader)?;
+    }
+    let mut stroke = [0.0f32; 8];
+    for value in &mut stroke {
+        *value = read_finite_f32(reader)?;
+    }
+    let line_width = read_finite_f32(reader)?;
+    let miter_limit = read_finite_f32(reader)?;
+    let line_cap = read_finite_f32(reader)?;
+    let line_join = read_finite_f32(reader)?;
+    let dash_phase = read_finite_f32(reader)?;
+    let dash_count = reader.u8()?;
+    if usize::from(dash_count) > 8 {
+        return Err(CheckpointError(
+            "tiling pattern dash count is invalid".to_string(),
+        ));
+    }
+    let mut dash = [0.0f32; 8];
+    for value in &mut dash {
+        *value = read_finite_f32(reader)?;
+    }
+    let fill_alpha = read_finite_f32(reader)?;
+    let stroke_alpha = read_finite_f32(reader)?;
+    let blend_mode = read_finite_f32(reader)?;
+    let mut text = [0.0f32; 13];
+    for value in &mut text {
+        *value = read_finite_f32(reader)?;
+    }
+    Ok(VmTileStyle {
+        ctm,
+        fill,
+        stroke,
+        line_width,
+        miter_limit,
+        line_cap,
+        line_join,
+        dash_phase,
+        dash_count,
+        dash,
+        fill_alpha,
+        stroke_alpha,
+        blend_mode,
+        text,
+    })
+}
+
+fn tile_command_style_kind(opcode: u16) -> Option<bool> {
+    match opcode {
+        0..=5 | 20 | 21 => Some(false),
+        6 | 7 | 8 | 9 | 12 | 13 | 19 | 37 => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn put_pattern(pattern: &VmPattern, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
+    if !pattern.matrix.iter().all(|value| value.is_finite())
+        || !pattern.bbox.iter().all(|value| value.is_finite())
+        || !pattern.x_step.is_finite()
+        || !pattern.y_step.is_finite()
+        || pattern.x_step <= 0.0
+        || pattern.y_step <= 0.0
+        || pattern.bbox[2] <= pattern.bbox[0]
+        || pattern.bbox[3] <= pattern.bbox[1]
+    {
+        return Err(CheckpointError(
+            "tiling pattern geometry is invalid".to_string(),
+        ));
+    }
+    for value in pattern.matrix {
+        put_u32(out, value.to_bits());
+    }
+    for value in pattern.bbox {
+        put_u32(out, value.to_bits());
+    }
+    put_u32(out, pattern.x_step.to_bits());
+    put_u32(out, pattern.y_step.to_bits());
+    out.push(u8::from(pattern.colored));
+    put_var_len(out, pattern.commands.len())?;
+    for command in &pattern.commands {
+        let Some(expects_style) = tile_command_style_kind(command.opcode) else {
+            return Err(CheckpointError(format!(
+                "tiling pattern command opcode {} is invalid",
+                command.opcode
+            )));
+        };
+        if expects_style != command.style.is_some() {
+            return Err(CheckpointError(
+                "tiling pattern command style presence is invalid".to_string(),
+            ));
+        }
+        if !command.args.iter().all(|value| value.is_finite()) {
+            return Err(CheckpointError(
+                "tiling pattern command argument is not finite".to_string(),
+            ));
+        }
+        put_u32(out, u32::from(command.opcode));
+        for value in command.args {
+            put_u32(out, value.to_bits());
+        }
+        if let Some(style) = &command.style {
+            let finite = style.ctm.iter().all(|value| value.is_finite())
+                && style.fill.iter().all(|value| value.is_finite())
+                && style.stroke.iter().all(|value| value.is_finite())
+                && style.line_width.is_finite()
+                && style.miter_limit.is_finite()
+                && style.line_cap.is_finite()
+                && style.line_join.is_finite()
+                && style.dash_phase.is_finite()
+                && style.dash_count <= 8
+                && style.dash.iter().all(|value| value.is_finite())
+                && style.fill_alpha.is_finite()
+                && style.stroke_alpha.is_finite()
+                && style.blend_mode.is_finite()
+                && style.text.iter().all(|value| value.is_finite());
+            if !finite {
+                return Err(CheckpointError(
+                    "tiling pattern style is invalid".to_string(),
+                ));
+            }
+            put_tile_style(style, out);
+        }
+    }
+    Ok(())
+}
+
+fn get_pattern(reader: &mut CpReader<'_>) -> Result<VmPattern, CheckpointError> {
+    let mut matrix = [0.0f32; 6];
+    for value in &mut matrix {
+        *value = f32::from_bits(reader.u32()?);
+    }
+    let mut bbox = [0.0f32; 4];
+    for value in &mut bbox {
+        *value = f32::from_bits(reader.u32()?);
+    }
+    let x_step = f32::from_bits(reader.u32()?);
+    let y_step = f32::from_bits(reader.u32()?);
+    if !matrix.iter().all(|value| value.is_finite())
+        || !bbox.iter().all(|value| value.is_finite())
+        || !x_step.is_finite()
+        || !y_step.is_finite()
+        || x_step <= 0.0
+        || y_step <= 0.0
+        || bbox[2] <= bbox[0]
+        || bbox[3] <= bbox[1]
+    {
+        return Err(CheckpointError(
+            "tiling pattern geometry is invalid".to_string(),
+        ));
+    }
+    let colored = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(CheckpointError(
+                "tiling pattern paint type is invalid".to_string(),
+            ))
+        }
+    };
+    let command_count = reader.var_len()?;
+    if command_count > TILE_PATTERN_MAX_COMMANDS
+        || command_count > reader.bytes.len().saturating_sub(reader.pos)
+    {
+        return Err(CheckpointError(
+            "tiling pattern command table is invalid".to_string(),
+        ));
+    }
+    let mut commands = Vec::with_capacity(command_count.min(1024));
+    for _ in 0..command_count {
+        let opcode = u16::try_from(reader.u32()?)
+            .map_err(|_| CheckpointError("tiling pattern opcode overflow".to_string()))?;
+        let Some(expects_style) = tile_command_style_kind(opcode) else {
+            return Err(CheckpointError(format!(
+                "tiling pattern command opcode {opcode} is invalid"
+            )));
+        };
+        let mut args = [0.0f32; 8];
+        for value in &mut args {
+            let number = f32::from_bits(reader.u32()?);
+            if !number.is_finite() {
+                return Err(CheckpointError(
+                    "tiling pattern command argument is not finite".to_string(),
+                ));
+            }
+            *value = number;
+        }
+        let style = if expects_style {
+            Some(get_tile_style(reader)?)
+        } else {
+            None
+        };
+        commands.push(VmTileCommand {
+            opcode,
+            args,
+            style,
+        });
+    }
+    Ok(VmPattern {
+        matrix,
+        bbox,
+        x_step,
+        y_step,
+        colored,
+        commands,
+    })
+}
+
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v12, PSPS v9 and PSPC v11.
+/// in PSVC v13, PSPS v10 and PSPC v12.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -6877,8 +7346,8 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v12 adds the sandboxed virtual file table and open-handle state.
-const CHECKPOINT_VERSION: u32 = 12;
+/// PSVC v13 adds the tiling-pattern table and cell command snapshots.
+const CHECKPOINT_VERSION: u32 = 13;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -6928,6 +7397,11 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
         for (id, shading) in &self.shadings {
             put_u32(&mut out, *id);
             put_shading(shading, &mut out)?;
+        }
+        put_u32(&mut out, self.patterns.len() as u32);
+        for (id, pattern) in &self.patterns {
+            put_u32(&mut out, *id);
+            put_pattern(pattern, &mut out)?;
         }
         put_file_table(&self.files, &mut out)?;
         put_bytes(&mut out, &self.program.encode()?)?;
@@ -7057,6 +7531,17 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             let id = reader.u32()?;
             shadings.push((id, get_shading(&mut reader)?));
         }
+        let pattern_count = reader.u32()? as usize;
+        if pattern_count > bytes.len() {
+            return Err(CheckpointError(
+                "checkpoint tiling pattern table is invalid".to_string(),
+            ));
+        }
+        let mut patterns = Vec::with_capacity(pattern_count.min(1024));
+        for _ in 0..pattern_count {
+            let id = reader.u32()?;
+            patterns.push((id, get_pattern(&mut reader)?));
+        }
         let files = get_file_table(&mut reader)?;
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
@@ -7150,6 +7635,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             fonts,
             images,
             shadings,
+            patterns,
             files,
             pages_emitted,
             step_limit,
@@ -8295,7 +8781,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 9);
+        assert_eq!(snapshot.as_bytes()[4], 10);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -8305,7 +8791,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 11);
+        assert_eq!(encoded[4], 12);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -8464,7 +8950,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 9);
+        assert_eq!(snapshot.as_bytes()[4], 10);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -8476,7 +8962,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 11);
+        assert_eq!(encoded[4], 12);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();

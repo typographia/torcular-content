@@ -1,11 +1,12 @@
 //! PDF resource resolution for the content-stream lowering.
 //!
 //! Resolves `/ColorSpace`, `/ExtGState`, `/Font`, `/XObject` (images and
-//! forms) and `/Resources` inheritance once per page so the lowered
-//! PostScript source can address concrete colour operators, graphics-state
-//! operators and inlined form content.  Unsupported resource kinds (missing
-//! device fallbacks, patterns, etc.) resolve to `None` and make lowering
-//! reject the page, leaving it to the legacy interpreter.
+//! forms), `/Shading`, `/Pattern` (tiling and shading patterns) and
+//! `/Resources` inheritance once per page so the lowered PostScript source
+//! can address concrete colour operators, graphics-state operators, inlined
+//! form content and pattern cells.  Unsupported or malformed resource kinds
+//! are recorded as `Unsupported` and make lowering reject the page, leaving
+//! it to the legacy interpreter.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use super::{
 };
 
 mod image;
+mod tiling;
 use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
 use image::image_spec;
 pub(crate) use image::{
@@ -731,9 +733,24 @@ pub struct PdfShadingPattern {
     pub matrix: [f32; 6],
 }
 
+/// A `/PatternType 1` tiling pattern ready for lowering.  The cell content
+/// and its resolved resources are kept in `form`; the cell is captured into a
+/// `VmPattern` command list when the pattern is selected by `scn`/`SCN`.
+#[derive(Clone, Debug)]
+pub struct PdfTilingPattern {
+    pub id: u32,
+    pub form: PdfForm,
+    pub matrix: [f32; 6],
+    pub bbox: [f32; 4],
+    pub x_step: f32,
+    pub y_step: f32,
+    pub colored: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum PdfPatternResource {
     Shading(PdfShadingPattern),
+    Tiling(PdfTilingPattern),
     Unsupported(String),
 }
 
@@ -1022,6 +1039,8 @@ fn build_page_resources_core(
         next_font_id: fonts.len() as u32 + 1,
         next_image_id: 1,
         next_shading_id: 1,
+        next_pattern_id: 1,
+        page_fonts: maps.fonts.clone(),
         fonts,
         images: Vec::new(),
         visiting: Vec::new(),
@@ -1335,6 +1354,8 @@ struct Builder<'a, 'r> {
     next_font_id: u32,
     next_image_id: u32,
     next_shading_id: u32,
+    next_pattern_id: u32,
+    page_fonts: BTreeMap<Vec<u8>, (u32, FontMetrics)>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     visiting: Vec<ObjectId>,
@@ -1344,6 +1365,9 @@ struct Builder<'a, 'r> {
 impl<'a, 'r> Builder<'a, 'r> {
     fn build_maps(&mut self, dicts: &[&Dictionary], depth: u8) -> ResourceMaps {
         let mut maps = ResourceMaps::default();
+        if depth == 0 {
+            maps.fonts = self.page_fonts.clone();
+        }
         if depth > 8 {
             return maps;
         }
@@ -1354,7 +1378,6 @@ impl<'a, 'r> Builder<'a, 'r> {
             self.collect_color_spaces(dict, &mut maps.color_spaces);
             self.collect_ext_gstates(dict, &mut maps.ext_gstates);
             self.collect_shadings(dict, &mut maps.shadings);
-            self.collect_patterns(dict, &mut maps.patterns);
         }
         for dict in dicts {
             let color_spaces = &maps.color_spaces;
@@ -1363,6 +1386,15 @@ impl<'a, 'r> Builder<'a, 'r> {
         for dict in dicts {
             self.collect_forms(dict, &mut maps.forms, dicts, depth);
         }
+        // Collect patterns last so a cell without its own /Resources can
+        // inherit a snapshot of the enclosing scope instead of recursively
+        // reparsing the same /Pattern dictionary.
+        let base_maps = maps.clone();
+        let mut patterns = BTreeMap::new();
+        for dict in dicts {
+            self.collect_patterns(dict, dicts, &base_maps, &mut patterns, depth);
+        }
+        maps.patterns = patterns;
         maps
     }
 
@@ -1654,7 +1686,10 @@ impl<'a, 'r> Builder<'a, 'r> {
     fn collect_patterns(
         &mut self,
         dict: &Dictionary,
+        parent_dicts: &[&Dictionary],
+        base_maps: &ResourceMaps,
         out: &mut BTreeMap<Vec<u8>, PdfPatternResource>,
+        depth: u8,
     ) {
         let Ok(entries) = dict
             .get_deref(b"Pattern", self.document)
@@ -1666,7 +1701,10 @@ impl<'a, 'r> Builder<'a, 'r> {
             if out.contains_key(name.as_slice()) {
                 continue;
             }
-            out.insert(name.to_vec(), self.pattern_resource(value));
+            out.insert(
+                name.to_vec(),
+                self.pattern_resource(value, parent_dicts, base_maps, depth),
+            );
         }
     }
 
@@ -1722,11 +1760,18 @@ impl<'a, 'r> Builder<'a, 'r> {
         PdfShadingResource::Supported(PdfShadingDef { id, shading })
     }
 
-    fn pattern_resource(&mut self, object: &Object) -> PdfPatternResource {
-        let object = deref(self.document, object);
-        let dict = match object {
-            Object::Dictionary(dict) => dict,
-            Object::Stream(stream) => &stream.dict,
+    fn pattern_resource(
+        &mut self,
+        value: &Object,
+        parent_dicts: &[&Dictionary],
+        base_maps: &ResourceMaps,
+        depth: u8,
+    ) -> PdfPatternResource {
+        let object_id = value.as_reference().ok();
+        let object = deref(self.document, value);
+        let (dict, stream) = match object {
+            Object::Dictionary(dict) => (dict, None),
+            Object::Stream(stream) => (&stream.dict, Some(stream)),
             _ => {
                 return PdfPatternResource::Unsupported(
                     "pdf pattern resource is not a dictionary or stream".to_string(),
@@ -1738,9 +1783,14 @@ impl<'a, 'r> Builder<'a, 'r> {
             .ok()
             .and_then(|value| value.as_i64().ok());
         match pattern_type {
-            Some(1) => PdfPatternResource::Unsupported(
-                "pdf tiling pattern (PatternType 1) is not lowered".to_string(),
-            ),
+            Some(1) => {
+                let Some(stream) = stream else {
+                    return PdfPatternResource::Unsupported(
+                        "pdf tiling pattern (PatternType 1) is not a stream".to_string(),
+                    );
+                };
+                self.tiling_pattern_resource(object_id, stream, parent_dicts, base_maps, depth)
+            }
             Some(2) => {
                 let Ok(shading_object) = dict.get_deref(b"Shading", self.document) else {
                     return PdfPatternResource::Unsupported(

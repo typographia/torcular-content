@@ -25,44 +25,26 @@ use super::{
     put_font_metrics_extra, put_shading, put_u32, put_var_len, put_var_u32, put_var_u64,
     CheckpointError, CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FileTable,
     FontMetrics, HostCommand, HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict,
-    PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmShading, HOST_COMMAND_ARGS,
+    PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmPattern, VmShading, HOST_COMMAND_ARGS,
 };
 
 mod jit;
+mod tables;
+mod validate;
 pub use jit::{JitPageState, PageTarget};
+use tables::{
+    get_snapshot_image, get_snapshot_patterns, put_snapshot_image, put_snapshot_patterns,
+};
+#[cfg(test)]
+use validate::validate_proc_ref;
+use validate::{validate_snap_exec, validate_snap_object, validate_snap_undo, validate_snap_value};
 
 /// Content identity of the program a page snapshot belongs to.
 pub type ProgramDigest = [u8; 32];
 
-/// Writes one image registry entry in the compact `PSPS` varint layout.
-fn put_snapshot_image(image: &ImageSpec, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
-    put_var_u32(out, image.width);
-    put_var_u32(out, image.height);
-    out.push(image.components);
-    out.push(image.filter as u8);
-    put_bytes(out, &image.data)
-}
-
-/// Reads one image registry entry written by [`put_snapshot_image`].
-fn get_snapshot_image(reader: &mut CpReader<'_>) -> Result<ImageSpec, CheckpointError> {
-    let width = reader.var_u32()?;
-    let height = reader.var_u32()?;
-    let components = reader.u8()?;
-    let filter = ImageFilter::from_u8(reader.u8()?)
-        .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
-    let data = reader.bytes()?;
-    Ok(ImageSpec {
-        width,
-        height,
-        components,
-        filter,
-        data,
-    })
-}
-
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-/// PSPS v9 adds the sandboxed virtual file table and open-handle state.
-const SNAPSHOT_VERSION: u8 = 9;
+/// PSPS v10 adds the tiling-pattern table and cell command snapshots.
+const SNAPSHOT_VERSION: u8 = 10;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -895,6 +877,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             put_var_u32(&mut body, *id);
             put_shading(shading, &mut body)?;
         }
+        put_snapshot_patterns(&self.patterns, &mut body)?;
         put_file_table(self.file_table(), &mut body)?;
 
         let mut out = Vec::new();
@@ -963,6 +946,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         self.fonts = decoded.fonts;
         self.images = decoded.images;
         self.shadings = decoded.shadings;
+        self.patterns = decoded.patterns;
         self.set_file_table(decoded.files);
         self.pages_emitted = decoded.pages_emitted;
         self.step_limit = decoded.step_limit;
@@ -992,83 +976,10 @@ struct Decoded<G> {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    patterns: Vec<(u32, VmPattern)>,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
-}
-
-fn validate_proc_ref(
-    program: &PsProgram,
-    proc: u32,
-    pc: Option<u32>,
-) -> Result<(), CheckpointError> {
-    let Some(info) = program.proc_info(proc) else {
-        return Err(CheckpointError(format!(
-            "page snapshot references unknown procedure {proc}"
-        )));
-    };
-    if let Some(pc) = pc {
-        if pc > info.len {
-            return Err(CheckpointError(format!(
-                "page snapshot pc {pc} out of range for procedure {proc}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_snap_value(value: &SnapValue, program: &PsProgram) -> Result<(), CheckpointError> {
-    if let SnapValue::Exec(proc) = value {
-        validate_proc_ref(program, *proc, None)?;
-    }
-    Ok(())
-}
-
-fn validate_snap_exec(frame: &SnapExecFrame, program: &PsProgram) -> Result<(), CheckpointError> {
-    match frame {
-        SnapExecFrame::Proc { proc, pc, .. } | SnapExecFrame::Loop { proc, pc } => {
-            validate_proc_ref(program, *proc, Some(*pc))?;
-        }
-        SnapExecFrame::Forall { items, proc, .. } => {
-            validate_proc_ref(program, *proc, None)?;
-            for item in items {
-                validate_snap_value(item, program)?;
-            }
-        }
-        SnapExecFrame::For { proc, .. } => validate_proc_ref(program, *proc, None)?,
-        SnapExecFrame::Stopped => {}
-    }
-    Ok(())
-}
-
-fn validate_snap_undo(undo: &SnapUndo, program: &PsProgram) -> Result<(), CheckpointError> {
-    match undo {
-        SnapUndo::Dict { old, .. } => {
-            if let Some(value) = old {
-                validate_snap_value(value, program)?;
-            }
-        }
-        SnapUndo::Array { old, .. } => validate_snap_value(old, program)?,
-        SnapUndo::String { .. } => {}
-    }
-    Ok(())
-}
-
-fn validate_snap_object(object: &SnapObject, program: &PsProgram) -> Result<(), CheckpointError> {
-    match object {
-        SnapObject::String(_) => {}
-        SnapObject::Array(values) => {
-            for value in values {
-                validate_snap_value(value, program)?;
-            }
-        }
-        SnapObject::Dict(entries) => {
-            for (_, value) in entries {
-                validate_snap_value(value, program)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn decode_snapshot<G: CheckpointHostCodec>(
@@ -1364,6 +1275,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         let id = reader.var_u32()?;
         shadings.push((id, get_shading(&mut reader)?));
     }
+    let patterns = get_snapshot_patterns(&mut reader, bytes.len(), "page snapshot")?;
     let files = get_file_table(&mut reader)?;
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
@@ -1387,6 +1299,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         fonts,
         images,
         shadings,
+        patterns,
         files,
         pages_emitted,
         step_limit,
@@ -1394,7 +1307,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 11;
+const CONTENT_VERSION: u8 = 12;
 
 /// Serializable page content for either execution target.
 ///
@@ -1419,6 +1332,7 @@ pub struct PageContent {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    patterns: Vec<(u32, VmPattern)>,
     files: FileTable,
     vm_snapshot: Option<PageSnapshot>,
     jit: Option<JitPageState>,
@@ -1438,6 +1352,7 @@ impl PageContent {
             fonts: vm.fonts.clone(),
             images: vm.images.clone(),
             shadings: vm.shadings().to_vec(),
+            patterns: vm.patterns().to_vec(),
             files: vm.file_table().clone(),
             vm_snapshot: Some(snapshot),
             jit: None,
@@ -1459,6 +1374,7 @@ impl PageContent {
             fonts: vm.fonts.clone(),
             images: vm.images.clone(),
             shadings: vm.shadings().to_vec(),
+            patterns: vm.patterns().to_vec(),
             files: vm.file_table().clone(),
             vm_snapshot: None,
             jit: None,
@@ -1481,6 +1397,7 @@ impl PageContent {
             fonts: Vec::new(),
             images: Vec::new(),
             shadings: Vec::new(),
+            patterns: Vec::new(),
             files: FileTable::new(),
             vm_snapshot: None,
             jit: None,
@@ -1573,6 +1490,7 @@ impl PageContent {
             fonts: Vec::new(),
             images: Vec::new(),
             shadings: Vec::new(),
+            patterns: Vec::new(),
             files: FileTable::new(),
             vm_snapshot: None,
             jit: Some(state),
@@ -1641,8 +1559,23 @@ impl PageContent {
                 4 + 1 + 24 + raster + 4 + shading.stops.len() * 20 + 2 + 4 + 4
             })
             .sum::<usize>();
+        let patterns = 4 + self
+            .patterns
+            .iter()
+            .map(|(_, pattern)| 4 + pattern.estimated_bytes())
+            .sum::<usize>();
         let files = self.files.estimated_bytes();
-        6 + 1 + 2 + program + context + host + fonts + images + shadings + files + payload
+        6 + 1
+            + 2
+            + program
+            + context
+            + host
+            + fonts
+            + images
+            + shadings
+            + patterns
+            + files
+            + payload
     }
 
     #[must_use]
@@ -1705,6 +1638,16 @@ impl PageContent {
         &self.shadings
     }
 
+    pub fn with_patterns(mut self, patterns: Vec<(u32, VmPattern)>) -> Self {
+        self.patterns = patterns;
+        self
+    }
+
+    #[must_use]
+    pub fn patterns(&self) -> &[(u32, VmPattern)] {
+        &self.patterns
+    }
+
     #[must_use]
     pub fn vm_snapshot(&self) -> Option<&PageSnapshot> {
         self.vm_snapshot.as_ref()
@@ -1721,7 +1664,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v11 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v12 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1758,6 +1701,7 @@ impl PageContent {
             put_var_u32(&mut out, *id);
             put_shading(shading, &mut out)?;
         }
+        put_snapshot_patterns(&self.patterns, &mut out)?;
         put_file_table(&self.files, &mut out)?;
         match self.target {
             PageTarget::Vm => match &self.vm_snapshot {
@@ -1786,7 +1730,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v11 page content blob.
+    /// Decodes a `PSPC` v12 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1882,6 +1826,7 @@ impl PageContent {
             let id = reader.var_u32()?;
             shadings.push((id, get_shading(&mut reader)?));
         }
+        let patterns = get_snapshot_patterns(&mut reader, bytes.len(), "page content")?;
         let files = get_file_table(&mut reader)?;
         let (vm_snapshot, jit) = match target {
             PageTarget::Vm => {
@@ -1926,6 +1871,7 @@ impl PageContent {
             fonts,
             images,
             shadings,
+            patterns,
             files,
             vm_snapshot,
             jit,
@@ -1957,6 +1903,9 @@ impl PageContent {
             if !self.shadings.is_empty() {
                 vm.restore_shadings(self.shadings.clone());
             }
+            if !self.patterns.is_empty() {
+                vm.restore_patterns(self.patterns.clone());
+            }
             vm.images = self.images.clone();
             vm.set_file_table(self.files.clone());
             return Ok(());
@@ -1969,6 +1918,7 @@ impl PageContent {
         vm.fonts = self.fonts.clone();
         vm.images = self.images.clone();
         vm.restore_shadings(self.shadings.clone());
+        vm.restore_patterns(self.patterns.clone());
         vm.set_file_table(self.files.clone());
         vm.reset_transient_page_state();
         vm.push_compiled(Arc::clone(&self.program));
