@@ -1150,7 +1150,7 @@ where
             emit_ext_gstate(&gstate, out);
             if gstate.soft_mask_specified {
                 if let Some(mask) = &gstate.soft_mask {
-                    let (vm_mask, fonts, images, shadings, next_image_id) = state
+                    let (vm_mask, fonts, images, shadings, patterns, next_image_id) = state
                         .capture_soft_mask_group(mask, page_maps, inline)
                         .map_err(|reason| format!("pdf ExtGState resource {name:?}: {reason}"))?;
                     for (id, metrics) in fonts {
@@ -1169,6 +1169,16 @@ where
                         }
                     }
                     if let Some(reason) = shading_error {
+                        return Err(ext_gstate_resource_error(&name, reason));
+                    }
+                    let mut pattern_error = None;
+                    for (id, pattern) in patterns {
+                        if let Err(reason) = state.record_pattern(id, &pattern) {
+                            pattern_error = Some(reason);
+                            break;
+                        }
+                    }
+                    if let Some(reason) = pattern_error {
                         return Err(ext_gstate_resource_error(&name, reason));
                     }
                     state.next_image_id = state.next_image_id.max(next_image_id);
@@ -1574,7 +1584,9 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::Rect
                     | HostCommandOpcode::NewPath
                     | HostCommandOpcode::SaveState
-                    | HostCommandOpcode::RestoreState => Some(false),
+                    | HostCommandOpcode::RestoreState
+                    | HostCommandOpcode::SetFillShading
+                    | HostCommandOpcode::SetStrokeShading => Some(false),
                     HostCommandOpcode::Fill
                     | HostCommandOpcode::Eofill
                     | HostCommandOpcode::Stroke
@@ -1602,9 +1614,7 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SetDash
                     | HostCommandOpcode::SetFlat
                     | HostCommandOpcode::SetStrokeAdjust
-                    | HostCommandOpcode::SetOverprint
-                    | HostCommandOpcode::SetFillShading
-                    | HostCommandOpcode::SetStrokeShading => None,
+                    | HostCommandOpcode::SetOverprint => None,
                     HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
                         return Err("nested tiling patterns are not supported".to_string());
                     }
@@ -1681,6 +1691,7 @@ impl LowerState {
             Vec<(u32, FontMetrics)>,
             Vec<(u32, ImageSpec)>,
             BTreeMap<u32, VmShading>,
+            BTreeMap<u32, VmPattern>,
             u32,
         ),
         String,
@@ -1751,9 +1762,6 @@ impl LowerState {
             &mut source,
             inline_scope,
         )?;
-        if !cell_state.patterns.is_empty() {
-            return Err("tiling patterns inside a soft mask group are not supported".to_string());
-        }
         let tokens =
             parse_ps_program(&source).map_err(|error| format!("soft mask group PS: {error}"))?;
         let program = compile_program(&tokens);
@@ -1785,7 +1793,11 @@ impl LowerState {
                         | HostCommandOpcode::Rect
                         | HostCommandOpcode::NewPath
                         | HostCommandOpcode::SaveState
-                        | HostCommandOpcode::RestoreState => Some(false),
+                        | HostCommandOpcode::RestoreState
+                        | HostCommandOpcode::SetFillShading
+                        | HostCommandOpcode::SetStrokeShading
+                        | HostCommandOpcode::SetFillPattern
+                        | HostCommandOpcode::SetStrokePattern => Some(false),
                         HostCommandOpcode::Fill
                         | HostCommandOpcode::Eofill
                         | HostCommandOpcode::Stroke
@@ -1813,15 +1825,7 @@ impl LowerState {
                         | HostCommandOpcode::SetDash
                         | HostCommandOpcode::SetFlat
                         | HostCommandOpcode::SetStrokeAdjust
-                        | HostCommandOpcode::SetOverprint
-                        | HostCommandOpcode::SetFillShading
-                        | HostCommandOpcode::SetStrokeShading => None,
-                        HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
-                            return Err(
-                                "tiling patterns inside a soft mask group are not supported"
-                                    .to_string(),
-                            );
-                        }
+                        | HostCommandOpcode::SetOverprint => None,
                         HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
                             return Err("nested soft masks are not supported".to_string());
                         }
@@ -1876,6 +1880,7 @@ impl LowerState {
             cell_state.fonts,
             cell_state.images,
             cell_state.shadings,
+            cell_state.patterns,
             cell_state.next_image_id,
         ))
     }

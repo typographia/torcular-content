@@ -7092,7 +7092,7 @@ fn get_tile_style(reader: &mut CpReader<'_>) -> Result<VmTileStyle, CheckpointEr
 
 fn tile_command_style_kind(opcode: u16) -> Option<bool> {
     match opcode {
-        0..=5 | 20 | 21 | 35 | 36 => Some(false),
+        0..=5 | 20 | 21 | 35 | 36 | 38 | 39 => Some(false),
         6 | 7 | 8 | 9 | 12 | 13 | 19 | 34 | 37 | 42 | 43 => Some(true),
         _ => None,
     }

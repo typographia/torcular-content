@@ -581,3 +581,54 @@ fn soft_mask_groups_allow_shadings() {
         .iter()
         .any(|command| command.opcode_name() == Some("set_soft_mask")));
 }
+
+#[test]
+fn soft_mask_groups_allow_tiling_patterns() {
+    let tile = Object::Stream(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10,
+        },
+        b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let form = mask_form(
+        b"/Pattern cs /P1 scn 0 0 10 10 re f".to_vec(),
+        [0.0, 0.0, 10.0, 10.0],
+        None,
+        Some(dictionary! {
+            "Pattern" => dictionary! { "P1" => tile },
+        }),
+        None,
+    );
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! {
+                "SMask" => soft_mask_dict(form, false, None, None),
+            },
+        },
+    };
+    let (document, page_id) =
+        soft_mask_page_document(b"/GS1 gs 0 0 10 10 re f".to_vec(), resources);
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.patterns().len(), 1);
+    let mask = &content.soft_masks()[0].1;
+    let select = mask
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::SetFillPattern as u16)
+        .expect("set_fill_pattern command");
+    assert_eq!(select.args[0], 1.0);
+    assert!(select.style.is_none());
+    assert!(mask
+        .commands
+        .iter()
+        .any(|command| command.opcode == HostCommandOpcode::Fill as u16));
+    assert!(vm
+        .host_commands()
+        .iter()
+        .any(|command| command.opcode_name() == Some("set_soft_mask")));
+}
