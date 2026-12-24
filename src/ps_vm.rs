@@ -6133,9 +6133,6 @@ fn ps_image_smask(
                 Some(space) => ps_image_color_space(&space)?,
                 None => PdfColorSpace::Gray,
             };
-            if !matches!(space, PdfColorSpace::Gray) {
-                return Err("ps image /SMask requires a DeviceGray colour space".to_string());
-            }
             let decode = ps_image_number_array(mask, &["Decode", "D"], "ps image /SMask /Decode")?;
             let matte = ps_image_number_array(mask, &["Matte"], "ps image /SMask /Matte")?;
             let data = ps_image_data(mask, "ps image /SMask")?;

@@ -542,10 +542,10 @@ fn raw_xobject_smask_combines_grayscale_alpha() {
 }
 
 #[test]
-fn smask_on_non_raw_or_cmyk_images_rejects_without_blanking() {
+fn smask_on_cmyk_and_resolved_gray_images_converts_to_rgba() {
     let (document, page_id) = page_document(
         |document| {
-            let smask = document.add_object(Stream::new(
+            let gray_smask = document.add_object(Stream::new(
                 dictionary! {
                     "Type" => "XObject",
                     "Subtype" => "Image",
@@ -565,21 +565,51 @@ fn smask_on_non_raw_or_cmyk_images_rejects_without_blanking() {
                     "Height" => 1,
                     "ColorSpace" => "DeviceCMYK",
                     "BitsPerComponent" => 8,
-                    "SMask" => smask,
+                    "SMask" => gray_smask,
                 },
                 vec![0, 0, 0, 255],
             );
-            dictionary! { "XObject" => dictionary! { "Im1" => cmyk } }
+            let indexed_smask = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceGray".into()),
+                        1.into(),
+                        Object::string_literal(vec![0, 128]),
+                    ],
+                    "BitsPerComponent" => 8,
+                },
+                vec![1],
+            ));
+            let gray = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "SMask" => indexed_smask,
+                },
+                vec![10, 20, 30],
+            );
+            dictionary! { "XObject" => dictionary! { "CMYK" => cmyk, "Gray" => gray } }
         },
-        b"/Im1 Do",
+        b"/CMYK Do /Gray Do",
     );
-    assert!(pdf_page_content(
-        &document,
-        page_id,
-        ContextRegisters::default(),
-        VmMode::PostScript,
-    )
-    .is_err());
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let cmyk = image_spec_by_name(&resources, &images, b"CMYK");
+    assert_eq!((cmyk.components, cmyk.filter), (4, ImageFilter::Raw));
+    let rgb = torcular_display::cmyk::to_rgb(0, 0, 0, 255);
+    assert_eq!(cmyk.data, vec![rgb[0], rgb[1], rgb[2], 128]);
+    let gray = image_spec_by_name(&resources, &images, b"Gray");
+    assert_eq!((gray.components, gray.filter), (4, ImageFilter::Raw));
+    assert_eq!(gray.data, vec![10, 20, 30, 128]);
 }
 
 fn mask_spec(data: Vec<u8>) -> ImageSpec {
@@ -984,17 +1014,29 @@ fn ps_image_dictionary_smask_masks_and_matte_reduce_to_rgba() {
             /SMask << /DataSource <80> >> >> image",
     );
     assert_eq!(partial.data, vec![1, 1, 1, 128]);
+
+    let cmyk = ps_image_spec(
+        "<< /Width 1 /Height 1 /ColorSpace /DeviceCMYK /DataSource <000000FF> \
+            /SMask << /DataSource <80> >> >> image",
+    );
+    let rgb = torcular_display::cmyk::to_rgb(0, 0, 0, 255);
+    assert_eq!(cmyk.data, vec![rgb[0], rgb[1], rgb[2], 128]);
+
+    let indexed_gray = ps_image_spec(
+        "<< /Width 1 /Height 1 /ColorSpace /DeviceRGB /DataSource <0A141E> \
+            /SMask << /ColorSpace [/Indexed /DeviceGray 1 <0040>] /DataSource <01> >> >> image",
+    );
+    assert_eq!(indexed_gray.data, vec![10, 20, 30, 64]);
 }
 
 #[test]
 fn ps_image_dictionary_mat_and_codec_limits_reject_clearly() {
-    let error = ps_image_error(
+    let cmyk_matte = ps_image_spec(
         "<< /Width 1 /Height 1 /ColorSpace /DeviceCMYK /DataSource <00000000> \
             /SMask << /DataSource <80> /Matte [0.5 0.5 0.5 0.5] >> >> image",
     );
-    let message = error.to_string();
-    assert!(message.contains("Matte"), "{message}");
-    assert!(message.contains("SMask"), "{message}");
+    assert_eq!(cmyk_matte.components, 4);
+    assert_eq!(cmyk_matte.data[3], 128);
 
     let error = ps_image_error(
         "<< /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 \

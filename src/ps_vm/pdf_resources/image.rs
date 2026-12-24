@@ -624,11 +624,6 @@ fn apply_soft_mask(
     smask: SoftMaskSpec,
     context: &str,
 ) -> Result<ImageSpec, String> {
-    if !matches!(smask.space, PdfColorSpace::Gray) {
-        return Err(format!(
-            "{context} /SMask requires a DeviceGray colour space"
-        ));
-    }
     let smask_context = format!("{context} /SMask");
     let alpha = if smask.bits == 8 && smask.decode.is_none() {
         convert_raw_samples(
@@ -654,14 +649,6 @@ fn apply_soft_mask(
             "{context} /SMask colour space does not produce grayscale alpha"
         ));
     }
-    let has_matte = smask.matte.is_some();
-    if !matches!(base.components, 1 | 3) {
-        let matte = if has_matte { " /Matte" } else { "" };
-        return Err(format!(
-            "{context} /SMask{matte} on a {}-component base image is not lowered without a rasterizer",
-            base.components
-        ));
-    }
     let matte = match smask.matte.as_deref() {
         Some(values) => matte_rgb_from_space(base_space, values)
             .map_err(|error| format!("{context} /SMask /Matte: {error}"))?,
@@ -673,16 +660,7 @@ fn apply_soft_mask(
     let pixels = (base.width as usize)
         .checked_mul(base.height as usize)
         .ok_or_else(|| format!("{context} /SMask dimensions overflow"))?;
-    if base.components == 1 && base.data.len() < pixels {
-        return Err(format!(
-            "{context} base samples are shorter than its dimensions"
-        ));
-    }
-    if base.components == 3 && base.data.len() < pixels.saturating_mul(3) {
-        return Err(format!(
-            "{context} base samples are shorter than its dimensions"
-        ));
-    }
+    let base_rgba = image_spec_to_rgba(&base, context)?;
     let mut out = Vec::with_capacity(pixels.saturating_mul(4));
     for y in 0..base.height as usize {
         let sy = (y * smask_height / base.height as usize).min(smask_height - 1);
@@ -692,14 +670,8 @@ fn apply_soft_mask(
                 .get(sy * smask_width + sx)
                 .copied()
                 .unwrap_or(255);
-            let base_index = y * base.width as usize + x;
-            let mut rgb = if base.components == 1 {
-                let gray = base.data[base_index];
-                [gray, gray, gray]
-            } else {
-                let index = base_index * 3;
-                [base.data[index], base.data[index + 1], base.data[index + 2]]
-            };
+            let index = (y * base.width as usize + x) * 4;
+            let mut rgb = [base_rgba[index], base_rgba[index + 1], base_rgba[index + 2]];
             if let Some(matte) = matte {
                 rgb = apply_matte_pixel(rgb, alpha, matte);
             }
@@ -952,9 +924,6 @@ fn parse_pdf_smask(
             .ok_or_else(|| "pdf image /SMask colour space is not resolved".to_string())?,
         None => PdfColorSpace::Gray,
     };
-    if !matches!(space, PdfColorSpace::Gray) {
-        return Err("pdf image /SMask requires a DeviceGray colour space".to_string());
-    }
     let decode = image_decode_array(Some(document), sdict)?;
     let matte = image_number_array(
         Some(document),
