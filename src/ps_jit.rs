@@ -996,6 +996,14 @@ fn op_uses_host_state(op: OpCode) -> bool {
             | OpCode::SetFontSize
             | OpCode::SetFont
             | OpCode::Show
+            | OpCode::SetFillAlpha
+            | OpCode::SetStrokeAlpha
+            | OpCode::SetBlendMode
+            | OpCode::SetTextRenderMode
+            | OpCode::CurrentFillAlpha
+            | OpCode::CurrentStrokeAlpha
+            | OpCode::CurrentBlendMode
+            | OpCode::CurrentTextRenderMode
             | OpCode::Concat
             | OpCode::CurrentMatrix
     )
@@ -3150,6 +3158,61 @@ impl<'a> Compiler<'a> {
                         state.push(Slot::Number(None));
                     }
                 }
+            }
+            "currentfillalpha"
+            | "currentstrokealpha"
+            | "currentblendmode"
+            | "currenttextrendermode" => {
+                let offset = match operator {
+                    "currentfillalpha" => {
+                        STATE_CONTEXT_OFFSET + ContextRegister::FillAlpha.index() as u32 * 4
+                    }
+                    "currentstrokealpha" => {
+                        STATE_CONTEXT_OFFSET + ContextRegister::StrokeAlpha.index() as u32 * 4
+                    }
+                    "currentblendmode" => {
+                        STATE_HOST_OFFSET + HostRegister::BlendMode.index() as u32 * 4
+                    }
+                    _ => STATE_HOST_OFFSET + HostRegister::TextRenderMode.index() as u32 * 4,
+                };
+                self.emit_push_state_value(offset);
+                if !self.dynamic_stack {
+                    state.push(Slot::Number(None));
+                }
+            }
+            "setfillalpha" | "setstrokealpha" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.clamp_unit_f32();
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                let register = if operator == "setfillalpha" {
+                    ContextRegister::FillAlpha
+                } else {
+                    ContextRegister::StrokeAlpha
+                };
+                self.emit_store_context_local(register, TMP_F32);
+            }
+            "settextrendermode" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Max);
+                self.body.push(Instruction::F32Trunc);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                self.emit_store_host_local(HostRegister::TextRenderMode, TMP_F32);
+            }
+            "setblendmode" => {
+                if !self.dynamic_stack {
+                    state.pop().ok_or_else(|| self.underflow(operator))?;
+                }
+                self.local_get(SCRATCH);
+                self.local_get(SP);
+                self.i32_const(i32::from(self.page_protocol()));
+                self.emit_call_helper(Helper::BlendMode);
+                self.local_set(SP);
+                self.emit_check_stop_and_error();
             }
             "setfillgray" => self.compile_gray_color(state, operator, true)?,
             "setstrokegray" => self.compile_gray_color(state, operator, false)?,
@@ -5928,6 +5991,7 @@ enum Helper {
     ShowImage,
     SetFont,
     ExecDynamicName,
+    BlendMode,
     CallProc,
 }
 
@@ -5964,7 +6028,8 @@ impl Helper {
             | Self::Show
             | Self::ShowImage
             | Self::SetFont
-            | Self::ExecDynamicName => 6,
+            | Self::ExecDynamicName
+            | Self::BlendMode => 6,
             Self::UndoPush => 7,
             Self::UndoApply | Self::PushDict => 8,
             Self::DictUpsert | Self::Put => 9,
@@ -8397,6 +8462,7 @@ fn build_helpers(
         ExecDynamicName,
         build_exec_name_helper(program, op_targets, page_protocol, true),
     ));
+    out.push((BlendMode, build_blend_mode_helper(program)));
 
     // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.
@@ -8445,6 +8511,171 @@ fn build_helpers(
     }
 
     out
+}
+
+fn hb_store_blend_mode(h: &mut Hb, value: f32) {
+    h.get(0);
+    h.i32c(
+        (STATE_BASE_OFFSET + STATE_HOST_OFFSET + HostRegister::BlendMode.index() as u32 * 4) as i32,
+    );
+    h.add();
+    h.f32c(value);
+    h.f32_store(0);
+}
+
+fn build_blend_mode_helper(program: &PsProgram) -> Hb {
+    const BLEND_NAMES: [&[u8]; 15] = [
+        b"Multiply",
+        b"Screen",
+        b"Overlay",
+        b"Darken",
+        b"Lighten",
+        b"ColorDodge",
+        b"ColorBurn",
+        b"HardLight",
+        b"SoftLight",
+        b"Difference",
+        b"Exclusion",
+        b"Hue",
+        b"Saturation",
+        b"Color",
+        b"Luminosity",
+    ];
+    let mut h = Hb::new(3);
+    let sp = h.local(ValType::I32);
+    let word = h.local(ValType::I32);
+    let tag = h.local(ValType::I32);
+    let rel = h.local(ValType::I32);
+    let len = h.local(ValType::I32);
+    h.get(1);
+    h.set(sp);
+    h.get(sp);
+    h.i32c(4);
+    h.lt_u();
+    h.if_empty();
+    h.get(2);
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.end();
+    hb_store_blend_mode(&mut h, 0.0);
+    h.get(sp);
+    h.return_();
+    h.end();
+    h.get(sp);
+    h.i32c(4);
+    h.sub();
+    h.set(sp);
+    h.get(0);
+    h.get(sp);
+    h.add();
+    h.load(0);
+    h.set(word);
+    h.is_numeric_word(word);
+    h.if_empty();
+    let value = h.local(ValType::F32);
+    h.get(word);
+    h.body.push(Instruction::F32ReinterpretI32);
+    h.f32c(0.0);
+    h.f32_max();
+    h.set(value);
+    h.get(0);
+    h.i32c(
+        (STATE_BASE_OFFSET + STATE_HOST_OFFSET + HostRegister::BlendMode.index() as u32 * 4) as i32,
+    );
+    h.add();
+    h.get(value);
+    h.f32_store(0);
+    h.get(sp);
+    h.return_();
+    h.end();
+    h.is_tagged(word);
+    h.if_empty();
+    h.get(word);
+    h.i32c(TAG_TYPE_SHIFT as i32);
+    h.shr_u();
+    h.i32c(TAG_TYPE_MASK as i32);
+    h.and();
+    h.set(tag);
+    h.get(tag);
+    h.i32c(TAG_NAME as i32);
+    h.eq();
+    h.if_empty();
+    let mut name_id = 0u32;
+    while let Some(name) = program.name(name_id) {
+        let code = torcular_display::BlendMode::from_pdf_name(name.as_bytes()) as u8 as f32;
+        if code != 0.0 {
+            h.get(word);
+            h.i32c(PAYLOAD_MASK as i32);
+            h.and();
+            h.i32c(name_id as i32);
+            h.eq();
+            h.if_empty();
+            hb_store_blend_mode(&mut h, code);
+            h.get(sp);
+            h.return_();
+            h.end();
+        }
+        name_id += 1;
+    }
+    hb_store_blend_mode(&mut h, 0.0);
+    h.get(sp);
+    h.return_();
+    h.end();
+    h.get(tag);
+    h.i32c(TAG_STRING as i32);
+    h.eq();
+    h.if_empty();
+    h.get(word);
+    h.i32c(PAYLOAD_MASK as i32);
+    h.and();
+    h.set(rel);
+    h.rel(rel);
+    h.load(4);
+    h.set(len);
+    for name in BLEND_NAMES {
+        let code = torcular_display::BlendMode::from_pdf_name(name) as u8 as f32;
+        h.get(len);
+        h.i32c(name.len() as i32);
+        h.eq();
+        h.if_empty();
+        for (index, byte) in name.iter().enumerate() {
+            h.rel(rel);
+            h.load(8 + index as u32 * 4);
+            h.i32c(i32::from(*byte));
+            h.eq();
+            if index > 0 {
+                h.and();
+            }
+        }
+        h.if_empty();
+        hb_store_blend_mode(&mut h, code);
+        h.get(sp);
+        h.return_();
+        h.end();
+        h.end();
+    }
+    hb_store_blend_mode(&mut h, 0.0);
+    h.get(sp);
+    h.return_();
+    h.end();
+    h.get(2);
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.end();
+    hb_store_blend_mode(&mut h, 0.0);
+    h.get(sp);
+    h.return_();
+    h.end();
+    h.get(2);
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.end();
+    hb_store_blend_mode(&mut h, 0.0);
+    h.get(sp);
+    h
 }
 
 fn build_exec_name_helper(

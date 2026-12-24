@@ -9861,7 +9861,7 @@ mod tests {
 
     #[cfg(feature = "ps-jit")]
     #[test]
-    fn jit_rejects_fidelity_state_operators() {
+    fn jit_compiles_fidelity_state_operators() {
         for source in [
             "0.5 setfillalpha",
             "0.5 setstrokealpha",
@@ -9870,12 +9870,8 @@ mod tests {
             "currentfillalpha",
         ] {
             let program = compile_program(&parse_ps_program(source).expect("parse"));
-            let error = crate::ps_jit::compile_ir(&program, 1, 1)
-                .expect_err("JIT must reject the new fidelity operator");
-            assert!(
-                matches!(error, crate::ps_jit::Error::Unsupported(_)),
-                "{source}: {error:?}"
-            );
+            crate::ps_jit::compile_ir(&program, 1, 1)
+                .unwrap_or_else(|error| panic!("JIT should compile {source}: {error:?}"));
         }
     }
 
