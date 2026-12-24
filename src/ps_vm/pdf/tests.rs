@@ -1522,4 +1522,5 @@ fn pdf_vertical_cid_font_uses_w2_origins_and_dw2_default() {
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixF) - -20.0).abs() < 1e-4);
 }
 
+mod image;
 mod shading;

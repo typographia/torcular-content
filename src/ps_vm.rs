@@ -1173,6 +1173,7 @@ pub struct VmCheckpoint<G = ()> {
     numeric_gstates: Vec<NumericGState>,
     host_commands: Vec<HostCommand>,
     fonts: Vec<(u32, FontMetrics)>,
+    images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
     pages_emitted: u32,
     step_limit: u64,
@@ -1209,6 +1210,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             numeric_gstates: self.numeric_gstates.clone(),
             host_commands: self.host_commands.clone(),
             fonts: self.fonts.clone(),
+            images: self.images.clone(),
             shadings: self.shadings.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -1288,6 +1290,11 @@ impl<G: Clone> VmCheckpoint<G> {
                         + metrics.vertical_origins.len() * 12
                         + metrics.horizontal_width_overrides.len() * 8
                 })
+                .sum::<usize>()
+            + self
+                .images
+                .iter()
+                .map(|(_, image)| std::mem::size_of::<(u32, ImageSpec)>() + image.data.len())
                 .sum::<usize>()
             + self
                 .shadings
@@ -1574,7 +1581,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v10/v7/v10 layouts.
+    /// width table in the current v11/v8/v10 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -1750,7 +1757,7 @@ fn collect_save_ids(value: &Value, live: &mut Vec<u32>, visited: &mut Vec<usize>
     }
 }
 
-/// Terminal image codec of [`ImageSpec::data`].
+/// Terminal image codec (or mask stencil marker) of [`ImageSpec::data`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageFilter {
@@ -1760,6 +1767,8 @@ pub enum ImageFilter {
     Jpx = 2,
     Ccitt = 3,
     Jbig2 = 4,
+    /// A one-bit PDF `/ImageMask` stencil normalized to 8-bit coverage.
+    Mask = 5,
 }
 
 impl ImageFilter {
@@ -1771,6 +1780,7 @@ impl ImageFilter {
             2 => Self::Jpx,
             3 => Self::Ccitt,
             4 => Self::Jbig2,
+            5 => Self::Mask,
             _ => return None,
         })
     }
@@ -1783,14 +1793,17 @@ impl ImageFilter {
             Self::Jpx => "jpx",
             Self::Ccitt => "ccitt",
             Self::Jbig2 => "jbig2",
+            Self::Mask => "mask",
         }
     }
 }
 
 /// Host-supplied image samples for a numeric image id.  For [`ImageFilter::Raw`]
 /// `data` is row-major packed 8-bit samples (`components` bytes per pixel);
-/// for DCT/JPX/CCITT/JBIG2 it is the codec payload after general-purpose
-/// filters, for the host rasteriser to decode.
+/// for [`ImageFilter::Mask`] `components` is 1 and `data` is row-major 8-bit
+/// coverage (0 transparent, 255 paints the current fill colour); for
+/// DCT/JPX/CCITT/JBIG2 it is the codec payload after general-purpose filters,
+/// for the host rasteriser to decode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageSpec {
     pub width: u32,
@@ -2501,6 +2514,7 @@ impl<G: Clone> Vm<G> {
             numeric_gstates: self.numeric_gstates.clone(),
             host_commands: self.host_commands.clone(),
             fonts: self.fonts.clone(),
+            images: self.images.clone(),
             shadings: self.shadings.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -2529,6 +2543,7 @@ impl<G: Clone> Vm<G> {
         self.numeric_gstates = checkpoint.numeric_gstates;
         self.host_commands = checkpoint.host_commands;
         self.fonts = checkpoint.fonts;
+        self.images = checkpoint.images;
         self.shadings = checkpoint.shadings;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
@@ -5336,7 +5351,7 @@ fn get_shading(reader: &mut CpReader<'_>) -> Result<VmShading, CheckpointError> 
 }
 
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v10, PSPS v7 and PSPC v10.
+/// in PSVC v11, PSPS v8 and PSPC v10.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -5570,7 +5585,8 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-const CHECKPOINT_VERSION: u32 = 10;
+/// PSVC v11 adds the image registry table (including mask stencils).
+const CHECKPOINT_VERSION: u32 = 11;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -5606,6 +5622,15 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
                 put_u32(&mut out, width.to_bits());
             }
             put_font_metrics_extra(metrics, &mut out)?;
+        }
+        put_u32(&mut out, self.images.len() as u32);
+        for (id, image) in &self.images {
+            put_u32(&mut out, *id);
+            put_u32(&mut out, image.width);
+            put_u32(&mut out, image.height);
+            put_u8(&mut out, image.components);
+            put_u8(&mut out, image.filter as u8);
+            put_bytes(&mut out, &image.data)?;
         }
         put_u32(&mut out, self.shadings.len() as u32);
         for (id, shading) in &self.shadings {
@@ -5711,6 +5736,27 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             get_font_metrics_extra(&mut metrics, &mut reader)?;
             fonts.push((id, metrics));
         }
+        let image_count = reader.u32()? as usize;
+        let mut images = Vec::with_capacity(image_count.min(1024));
+        for _ in 0..image_count {
+            let id = reader.u32()?;
+            let width = reader.u32()?;
+            let height = reader.u32()?;
+            let components = reader.u8()?;
+            let filter = ImageFilter::from_u8(reader.u8()?)
+                .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
+            let data = reader.bytes()?;
+            images.push((
+                id,
+                ImageSpec {
+                    width,
+                    height,
+                    components,
+                    filter,
+                    data,
+                },
+            ));
+        }
         let shading_count = reader.u32()? as usize;
         let mut shadings = Vec::with_capacity(shading_count.min(1024));
         for _ in 0..shading_count {
@@ -5801,6 +5847,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             numeric_gstates,
             host_commands,
             fonts,
+            images,
             shadings,
             pages_emitted,
             step_limit,
@@ -6877,7 +6924,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 7);
+        assert_eq!(snapshot.as_bytes()[4], 8);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -7046,7 +7093,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 7);
+        assert_eq!(snapshot.as_bytes()[4], 8);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())

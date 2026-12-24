@@ -1,0 +1,754 @@
+use super::*;
+use crate::ps_vm::pdf_resources::{build_page_resources, ResourceMaps};
+use crate::ps_vm::{
+    compile_program, parse_ps_program, ContextRegisters, ImageFilter, ImageSpec, PageSnapshot,
+    RunOutcome, Vm, VmCheckpoint, VmMode,
+};
+use std::sync::Arc;
+use torcular_syntax::lopdf::{dictionary, Dictionary, Object, Stream};
+
+fn page_document<F>(build_resources: F, content: &[u8]) -> (torcular_syntax::Document, ObjectId)
+where
+    F: FnOnce(&mut torcular_syntax::Document) -> Dictionary,
+{
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let resources = build_resources(&mut document);
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => resources,
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+fn image_resource_entry(
+    document: &mut torcular_syntax::Document,
+    dict: Dictionary,
+    data: Vec<u8>,
+) -> Object {
+    document.add_object(Stream::new(dict, data)).into()
+}
+
+fn image_spec_by_name<'a>(
+    resources: &ResourceMaps,
+    images: &'a [(u32, ImageSpec)],
+    name: &[u8],
+) -> &'a ImageSpec {
+    let id = resources
+        .images
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| panic!("image {:?} missing", String::from_utf8_lossy(name)));
+    &images
+        .iter()
+        .find(|(entry_id, _)| *entry_id == id)
+        .expect("image entry")
+        .1
+}
+
+fn lab_bytes(values: [f32; 3]) -> [u8; 3] {
+    let rgba = crate::interp::lab_to_rgba(&values);
+    [
+        (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+#[test]
+fn xobject_one_bit_gray_honors_row_padding() {
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 3,
+                    "Height" => 2,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 1,
+                },
+                vec![0b1010_0000, 0b0100_0000],
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!((spec.width, spec.height, spec.components), (3, 2, 1));
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(spec.data, vec![255, 0, 255, 0, 255, 0]);
+}
+
+#[test]
+fn xobject_two_four_and_sixteen_bit_samples_normalize() {
+    let (document, page_id) = page_document(
+        |document| {
+            let rgb2 = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 2,
+                },
+                vec![0x1B, 0xC0],
+            );
+            let gray4 = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 3,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 4,
+                },
+                vec![0x01, 0xF0],
+            );
+            let rgb16 = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 16,
+                },
+                vec![0x00, 0x00, 0x80, 0x00, 0xFF, 0xFF],
+            );
+            dictionary! {
+                "XObject" => dictionary! {
+                    "Im2" => rgb2,
+                    "Im4" => gray4,
+                    "Im16" => rgb16,
+                }
+            }
+        },
+        b"/Im2 Do /Im4 Do /Im16 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let rgb2 = image_spec_by_name(&resources, &images, b"Im2");
+    assert_eq!((rgb2.width, rgb2.height, rgb2.components), (2, 1, 3));
+    assert_eq!(rgb2.data, vec![0, 85, 170, 255, 255, 0]);
+    let gray4 = image_spec_by_name(&resources, &images, b"Im4");
+    assert_eq!((gray4.width, gray4.height, gray4.components), (3, 1, 1));
+    assert_eq!(gray4.data, vec![0, 17, 255]);
+    let rgb16 = image_spec_by_name(&resources, &images, b"Im16");
+    assert_eq!((rgb16.width, rgb16.height, rgb16.components), (1, 1, 3));
+    assert_eq!(rgb16.data, vec![0, 128, 255]);
+}
+
+#[test]
+fn xobject_decode_range_maps_and_inverts_samples() {
+    let (document, page_id) = page_document(
+        |document| {
+            let inverted = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 3,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                    "Decode" => vec![1.into(), 0.into()],
+                },
+                vec![0, 128, 255],
+            );
+            let shifted = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 4,
+                    "Decode" => vec![0.5.into(), 1.0.into()],
+                },
+                vec![0x0F],
+            );
+            dictionary! {
+                "XObject" => dictionary! { "Inv" => inverted, "Shift" => shifted }
+            }
+        },
+        b"/Inv Do /Shift Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let inverted = image_spec_by_name(&resources, &images, b"Inv");
+    assert_eq!(inverted.data, vec![255, 127, 0]);
+    let shifted = image_spec_by_name(&resources, &images, b"Shift");
+    assert_eq!(shifted.data, vec![128, 255]);
+}
+
+#[test]
+fn xobject_image_masks_default_to_one_bit_and_honor_decode_inversion() {
+    let (document, page_id) = page_document(
+        |document| {
+            let mask = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 5,
+                    "Height" => 2,
+                    "ImageMask" => true,
+                },
+                vec![0b1010_1000, 0b0101_0000],
+            );
+            let inverted = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 5,
+                    "Height" => 1,
+                    "ImageMask" => true,
+                    "BitsPerComponent" => 1,
+                    "Decode" => vec![1.into(), 0.into()],
+                },
+                vec![0b1010_1000],
+            );
+            dictionary! {
+                "XObject" => dictionary! { "M1" => mask, "M2" => inverted }
+            }
+        },
+        b"/M1 Do /M2 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let mask = image_spec_by_name(&resources, &images, b"M1");
+    assert_eq!((mask.width, mask.height, mask.components), (5, 2, 1));
+    assert_eq!(mask.filter, ImageFilter::Mask);
+    assert_eq!(mask.data, vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
+    let inverted = image_spec_by_name(&resources, &images, b"M2");
+    assert_eq!(inverted.filter, ImageFilter::Mask);
+    assert_eq!(inverted.data, vec![255, 0, 255, 0, 255]);
+}
+
+#[test]
+fn inline_low_bit_gray_rgb_mask_and_decode() {
+    let resources = ResourceMaps::default();
+    let content = b"BI /W 3 /H 2 /BPC 1 /CS /G ID \xA0\x40 EI \
+        BI /W 3 /H 1 /BPC 4 /CS /G ID \x01\xF0 EI \
+        BI /W 1 /H 1 /BPC 16 /CS /RGB ID \x00\x00\x80\x00\xFF\xFF EI \
+        BI /W 5 /H 1 /BPC 1 /IM true ID \xA8 EI \
+        BI /W 5 /H 1 /BPC 1 /IM true /D [1 0] ID \xA8 EI";
+    let lowered = lower_full(content, &resources, 1, None).expect("lower inline images");
+    assert_eq!(lowered.images.len(), 5);
+
+    let gray1 = &lowered.images[0].1;
+    assert_eq!((gray1.width, gray1.height, gray1.components), (3, 2, 1));
+    assert_eq!(gray1.data, vec![255, 0, 255, 0, 255, 0]);
+
+    let gray4 = &lowered.images[1].1;
+    assert_eq!((gray4.width, gray4.height, gray4.components), (3, 1, 1));
+    assert_eq!(gray4.data, vec![0, 17, 255]);
+
+    let rgb16 = &lowered.images[2].1;
+    assert_eq!((rgb16.width, rgb16.height, rgb16.components), (1, 1, 3));
+    assert_eq!(rgb16.data, vec![0, 128, 255]);
+
+    let mask = &lowered.images[3].1;
+    assert_eq!(mask.filter, ImageFilter::Mask);
+    assert_eq!(mask.data, vec![0, 255, 0, 255, 0]);
+
+    let inverted = &lowered.images[4].1;
+    assert_eq!(inverted.filter, ImageFilter::Mask);
+    assert_eq!(inverted.data, vec![255, 0, 255, 0, 255]);
+}
+
+#[test]
+fn xobject_non_device_colour_spaces_convert_sub_byte_samples() {
+    let (document, page_id) = page_document(
+        |document| {
+            let indexed = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 3,
+                    "Height" => 1,
+                    "ColorSpace" => Object::Array(vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        Object::Integer(2),
+                        Object::string_literal(vec![255, 0, 0, 0, 255, 0, 0, 0, 255]),
+                    ]),
+                    "BitsPerComponent" => 4,
+                },
+                vec![0x01, 0x20],
+            );
+            let lab = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => Object::Array(vec![
+                        Object::Name("Lab".into()),
+                        Object::Dictionary(dictionary! {
+                            "WhitePoint" => vec![0.9505.into(), 1.0.into(), 1.089.into()],
+                            "Range" => vec![(-100).into(), 100.into(), (-100).into(), 100.into()],
+                        }),
+                    ]),
+                    "BitsPerComponent" => 4,
+                },
+                vec![0xFF, 0xF0, 0x00],
+            );
+            let separation = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => Object::Array(vec![
+                        Object::Name("Separation".into()),
+                        Object::Name("Spot".into()),
+                        Object::Name("DeviceRGB".into()),
+                        Object::Dictionary(dictionary! {
+                            "FunctionType" => 2,
+                            "Domain" => vec![0.into(), 1.into()],
+                            "C0" => vec![0.into(), 0.into(), 0.into()],
+                            "C1" => vec![1.into(), 0.into(), 0.into()],
+                            "N" => 1,
+                        }),
+                    ]),
+                    "BitsPerComponent" => 4,
+                },
+                vec![0x0F],
+            );
+            let device_n = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 3,
+                    "Height" => 1,
+                    "ColorSpace" => Object::Array(vec![
+                        Object::Name("DeviceN".into()),
+                        Object::Array(vec![Object::Name("A".into()), Object::Name("B".into())]),
+                        Object::Name("DeviceRGB".into()),
+                        Object::Dictionary(dictionary! {
+                            "FunctionType" => 2,
+                            "Domain" => vec![0.into(), 1.into()],
+                            "C0" => vec![0.into(), 0.into(), 0.into()],
+                            "C1" => vec![1.into(), 0.into(), 0.into()],
+                            "N" => 1,
+                        }),
+                    ]),
+                    "BitsPerComponent" => 2,
+                },
+                vec![0x3C, 0x30],
+            );
+            dictionary! {
+                "XObject" => dictionary! {
+                    "Idx" => indexed,
+                    "Lab" => lab,
+                    "Sep" => separation,
+                    "DevN" => device_n,
+                }
+            }
+        },
+        b"/Idx Do /Lab Do /Sep Do /DevN Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let indexed = image_spec_by_name(&resources, &images, b"Idx");
+    assert_eq!(
+        (indexed.width, indexed.height, indexed.components),
+        (3, 1, 3)
+    );
+    assert_eq!(indexed.data, vec![255, 0, 0, 0, 255, 0, 0, 0, 255]);
+
+    let lab = image_spec_by_name(&resources, &images, b"Lab");
+    assert_eq!((lab.width, lab.height, lab.components), (2, 1, 3));
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&lab_bytes([100.0, 127.0, 127.0]));
+    expected.extend_from_slice(&lab_bytes([0.0, -128.0, -128.0]));
+    assert_eq!(lab.data, expected);
+
+    let separation = image_spec_by_name(&resources, &images, b"Sep");
+    assert_eq!(
+        (separation.width, separation.height, separation.components),
+        (2, 1, 3)
+    );
+    assert_eq!(separation.data, vec![0, 0, 0, 255, 0, 0]);
+
+    let device_n = image_spec_by_name(&resources, &images, b"DevN");
+    assert_eq!(
+        (device_n.width, device_n.height, device_n.components),
+        (3, 1, 3)
+    );
+    assert_eq!(device_n.data, vec![0, 0, 0, 255, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn inline_indexed_four_bit_samples_use_palette() {
+    let resources = ResourceMaps::default();
+    let content = b"BI /W 3 /H 1 /BPC 4 /CS [/Indexed /RGB 2 <FF000000FF000000FF>] ID \x01\x20 EI";
+    let lowered = lower_full(content, &resources, 1, None).expect("indexed inline");
+    let spec = &lowered.images[0].1;
+    assert_eq!((spec.width, spec.height, spec.components), (3, 1, 3));
+    assert_eq!(spec.data, vec![255, 0, 0, 0, 255, 0, 0, 0, 255]);
+}
+
+#[test]
+fn inline_separation_and_device_n_sub_byte_samples_convert() {
+    let resources = ResourceMaps::default();
+    let content = b"BI /W 2 /H 1 /BPC 4 /CS [/Separation /Spot /RGB << /FunctionType 2 /C0 [0 0 0] /C1 [1 0 0] /N 1 >>] ID \x0F EI \
+        BI /W 3 /H 1 /BPC 2 /CS [/DeviceN [/A /B] /RGB << /FunctionType 2 /C0 [0 0 0] /C1 [0 1 0] /N 1 >>] ID \x3C\x30 EI";
+    let lowered = lower_full(content, &resources, 1, None).expect("inline device colour spaces");
+    assert_eq!(lowered.images.len(), 2);
+    let separation = &lowered.images[0].1;
+    assert_eq!(
+        (separation.width, separation.height, separation.components),
+        (2, 1, 3)
+    );
+    assert_eq!(separation.data, vec![0, 0, 0, 255, 0, 0]);
+    let device_n = &lowered.images[1].1;
+    assert_eq!(
+        (device_n.width, device_n.height, device_n.components),
+        (3, 1, 3)
+    );
+    assert_eq!(device_n.data, vec![0, 0, 0, 0, 255, 0, 0, 0, 0]);
+}
+
+#[test]
+fn filter_chains_strip_general_decoders_before_terminal_codecs() {
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Filter" => vec![
+                        Object::Name("ASCIIHexDecode".into()),
+                        Object::Name("DCTDecode".into()),
+                    ],
+                },
+                b"ffd8ffd9>".to_vec(),
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!(spec.filter, ImageFilter::Dct);
+    assert_eq!(spec.data, vec![0xff, 0xd8, 0xff, 0xd9]);
+
+    let resources = ResourceMaps::default();
+    let content = b"BI /W 1 /H 1 /BPC 8 /CS /RGB /F [/AHx /DCT] ID ffd8ffd9> EI";
+    let lowered = lower_full(content, &resources, 1, None).expect("filtered inline dct");
+    let spec = &lowered.images[0].1;
+    assert_eq!(spec.filter, ImageFilter::Dct);
+    assert_eq!(spec.components, 3);
+    assert_eq!(spec.data, vec![0xff, 0xd8, 0xff, 0xd9]);
+}
+
+#[test]
+fn raw_xobject_smask_combines_grayscale_alpha() {
+    let (document, page_id) = page_document(
+        |document| {
+            let rgb_mask = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                vec![0, 255],
+            ));
+            let rgb = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "SMask" => rgb_mask,
+                },
+                vec![10, 20, 30, 40, 50, 60],
+            );
+            let gray_mask = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                vec![200],
+            ));
+            let gray = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                    "SMask" => gray_mask,
+                },
+                vec![100],
+            );
+            dictionary! { "XObject" => dictionary! { "RGB" => rgb, "Gray" => gray } }
+        },
+        b"/RGB Do /Gray Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let rgb = image_spec_by_name(&resources, &images, b"RGB");
+    assert_eq!((rgb.width, rgb.height, rgb.components), (2, 1, 4));
+    assert_eq!(rgb.filter, ImageFilter::Raw);
+    assert_eq!(rgb.data, vec![10, 20, 30, 0, 40, 50, 60, 255]);
+    let gray = image_spec_by_name(&resources, &images, b"Gray");
+    assert_eq!((gray.width, gray.height, gray.components), (1, 1, 4));
+    assert_eq!(gray.data, vec![100, 100, 100, 200]);
+}
+
+#[test]
+fn smask_on_non_raw_or_cmyk_images_rejects_without_blanking() {
+    let (document, page_id) = page_document(
+        |document| {
+            let smask = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                vec![128],
+            ));
+            let cmyk = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceCMYK",
+                    "BitsPerComponent" => 8,
+                    "SMask" => smask,
+                },
+                vec![0, 0, 0, 255],
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => cmyk } }
+        },
+        b"/Im1 Do",
+    );
+    assert!(pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .is_err());
+}
+
+fn mask_spec(data: Vec<u8>) -> ImageSpec {
+    ImageSpec {
+        width: 2,
+        height: 2,
+        components: 1,
+        filter: ImageFilter::Mask,
+        data,
+    }
+}
+
+#[test]
+fn image_specs_roundtrip_psvc_psps_and_pspc() {
+    let program = compile_program(&parse_ps_program("showpage").expect("parse"));
+    let mut vm = Vm::<()>::default();
+    vm.push_compiled(Arc::clone(&program));
+    vm.define_image(3, mask_spec(vec![255, 0, 0, 255]));
+    vm.define_image(
+        4,
+        ImageSpec {
+            width: 1,
+            height: 1,
+            components: 3,
+            filter: ImageFilter::Raw,
+            data: vec![1, 2, 3],
+        },
+    );
+
+    let checkpoint_bytes = vm.checkpoint().encode().expect("encode PSVC");
+    assert_eq!(&checkpoint_bytes[..4], b"PSVC");
+    assert_eq!(
+        u32::from_le_bytes([
+            checkpoint_bytes[4],
+            checkpoint_bytes[5],
+            checkpoint_bytes[6],
+            checkpoint_bytes[7]
+        ]),
+        11
+    );
+    let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode PSVC");
+    let mut restored = Vm::<()>::default();
+    restored.restore_checkpoint(checkpoint);
+    assert_eq!(restored.image_spec(3), vm.image_spec(3));
+    assert_eq!(restored.image_spec(4), vm.image_spec(4));
+
+    let snapshot = vm.page_snapshot().expect("PSPS");
+    assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
+    assert_eq!(snapshot.as_bytes()[4], 8);
+    let mut restored = Vm::<()>::default();
+    restored
+        .restore_page_snapshot(&snapshot, Arc::clone(&program))
+        .expect("restore PSPS");
+    assert_eq!(restored.image_spec(3), vm.image_spec(3));
+    assert_eq!(restored.image_spec(4), vm.image_spec(4));
+
+    let content = PageContent::from_vm(&vm).expect("PSPC full");
+    let bytes = content.encode().expect("encode PSPC");
+    assert_eq!(&bytes[..4], b"PSPC");
+    assert_eq!(bytes[4], 10);
+    let decoded = PageContent::decode(&bytes).expect("decode PSPC");
+    assert_eq!(decoded.images(), content.images());
+    let mut restored = Vm::<()>::default();
+    decoded.restore_vm(&mut restored).expect("restore PSPC");
+    assert_eq!(restored.image_spec(3), vm.image_spec(3));
+    assert_eq!(restored.image_spec(4), vm.image_spec(4));
+
+    let minimal = PageContent::from_vm_minimal(&vm);
+    let bytes = minimal.encode().expect("encode minimal PSPC");
+    let decoded = PageContent::decode(&bytes).expect("decode minimal PSPC");
+    assert_eq!(decoded.images(), minimal.images());
+}
+
+#[test]
+fn ps_formats_reject_old_versions_and_unknown_image_filters() {
+    let program = compile_program(&parse_ps_program("showpage").expect("parse"));
+    let mut vm = Vm::<()>::default();
+    vm.push_compiled(Arc::clone(&program));
+    vm.define_image(9, mask_spec(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+
+    let checkpoint_bytes = vm.checkpoint().encode().expect("encode PSVC");
+    let mut old_checkpoint = checkpoint_bytes.clone();
+    old_checkpoint[4..8].copy_from_slice(&10u32.to_le_bytes());
+    assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
+    let marker = [1u8, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
+    let pos = checkpoint_bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("PSVC image payload marker");
+    let mut bad_filter = checkpoint_bytes.clone();
+    bad_filter[pos + 1] = 6;
+    assert!(VmCheckpoint::<()>::decode(&bad_filter).is_err());
+
+    let snapshot = vm.page_snapshot().expect("PSPS");
+    let mut old_snapshot = snapshot.as_bytes().to_vec();
+    old_snapshot[4] = 7;
+    assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
+    let snapshot_marker = [9u8, 2, 2, 1, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
+    let pos = snapshot
+        .as_bytes()
+        .windows(snapshot_marker.len())
+        .position(|window| window == snapshot_marker)
+        .expect("PSPS image payload marker");
+    let mut bad_snapshot = snapshot.as_bytes().to_vec();
+    bad_snapshot[pos + 4] = 6;
+    let bad_snapshot = PageSnapshot::from_bytes(bad_snapshot).expect("header still valid");
+    assert!(Vm::<()>::default()
+        .restore_page_snapshot(&bad_snapshot, Arc::clone(&program))
+        .is_err());
+
+    let minimal = PageContent::from_page_program(
+        Arc::clone(&program),
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .with_images(vec![(9, mask_spec(vec![0xDE, 0xAD, 0xBE, 0xEF]))]);
+    let bytes = minimal.encode().expect("encode PSPC");
+    let mut old_content = bytes.clone();
+    old_content[4] = 9;
+    assert!(PageContent::decode(&old_content).is_err());
+    let content_marker = [9u8, 2, 2, 1, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
+    let pos = bytes
+        .windows(content_marker.len())
+        .position(|window| window == content_marker)
+        .expect("PSPC image payload marker");
+    let mut bad_content = bytes;
+    bad_content[pos + 4] = 6;
+    assert!(PageContent::decode(&bad_content).is_err());
+}
+
+#[test]
+fn masked_image_lowers_through_pspc_and_runs_show_image() {
+    let (document, page_id) = page_document(
+        |document| {
+            let mask = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ImageMask" => true,
+                },
+                vec![0b1000_0000],
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => mask } }
+        },
+        b"q 2 0 0 2 10 20 cm /Im1 Do Q",
+    );
+    let content = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("masked page content");
+    let spec = &content.images()[0].1;
+    assert_eq!(spec.filter, ImageFilter::Mask);
+    assert_eq!(spec.data, vec![0, 255]);
+    let bytes = content.encode().expect("encode masked content");
+    let decoded = PageContent::decode(&bytes).expect("decode masked content");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore masked content");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let show = vm
+        .host_commands()
+        .iter()
+        .find(|command| command.opcode_name() == Some("show_image"))
+        .expect("show_image");
+    assert_eq!(show.args[0] as u32, content.images()[0].0);
+    assert_eq!(show.args[1..7], [2.0, 0.0, 0.0, 2.0, 10.0, 20.0]);
+}

@@ -28,11 +28,41 @@ use super::{
     Value, Vm, VmMode, VmShading, HOST_COMMAND_ARGS,
 };
 
+mod jit;
+pub use jit::{JitPageState, PageTarget};
+
 /// Content identity of the program a page snapshot belongs to.
 pub type ProgramDigest = [u8; 32];
 
+/// Writes one image registry entry in the compact `PSPS` varint layout.
+fn put_snapshot_image(image: &ImageSpec, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
+    put_var_u32(out, image.width);
+    put_var_u32(out, image.height);
+    out.push(image.components);
+    out.push(image.filter as u8);
+    put_bytes(out, &image.data)
+}
+
+/// Reads one image registry entry written by [`put_snapshot_image`].
+fn get_snapshot_image(reader: &mut CpReader<'_>) -> Result<ImageSpec, CheckpointError> {
+    let width = reader.var_u32()?;
+    let height = reader.var_u32()?;
+    let components = reader.u8()?;
+    let filter = ImageFilter::from_u8(reader.u8()?)
+        .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
+    let data = reader.bytes()?;
+    Ok(ImageSpec {
+        width,
+        height,
+        components,
+        filter,
+        data,
+    })
+}
+
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-const SNAPSHOT_VERSION: u8 = 7;
+/// PSPS v8 adds the image registry table (including mask stencils).
+const SNAPSHOT_VERSION: u8 = 8;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -852,6 +882,11 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             }
             put_font_metrics_extra(metrics, &mut body)?;
         }
+        put_var_len(&mut body, self.images.len())?;
+        for (id, image) in &self.images {
+            put_var_u32(&mut body, *id);
+            put_snapshot_image(image, &mut body)?;
+        }
         put_var_len(&mut body, self.shadings.len())?;
         for (id, shading) in &self.shadings {
             put_var_u32(&mut body, *id);
@@ -922,6 +957,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         self.numeric_gstates = decoded.numeric_gstates;
         self.host_commands = decoded.host_commands;
         self.fonts = decoded.fonts;
+        self.images = decoded.images;
         self.shadings = decoded.shadings;
         self.pages_emitted = decoded.pages_emitted;
         self.step_limit = decoded.step_limit;
@@ -949,6 +985,7 @@ struct Decoded<G> {
     numeric_gstates: Vec<NumericGState>,
     host_commands: Vec<HostCommand>,
     fonts: Vec<(u32, FontMetrics)>,
+    images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
     pages_emitted: u32,
     step_limit: u64,
@@ -1297,6 +1334,17 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         get_font_metrics_extra(&mut metrics, &mut reader)?;
         fonts.push((id, metrics));
     }
+    let image_count = reader.var_u32()? as usize;
+    if image_count > bytes.len() {
+        return Err(CheckpointError(
+            "page snapshot image table is invalid".to_string(),
+        ));
+    }
+    let mut images = Vec::with_capacity(image_count.min(1024));
+    for _ in 0..image_count {
+        let id = reader.var_u32()?;
+        images.push((id, get_snapshot_image(&mut reader)?));
+    }
     let shading_count = reader.var_u32()? as usize;
     if shading_count > bytes.len() {
         return Err(CheckpointError(
@@ -1328,74 +1376,11 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         numeric_gstates,
         host_commands,
         fonts,
+        images,
         shadings,
         pages_emitted,
         step_limit,
     })
-}
-
-/// Execution target a serialized page content belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PageTarget {
-    Vm = 0,
-    Jit = 1,
-}
-
-/// JIT-side page data: compile arity/memory mode and optional precompiled
-/// wasm bytes.  The program IR lives in the enclosing [`PageContent`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JitPageState {
-    inputs: u32,
-    outputs: u32,
-    imported_memory: bool,
-    compiled_wasm: Option<Vec<u8>>,
-}
-
-impl JitPageState {
-    pub fn new(
-        inputs: usize,
-        outputs: usize,
-        imported_memory: bool,
-        compiled_wasm: Option<Vec<u8>>,
-    ) -> Result<Self, CheckpointError> {
-        if inputs == 0 || inputs > 32 {
-            return Err(CheckpointError(format!(
-                "JIT page inputs must be 1..=32, got {inputs}"
-            )));
-        }
-        if outputs == 0 || outputs > 32 {
-            return Err(CheckpointError(format!(
-                "JIT page outputs must be 1..=32, got {outputs}"
-            )));
-        }
-        Ok(Self {
-            inputs: inputs as u32,
-            outputs: outputs as u32,
-            imported_memory,
-            compiled_wasm,
-        })
-    }
-
-    #[must_use]
-    pub fn inputs(&self) -> usize {
-        self.inputs as usize
-    }
-
-    #[must_use]
-    pub fn outputs(&self) -> usize {
-        self.outputs as usize
-    }
-
-    #[must_use]
-    pub fn imported_memory(&self) -> bool {
-        self.imported_memory
-    }
-
-    #[must_use]
-    pub fn compiled_wasm(&self) -> Option<&[u8]> {
-        self.compiled_wasm.as_deref()
-    }
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
@@ -1612,8 +1597,7 @@ impl PageContent {
                     + 1
                     + 1
                     + state
-                        .compiled_wasm
-                        .as_ref()
+                        .compiled_wasm()
                         .map_or(0, |bytes| 4 + bytes.len())
             }),
         };
@@ -1775,10 +1759,10 @@ impl PageContent {
                 let state = self.jit.as_ref().ok_or_else(|| {
                     CheckpointError("JIT page content is missing its state".to_string())
                 })?;
-                put_var_u32(&mut out, state.inputs);
-                put_var_u32(&mut out, state.outputs);
-                out.push(u8::from(state.imported_memory));
-                match &state.compiled_wasm {
+                put_var_u32(&mut out, state.inputs() as u32);
+                put_var_u32(&mut out, state.outputs() as u32);
+                out.push(u8::from(state.imported_memory()));
+                match state.compiled_wasm() {
                     Some(bytes) => {
                         out.push(1);
                         put_bytes(&mut out, bytes)?;
