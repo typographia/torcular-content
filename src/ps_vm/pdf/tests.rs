@@ -1792,3 +1792,5 @@ fn sparse_w2_without_cid0_falls_back_to_horizontal_half_and_dw2() {
 
 mod image;
 mod shading;
+
+mod type3_annotations;

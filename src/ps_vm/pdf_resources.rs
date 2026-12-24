@@ -14,6 +14,12 @@ use torcular_display::{Bpc, ImageRasterizer, ShadingData, ShadingKind};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
+use super::pdf::{
+    annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
+    annotation_need_appearances, annotation_needs_generated_appearance,
+    annotation_normal_appearance_stream, annotation_rect, annotation_stream_matrix, find_font_dict,
+    page_rotation, transform_annotation_bbox,
+};
 use super::{
     CodespaceRange, FontMetrics, ImageFilter, ImageSpec, VmShading, VmShadingKind,
     SHADING_RASTER_MAX_PIXELS,
@@ -842,6 +848,7 @@ pub struct ResourceMaps {
     pub shadings: BTreeMap<Vec<u8>, PdfShadingResource>,
     pub patterns: BTreeMap<Vec<u8>, PdfPatternResource>,
     pub forms: BTreeMap<Vec<u8>, PdfForm>,
+    pub type3_fonts: BTreeMap<u32, PdfType3Font>,
 }
 
 /// A PDF Form XObject ready for inlining by the lowering.
@@ -857,6 +864,34 @@ pub struct PdfForm {
     pub raw_resources: Option<Dictionary>,
 }
 
+/// One Type3 font's glyph programs and resource scope for lowering.
+#[derive(Clone, Debug)]
+pub struct PdfType3Font {
+    pub font_matrix: [f32; 6],
+    pub charprocs: BTreeMap<u32, Vec<u8>>,
+    /// The font's own `/Resources` scope; `None` means CharProcs inherit the
+    /// stream that showed the glyph (pdf.js `Resources || resources`).
+    pub resources: Option<ResourceMaps>,
+    pub raw_resources: Option<Dictionary>,
+}
+
+impl PdfType3Font {
+    #[must_use]
+    pub fn charproc(&self, code: u32) -> Option<&[u8]> {
+        self.charprocs.get(&code).map(Vec::as_slice)
+    }
+}
+
+/// One annotation appearance stream ready to append after page content.
+#[derive(Clone, Debug)]
+pub struct PdfAnnotationAppearance {
+    pub form: PdfForm,
+    /// Normalized `/Rect` in page user-space points.
+    pub rect: [f32; 4],
+    /// Placement matrix mapping the appearance `/BBox` into `/Rect`.
+    pub placement: [f32; 6],
+}
+
 /// Interface used by the lowering to resolve resource names.  Implemented by
 /// the concrete resource maps (page and forms) and by the closure adapter used
 /// by the older public entry points.
@@ -870,6 +905,9 @@ pub trait PdfResourceProvider {
         None
     }
     fn pattern(&self, _name: &str) -> Option<PdfPatternResource> {
+        None
+    }
+    fn type3_font(&self, _font_id: u32) -> Option<&PdfType3Font> {
         None
     }
 }
@@ -899,6 +937,9 @@ impl PdfResourceProvider for ResourceMaps {
     fn pattern(&self, name: &str) -> Option<PdfPatternResource> {
         self.patterns.get(name.as_bytes()).cloned()
     }
+    fn type3_font(&self, font_id: u32) -> Option<&PdfType3Font> {
+        self.type3_fonts.get(&font_id)
+    }
 }
 
 /// Builds the page-level resource maps, collecting font/image tables with
@@ -923,11 +964,48 @@ pub fn build_page_resources_with_rasterizer(
     build_page_resources_inner(document, page_id, Some(rasterizer))
 }
 
+/// Builds page resources together with lowerable annotation appearances.
+pub(crate) fn build_page_resources_with_annotations(
+    document: &Document,
+    page_id: ObjectId,
+    rasterizer: Option<&dyn ImageRasterizer>,
+) -> Result<
+    (
+        ResourceMaps,
+        Vec<(u32, FontMetrics)>,
+        Vec<(u32, ImageSpec)>,
+        Vec<PdfAnnotationAppearance>,
+    ),
+    String,
+> {
+    build_page_resources_core(document, page_id, rasterizer, true)
+}
+
 fn build_page_resources_inner(
     document: &Document,
     page_id: ObjectId,
     rasterizer: Option<&dyn ImageRasterizer>,
 ) -> (ResourceMaps, Vec<(u32, FontMetrics)>, Vec<(u32, ImageSpec)>) {
+    match build_page_resources_core(document, page_id, rasterizer, false) {
+        Ok((maps, fonts, images, _)) => (maps, fonts, images),
+        Err(_) => unreachable!("annotation-free resource build cannot fail"),
+    }
+}
+
+fn build_page_resources_core(
+    document: &Document,
+    page_id: ObjectId,
+    rasterizer: Option<&dyn ImageRasterizer>,
+    include_annotations: bool,
+) -> Result<
+    (
+        ResourceMaps,
+        Vec<(u32, FontMetrics)>,
+        Vec<(u32, ImageSpec)>,
+        Vec<PdfAnnotationAppearance>,
+    ),
+    String,
+> {
     let page_fonts = crate::interp::page_fonts(document, page_id);
     let mut maps = ResourceMaps::default();
     let mut fonts = Vec::new();
@@ -937,6 +1015,7 @@ fn build_page_resources_inner(
         maps.fonts.insert(name.clone(), (id, metrics.clone()));
         fonts.push((id, metrics));
     }
+    let dicts = page_resource_dicts(document, page_id);
     let mut builder = Builder {
         document,
         rasterizer,
@@ -948,7 +1027,15 @@ fn build_page_resources_inner(
         visiting: Vec::new(),
         seen_images: Vec::new(),
     };
-    let dicts = page_resource_dicts(document, page_id);
+    let mut page_type3 = BTreeMap::new();
+    for (index, (name, font)) in page_fonts.iter().enumerate() {
+        if !font.type3 {
+            continue;
+        }
+        let font_dict = find_font_dict(document, &dicts, name);
+        let info = builder.type3_font_info(font, font_dict, 0);
+        page_type3.insert(index as u32 + 1, info);
+    }
     let built = builder.build_maps(&dicts, 0);
     maps.images = built.images;
     maps.color_spaces = built.color_spaces;
@@ -956,7 +1043,13 @@ fn build_page_resources_inner(
     maps.shadings = built.shadings;
     maps.patterns = built.patterns;
     maps.forms = built.forms;
-    (maps, builder.fonts, builder.images)
+    maps.type3_fonts = page_type3;
+    let mut annotations = Vec::new();
+    if include_annotations {
+        let page_raw = merge_resource_dicts(&dicts);
+        builder.collect_annotations(document, page_id, &maps, &page_raw, &mut annotations)?;
+    }
+    Ok((maps, builder.fonts, builder.images, annotations))
 }
 
 pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
@@ -1256,7 +1349,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
         for dict in dicts {
             if depth > 0 {
-                self.collect_fonts(dict, &mut maps.fonts);
+                self.collect_fonts(dict, &mut maps.fonts, &mut maps.type3_fonts, depth);
             }
             self.collect_color_spaces(dict, &mut maps.color_spaces);
             self.collect_ext_gstates(dict, &mut maps.ext_gstates);
@@ -1277,10 +1370,18 @@ impl<'a, 'r> Builder<'a, 'r> {
         &mut self,
         dict: &Dictionary,
         out: &mut BTreeMap<Vec<u8>, (u32, FontMetrics)>,
+        type3_out: &mut BTreeMap<u32, PdfType3Font>,
+        depth: u8,
     ) {
+        let doc = self.document;
+        let font_entries = dict
+            .get_deref(b"Font", doc)
+            .ok()
+            .and_then(|object| object.as_dict().ok())
+            .cloned();
         let mut resolved = BTreeMap::new();
         crate::interp::extend_fonts(
-            self.document,
+            doc,
             dict,
             &crate::substitute::FontSearch::default(),
             &mut resolved,
@@ -1292,9 +1393,211 @@ impl<'a, 'r> Builder<'a, 'r> {
             let id = self.next_font_id;
             self.next_font_id = self.next_font_id.saturating_add(1);
             let metrics = font_metrics(&font);
-            out.insert(name, (id, metrics.clone()));
+            out.insert(name.clone(), (id, metrics.clone()));
             self.fonts.push((id, metrics));
+            if font.type3 {
+                let font_dict = font_entries
+                    .as_ref()
+                    .and_then(|entries| entries.get(name.as_slice()).ok())
+                    .map(|object| deref(doc, object))
+                    .and_then(|object| object.as_dict().ok());
+                let info = self.type3_font_info(&font, font_dict, depth);
+                type3_out.insert(id, info);
+            }
         }
+    }
+
+    fn type3_font_info(
+        &mut self,
+        font: &crate::Font,
+        font_dict: Option<&Dictionary>,
+        depth: u8,
+    ) -> PdfType3Font {
+        let mut charprocs = BTreeMap::new();
+        for (code, name) in font.type3_encoding.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(data) = font.type3_charprocs.get(name) {
+                charprocs.insert(code as u32, data.as_slice().to_vec());
+            }
+        }
+        let mut resources = None;
+        let mut raw_resources = None;
+        if depth < 8 {
+            let doc = self.document;
+            let own = font_dict.and_then(|dict| {
+                dict.get_deref(b"Resources", doc)
+                    .ok()
+                    .and_then(|object| object.as_dict().ok())
+                    .cloned()
+            });
+            if let Some(own) = own {
+                let maps = self.build_maps(&[&own], depth + 1);
+                resources = Some(maps);
+                raw_resources = Some(own);
+            }
+        }
+        PdfType3Font {
+            font_matrix: font.font_matrix.map(|value| value as f32),
+            charprocs,
+            resources,
+            raw_resources,
+        }
+    }
+
+    fn collect_annotations(
+        &mut self,
+        document: &Document,
+        page_id: ObjectId,
+        page_maps: &ResourceMaps,
+        page_raw: &Dictionary,
+        out: &mut Vec<PdfAnnotationAppearance>,
+    ) -> Result<(), String> {
+        let Ok(page) = document.get_dictionary(page_id) else {
+            return Ok(());
+        };
+        let Ok(annots_object) = page.get_deref(b"Annots", document) else {
+            return Ok(());
+        };
+        let Ok(annots) = annots_object.as_array() else {
+            return Ok(());
+        };
+        let need_appearances = annotation_need_appearances(document);
+        let (ocg_states, hidden_ocg_names) = crate::interp::ocg_visibility(document);
+        let rotation = page_rotation(document, page_id);
+        for object in annots {
+            let annotation = match object {
+                Object::Reference(id) => document.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            let Some(annotation) = annotation else {
+                continue;
+            };
+            let flags = annotation
+                .get_opt(b"F")
+                .and_then(|object| object.as_i64().ok())
+                .unwrap_or(0);
+            // Screen visibility: Invisible, Hidden and NoView suppress the
+            // annotation exactly like AnnotationVisibility::Screen.
+            if flags & 0x23 != 0 {
+                continue;
+            }
+            if annotation_hidden_by_oc(document, annotation, &ocg_states, &hidden_ocg_names) {
+                continue;
+            }
+            let Some(rect) = annotation_rect(document, annotation) else {
+                continue;
+            };
+            if need_appearances && annotation_has_generated_widget(document, annotation) {
+                return Err(
+                    "pdf annotation needs a generated appearance under /NeedAppearances"
+                        .to_string(),
+                );
+            }
+            let Some(stream) = annotation_normal_appearance_stream(document, annotation) else {
+                if annotation_needs_generated_appearance(document, annotation) {
+                    return Err("pdf annotation needs a generated appearance".to_string());
+                }
+                continue;
+            };
+            // Stored /AP /N appearance.  The placement bbox keeps the stream's
+            // raw corner order; the form clip uses normalized min/max.
+            let raw_bbox = annotation_bbox(document, stream)
+                .ok_or_else(|| "pdf annotation appearance has no valid /BBox".to_string())?;
+            let bbox_rect = torcular_layout::Rect::new(
+                crate::to_micro(f64::from(raw_bbox[0])),
+                crate::to_micro(f64::from(raw_bbox[1])),
+                crate::to_micro(f64::from(raw_bbox[2])),
+                crate::to_micro(f64::from(raw_bbox[3])),
+            );
+            let parsed_matrix = annotation_stream_matrix(document, stream);
+            let matrix = parsed_matrix.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            let matrix_micro = crate::Matrix::new(
+                f64::from(matrix[0]),
+                f64::from(matrix[1]),
+                f64::from(matrix[2]),
+                f64::from(matrix[3]),
+                f64::from(matrix[4]) * 1_000_000.0,
+                f64::from(matrix[5]) * 1_000_000.0,
+            );
+            let transformed = transform_annotation_bbox(bbox_rect, matrix_micro);
+            let rect_left = rect.left as f64 / 1_000_000.0;
+            let rect_bottom = rect.bottom as f64 / 1_000_000.0;
+            let rect_top = rect.top as f64 / 1_000_000.0;
+            let scale_x = if transformed.width() == 0 {
+                1.0
+            } else {
+                rect.width() as f64 / transformed.width() as f64
+            };
+            let scale_y = if transformed.height() == 0 {
+                1.0
+            } else {
+                rect.height() as f64 / transformed.height() as f64
+            };
+            let mut extra = crate::Matrix::new(
+                scale_x,
+                0.0,
+                0.0,
+                scale_y,
+                rect_left - transformed.left as f64 / 1_000_000.0 * scale_x,
+                rect_bottom - transformed.bottom as f64 / 1_000_000.0 * scale_y,
+            );
+            if flags & 0x10 != 0 && rotation % 360 != 0 {
+                let angle = std::f64::consts::PI / 2.0 * f64::from(rotation / 90);
+                let (sin, cos) = angle.sin_cos();
+                extra = extra
+                    .then(crate::Matrix::translate(-rect_left, -rect_top))
+                    .then(crate::Matrix::new(cos, sin, -sin, cos, 0.0, 0.0))
+                    .then(crate::Matrix::translate(rect_left, rect_top));
+            }
+            let content = stream
+                .decompressed_content()
+                .map_err(|_| "pdf annotation appearance decode failed".to_string())?;
+            let own_resources = stream
+                .dict
+                .get_deref(b"Resources", document)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+                .cloned();
+            let (resources, raw_resources) = match own_resources {
+                Some(own) => {
+                    let maps = self.build_maps(&[&own], 1);
+                    (maps, own)
+                }
+                None => (page_maps.clone(), page_raw.clone()),
+            };
+            let min_x = raw_bbox[0].min(raw_bbox[2]);
+            let min_y = raw_bbox[1].min(raw_bbox[3]);
+            let max_x = raw_bbox[0].max(raw_bbox[2]);
+            let max_y = raw_bbox[1].max(raw_bbox[3]);
+            let form = PdfForm {
+                content,
+                matrix: parsed_matrix,
+                resources,
+                bbox: Some([min_x, min_y, max_x, max_y]),
+                raw_resources: Some(raw_resources),
+            };
+            out.push(PdfAnnotationAppearance {
+                form,
+                rect: [
+                    rect.left as f32 / 1_000_000.0,
+                    rect.bottom as f32 / 1_000_000.0,
+                    rect.right as f32 / 1_000_000.0,
+                    rect.top as f32 / 1_000_000.0,
+                ],
+                placement: [
+                    extra.a as f32,
+                    extra.b as f32,
+                    extra.c as f32,
+                    extra.d as f32,
+                    extra.e as f32,
+                    extra.f as f32,
+                ],
+            });
+        }
+        Ok(())
     }
 
     fn collect_color_spaces(&self, dict: &Dictionary, out: &mut BTreeMap<Vec<u8>, PdfColorSpace>) {

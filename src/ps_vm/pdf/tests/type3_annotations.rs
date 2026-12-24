@@ -1,0 +1,876 @@
+use super::*;
+use crate::ps_vm::{
+    ContextRegisters, HostCommand, PageContent, RunOutcome, Vm, VmMode, COLOR_SPACE_RGB,
+};
+use torcular_syntax::lopdf::{dictionary, Dictionary, Object, Stream};
+use torcular_syntax::{Document, ObjectId};
+
+fn type3_document(
+    content: &[u8],
+    charprocs: &[(&str, &[u8])],
+    font_resources: Option<Dictionary>,
+) -> (Document, ObjectId) {
+    let mut document = Document::with_version("1.7");
+    let mut charproc_dict = Dictionary::new();
+    let mut differences = vec![Object::Integer(65)];
+    let mut widths = Vec::new();
+    for (name, data) in charprocs {
+        let stream_id = document.add_object(Stream::new(dictionary! {}, data.to_vec()));
+        charproc_dict.set(*name, Object::Reference(stream_id));
+        differences.push(Object::Name(name.as_bytes().to_vec().into()));
+        widths.push(Object::Real(10.0));
+    }
+    let first_char = 65;
+    let last_char = first_char + charprocs.len().saturating_sub(1) as i64;
+    let mut font = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "FontMatrix" => vec![
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ],
+        "CharProcs" => Object::Dictionary(charproc_dict),
+        "Encoding" => dictionary! { "Differences" => Object::Array(differences) },
+        "FirstChar" => first_char,
+        "LastChar" => last_char,
+        "Widths" => Object::Array(widths),
+    };
+    if let Some(resources) = font_resources {
+        font.set("Resources", Object::Dictionary(resources));
+    }
+    let font_id = document.add_object(font);
+    let resources = dictionary! { "Font" => dictionary! { "F3" => Object::Reference(font_id) } };
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => resources,
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+fn run_page(document: &Document, page_id: ObjectId) -> (PageContent, Vm<()>) {
+    let content = pdf_page_content(
+        document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let bytes = content.encode().expect("encode page content");
+    let decoded = PageContent::decode(&bytes).expect("decode page content");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore page content");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    (decoded, vm)
+}
+
+fn command_names(vm: &Vm<()>) -> Vec<&'static str> {
+    vm.host_commands()
+        .iter()
+        .filter_map(HostCommand::opcode_name)
+        .collect()
+}
+
+fn commands_named<'a>(vm: &'a Vm<()>, name: &str) -> Vec<&'a HostCommand> {
+    vm.host_commands()
+        .iter()
+        .filter(|command| command.opcode_name() == Some(name))
+        .collect()
+}
+
+#[test]
+fn type3_charproc_paints_vector_at_transformed_text_matrix() {
+    let (document, page_id) = type3_document(
+        b"1 0 0 1 5 5 cm BT /F3 10 Tf 2 0 0 3 30 40 Tm (A) Tj ET",
+        &[("A", b"10 0 d0 0 0 10 10 re f")],
+        None,
+    );
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    assert!(names.contains(&"fill"), "{names:?}");
+    assert!(!names.contains(&"show_text"), "{names:?}");
+    let concats = commands_named(&vm, "concat");
+    assert_eq!(concats.len(), 2, "{names:?}");
+    assert_eq!(concats[0].args[..6], [1.0, 0.0, 0.0, 1.0, 5.0, 5.0]);
+    // FontMatrix 0.1 * size 10 is identity, so the glyph delta is the
+    // transformed text matrix before the page CTM.
+    assert_eq!(concats[1].args[..6], [2.0, 0.0, 0.0, 3.0, 30.0, 40.0]);
+    let rects = commands_named(&vm, "rect");
+    assert!(rects
+        .iter()
+        .any(|command| command.args[..4] == [0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(commands_named(&vm, "save_state").len(), 1);
+    assert_eq!(commands_named(&vm, "restore_state").len(), 1);
+}
+
+#[test]
+fn type3_multiple_glyphs_advance_text_matrix() {
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf 1 0 0 1 5 7 Tm (AB) Tj ET",
+        &[
+            ("A", b"1 0 0 rg 0 0 10 10 re f"),
+            ("B", b"0 0 1 rg 0 0 5 10 re f"),
+        ],
+        None,
+    );
+    let (_content, vm) = run_page(&document, page_id);
+    let concats = commands_named(&vm, "concat");
+    assert_eq!(concats.len(), 2);
+    assert_eq!(concats[0].args[..6], [1.0, 0.0, 0.0, 1.0, 5.0, 7.0]);
+    assert_eq!(concats[1].args[..6], [1.0, 0.0, 0.0, 1.0, 15.0, 7.0]);
+    assert_eq!(commands_named(&vm, "fill").len(), 2);
+    let colors: Vec<[f32; 4]> = commands_named(&vm, "set_fill_color")
+        .iter()
+        .map(|command| {
+            [
+                command.args[0],
+                command.args[1],
+                command.args[2],
+                command.args[3],
+            ]
+        })
+        .collect();
+    assert!(
+        colors.contains(&[COLOR_SPACE_RGB, 1.0, 0.0, 0.0]),
+        "{colors:?}"
+    );
+    assert!(
+        colors.contains(&[COLOR_SPACE_RGB, 0.0, 0.0, 1.0]),
+        "{colors:?}"
+    );
+    assert_eq!(vm.read_host(crate::ps_vm::HostRegister::TextMatrixE), 25.0);
+    assert_eq!(vm.read_host(crate::ps_vm::HostRegister::TextMatrixF), 7.0);
+}
+
+#[test]
+fn type3_missing_charproc_paints_nothing_but_advances() {
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf 1 0 0 1 5 7 Tm (AB) Tj ET",
+        &[("A", b"0 0 10 10 re f")],
+        None,
+    );
+    // B has an encoding name in /Encoding?  Differences only lists /A, so B
+    // has no glyph name and no charproc.
+    let (_content, vm) = run_page(&document, page_id);
+    assert_eq!(commands_named(&vm, "fill").len(), 1);
+    assert_eq!(commands_named(&vm, "concat").len(), 1);
+    assert_eq!(vm.read_host(crate::ps_vm::HostRegister::TextMatrixE), 15.0);
+}
+
+#[test]
+fn type3_charproc_reads_font_resource_colour_space() {
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf (A) Tj ET",
+        &[("A", b"/CS cs 1 0 0 sc 0 0 10 10 re f")],
+        Some(dictionary! {
+            "ColorSpace" => dictionary! { "CS" => "DeviceRGB" }
+        }),
+    );
+    let (_content, vm) = run_page(&document, page_id);
+    let colors: Vec<&HostCommand> = commands_named(&vm, "set_fill_color");
+    assert!(colors
+        .iter()
+        .any(|command| { command.args[..4] == [COLOR_SPACE_RGB, 1.0, 0.0, 0.0] }));
+    assert_eq!(commands_named(&vm, "fill").len(), 1);
+}
+
+#[test]
+fn type3_charproc_unsupported_operator_rejects_page() {
+    let (document, page_id) =
+        type3_document(b"BT /F3 10 Tf (A) Tj ET", &[("A", b"0 0 10 10 re B")], None);
+    let error = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect_err("unsupported charproc operator must reject the page");
+    assert!(error.contains("not lowered"), "{error}");
+}
+
+#[test]
+fn type3_invisible_render_mode_skips_charproc() {
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf 3 Tr 1 0 0 1 5 7 Tm (AB) Tj ET",
+        &[("A", b"0 0 10 10 re f"), ("B", b"0 0 10 10 re f")],
+        None,
+    );
+    let (_content, vm) = run_page(&document, page_id);
+    assert!(commands_named(&vm, "fill").is_empty());
+    assert_eq!(commands_named(&vm, "concat").len(), 0);
+    assert_eq!(vm.read_host(crate::ps_vm::HostRegister::TextMatrixE), 25.0);
+}
+
+fn annotation_appearance_document(
+    page_content: &[u8],
+    appearance_content: &[u8],
+    appearance_resources: Option<Dictionary>,
+    rect: [f32; 4],
+    bbox: [f32; 4],
+    matrix: Option<[f32; 6]>,
+    flags: i64,
+    page_resources: Dictionary,
+) -> (Document, ObjectId) {
+    let mut document = Document::with_version("1.7");
+    let mut appearance = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Form",
+        "FormType" => 1,
+        "BBox" => vec![
+            Object::Real(bbox[0]),
+            Object::Real(bbox[1]),
+            Object::Real(bbox[2]),
+            Object::Real(bbox[3]),
+        ],
+    };
+    if let Some(matrix) = matrix {
+        appearance.set(
+            "Matrix",
+            vec![
+                Object::Real(matrix[0]),
+                Object::Real(matrix[1]),
+                Object::Real(matrix[2]),
+                Object::Real(matrix[3]),
+                Object::Real(matrix[4]),
+                Object::Real(matrix[5]),
+            ],
+        );
+    }
+    if let Some(resources) = appearance_resources {
+        appearance.set("Resources", Object::Dictionary(resources));
+    }
+    let appearance_id = document.add_object(Stream::new(appearance, appearance_content.to_vec()));
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![
+            Object::Real(rect[0]),
+            Object::Real(rect[1]),
+            Object::Real(rect[2]),
+            Object::Real(rect[3]),
+        ],
+        "F" => flags,
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
+    });
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, page_content.to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => page_resources,
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+#[test]
+fn annotation_appearance_stream_is_placed_after_page_content() {
+    let resources = dictionary! {
+        "ColorSpace" => dictionary! { "CS" => "DeviceRGB" }
+    };
+    let (document, page_id) = annotation_appearance_document(
+        b"0 0 1 rg 0 0 5 5 re f",
+        b"/CS cs 1 0 0 sc 0 0 10 10 re f",
+        Some(resources),
+        [10.0, 20.0, 110.0, 120.0],
+        [0.0, 0.0, 10.0, 10.0],
+        Some([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+        0,
+        dictionary! {},
+    );
+    let (_content, vm) = run_page(&document, page_id);
+    let commands = vm.host_commands();
+    let fills: Vec<usize> = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| command.opcode_name() == Some("fill"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(fills.len(), 2, "{:?}", command_names(&vm));
+    let clip_rect = commands.iter().position(|command| {
+        command.opcode_name() == Some("rect") && command.args[..4] == [10.0, 20.0, 100.0, 100.0]
+    });
+    let clip_rect = clip_rect.expect("annotation /Rect clip");
+    assert!(fills[0] < clip_rect, "page content must come first");
+    assert!(clip_rect < fills[1], "annotation paints after its clip");
+    let concats: Vec<&HostCommand> = commands
+        .iter()
+        .filter(|command| command.opcode_name() == Some("concat"))
+        .collect();
+    assert_eq!(concats.len(), 2);
+    assert_eq!(concats[0].args[..6], [5.0, 0.0, 0.0, 5.0, 10.0, 20.0]);
+    assert_eq!(concats[1].args[..6], [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    let red_fill = commands.iter().position(|command| {
+        command.opcode_name() == Some("set_fill_color")
+            && command.args[..5] == [COLOR_SPACE_RGB, 1.0, 0.0, 0.0, 0.0]
+    });
+    let red_fill = red_fill.expect("annotation resource colour space resolved");
+    assert!(red_fill < fills[1]);
+    assert!(commands.iter().any(|command| {
+        command.opcode_name() == Some("rect") && command.args[..4] == [0.0, 0.0, 10.0, 10.0]
+    }));
+}
+
+#[test]
+fn hidden_annotations_are_skipped() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let appearance = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Form",
+        "BBox" => vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(10),
+            Object::Integer(10),
+        ],
+    };
+    let appearance_id =
+        document.add_object(Stream::new(appearance, b"1 0 0 rg 0 0 10 10 re f".to_vec()));
+    let mut annots = Vec::new();
+    for flags in [1i64, 2, 0x20] {
+        let annot_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+            "F" => flags,
+            "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
+        });
+        annots.push(Object::Reference(annot_id));
+    }
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"0 0 1 rg 0 0 5 5 re f".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => Object::Array(annots),
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    assert_eq!(commands_named(&vm, "fill").len(), 1, "{names:?}");
+    assert!(commands_named(&vm, "save_state").is_empty(), "{names:?}");
+    assert!(commands_named(&vm, "clip").is_empty(), "{names:?}");
+}
+
+#[test]
+fn annotation_appearance_without_resources_uses_page_resources() {
+    let (document, page_id) = annotation_appearance_document(
+        b"0 0 1 rg 0 0 5 5 re f",
+        b"/CS cs 0 1 0 sc 0 0 10 10 re f",
+        None,
+        [10.0, 20.0, 110.0, 120.0],
+        [0.0, 0.0, 10.0, 10.0],
+        None,
+        0,
+        dictionary! {
+            "ColorSpace" => dictionary! { "CS" => "DeviceRGB" }
+        },
+    );
+    let (_content, vm) = run_page(&document, page_id);
+    let green = commands_named(&vm, "set_fill_color")
+        .iter()
+        .any(|command| command.args[..4] == [COLOR_SPACE_RGB, 0.0, 1.0, 0.0]);
+    assert!(green, "{:?}", command_names(&vm));
+}
+
+#[test]
+fn annotation_unsupported_appearance_resource_rejects_page() {
+    let (document, page_id) = annotation_appearance_document(
+        b"0 0 1 rg 0 0 5 5 re f",
+        b"/Missing cs 0 0 0 sc 0 0 10 10 re f",
+        None,
+        [10.0, 20.0, 110.0, 120.0],
+        [0.0, 0.0, 10.0, 10.0],
+        None,
+        0,
+        dictionary! {},
+    );
+    let error = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect_err("unsupported appearance resource must reject the page");
+    assert!(
+        error.contains("colour space resource") || error.contains("not resolved"),
+        "{error}"
+    );
+}
+
+#[test]
+fn annotation_missing_appearance_needing_generation_rejects_page() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "F" => 4,
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"0 0 1 rg 0 0 5 5 re f".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    let error = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect_err("generated appearance must reject the page");
+    assert!(error.contains("generated appearance"), "{error}");
+}
+
+#[test]
+fn annotation_as_state_selects_named_normal_appearance() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let make_stream = |document: &mut Document, color: &str| {
+        document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            format!("{color} rg 0 0 10 10 re f").into_bytes(),
+        ))
+    };
+    let on_id = make_stream(&mut document, "1 0 0");
+    let off_id = make_stream(&mut document, "0 1 0");
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "F" => 4,
+        "AS" => "Off",
+        "AP" => dictionary! {
+            "N" => dictionary! {
+                "On" => Object::Reference(on_id),
+                "Off" => Object::Reference(off_id),
+            }
+        },
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    let (_content, vm) = run_page(&document, page_id);
+    let colors = commands_named(&vm, "set_fill_color");
+    let has_green = colors
+        .iter()
+        .any(|command| command.args[..4] == [COLOR_SPACE_RGB, 0.0, 1.0, 0.0]);
+    let has_red = colors
+        .iter()
+        .any(|command| command.args[..4] == [COLOR_SPACE_RGB, 1.0, 0.0, 0.0]);
+    assert!(has_green, "{:?}", command_names(&vm));
+    assert!(!has_red, "{:?}", command_names(&vm));
+}
+
+#[test]
+fn type3_charproc_form_and_image_use_font_resources() {
+    let mut document = Document::with_version("1.7");
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        vec![0, 255, 0],
+    ));
+    let charproc_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Fm Do q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "FontMatrix" => vec![
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ],
+        "CharProcs" => dictionary! { "A" => Object::Reference(charproc_id) },
+        "Encoding" => dictionary! {
+            "Differences" => vec![Object::Integer(65), Object::Name("A".into())]
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![Object::Real(10.0)],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! {
+                "Fm" => Object::Reference(form_id),
+                "Im1" => Object::Reference(image_id),
+            }
+        },
+    });
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F3 10 Tf (A) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F3" => Object::Reference(font_id) } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.images().len(), 1);
+    assert_eq!(commands_named(&vm, "show_image").len(), 1);
+    let colors = commands_named(&vm, "set_fill_color");
+    assert!(colors
+        .iter()
+        .any(|command| { command.args[..4] == [COLOR_SPACE_RGB, 1.0, 0.0, 0.0] }));
+    assert!(command_names(&vm).contains(&"fill"));
+}
+
+#[test]
+fn nested_type3_text_uses_font_resources() {
+    let mut document = Document::with_version("1.7");
+    let inner_proc_id =
+        document.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
+    let inner_font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "FontMatrix" => vec![
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ],
+        "CharProcs" => dictionary! { "A" => Object::Reference(inner_proc_id) },
+        "Encoding" => dictionary! {
+            "Differences" => vec![Object::Integer(65), Object::Name("A".into())]
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![Object::Real(10.0)],
+    });
+    let outer_proc_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /Inner 10 Tf 0 0 Td (A) Tj ET".to_vec(),
+    ));
+    let outer_font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "FontMatrix" => vec![
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ],
+        "CharProcs" => dictionary! { "A" => Object::Reference(outer_proc_id) },
+        "Encoding" => dictionary! {
+            "Differences" => vec![Object::Integer(65), Object::Name("A".into())]
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![Object::Real(10.0)],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "Inner" => Object::Reference(inner_font_id) }
+        },
+    });
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F3 10 Tf 1 0 0 1 5 6 Tm (A) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F3" => Object::Reference(outer_font_id) } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.fonts().len(), 2);
+    let concats = commands_named(&vm, "concat");
+    assert_eq!(concats.len(), 2);
+    assert_eq!(concats[0].args[..6], [1.0, 0.0, 0.0, 1.0, 5.0, 6.0]);
+    // The outer CharProc reset its text matrices, so the nested glyph's
+    // delta is local to the translated outer glyph CTM.
+    assert_eq!(concats[1].args[..6], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(commands_named(&vm, "fill").len(), 1);
+}
+
+#[test]
+fn recursive_type3_glyph_rejects_page() {
+    let mut document = Document::with_version("1.7");
+    let charproc_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F3 10 Tf (A) Tj ET".to_vec(),
+    ));
+    let outer_id = document.new_object_id();
+    let font = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "FontMatrix" => vec![
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(0.1),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ],
+        "CharProcs" => dictionary! { "A" => Object::Reference(charproc_id) },
+        "Encoding" => dictionary! {
+            "Differences" => vec![Object::Integer(65), Object::Name("A".into())]
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![Object::Real(10.0)],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F3" => Object::Reference(outer_id) }
+        },
+    };
+    document.objects.insert(outer_id, Object::Dictionary(font));
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F3 10 Tf (A) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F3" => Object::Reference(outer_id) }
+        },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    let error = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect_err("recursive Type3 glyph must reject the page");
+    assert!(error.contains("Type3 glyph nesting is too deep"), "{error}");
+}
+
+#[test]
+fn annotation_hidden_by_optional_content_is_skipped() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let ocg_id = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::string_literal(b"HiddenLayer".to_vec()),
+    });
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(10),
+            ],
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+        "F" => 0,
+        "OC" => Object::Reference(ocg_id),
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"0 0 1 rg 0 0 5 5 re f".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "OCProperties" => dictionary! {
+            "OCGs" => vec![Object::Reference(ocg_id)],
+            "D" => dictionary! {
+                "BaseState" => "ON",
+                "OFF" => vec![Object::Reference(ocg_id)],
+            },
+        },
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let (_content, vm) = run_page(&document, page_id);
+    assert_eq!(commands_named(&vm, "fill").len(), 1);
+    assert!(commands_named(&vm, "save_state").is_empty());
+}
