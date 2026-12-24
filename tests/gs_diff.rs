@@ -169,6 +169,17 @@ fn core_postscript_matches_ghostscript() {
         "0.1 0.2 0.3 0.4 setcmykcolor currentcmykcolor add add add",
         "1 2 moveto currentpoint add",
         "3 setlinewidth gsave 9 setlinewidth grestore currentlinewidth",
+        "4.5 setflat currentflat",
+        "true setstrokeadjust currentstrokeadjust",
+        "false setstrokeadjust currentstrokeadjust",
+        "true setoverprint currentoverprint",
+        "false setoverprint currentoverprint",
+        "0.5 setgray currentrgbcolor add add",
+        "0.3 setgray gsave 0.8 setgray grestore currentrgbcolor add add",
+        "6 setlinewidth gsave 9 setlinewidth grestore currentlinewidth",
+        "3 4 moveto currentpoint add",
+        "true setstrokeadjust gsave false setstrokeadjust grestore currentstrokeadjust",
+        "true setoverprint gsave false setoverprint grestore currentoverprint",
     ];
     compare_cases("core", &cases);
 }
@@ -281,6 +292,9 @@ fn strings_arrays_and_dictionaries_match_ghostscript() {
         "1 dict begin /x 1 def /x where {pop 1}{0}ifelse end",
         "/missing where {pop 1}{0}ifelse",
         "1 dict begin countdictstack end countdictstack sub",
+        "/s (abc) def s 1 get",
+        "/a [4 5] def a 1 get",
+        "/y 2 def y y mul",
     ];
     compare_cases("strings-arrays-dicts", &cases);
 }
@@ -494,6 +508,12 @@ fn randomized_expressions_match_ghostscript() {
     }
     assert_eq!(cases.len(), 60);
     compare_cases("random", &cases);
+}
+
+#[test]
+#[ignore = "VM/JIT store pops the key from the top (value key store); Ghostscript --store-- takes key value and leaves the old binding for 7 /x store"]
+fn known_gap_store_operand_order_matches_ghostscript() {
+    compare_cases("known-gap-store-order", &["/x 5 def 7 /x store x"]);
 }
 
 #[test]
