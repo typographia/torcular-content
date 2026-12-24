@@ -670,10 +670,11 @@ pub enum HostCommandOpcode {
     ShowShading,
     SetFillShading,
     SetStrokeShading,
+    ShowTextWide,
 }
 
 impl HostCommandOpcode {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::MoveTo,
         Self::LineTo,
         Self::CurveTo,
@@ -711,6 +712,7 @@ impl HostCommandOpcode {
         Self::ShowShading,
         Self::SetFillShading,
         Self::SetStrokeShading,
+        Self::ShowTextWide,
     ];
 
     pub fn from_u16(value: u16) -> Option<Self> {
@@ -752,6 +754,7 @@ impl HostCommandOpcode {
             34 => Self::ShowShading,
             35 => Self::SetFillShading,
             36 => Self::SetStrokeShading,
+            37 => Self::ShowTextWide,
             _ => return None,
         })
     }
@@ -795,6 +798,7 @@ impl HostCommandOpcode {
             Self::ShowShading => "show_shading",
             Self::SetFillShading => "set_fill_shading",
             Self::SetStrokeShading => "set_stroke_shading",
+            Self::ShowTextWide => "show_text_wide",
         }
     }
 }
@@ -1434,9 +1438,8 @@ pub struct NumericGState {
 
 /// Largest source code that can travel exactly in a `ShowText` host command
 /// argument.  Arguments are `f32`, whose integer range is exact through 2^24;
-/// three-byte CMap codes stop at `0xFF_FFFF`.  Four-byte CMap ranges are
-/// supported only while every code stays within this exact range; larger
-/// ranges keep the legacy one-byte fallback.
+/// three-byte CMap codes stop at `0xFF_FFFF`.  Codes above this range use the
+/// exact 32-bit `ShowTextWide` command.
 pub const MAX_SHOW_TEXT_CODE: u32 = 1 << 24;
 
 /// One source-code codespace range `(low, high, bytes)` from an embedded CMap.
@@ -1453,8 +1456,9 @@ impl CodespaceRange {
         Self { low, high, bytes }
     }
 
-    /// A range can drive VM/PDF splitting only when its codes still fit the
-    /// exact `f32` `ShowText` argument range.
+    /// A range can drive VM/PDF splitting when its byte width is 1..=4 and its
+    /// bounds fit that width.  Four-byte codes use `ShowTextWide` when they do
+    /// not fit the exact `f32` `ShowText` code range.
     #[must_use]
     pub const fn is_supported(&self) -> bool {
         let max_value = match self.bytes {
@@ -1464,7 +1468,7 @@ impl CodespaceRange {
             4 => u32::MAX,
             _ => return false,
         };
-        self.low <= self.high && self.high <= max_value && self.high <= MAX_SHOW_TEXT_CODE
+        self.low <= self.high && self.high <= max_value
     }
 }
 
@@ -1476,7 +1480,7 @@ impl CodespaceRange {
 /// the vertical-writing advance/origin convention.
 ///
 /// When `codespaces` is non-empty it overrides `code_bytes` for source-code
-/// splitting (arbitrary embedded CMaps whose codes fit [`MAX_SHOW_TEXT_CODE`]).
+/// splitting (arbitrary embedded CMaps over 1..=4 byte codes).
 /// `widths`
 /// remains the dense table for codes `0..widths.len()`; `width_overrides`
 /// holds sparse codes outside it.  Vertical origins are explicit text-space
@@ -1531,8 +1535,8 @@ impl FontMetrics {
         }
     }
 
-    /// Installs arbitrary embedded-CMap codespace ranges.  Unsupported ranges
-    /// (four-byte or codes above [`MAX_SHOW_TEXT_CODE`]) are rejected as a
+    /// Installs arbitrary embedded-CMap codespace ranges.  Invalid ranges
+    /// (unknown byte widths or bounds beyond the width) are rejected as a
     /// group, leaving the legacy shape splitter active.
     #[must_use]
     pub fn with_codespaces(mut self, codespaces: Vec<CodespaceRange>) -> Self {
@@ -4405,19 +4409,35 @@ impl<G: Clone> Vm<G> {
                     } else {
                         (text_e, text_f)
                     };
-                    self.emit_host_command(
-                        HostCommandOpcode::ShowText,
-                        &[
-                            font_id as f32,
-                            text_a,
-                            text_b,
-                            text_c,
-                            text_d,
-                            paint_e,
-                            paint_f,
-                            code as f32,
-                        ],
-                    )?;
+                    if code <= MAX_SHOW_TEXT_CODE {
+                        self.emit_host_command(
+                            HostCommandOpcode::ShowText,
+                            &[
+                                font_id as f32,
+                                text_a,
+                                text_b,
+                                text_c,
+                                text_d,
+                                paint_e,
+                                paint_f,
+                                code as f32,
+                            ],
+                        )?;
+                    } else {
+                        self.emit_host_command(
+                            HostCommandOpcode::ShowTextWide,
+                            &[
+                                font_id as f32,
+                                f32::from(((code >> 16) & 0xffff) as u16),
+                                f32::from((code & 0xffff) as u16),
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                            ],
+                        )?;
+                    }
                     let width = metrics
                         .as_ref()
                         .map_or(0.0, |metrics| metrics.width_for_code(code));
@@ -7224,12 +7244,80 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_four_byte_codespaces_stay_on_legacy_shape_fallback() {
+    fn four_byte_codespaces_split_emit_show_text_wide_and_advance() {
         assert!(CodespaceRange::new(0, MAX_SHOW_TEXT_CODE, 4).is_supported());
-        assert!(!CodespaceRange::new(0, MAX_SHOW_TEXT_CODE + 1, 4).is_supported());
-        let unsupported = CodespaceRange::new(0, u32::MAX, 4);
-        assert!(!unsupported.is_supported());
-        let metrics = FontMetrics::new(vec![0.5; 256], 0.0).with_codespaces(vec![unsupported]);
+        assert!(CodespaceRange::new(0, u32::MAX, 4).is_supported());
+        assert!(!CodespaceRange::new(0, u32::MAX, 5).is_supported());
+        assert!(!CodespaceRange::new(2, 1, 1).is_supported());
+        assert!(!CodespaceRange::new(0, 0x100, 1).is_supported());
+
+        let metrics = FontMetrics::new(Vec::new(), 0.25)
+            .with_codespaces(vec![
+                CodespaceRange::new(0x00, 0xff, 1),
+                CodespaceRange::new(0x0100_0000, 0x01ff_ffff, 4),
+            ])
+            .with_width_overrides(vec![(0x41, 0.5), (0x0102_0304, 0.75)]);
+        assert_eq!(
+            metrics
+                .split_codes(&[0x01, 0x02, 0x03, 0x04, 0x41])
+                .collect::<Vec<_>>(),
+            vec![0x0102_0304, 0x41]
+        );
+        assert_eq!(metrics.width_for_code(0x0102_0304), 0.75);
+        assert_eq!(metrics.width_for_code(0x99), 0.25);
+
+        let mut vm = Vm::<()>::default();
+        vm.define_font(1, metrics);
+        vm.push_program(
+            &parse_ps_program("1 setfontid 10 setfontsize (\\001\\002\\003\\004A) show")
+                .expect("parse wide show"),
+        );
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].opcode, HostCommandOpcode::ShowTextWide as u16);
+        assert_eq!(commands[0].opcode_name(), Some("show_text_wide"));
+        assert_eq!(
+            commands[0].args,
+            [1.0, 0x0102 as f32, 0x0304 as f32, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(commands[1].opcode_name(), Some("show_text"));
+        assert_eq!(commands[1].args[7], 0x41 as f32);
+        assert_eq!(commands[1].args[5], 7.5);
+        assert!((vm.read_host(HostRegister::TextMatrixE) - 12.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn exact_f32_limit_code_stays_on_normal_show_text() {
+        let metrics = FontMetrics::new(Vec::new(), 0.25)
+            .with_codespaces(vec![CodespaceRange::new(0x0100_0000, 0x01ff_ffff, 4)])
+            .with_width_overrides(vec![(0x0100_0000, 0.4), (0x0100_0001, 0.6)]);
+        let mut vm = Vm::<()>::default();
+        vm.define_font(1, metrics);
+        vm.push_program(
+            &parse_ps_program(
+                "1 setfontid 10 setfontsize (\\001\\000\\000\\000\\001\\000\\000\\001) show",
+            )
+            .expect("parse boundary show"),
+        );
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].opcode_name(), Some("show_text"));
+        assert_eq!(commands[0].args[7], MAX_SHOW_TEXT_CODE as f32);
+        assert_eq!(commands[1].opcode_name(), Some("show_text_wide"));
+        assert_eq!(
+            commands[1].args,
+            [1.0, 0x0100 as f32, 0x0001 as f32, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert!((vm.read_host(HostRegister::TextMatrixE) - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn invalid_codespaces_stay_on_legacy_shape_fallback() {
+        let invalid = CodespaceRange::new(0, u32::MAX, 5);
+        assert!(!invalid.is_supported());
+        let metrics = FontMetrics::new(vec![0.5; 256], 0.0).with_codespaces(vec![invalid]);
         assert!(metrics.codespaces.is_empty());
         assert_eq!(metrics.code_bytes(), 1);
         let mut vm = Vm::<()>::default();
@@ -7248,8 +7336,9 @@ mod tests {
             .with_codespaces(vec![
                 CodespaceRange::new(0x00, 0x7f, 1),
                 CodespaceRange::new(0x810000, 0x81ffff, 3),
+                CodespaceRange::new(0x0100_0000, 0x01ff_ffff, 4),
             ])
-            .with_width_overrides(vec![(0x810203, 0.75)])
+            .with_width_overrides(vec![(0x810203, 0.75), (0x0102_0304, 0.5)])
             .with_vertical_origins(vec![(1, 0.25, 0.75)], 0.9, 1.0, vec![(2, 0.6)]);
         let tokens = parse_ps_program("/x 1 def").expect("parse");
         let program = compile_program(&tokens);

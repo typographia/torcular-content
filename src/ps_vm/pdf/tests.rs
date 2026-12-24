@@ -1522,5 +1522,273 @@ fn pdf_vertical_cid_font_uses_w2_origins_and_dw2_default() {
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixF) - -20.0).abs() < 1e-4);
 }
 
+#[test]
+fn pdf_four_byte_cmap_codespaces_emit_show_text_wide() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+3 begincodespacerange
+<00> <7F>
+<8000> <FFFF>
+<01000000> <01FFFFFF>
+endcodespacerange
+2 begincidchar
+<41> 1
+<01020304> 5
+endcidchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+    .to_vec();
+    let encoding_id = document.add_object(Stream::new(dictionary! {}, cmap));
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestFourByteCMap",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Identity",
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+        "W" => vec![
+            Object::Integer(1),
+            Object::Array(vec![Object::Integer(500)]),
+            Object::Integer(5),
+            Object::Array(vec![Object::Integer(700)]),
+        ],
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestFourByteCMap",
+        "Encoding" => Object::Reference(encoding_id),
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <01020304> Tj <41> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("four-byte CMap page content");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("four-byte CMap metrics");
+    assert_eq!(
+        metrics.codespaces,
+        vec![
+            crate::ps_vm::CodespaceRange::new(0x00, 0x7f, 1),
+            crate::ps_vm::CodespaceRange::new(0x8000, 0xffff, 2),
+            crate::ps_vm::CodespaceRange::new(0x0100_0000, 0x01ff_ffff, 4),
+        ]
+    );
+    assert!(metrics.widths.is_empty());
+    assert!((metrics.width_for_code(0x0102_0304) - 0.7).abs() < 1e-6);
+    assert!((metrics.width_for_code(0x41) - 0.5).abs() < 1e-6);
+    assert!((metrics.width_for_code(0x99) - 1.0).abs() < 1e-6);
+
+    let bytes = page.encode().expect("encode four-byte CMap page");
+    let decoded = PageContent::decode(&bytes).expect("decode four-byte CMap page");
+    assert_eq!(decoded.fonts(), page.fonts());
+    let mut vm = Vm::<()>::default();
+    decoded
+        .restore_vm(&mut vm)
+        .expect("restore four-byte CMap page");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let commands = vm.host_commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].opcode_name(), Some("show_text_wide"));
+    assert_eq!(
+        commands[0].args,
+        [1.0, 0x0102 as f32, 0x0304 as f32, 0.0, 0.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(commands[1].opcode_name(), Some("show_text"));
+    assert_eq!(commands[1].args[7] as u32, 0x41);
+    assert!((commands[1].args[5] - 7.0).abs() < 1e-4);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 12.0).abs() < 1e-4);
+}
+
+fn sparse_vertical_metrics(with_cid0_w2: bool) -> crate::ps_vm::FontMetrics {
+    let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+3 begincodespacerange
+<00> <7F>
+<8000> <FFFF>
+<810000> <81FFFF>
+endcodespacerange
+4 begincidchar
+<41> 2
+<42> 1
+<43> 0
+<8001> 3
+endcidchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+    .to_vec();
+    let embedded = crate::cmap::EmbeddedCmap::parse(&cmap).expect("parse sparse CMap");
+    let mut font = crate::Font::default();
+    font.base_name = "TestSparseW2".into();
+    font.composite = true;
+    font.vertical = true;
+    font.code_len = 2;
+    font.embedded_cmap = Some(std::sync::Arc::new(embedded));
+    font.default_width = 1000.0;
+    font.default_vertical_width = -900.0;
+    font.default_vertical_origin_y = 900.0;
+    font.cid_widths.insert(0, 400.0);
+    font.cid_widths.insert(1, 600.0);
+    font.cid_widths.insert(2, 700.0);
+    font.cid_widths.insert(3, 800.0);
+    font.vertical_widths.insert(1, (-1200.0, 100.0, 600.0));
+    if with_cid0_w2 {
+        font.vertical_widths.insert(0, (-1000.0, 250.0, 750.0));
+    }
+    super::super::pdf_resources::font_metrics(&font)
+}
+
+fn assert_close(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() < 1e-5,
+        "{actual} != {expected} (delta {})",
+        (actual - expected).abs()
+    );
+}
+
+fn sparse_vertical_runtime(with_cid0_w2: bool) -> (crate::ps_vm::FontMetrics, Vec<[f32; 8]>) {
+    let metrics = sparse_vertical_metrics(with_cid0_w2);
+    let mut vm = Vm::<()>::default();
+    vm.define_font(1, metrics.clone());
+    vm.push_program(
+        &parse_ps_program(
+            "1 setfontid 10 setfontsize              1 0 0 1 0 0 settextmatrix (A) show              1 0 0 1 0 0 settextmatrix (B) show              1 0 0 1 0 0 settextmatrix (C) show              1 0 0 1 0 0 settextmatrix (D) show              1 0 0 1 0 0 settextmatrix (\\200\\001) show              1 0 0 1 0 0 settextmatrix (\\200\\002) show",
+        )
+        .expect("parse sparse vertical show"),
+    );
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let shows: Vec<[f32; 8]> = vm
+        .host_commands()
+        .iter()
+        .filter(|command| command.opcode_name() == Some("show_text"))
+        .map(|command| command.args)
+        .collect();
+    (metrics, shows)
+}
+
+#[test]
+fn sparse_w2_cid0_origin_applies_to_unmapped_but_not_mapped_codes() {
+    let (metrics, shows) = sparse_vertical_runtime(true);
+    assert_eq!(metrics.codespaces.len(), 3);
+    let (x, y) = metrics.vertical_origin(0x41);
+    assert_close(x, 0.35);
+    assert_close(y, 0.9);
+    let (x, y) = metrics.vertical_origin(0x42);
+    assert_close(x, 0.1);
+    assert_close(y, 0.6);
+    let (x, y) = metrics.vertical_origin(0x43);
+    assert_close(x, 0.25);
+    assert_close(y, 0.75);
+    let (x, y) = metrics.vertical_origin(0x44);
+    assert_close(x, 0.25);
+    assert_close(y, 0.75);
+    let (x, y) = metrics.vertical_origin(0x8001);
+    assert_close(x, 0.4);
+    assert_close(y, 0.9);
+    let (x, y) = metrics.vertical_origin(0x8002);
+    assert_close(x, 0.25);
+    assert_close(y, 0.75);
+    assert_close(metrics.horizontal_width(0x41), 0.7);
+    assert_close(metrics.horizontal_width(0x42), 0.6);
+    assert_close(metrics.horizontal_width(0x43), 0.4);
+    assert_close(metrics.horizontal_width(0x8001), 0.8);
+    assert_close(metrics.width_for_code(0x41), -0.9);
+    assert_close(metrics.width_for_code(0x42), -1.2);
+    assert_close(metrics.width_for_code(0x43), -1.0);
+    assert_close(metrics.width_for_code(0x44), -1.0);
+    assert_close(metrics.width_for_code(0x8001), -0.9);
+    assert_close(metrics.width_for_code(0x8002), -1.0);
+
+    let expected = [
+        (0x41, -3.5, -9.0),
+        (0x42, -1.0, -6.0),
+        (0x43, -2.5, -7.5),
+        (0x44, -2.5, -7.5),
+        (0x8001, -4.0, -9.0),
+        (0x8002, -2.5, -7.5),
+    ];
+    assert_eq!(shows.len(), expected.len());
+    for (args, (code, paint_e, paint_f)) in shows.iter().zip(expected) {
+        assert_eq!(args[7] as u32, code);
+        assert_close(args[5], paint_e);
+        assert_close(args[6], paint_f);
+    }
+}
+
+#[test]
+fn sparse_w2_without_cid0_falls_back_to_horizontal_half_and_dw2() {
+    let (metrics, shows) = sparse_vertical_runtime(false);
+    let (x, y) = metrics.vertical_origin(0x43);
+    assert_close(x, 0.2);
+    assert_close(y, 0.9);
+    let (x, y) = metrics.vertical_origin(0x44);
+    assert_close(x, 0.2);
+    assert_close(y, 0.9);
+    let (x, y) = metrics.vertical_origin(0x8002);
+    assert_close(x, 0.2);
+    assert_close(y, 0.9);
+    let (x, y) = metrics.vertical_origin(0x41);
+    assert_close(x, 0.35);
+    assert_close(y, 0.9);
+    assert_close(metrics.horizontal_width(0x41), 0.7);
+    assert_close(metrics.horizontal_width(0x44), 0.4);
+
+    let unmapped = shows
+        .iter()
+        .find(|args| args[7] as u32 == 0x44)
+        .expect("unmapped show");
+    assert_close(unmapped[5], -2.0);
+    assert_close(unmapped[6], -9.0);
+    let mapped_cid0 = shows
+        .iter()
+        .find(|args| args[7] as u32 == 0x43)
+        .expect("mapped CID0 show");
+    assert_close(mapped_cid0[5], -2.0);
+    assert_close(mapped_cid0[6], -9.0);
+}
+
 mod image;
 mod shading;

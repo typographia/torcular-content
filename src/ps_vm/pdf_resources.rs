@@ -959,12 +959,12 @@ fn build_page_resources_inner(
     (maps, builder.fonts, builder.images)
 }
 
-fn font_metrics(font: &crate::Font) -> FontMetrics {
+pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
     let vertical = font.vertical && font.composite;
     // Shift-JIS/GBK-style CMaps use mixed one/two-byte source codes; fixed
     // Identity/other CID fonts use two-byte codes.  Embedded CMap streams use
-    // their codespace ranges when every code fits the exact ShowText f32
-    // argument range; four-byte ranges keep the legacy one-byte fallback.
+    // their codespace ranges over 1..=4 byte codes; codes above the exact
+    // ShowText f32 range lower to ShowTextWide.
     let code_bytes = if font.composite {
         if font.shift_jis {
             3
@@ -1120,10 +1120,18 @@ fn font_metrics_sparse_codespaces(
     let mut metrics =
         FontMetrics::new_with_encoding(Vec::new(), default_width, code_bytes, vertical)
             .with_codespaces(codespaces);
+    let dw2_default_y = (font.default_vertical_origin_y / 1000.0) as f32;
     if vertical {
-        metrics.default_horizontal_width = (default_horizontal_raw * font.font_matrix_a) as f32;
-        metrics.default_vertical_origin_y = (font.default_vertical_origin_y / 1000.0) as f32;
+        if let Some(&(_, v1x, v1y)) = font.vertical_widths.get(&0) {
+            let origin_x = (v1x / 1000.0) as f32;
+            metrics.default_horizontal_width = origin_x * 2.0;
+            metrics.default_vertical_origin_y = (v1y / 1000.0) as f32;
+        } else {
+            metrics.default_horizontal_width = (default_horizontal_raw * font.font_matrix_a) as f32;
+            metrics.default_vertical_origin_y = dw2_default_y;
+        }
     }
+    let materialize_fallback_origins = vertical && font.vertical_widths.get(&0).is_some();
     let mut width_overrides = Vec::new();
     let mut origins = Vec::new();
     let mut horizontal_overrides = Vec::new();
@@ -1141,6 +1149,8 @@ fn font_metrics_sparse_codespaces(
                 let cid = font.cid(code);
                 if let Some(&(_, v1x, v1y)) = font.vertical_widths.get(&cid) {
                     origins.push((code, (v1x / 1000.0) as f32, (v1y / 1000.0) as f32));
+                } else if materialize_fallback_origins {
+                    origins.push((code, horizontal / 2.0, dw2_default_y));
                 }
             } else {
                 let width = (font.width(code) * font.font_matrix_a) as f32;
@@ -1150,6 +1160,10 @@ fn font_metrics_sparse_codespaces(
             }
         }
     }
+    origins.sort_by_key(|(code, _, _)| *code);
+    origins.dedup_by_key(|(code, _, _)| *code);
+    horizontal_overrides.sort_by_key(|(code, _)| *code);
+    horizontal_overrides.dedup_by_key(|(code, _)| *code);
     metrics.width_overrides = width_overrides;
     metrics.vertical_origins = origins;
     metrics.horizontal_width_overrides = horizontal_overrides;
