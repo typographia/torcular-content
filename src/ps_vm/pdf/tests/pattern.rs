@@ -443,45 +443,7 @@ fn pdf_tiling_pattern_supports_fill_and_stroke_selection() {
 }
 
 #[test]
-fn pdf_tiling_pattern_rejects_unsupported_cell_content() {
-    let shading_cell = tiling_pattern_stream(
-        1,
-        b"/Sh1 sh".to_vec(),
-        None,
-        Some(dictionary! {
-            "Shading" => dictionary! {
-                "Sh1" => Object::Dictionary(dictionary! {
-                    "ShadingType" => 2,
-                    "ColorSpace" => "DeviceRGB",
-                    "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
-                    "Function" => Object::Dictionary(dictionary! {
-                        "FunctionType" => 2,
-                        "Domain" => vec![0.into(), 1.into()],
-                        "C0" => vec![0.into(), 0.into(), 0.into()],
-                        "C1" => vec![1.into(), 0.into(), 0.into()],
-                        "N" => 1,
-                    }),
-                }),
-            },
-        }),
-    );
-    let resources = dictionary! {
-        "Pattern" => dictionary! { "P1" => shading_cell },
-    };
-    let (document, page_id) =
-        pattern_page_document(b"/Pattern cs /P1 scn 0 0 10 10 re f".to_vec(), resources);
-    let error = pdf_page_content(
-        &document,
-        page_id,
-        ContextRegisters::default(),
-        VmMode::PostScript,
-    )
-    .expect_err("shading in cell must reject");
-    assert!(
-        error.contains("shadings inside a tiling pattern cell"),
-        "{error}"
-    );
-
+fn pdf_tiling_pattern_rejects_nested_pattern_cell() {
     // A pattern cell that selects itself is a nested tiling pattern.
     let mut document = Document::with_version("1.7");
     let pages_id = document.new_object_id();
@@ -713,4 +675,52 @@ fn tiling_pattern_cells_allow_combined_fill_and_stroke() {
         .host_commands()
         .iter()
         .any(|command| { command.opcode_name() == Some("set_fill_pattern") }));
+}
+
+#[test]
+fn tiling_pattern_cells_lower_shadings_and_inline_images() {
+    let function = Object::Dictionary(dictionary! {
+        "FunctionType" => 2,
+        "Domain" => vec![0.0.into(), 1.0.into()],
+        "C0" => vec![0.0.into(), 0.0.into(), 0.0.into()],
+        "C1" => vec![1.0.into(), 0.0.into(), 0.0.into()],
+        "N" => 1,
+    });
+    let shading = Object::Dictionary(dictionary! {
+        "ShadingType" => 2,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![0.0.into(), 0.0.into(), 10.0.into(), 0.0.into()],
+        "Function" => function,
+    });
+    let pattern = tiling_pattern_stream(
+        1,
+        b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x80 EI /Sh1 sh".to_vec(),
+        None,
+        Some(dictionary! {
+            "Shading" => dictionary! { "Sh1" => shading },
+        }),
+    );
+    let resources = dictionary! {
+        "Pattern" => dictionary! { "P" => pattern },
+    };
+    let (document, page_id) =
+        pattern_page_document(b"/Pattern cs /P scn 0 0 10 10 re f".to_vec(), resources);
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.images().len(), 1);
+    assert_eq!(content.shadings().len(), 1);
+    let pattern = &content.patterns()[0].1;
+    assert!(pattern
+        .commands
+        .iter()
+        .any(|command| command.opcode == HostCommandOpcode::ShowImage as u16));
+    let shading_command = pattern
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::ShowShading as u16)
+        .expect("show_shading command");
+    assert!(shading_command.style.is_some());
+    assert!(vm
+        .host_commands()
+        .iter()
+        .any(|command| command.opcode_name() == Some("set_fill_pattern")));
 }

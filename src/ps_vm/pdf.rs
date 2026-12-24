@@ -1150,7 +1150,7 @@ where
             emit_ext_gstate(&gstate, out);
             if gstate.soft_mask_specified {
                 if let Some(mask) = &gstate.soft_mask {
-                    let (vm_mask, fonts, images, next_image_id) = state
+                    let (vm_mask, fonts, images, shadings, next_image_id) = state
                         .capture_soft_mask_group(mask, page_maps, inline)
                         .map_err(|reason| format!("pdf ExtGState resource {name:?}: {reason}"))?;
                     for (id, metrics) in fonts {
@@ -1160,6 +1160,16 @@ where
                         if !state.images.iter().any(|(existing, _)| *existing == id) {
                             state.images.push((id, image));
                         }
+                    }
+                    let mut shading_error = None;
+                    for (id, shading) in shadings {
+                        if let Err(reason) = state.record_shading(id, &shading) {
+                            shading_error = Some(reason);
+                            break;
+                        }
+                    }
+                    if let Some(reason) = shading_error {
+                        return Err(ext_gstate_resource_error(&name, reason));
                     }
                     state.next_image_id = state.next_image_id.max(next_image_id);
                     let mask_id = state.register_soft_mask(vm_mask);
@@ -1397,6 +1407,16 @@ fn tile_vm_error(error: impl std::fmt::Display) -> String {
 }
 
 #[cold]
+#[cold]
+fn pattern_resource_error(name: &str, reason: String) -> String {
+    format!("pdf Pattern resource {name:?}: {reason}")
+}
+
+#[cold]
+fn ext_gstate_resource_error(name: &str, reason: String) -> String {
+    format!("pdf ExtGState resource {name:?}: {reason}")
+}
+
 fn tile_opcode_error(opcode: u16) -> String {
     format!("tiling pattern cell emitted unknown opcode {opcode}")
 }
@@ -1441,8 +1461,28 @@ fn lower_tiling_pattern(
         }
         write_color_operator(out, &resolved, &resolved_values, stroke);
     }
-    let tile = capture_tiling_pattern(pattern)
-        .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
+    let (tile, fonts, images, shadings, next_image_id) =
+        capture_tiling_pattern(pattern, state.next_image_id)
+            .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
+    for (id, metrics) in fonts {
+        state.record_font(id, &metrics);
+    }
+    for (id, image) in images {
+        if !state.images.iter().any(|(existing, _)| *existing == id) {
+            state.images.push((id, image));
+        }
+    }
+    let mut shading_error = None;
+    for (id, shading) in shadings {
+        if let Err(reason) = state.record_shading(id, &shading) {
+            shading_error = Some(reason);
+            break;
+        }
+    }
+    if let Some(reason) = shading_error {
+        return Err(pattern_resource_error(name, reason));
+    }
+    state.next_image_id = state.next_image_id.max(next_image_id);
     state.record_pattern(pattern.id, &tile)?;
     let combined = Matrix::new(
         f64::from(pattern.matrix[0]),
@@ -1473,9 +1513,22 @@ fn lower_tiling_pattern(
     Ok(())
 }
 
-fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, String> {
+fn capture_tiling_pattern(
+    pattern: &PdfTilingPattern,
+    next_image_id: u32,
+) -> Result<
+    (
+        VmPattern,
+        Vec<(u32, FontMetrics)>,
+        Vec<(u32, ImageSpec)>,
+        BTreeMap<u32, VmShading>,
+        u32,
+    ),
+    String,
+> {
     let mut cell_state = LowerState::default();
     cell_state.in_pattern_cell = true;
+    cell_state.next_image_id = next_image_id;
     let mut source = String::new();
     source.push_str("gsave\n");
     let [left, bottom, right, top] = pattern.bbox;
@@ -1490,9 +1543,6 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
         None,
     )?;
     source.push_str("grestore\n");
-    if !cell_state.images.is_empty() {
-        return Err("inline images inside a tiling pattern cell are not supported".to_string());
-    }
     let tokens =
         parse_ps_program(&source).map_err(|error| format!("tiling pattern cell PS: {error}"))?;
     let program = compile_program(&tokens);
@@ -1534,7 +1584,8 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
                     | HostCommandOpcode::Eoclip
                     | HostCommandOpcode::ShowText
                     | HostCommandOpcode::ShowTextWide
-                    | HostCommandOpcode::ShowImage => Some(true),
+                    | HostCommandOpcode::ShowImage
+                    | HostCommandOpcode::ShowShading => Some(true),
                     HostCommandOpcode::BeginText
                     | HostCommandOpcode::EndText
                     | HostCommandOpcode::SetFont
@@ -1551,14 +1602,9 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
                     | HostCommandOpcode::SetDash
                     | HostCommandOpcode::SetFlat
                     | HostCommandOpcode::SetStrokeAdjust
-                    | HostCommandOpcode::SetOverprint => None,
-                    HostCommandOpcode::ShowShading
+                    | HostCommandOpcode::SetOverprint
                     | HostCommandOpcode::SetFillShading
-                    | HostCommandOpcode::SetStrokeShading => {
-                        return Err(
-                            "shadings inside a tiling pattern cell are not supported".to_string()
-                        );
-                    }
+                    | HostCommandOpcode::SetStrokeShading => None,
                     HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
                         return Err("nested tiling patterns are not supported".to_string());
                     }
@@ -1607,14 +1653,20 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
             }
         }
     }
-    Ok(VmPattern {
-        matrix: pattern.matrix,
-        bbox: pattern.bbox,
-        x_step: pattern.x_step,
-        y_step: pattern.y_step,
-        colored: pattern.colored,
-        commands,
-    })
+    Ok((
+        VmPattern {
+            matrix: pattern.matrix,
+            bbox: pattern.bbox,
+            x_step: pattern.x_step,
+            y_step: pattern.y_step,
+            colored: pattern.colored,
+            commands,
+        },
+        cell_state.fonts,
+        cell_state.images,
+        cell_state.shadings,
+        cell_state.next_image_id,
+    ))
 }
 
 impl LowerState {
@@ -1628,6 +1680,7 @@ impl LowerState {
             VmSoftMask,
             Vec<(u32, FontMetrics)>,
             Vec<(u32, ImageSpec)>,
+            BTreeMap<u32, VmShading>,
             u32,
         ),
         String,
@@ -1698,11 +1751,8 @@ impl LowerState {
             &mut source,
             inline_scope,
         )?;
-        if !cell_state.patterns.is_empty() || !cell_state.shadings.is_empty() {
-            return Err(
-                "shadings and tiling patterns inside a soft mask group are not supported"
-                    .to_string(),
-            );
+        if !cell_state.patterns.is_empty() {
+            return Err("tiling patterns inside a soft mask group are not supported".to_string());
         }
         let tokens =
             parse_ps_program(&source).map_err(|error| format!("soft mask group PS: {error}"))?;
@@ -1745,7 +1795,8 @@ impl LowerState {
                         | HostCommandOpcode::Eoclip
                         | HostCommandOpcode::ShowText
                         | HostCommandOpcode::ShowTextWide
-                        | HostCommandOpcode::ShowImage => Some(true),
+                        | HostCommandOpcode::ShowImage
+                        | HostCommandOpcode::ShowShading => Some(true),
                         HostCommandOpcode::BeginText
                         | HostCommandOpcode::EndText
                         | HostCommandOpcode::SetFont
@@ -1762,14 +1813,9 @@ impl LowerState {
                         | HostCommandOpcode::SetDash
                         | HostCommandOpcode::SetFlat
                         | HostCommandOpcode::SetStrokeAdjust
-                        | HostCommandOpcode::SetOverprint => None,
-                        HostCommandOpcode::ShowShading
+                        | HostCommandOpcode::SetOverprint
                         | HostCommandOpcode::SetFillShading
-                        | HostCommandOpcode::SetStrokeShading => {
-                            return Err(
-                                "shadings inside a soft mask group are not supported".to_string()
-                            );
-                        }
+                        | HostCommandOpcode::SetStrokeShading => None,
                         HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
                             return Err(
                                 "tiling patterns inside a soft mask group are not supported"
@@ -1829,6 +1875,7 @@ impl LowerState {
             },
             cell_state.fonts,
             cell_state.images,
+            cell_state.shadings,
             cell_state.next_image_id,
         ))
     }

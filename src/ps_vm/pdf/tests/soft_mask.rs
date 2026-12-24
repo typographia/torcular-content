@@ -467,7 +467,7 @@ fn soft_mask_roundtrips_psvc_psps_pspc_and_rejects_old_versions() {
 }
 
 #[test]
-fn pdf_soft_mask_uses_own_form_resources_and_rejects_group_shadings() {
+fn pdf_soft_mask_uses_own_form_resources() {
     let own_form = mask_form(
         b"/GSHalf gs 0 0 10 10 re f".to_vec(),
         [0.0, 0.0, 10.0, 10.0],
@@ -497,46 +497,6 @@ fn pdf_soft_mask_uses_own_form_resources_and_rejects_group_shadings() {
                 .as_ref()
                 .is_some_and(|style| (style.fill_alpha - 0.5).abs() < 1e-6)
     }));
-
-    let shaded = mask_form(
-        b"/Sh1 sh".to_vec(),
-        [0.0, 0.0, 10.0, 10.0],
-        None,
-        Some(dictionary! {
-            "Shading" => dictionary! {
-                "Sh1" => Object::Dictionary(dictionary! {
-                    "ShadingType" => 2,
-                    "ColorSpace" => "DeviceRGB",
-                    "Coords" => vec![0.0.into(), 0.0.into(), 10.0.into(), 0.0.into()],
-                    "Function" => Object::Dictionary(dictionary! {
-                        "FunctionType" => 2,
-                        "Domain" => vec![0.0.into(), 1.0.into()],
-                        "C0" => vec![0.0.into(), 0.0.into(), 0.0.into()],
-                        "C1" => vec![1.0.into(), 0.0.into(), 0.0.into()],
-                        "N" => 1,
-                    }),
-                }),
-            },
-        }),
-        None,
-    );
-    let resources = dictionary! {
-        "ExtGState" => dictionary! {
-            "GS1" => dictionary! {
-                "SMask" => soft_mask_dict(shaded, false, None, None),
-            },
-        },
-    };
-    let (document, page_id) =
-        soft_mask_page_document(b"/GS1 gs 0 0 10 10 re f".to_vec(), resources);
-    let error = pdf_page_content(
-        &document,
-        page_id,
-        ContextRegisters::default(),
-        VmMode::PostScript,
-    )
-    .expect_err("shading inside mask group must reject");
-    assert!(error.contains("soft mask group"), "{error}");
 }
 
 #[test]
@@ -568,6 +528,54 @@ fn soft_mask_groups_allow_combined_fill_and_stroke() {
     let style = combined.style.as_ref().expect("combined style");
     assert_eq!(style.fill[0..4], [0.0, 0.0, 0.0, 0.0]);
     assert_eq!(style.stroke[0..4], [1.0, 0.0, 0.0, 3.0]);
+    assert!(vm
+        .host_commands()
+        .iter()
+        .any(|command| command.opcode_name() == Some("set_soft_mask")));
+}
+
+#[test]
+fn soft_mask_groups_allow_shadings() {
+    let function = Object::Dictionary(dictionary! {
+        "FunctionType" => 2,
+        "Domain" => vec![0.0.into(), 1.0.into()],
+        "C0" => vec![0.0.into(), 0.0.into(), 0.0.into()],
+        "C1" => vec![1.0.into(), 0.0.into(), 0.0.into()],
+        "N" => 1,
+    });
+    let shading = Object::Dictionary(dictionary! {
+        "ShadingType" => 2,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![0.0.into(), 0.0.into(), 100.0.into(), 0.0.into()],
+        "Function" => function,
+    });
+    let form = mask_form(
+        b"/Sh1 sh".to_vec(),
+        [0.0, 0.0, 100.0, 100.0],
+        None,
+        Some(dictionary! {
+            "Shading" => dictionary! { "Sh1" => shading },
+        }),
+        None,
+    );
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! {
+                "SMask" => soft_mask_dict(form, false, None, None),
+            },
+        },
+    };
+    let (document, page_id) =
+        soft_mask_page_document(b"/GS1 gs 0 0 100 100 re f".to_vec(), resources);
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.shadings().len(), 1);
+    let mask = &content.soft_masks()[0].1;
+    let show = mask
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::ShowShading as u16)
+        .expect("show_shading command");
+    assert!(show.style.is_some());
     assert!(vm
         .host_commands()
         .iter()
