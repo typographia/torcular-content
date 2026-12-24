@@ -1593,12 +1593,7 @@ impl PageContent {
                 .as_ref()
                 .map_or(1, |snapshot| 1 + 4 + snapshot.len()),
             PageTarget::Jit => self.jit.as_ref().map_or(0, |state| {
-                1 + 1
-                    + 1
-                    + 1
-                    + state
-                        .compiled_wasm()
-                        .map_or(0, |bytes| 4 + bytes.len())
+                1 + 1 + 1 + 1 + state.compiled_wasm().map_or(0, |bytes| 4 + bytes.len())
             }),
         };
         let fonts = 4 + self

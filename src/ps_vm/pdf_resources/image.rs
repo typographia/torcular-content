@@ -1,12 +1,58 @@
 use std::collections::BTreeMap;
 
 use torcular_display::{Bpc, ImageRasterizer};
-use torcular_syntax::lopdf::{Dictionary, Object, Stream};
+use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::Document;
 
-use super::{deref, number, resolve_color_space, resolve_inline_color_space, PdfColorSpace};
+use super::{deref, resolve_color_space, resolve_inline_color_space, PdfColorSpace};
 use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
 use crate::ps_vm::{ImageFilter, ImageSpec};
+
+/// One-bit stencil mask payload (the stream/dictionary form of `/Mask`).
+#[derive(Clone, Debug)]
+pub(crate) struct MaskStencilSpec {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub decode: Option<Vec<f32>>,
+}
+
+/// Hard mask attached to a base image (`/Mask`): either colour-key ranges
+/// compared against raw samples, or a one-bit stencil.
+#[derive(Clone, Debug)]
+pub(crate) enum ImageMaskSpec {
+    Ranges(Vec<i64>),
+    Stencil(MaskStencilSpec),
+}
+
+/// Grayscale soft mask (`/SMask`) with optional `/Matte` correction array.
+#[derive(Clone, Debug)]
+pub(crate) struct SoftMaskSpec {
+    pub width: u32,
+    pub height: u32,
+    pub bits: u8,
+    pub space: PdfColorSpace,
+    pub data: Vec<u8>,
+    pub decode: Option<Vec<f32>>,
+    pub matte: Option<Vec<f32>>,
+}
+
+/// Fully parsed image payload handed to the shared non-rasterizer decoder by
+/// the PDF and PostScript image paths.
+#[derive(Clone, Debug)]
+pub(crate) struct ImageDecodeRequest {
+    pub width: u32,
+    pub height: u32,
+    pub bits: u8,
+    pub space: PdfColorSpace,
+    pub data: Vec<u8>,
+    pub decode: Option<Vec<f32>>,
+    pub filter: ImageFilter,
+    pub image_mask: bool,
+    pub mask: Option<ImageMaskSpec>,
+    pub smask: Option<SoftMaskSpec>,
+    pub context: &'static str,
+}
 
 fn device_components(space: &PdfColorSpace) -> Option<u8> {
     match space {
@@ -81,16 +127,14 @@ fn image_dimensions(
     context: &str,
 ) -> Result<(u32, u32), String> {
     let width = image_i64(document, dict, &[b"Width", b"W"])
-        .ok_or_else(|| format!("pdf {context} has no Width"))?;
+        .ok_or_else(|| format!("{context} has no Width"))?;
     let height = image_i64(document, dict, &[b"Height", b"H"])
-        .ok_or_else(|| format!("pdf {context} has no Height"))?;
+        .ok_or_else(|| format!("{context} has no Height"))?;
     if width <= 0 || height <= 0 {
-        return Err(format!(
-            "pdf {context} has invalid dimensions {width}x{height}"
-        ));
+        return Err(format!("{context} has invalid dimensions {width}x{height}"));
     }
-    let width = u32::try_from(width).map_err(|_| format!("pdf {context} Width is too large"))?;
-    let height = u32::try_from(height).map_err(|_| format!("pdf {context} Height is too large"))?;
+    let width = u32::try_from(width).map_err(|_| format!("{context} Width is too large"))?;
+    let height = u32::try_from(height).map_err(|_| format!("{context} Height is too large"))?;
     Ok((width, height))
 }
 
@@ -98,7 +142,16 @@ fn image_decode_array(
     document: Option<&Document>,
     dict: &Dictionary,
 ) -> Result<Option<Vec<f32>>, String> {
-    let Some(object) = image_object(document, dict, &[b"Decode", b"D"]) else {
+    image_number_array(document, dict, &[b"Decode", b"D"], "pdf image /Decode")
+}
+
+fn image_number_array(
+    document: Option<&Document>,
+    dict: &Dictionary,
+    keys: &[&[u8]],
+    label: &str,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(object) = image_object(document, dict, keys) else {
         return Ok(None);
     };
     let resolved = match document {
@@ -106,7 +159,7 @@ fn image_decode_array(
         None => object,
     };
     let Object::Array(array) = resolved else {
-        return Err("pdf image /Decode must be an array".to_string());
+        return Err(format!("{label} must be an array"));
     };
     let mut values = Vec::with_capacity(array.len());
     for item in array {
@@ -118,7 +171,7 @@ fn image_decode_array(
             Object::Integer(value) => values.push(*value as f32),
             Object::Real(value) => values.push(*value),
             Object::Null => {}
-            _ => return Err("pdf image /Decode entries must be numbers".to_string()),
+            _ => return Err(format!("{label} entries must be numbers")),
         }
     }
     Ok(Some(values))
@@ -185,27 +238,27 @@ fn convert_sampled_image(
 ) -> Result<ImageSpec, String> {
     if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
         return Err(format!(
-            "pdf {context} uses {bits} bits per component; supported values are 1, 2, 4, 8 and 16"
+            "{context} uses {bits} bits per component; supported values are 1, 2, 4, 8 and 16"
         ));
     }
     let source_components = space.components();
     if source_components == 0 {
-        return Err(format!("pdf {context} colour space has no components"));
+        return Err(format!("{context} colour space has no components"));
     }
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| format!("pdf {context} dimensions overflow"))?;
+        .ok_or_else(|| format!("{context} dimensions overflow"))?;
     let row_bits = (width as usize)
         .checked_mul(source_components)
         .and_then(|value| value.checked_mul(bits as usize))
-        .ok_or_else(|| format!("pdf {context} row size overflow"))?;
+        .ok_or_else(|| format!("{context} row size overflow"))?;
     let row_bytes = row_bits.div_ceil(8);
     let needed = row_bytes
         .checked_mul(height as usize)
-        .ok_or_else(|| format!("pdf {context} sample size overflow"))?;
+        .ok_or_else(|| format!("{context} sample size overflow"))?;
     if data.len() < needed {
         return Err(format!(
-            "pdf {context} data is {} bytes, expected at least {needed}",
+            "{context} data is {} bytes, expected at least {needed}",
             data.len()
         ));
     }
@@ -276,13 +329,13 @@ fn convert_sampled_image(
                 .map_err(|error| colour_conversion_error(context, error))?;
             let Some(count) = device_components(&base) else {
                 return Err(format!(
-                    "pdf {context} colour space does not reduce to a device space"
+                    "{context} colour space does not reduce to a device space"
                 ));
             };
             if let Some(existing) = output_components {
                 if existing != count as usize {
                     return Err(format!(
-                        "pdf {context} colour conversion has inconsistent arity"
+                        "{context} colour conversion has inconsistent arity"
                     ));
                 }
             } else {
@@ -312,13 +365,13 @@ fn convert_raw_mask(
     let row_bytes = (width as usize).div_ceil(8);
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| format!("pdf {context} dimensions overflow"))?;
+        .ok_or_else(|| format!("{context} dimensions overflow"))?;
     let needed = row_bytes
         .checked_mul(height as usize)
-        .ok_or_else(|| format!("pdf {context} mask size overflow"))?;
+        .ok_or_else(|| format!("{context} mask size overflow"))?;
     if data.len() < needed {
         return Err(format!(
-            "pdf {context} data is {} bytes, expected at least {needed}",
+            "{context} data is {} bytes, expected at least {needed}",
             data.len()
         ));
     }
@@ -345,125 +398,436 @@ fn has_smask(document: &Document, dict: &Dictionary) -> bool {
     matches!(dict.get_deref(b"SMask", document), Ok(object) if !matches!(object, Object::Null))
 }
 
-fn apply_smask(
-    document: &Document,
-    dict: &Dictionary,
-    spec: ImageSpec,
-    color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
-) -> Result<ImageSpec, String> {
-    let object = dict
-        .get_deref(b"SMask", document)
-        .map_err(|_| "pdf image /SMask is missing".to_string())?;
-    let smask = match object {
-        Object::Null => return Ok(spec),
-        Object::Stream(smask) => smask,
-        _ => return Err("pdf image /SMask is not a stream".to_string()),
+fn smask_has_matte(document: &Document, dict: &Dictionary) -> bool {
+    let Ok(Object::Stream(smask)) = dict.get_deref(b"SMask", document) else {
+        return false;
     };
-    let sdict = &smask.dict;
-    if matches!(sdict.get_deref(b"Matte", document), Ok(object) if !matches!(object, Object::Null))
-    {
-        return Err("pdf image /SMask with /Matte is not lowered without a rasterizer".to_string());
-    }
-    if image_bool(Some(document), sdict, &[b"ImageMask", b"IM"]) {
-        return Err("pdf /SMask image mask stencil is not lowered".to_string());
-    }
-    let filter = image_filter_from_names(&smask.filters().unwrap_or_default());
-    if filter != ImageFilter::Raw {
-        return Err(format!(
-            "pdf image /SMask with {filter:?} codec is not lowered without a rasterizer"
-        ));
-    }
-    let (smask_width, smask_height) = image_dimensions(Some(document), sdict, "image /SMask")?;
-    let bits = image_i64(Some(document), sdict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
-    let bits =
-        u8::try_from(bits).map_err(|_| "pdf image /SMask bit depth is invalid".to_string())?;
-    let space = match image_object(Some(document), sdict, &[b"ColorSpace", b"CS"]) {
-        Some(object) => image_space(document, object, color_spaces)
-            .ok_or_else(|| "pdf image /SMask colour space is not resolved".to_string())?,
-        None => PdfColorSpace::Gray,
-    };
-    if !matches!(space, PdfColorSpace::Gray) {
-        return Err("pdf image /SMask requires a DeviceGray colour space".to_string());
-    }
-    let decode = image_decode_array(Some(document), sdict)?;
-    let data = smask
-        .decompressed_content()
-        .map_err(|error| format!("pdf image /SMask decode: {error}"))?;
-    let alpha = if bits == 8 && decode.is_none() {
-        convert_raw_samples(
-            i64::from(smask_width),
-            i64::from(smask_height),
-            &space,
-            data,
-            "image /SMask",
-        )?
-    } else {
-        convert_sampled_image(
-            smask_width,
-            smask_height,
-            bits,
-            &space,
-            &data,
-            decode.as_deref(),
-            "image /SMask",
-        )?
-    };
-    let smask_width = smask_width as usize;
-    let smask_height = smask_height as usize;
-    let alpha_data = &alpha.data;
+    matches!(smask.dict.get_deref(b"Matte", document), Ok(object) if !matches!(object, Object::Null))
+}
+
+fn image_spec_to_rgba(spec: &ImageSpec, context: &str) -> Result<Vec<u8>, String> {
     let pixels = (spec.width as usize)
         .checked_mul(spec.height as usize)
-        .ok_or_else(|| "pdf image /SMask dimensions overflow".to_string())?;
+        .ok_or_else(|| format!("{context} dimensions overflow"))?;
     let mut out = Vec::with_capacity(pixels.saturating_mul(4));
-    let sample_alpha = |x: usize, y: usize| -> u8 {
-        let sx = (x * smask_width / spec.width as usize).min(smask_width - 1);
-        let sy = (y * smask_height / spec.height as usize).min(smask_height - 1);
-        alpha_data
-            .get(sy * smask_width + sx)
-            .copied()
-            .unwrap_or(255)
-    };
     match spec.components {
         1 => {
             if spec.data.len() < pixels {
-                return Err("pdf image base samples are shorter than its dimensions".to_string());
+                return Err(format!(
+                    "{context} base samples are shorter than its dimensions"
+                ));
             }
-            for y in 0..spec.height as usize {
-                for x in 0..spec.width as usize {
-                    let gray = spec.data[y * spec.width as usize + x];
-                    out.extend_from_slice(&[gray, gray, gray, sample_alpha(x, y)]);
-                }
+            for &gray in &spec.data[..pixels] {
+                out.extend_from_slice(&[gray, gray, gray, 255]);
             }
         }
         3 => {
             if spec.data.len() < pixels.saturating_mul(3) {
-                return Err("pdf image base samples are shorter than its dimensions".to_string());
+                return Err(format!(
+                    "{context} base samples are shorter than its dimensions"
+                ));
             }
-            for y in 0..spec.height as usize {
-                for x in 0..spec.width as usize {
-                    let index = (y * spec.width as usize + x) * 3;
-                    out.extend_from_slice(&[
-                        spec.data[index],
-                        spec.data[index + 1],
-                        spec.data[index + 2],
-                        sample_alpha(x, y),
-                    ]);
-                }
+            for rgb in spec.data[..pixels * 3].chunks_exact(3) {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        4 => {
+            if spec.data.len() < pixels.saturating_mul(4) {
+                return Err(format!(
+                    "{context} base samples are shorter than its dimensions"
+                ));
+            }
+            for cmyk in spec.data[..pixels * 4].chunks_exact(4) {
+                let rgb = torcular_display::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]);
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
         other => {
             return Err(format!(
-                "pdf image /SMask on a {other}-component base image is not lowered without a rasterizer"
+                "{context} colour conversion produced {other} components"
             ))
         }
     }
+    Ok(out)
+}
+
+fn mask_range_hits(
+    width: u32,
+    height: u32,
+    bits: u8,
+    components: usize,
+    data: &[u8],
+    ranges: &[i64],
+    context: &str,
+) -> Result<Vec<bool>, String> {
+    if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+        return Err(format!(
+            "{context} uses {bits} bits per component; supported values are 1, 2, 4, 8 and 16"
+        ));
+    }
+    if components == 0 {
+        return Err(format!("{context} colour space has no components"));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{context} dimensions overflow"))?;
+    let mut hits = vec![false; pixels];
+    if ranges.len() < components * 2 {
+        return Ok(hits);
+    }
+    let row_bits = (width as usize)
+        .checked_mul(components)
+        .and_then(|value| value.checked_mul(bits as usize))
+        .ok_or_else(|| format!("{context} row size overflow"))?;
+    let row_bytes = row_bits.div_ceil(8);
+    let needed = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{context} sample size overflow"))?;
+    if data.len() < needed {
+        return Err(format!(
+            "{context} data is {} bytes, expected at least {needed}",
+            data.len()
+        ));
+    }
+    let maximum = i64::from((1u32 << bits) - 1);
+    let bits_usize = bits as usize;
+    for y in 0..height as usize {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..width as usize {
+            let mut masked = true;
+            for component in 0..components {
+                let sample =
+                    read_sample_msb(row, (x * components + component) * bits_usize, bits_usize);
+                let low = ranges[component * 2].clamp(0, maximum);
+                let high = ranges[component * 2 + 1].clamp(0, maximum);
+                let value = i64::from(sample);
+                if value < low || value > high {
+                    masked = false;
+                    break;
+                }
+            }
+            hits[y * width as usize + x] = masked;
+        }
+    }
+    Ok(hits)
+}
+
+fn apply_hard_mask(
+    base: &ImageSpec,
+    width: u32,
+    height: u32,
+    hits: Option<&[bool]>,
+    stencil: Option<&ImageSpec>,
+    context: &str,
+) -> Result<ImageSpec, String> {
+    let mut rgba = image_spec_to_rgba(base, context)?;
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{context} dimensions overflow"))?;
+    if let Some(hits) = hits {
+        for (index, masked) in hits.iter().enumerate().take(pixels) {
+            if *masked {
+                rgba[index * 4 + 3] = 0;
+            }
+        }
+    }
+    if let Some(stencil) = stencil {
+        let stencil_width = stencil.width as usize;
+        let stencil_height = stencil.height as usize;
+        let stencil_pixels = stencil_width
+            .checked_mul(stencil_height)
+            .ok_or_else(|| format!("{context} /Mask dimensions overflow"))?;
+        if stencil_width == 0 || stencil_height == 0 || stencil.data.len() < stencil_pixels {
+            return Err(format!("{context} /Mask stencil is invalid"));
+        }
+        for y in 0..height as usize {
+            let sy = (y * stencil_height / height as usize).min(stencil_height - 1);
+            for x in 0..width as usize {
+                let sx = (x * stencil_width / width as usize).min(stencil_width - 1);
+                let index = (y * width as usize + x) * 4;
+                let alpha = u32::from(rgba[index + 3]);
+                let coverage = u32::from(stencil.data[sy * stencil_width + sx]);
+                rgba[index + 3] = ((alpha * coverage) / 255) as u8;
+            }
+        }
+    }
     Ok(ImageSpec {
-        width: spec.width,
-        height: spec.height,
+        width,
+        height,
+        components: 4,
+        filter: ImageFilter::Raw,
+        data: rgba,
+    })
+}
+
+fn matte_device_rgb(base: &PdfColorSpace, components: &[f32]) -> Result<[f32; 3], String> {
+    let value = |index: usize| -> f32 {
+        components
+            .get(index)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+            * 255.0
+    };
+    match base {
+        PdfColorSpace::Gray => {
+            let gray = value(0);
+            Ok([gray, gray, gray])
+        }
+        PdfColorSpace::Rgb => Ok([value(0), value(1), value(2)]),
+        PdfColorSpace::Cmyk => {
+            let sample = |index: usize| value(index).round() as u8;
+            let rgb = torcular_display::cmyk::to_rgb(sample(0), sample(1), sample(2), sample(3));
+            Ok([f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2])])
+        }
+        _ => Err("colour space does not reduce to a device space".to_string()),
+    }
+}
+
+fn matte_rgb_from_space(space: &PdfColorSpace, matte: &[f32]) -> Result<Option<[f32; 3]>, String> {
+    if matte.len() != space.components() {
+        return Ok(None);
+    }
+    match space {
+        PdfColorSpace::Gray | PdfColorSpace::Rgb | PdfColorSpace::Cmyk => {
+            Ok(Some(matte_device_rgb(space, matte)?))
+        }
+        _ => {
+            let (base, components) = space.resolve(matte)?;
+            if device_components(&base).is_none() {
+                return Err("colour space does not reduce to a device space".to_string());
+            }
+            Ok(Some(matte_device_rgb(&base, &components)?))
+        }
+    }
+}
+
+fn apply_matte_pixel(rgb: [u8; 3], alpha: u8, matte: [f32; 3]) -> [u8; 3] {
+    if alpha == 0 {
+        return [255, 255, 255];
+    }
+    let alpha = f32::from(alpha);
+    let channel = |value: u8, matte: f32| -> u8 {
+        let corrected = (f32::from(value) - matte) * 255.0 / alpha + matte;
+        corrected.round().clamp(0.0, 255.0) as u8
+    };
+    [
+        channel(rgb[0], matte[0]),
+        channel(rgb[1], matte[1]),
+        channel(rgb[2], matte[2]),
+    ]
+}
+
+fn apply_soft_mask(
+    base: ImageSpec,
+    base_space: &PdfColorSpace,
+    smask: SoftMaskSpec,
+    context: &str,
+) -> Result<ImageSpec, String> {
+    if !matches!(smask.space, PdfColorSpace::Gray) {
+        return Err(format!(
+            "{context} /SMask requires a DeviceGray colour space"
+        ));
+    }
+    let smask_context = format!("{context} /SMask");
+    let alpha = if smask.bits == 8 && smask.decode.is_none() {
+        convert_raw_samples(
+            i64::from(smask.width),
+            i64::from(smask.height),
+            &smask.space,
+            smask.data,
+            &smask_context,
+        )?
+    } else {
+        convert_sampled_image(
+            smask.width,
+            smask.height,
+            smask.bits,
+            &smask.space,
+            &smask.data,
+            smask.decode.as_deref(),
+            &smask_context,
+        )?
+    };
+    if alpha.components != 1 {
+        return Err(format!(
+            "{context} /SMask colour space does not produce grayscale alpha"
+        ));
+    }
+    let has_matte = smask.matte.is_some();
+    if !matches!(base.components, 1 | 3) {
+        let matte = if has_matte { " /Matte" } else { "" };
+        return Err(format!(
+            "{context} /SMask{matte} on a {}-component base image is not lowered without a rasterizer",
+            base.components
+        ));
+    }
+    let matte = match smask.matte.as_deref() {
+        Some(values) => matte_rgb_from_space(base_space, values)
+            .map_err(|error| format!("{context} /SMask /Matte: {error}"))?,
+        None => None,
+    };
+    let smask_width = smask.width as usize;
+    let smask_height = smask.height as usize;
+    let alpha_data = &alpha.data;
+    let pixels = (base.width as usize)
+        .checked_mul(base.height as usize)
+        .ok_or_else(|| format!("{context} /SMask dimensions overflow"))?;
+    if base.components == 1 && base.data.len() < pixels {
+        return Err(format!(
+            "{context} base samples are shorter than its dimensions"
+        ));
+    }
+    if base.components == 3 && base.data.len() < pixels.saturating_mul(3) {
+        return Err(format!(
+            "{context} base samples are shorter than its dimensions"
+        ));
+    }
+    let mut out = Vec::with_capacity(pixels.saturating_mul(4));
+    for y in 0..base.height as usize {
+        let sy = (y * smask_height / base.height as usize).min(smask_height - 1);
+        for x in 0..base.width as usize {
+            let sx = (x * smask_width / base.width as usize).min(smask_width - 1);
+            let alpha = alpha_data
+                .get(sy * smask_width + sx)
+                .copied()
+                .unwrap_or(255);
+            let base_index = y * base.width as usize + x;
+            let mut rgb = if base.components == 1 {
+                let gray = base.data[base_index];
+                [gray, gray, gray]
+            } else {
+                let index = base_index * 3;
+                [base.data[index], base.data[index + 1], base.data[index + 2]]
+            };
+            if let Some(matte) = matte {
+                rgb = apply_matte_pixel(rgb, alpha, matte);
+            }
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+        }
+    }
+    Ok(ImageSpec {
+        width: base.width,
+        height: base.height,
         components: 4,
         filter: ImageFilter::Raw,
         data: out,
     })
+}
+
+fn convert_raster_base(
+    width: u32,
+    height: u32,
+    bits: u8,
+    space: &PdfColorSpace,
+    data: Vec<u8>,
+    decode: Option<&[f32]>,
+    context: &str,
+) -> Result<ImageSpec, String> {
+    if bits == 8 && decode.is_none() {
+        convert_raw_samples(i64::from(width), i64::from(height), space, data, context)
+    } else {
+        convert_sampled_image(width, height, bits, space, &data, decode, context)
+    }
+}
+
+pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageSpec, String> {
+    let ImageDecodeRequest {
+        width,
+        height,
+        bits,
+        space,
+        data,
+        decode,
+        filter,
+        image_mask,
+        mask,
+        smask,
+        context,
+    } = request;
+    if image_mask {
+        if filter != ImageFilter::Raw {
+            return Err(format!(
+                "{context} with {filter:?} codec is not lowered without a rasterizer"
+            ));
+        }
+        if smask.is_some() {
+            return Err(format!("{context} /SMask is not lowered"));
+        }
+        if mask.is_some() {
+            return Err(format!("{context} /Mask is not lowered"));
+        }
+        return convert_raw_mask(width, height, &data, decode.as_deref(), context);
+    }
+    if filter != ImageFilter::Raw {
+        let components = device_components(&space).ok_or_else(|| {
+            format!("{context} with {filter:?} codec needs a device colour space")
+        })?;
+        if let Some(smask) = &smask {
+            let matte = if smask.matte.is_some() { " /Matte" } else { "" };
+            return Err(format!(
+                "{context} /SMask{matte} with an image codec is not lowered without a rasterizer"
+            ));
+        }
+        if mask.is_some() {
+            return Err(format!(
+                "{context} /Mask with an image codec is not lowered without a rasterizer"
+            ));
+        }
+        return Ok(ImageSpec {
+            width,
+            height,
+            components,
+            filter,
+            data,
+        });
+    }
+    let effective_mask = if smask.is_some() { None } else { mask };
+    let mask_hits = match &effective_mask {
+        Some(ImageMaskSpec::Ranges(ranges)) => Some(mask_range_hits(
+            width,
+            height,
+            bits,
+            space.components(),
+            &data,
+            ranges,
+            context,
+        )?),
+        _ => None,
+    };
+    let stencil = match effective_mask {
+        Some(ImageMaskSpec::Stencil(spec)) => Some(convert_raw_mask(
+            spec.width,
+            spec.height,
+            &spec.data,
+            spec.decode.as_deref(),
+            &format!("{context} /Mask"),
+        )?),
+        _ => None,
+    };
+    let base = convert_raster_base(
+        width,
+        height,
+        bits,
+        &space,
+        data,
+        decode.as_deref(),
+        context,
+    )?;
+    if let Some(smask) = smask {
+        apply_soft_mask(base, &space, smask, context)
+    } else if mask_hits.is_some() || stencil.is_some() {
+        apply_hard_mask(
+            &base,
+            width,
+            height,
+            mask_hits.as_deref(),
+            stencil.as_ref(),
+            context,
+        )
+    } else {
+        Ok(base)
+    }
 }
 
 fn convert_raw_samples(
@@ -479,7 +843,7 @@ fn convert_raw_samples(
         .saturating_mul(source_components as i64);
     if width <= 0 || height <= 0 || expected <= 0 || data.len() < expected as usize {
         return Err(format!(
-            "pdf {context} data is {} bytes, expected {expected}",
+            "{context} data is {} bytes, expected {expected}",
             data.len()
         ));
     }
@@ -518,13 +882,13 @@ fn convert_raw_samples(
             .map_err(|error| colour_conversion_error(context, error))?;
         let Some(count) = device_components(&base) else {
             return Err(format!(
-                "pdf {context} colour space does not reduce to a device space"
+                "{context} colour space does not reduce to a device space"
             ));
         };
         if let Some(existing) = output_components {
             if existing != count as usize {
                 return Err(format!(
-                    "pdf {context} colour conversion has inconsistent arity"
+                    "{context} colour conversion has inconsistent arity"
                 ));
             }
         } else {
@@ -545,7 +909,138 @@ fn convert_raw_samples(
 
 #[cold]
 fn colour_conversion_error(context: &str, error: String) -> String {
-    format!("pdf {context} colour conversion: {error}")
+    format!("{context} colour conversion: {error}")
+}
+
+fn image_resolve<'a>(document: Option<&'a Document>, object: &'a Object) -> &'a Object {
+    match document {
+        Some(document) => deref(document, object),
+        None => object,
+    }
+}
+
+fn parse_pdf_smask(
+    document: &Document,
+    dict: &Dictionary,
+    color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
+) -> Result<Option<SoftMaskSpec>, String> {
+    let Ok(object) = dict.get(b"SMask") else {
+        return Ok(None);
+    };
+    let object = deref(document, object);
+    let smask = match object {
+        Object::Null => return Ok(None),
+        Object::Stream(smask) => smask,
+        _ => return Err("pdf image /SMask is not a stream".to_string()),
+    };
+    let sdict = &smask.dict;
+    if image_bool(Some(document), sdict, &[b"ImageMask", b"IM"]) {
+        return Err("pdf /SMask image mask stencil is not lowered".to_string());
+    }
+    let filter = image_filter_from_names(&smask.filters().unwrap_or_default());
+    if filter != ImageFilter::Raw {
+        return Err(format!(
+            "pdf image /SMask with {filter:?} codec is not lowered without a rasterizer"
+        ));
+    }
+    let (width, height) = image_dimensions(Some(document), sdict, "pdf image /SMask")?;
+    let bits = image_i64(Some(document), sdict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
+    let bits =
+        u8::try_from(bits).map_err(|_| "pdf image /SMask bit depth is invalid".to_string())?;
+    let space = match image_object(Some(document), sdict, &[b"ColorSpace", b"CS"]) {
+        Some(object) => image_space(document, object, color_spaces)
+            .ok_or_else(|| "pdf image /SMask colour space is not resolved".to_string())?,
+        None => PdfColorSpace::Gray,
+    };
+    if !matches!(space, PdfColorSpace::Gray) {
+        return Err("pdf image /SMask requires a DeviceGray colour space".to_string());
+    }
+    let decode = image_decode_array(Some(document), sdict)?;
+    let matte = image_number_array(
+        Some(document),
+        sdict,
+        &[b"Matte"],
+        "pdf image /SMask /Matte",
+    )?;
+    let data = smask
+        .decompressed_content()
+        .map_err(|error| format!("pdf image /SMask decode: {error}"))?;
+    Ok(Some(SoftMaskSpec {
+        width,
+        height,
+        bits,
+        space,
+        data,
+        decode,
+        matte,
+    }))
+}
+
+fn parse_mask_object(
+    document: Option<&Document>,
+    object: &Object,
+    context: &str,
+) -> Result<Option<ImageMaskSpec>, String> {
+    let resolved = image_resolve(document, object);
+    match resolved {
+        Object::Null => Ok(None),
+        Object::Array(array) => {
+            let mut ranges = Vec::with_capacity(array.len());
+            for item in array {
+                match image_resolve(document, item) {
+                    Object::Integer(value) => ranges.push(*value),
+                    Object::Real(value) => ranges.push(*value as i64),
+                    Object::Null => {}
+                    _ => return Err(format!("{context} /Mask array entries must be numbers")),
+                }
+            }
+            Ok(Some(ImageMaskSpec::Ranges(ranges)))
+        }
+        Object::Stream(stream) => {
+            let dict = &stream.dict;
+            if let Some(flag) = image_object(document, dict, &[b"ImageMask", b"IM"]) {
+                match image_resolve(document, flag) {
+                    Object::Boolean(true) | Object::Null => {}
+                    Object::Boolean(false) => {
+                        return Err(format!("{context} /Mask stencil must be an image mask"))
+                    }
+                    _ => return Err(format!("{context} /Mask ImageMask entry must be boolean")),
+                }
+            }
+            let filter = image_filter_from_names(&stream.filters().unwrap_or_default());
+            if filter != ImageFilter::Raw {
+                return Err(format!(
+                    "{context} /Mask with {filter:?} codec is not lowered without a rasterizer"
+                ));
+            }
+            if let Some(bits) = image_i64(document, dict, &[b"BitsPerComponent", b"BPC"]) {
+                if bits != 1 {
+                    return Err(format!(
+                        "{context} /Mask stencil uses {bits} bits per component; only 1-bit stencils are supported"
+                    ));
+                }
+            }
+            let (width, height) = image_dimensions(document, dict, &format!("{context} /Mask"))?;
+            let decode = image_number_array(
+                document,
+                dict,
+                &[b"Decode", b"D"],
+                &format!("{context} /Mask /Decode"),
+            )?;
+            let data = stream
+                .decompressed_content()
+                .map_err(|error| format!("{context} /Mask decode: {error}"))?;
+            Ok(Some(ImageMaskSpec::Stencil(MaskStencilSpec {
+                width,
+                height,
+                data,
+                decode,
+            })))
+        }
+        _ => Err(format!(
+            "{context} /Mask must be an array or stencil stream"
+        )),
+    }
 }
 
 fn image_spec_result(
@@ -554,24 +1049,33 @@ fn image_spec_result(
     color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
 ) -> Result<ImageSpec, String> {
     let dict = &stream.dict;
-    let (width, height) = image_dimensions(Some(document), dict, "image XObject")?;
+    let (width, height) = image_dimensions(Some(document), dict, "pdf image XObject")?;
     let image_mask = image_bool(Some(document), dict, &[b"ImageMask", b"IM"]);
-    let bits = image_i64(Some(document), dict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
     let filter = image_filter_from_names(&stream.filters().unwrap_or_default());
     if image_mask {
-        if filter != ImageFilter::Raw {
-            return Err(format!(
-                "pdf image mask with {filter:?} codec is not lowered without a rasterizer"
-            ));
-        }
         if has_smask(document, dict) {
             return Err("pdf image mask /SMask is not lowered".to_string());
+        }
+        if image_object(Some(document), dict, &[b"Mask"]).is_some() {
+            return Err("pdf image mask /Mask is not lowered".to_string());
         }
         let decode = image_decode_array(Some(document), dict)?;
         let data = stream
             .decompressed_content()
             .map_err(|error| format!("pdf image mask decode: {error}"))?;
-        return convert_raw_mask(width, height, &data, decode.as_deref(), "image mask");
+        return decode_image_request(ImageDecodeRequest {
+            width,
+            height,
+            bits: 1,
+            space: PdfColorSpace::Gray,
+            data,
+            decode,
+            filter,
+            image_mask: true,
+            mask: None,
+            smask: None,
+            context: "pdf image mask",
+        });
     }
     let color_space = image_object(Some(document), dict, &[b"ColorSpace", b"CS"])
         .ok_or_else(|| "pdf image has no ColorSpace".to_string())?;
@@ -582,10 +1086,19 @@ fn image_spec_result(
             format!("pdf image with {filter:?} codec needs a device colour space")
         })?;
         if has_smask(document, dict) {
-            return Err(
-                "pdf image /SMask with an image codec is not lowered without a rasterizer"
-                    .to_string(),
-            );
+            let matte = if smask_has_matte(document, dict) {
+                " /Matte"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "pdf image /SMask{matte} with an image codec is not lowered without a rasterizer"
+            ));
+        }
+        if image_object(Some(document), dict, &[b"Mask"]).is_some() {
+            return Err(format!(
+                "pdf image /Mask with {filter:?} codec is not lowered without a rasterizer"
+            ));
         }
         let data = stream
             .decompressed_before_image_filter()
@@ -598,34 +1111,33 @@ fn image_spec_result(
             data,
         });
     }
+    let bits = image_i64(Some(document), dict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
     let bits = u8::try_from(bits).map_err(|_| "pdf image bit depth is invalid".to_string())?;
     let decode = image_decode_array(Some(document), dict)?;
+    let smask = parse_pdf_smask(document, dict, color_spaces)?;
+    let mask = if smask.is_some() {
+        None
+    } else if let Some(object) = image_object(Some(document), dict, &[b"Mask"]) {
+        parse_mask_object(Some(document), object, "pdf image")?
+    } else {
+        None
+    };
     let data = stream
         .decompressed_content()
         .map_err(|error| format!("pdf image decode: {error}"))?;
-    let mut spec = if bits == 8 && decode.is_none() {
-        convert_raw_samples(
-            i64::from(width),
-            i64::from(height),
-            &space,
-            data,
-            "image XObject",
-        )?
-    } else {
-        convert_sampled_image(
-            width,
-            height,
-            bits,
-            &space,
-            &data,
-            decode.as_deref(),
-            "image XObject",
-        )?
-    };
-    if has_smask(document, dict) {
-        spec = apply_smask(document, dict, spec, color_spaces)?;
-    }
-    Ok(spec)
+    decode_image_request(ImageDecodeRequest {
+        width,
+        height,
+        bits,
+        space,
+        data,
+        decode,
+        filter,
+        image_mask: false,
+        mask,
+        smask,
+        context: "pdf image",
+    })
 }
 
 pub(super) fn image_spec(
@@ -648,23 +1160,33 @@ pub fn inline_image_spec(
     lookup: &dyn Fn(&[u8]) -> Option<PdfColorSpace>,
 ) -> Result<ImageSpec, String> {
     let dict = &stream.dict;
-    let (width, height) = image_dimensions(None, dict, "inline image")?;
+    let (width, height) = image_dimensions(None, dict, "pdf inline image")?;
     let image_mask = image_bool(None, dict, &[b"ImageMask", b"IM"]);
     let filter = image_filter_from_names(&stream.filters().unwrap_or_default());
     if image_mask {
-        if filter != ImageFilter::Raw {
-            return Err(format!(
-                "pdf inline image mask with {filter:?} codec is not lowered without a rasterizer"
-            ));
-        }
         if image_object(None, dict, &[b"SMask"]).is_some() {
             return Err("pdf inline image /SMask is not lowered".to_string());
+        }
+        if image_object(None, dict, &[b"Mask"]).is_some() {
+            return Err("pdf inline image mask /Mask is not lowered".to_string());
         }
         let decode = image_decode_array(None, dict)?;
         let data = stream
             .decompressed_content()
             .map_err(|error| format!("pdf inline image decode: {error}"))?;
-        return convert_raw_mask(width, height, &data, decode.as_deref(), "inline image mask");
+        return decode_image_request(ImageDecodeRequest {
+            width,
+            height,
+            bits: 1,
+            space: PdfColorSpace::Gray,
+            data,
+            decode,
+            filter,
+            image_mask: true,
+            mask: None,
+            smask: None,
+            context: "pdf inline image mask",
+        });
     }
     let bits = image_i64(None, dict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
     let color_space = image_object(None, dict, &[b"ColorSpace", b"CS"])
@@ -677,6 +1199,11 @@ pub fn inline_image_spec(
         })?;
         if image_object(None, dict, &[b"SMask"]).is_some() {
             return Err("pdf inline image /SMask is not lowered".to_string());
+        }
+        if image_object(None, dict, &[b"Mask"]).is_some() {
+            return Err(format!(
+                "pdf inline image /Mask with {filter:?} codec is not lowered without a rasterizer"
+            ));
         }
         let data = stream
             .decompressed_before_image_filter()
@@ -698,25 +1225,24 @@ pub fn inline_image_spec(
     if image_object(None, dict, &[b"SMask"]).is_some() {
         return Err("pdf inline image /SMask is not lowered".to_string());
     }
-    if bits == 8 && decode.is_none() {
-        convert_raw_samples(
-            i64::from(width),
-            i64::from(height),
-            &space,
-            data,
-            "inline image",
-        )
+    let mask = if let Some(object) = image_object(None, dict, &[b"Mask"]) {
+        parse_mask_object(None, object, "pdf inline image")?
     } else {
-        convert_sampled_image(
-            width,
-            height,
-            bits,
-            &space,
-            &data,
-            decode.as_deref(),
-            "inline image",
-        )
-    }
+        None
+    };
+    decode_image_request(ImageDecodeRequest {
+        width,
+        height,
+        bits,
+        space,
+        data,
+        decode,
+        filter,
+        image_mask: false,
+        mask,
+        smask: None,
+        context: "pdf inline image",
+    })
 }
 
 /// Decodes one inline image stream (`BI`/`ID`/`EI`) through a host

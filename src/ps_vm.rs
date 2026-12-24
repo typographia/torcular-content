@@ -16,9 +16,16 @@ use std::sync::Arc;
 
 use super::interp::PsToken;
 use crate::ps_ir::{self, Inst, InstKind, OpCode, PsProgram, SourceSpan, TokenSpan};
+use torcular_syntax::lopdf::{
+    Dictionary as LopdfDictionary, Object as LopdfObject, StringFormat as LopdfStringFormat,
+};
 
 mod pdf;
 pub mod pdf_resources;
+use pdf_resources::{
+    decode_image_request, resolve_inline_color_space, ImageDecodeRequest, ImageMaskSpec,
+    MaskStencilSpec, PdfColorSpace, SoftMaskSpec,
+};
 mod snapshot;
 pub use pdf::{
     compile_pdf_content, compile_pdf_content_with_fonts, compile_pdf_content_with_resources,
@@ -65,6 +72,7 @@ pub enum VmError {
     StackUnderflow(String),
     TypeMismatch(String),
     Undefined(String),
+    Unsupported(String),
     RestoreMismatch,
     ExitOutsideLoop,
     LimitExceeded,
@@ -76,6 +84,7 @@ impl fmt::Display for VmError {
             Self::StackUnderflow(op) => write!(f, "vm stack underflow in {op}"),
             Self::TypeMismatch(op) => write!(f, "vm type mismatch in {op}"),
             Self::Undefined(name) => write!(f, "vm undefined name {name:?}"),
+            Self::Unsupported(message) => write!(f, "vm unsupported: {message}"),
             Self::RestoreMismatch => f.write_str("vm restore without matching save"),
             Self::ExitOutsideLoop => f.write_str("vm exit outside loop"),
             Self::LimitExceeded => f.write_str("vm execution limit exceeded"),
@@ -2932,23 +2941,18 @@ impl<G: Clone> Vm<G> {
             Some(_) => return Err(VmError::TypeMismatch("image".to_string())),
             None => return Err(VmError::StackUnderflow("image".to_string())),
         };
-        let width = value
-            .get("Width")
-            .and_then(|value| value.as_number())
-            .map_or(1, |value| value.max(1.0) as u32);
-        let height = value
-            .get("Height")
-            .and_then(|value| value.as_number())
-            .map_or(1, |value| value.max(1.0) as u32);
-        let bits = value
-            .get("BitsPerComponent")
-            .and_then(|value| value.as_number())
-            .unwrap_or(8.0);
-        if bits != 8.0 {
-            return Err(VmError::TypeMismatch(
-                "image bits per component".to_string(),
-            ));
-        }
+        let width = ps_image_dimension(&value, &["Width", "W"], 1);
+        let height = ps_image_dimension(&value, &["Height", "H"], 1);
+        let image_mask = ps_image_bool(&value, &["ImageMask", "IM"])
+            .map_err(VmError::Unsupported)?
+            .unwrap_or(false);
+        let bits = ps_image_bits(
+            &value,
+            &["BitsPerComponent", "BPC"],
+            if image_mask { 1 } else { 8 },
+            "ps image",
+        )
+        .map_err(VmError::Unsupported)?;
         let data = match value.get("DataSource") {
             Some(Value::String(bytes)) => bytes.borrow().clone(),
             Some(_) => {
@@ -2958,37 +2962,9 @@ impl<G: Clone> Vm<G> {
             }
             None => return Err(VmError::Undefined("image DataSource".to_string())),
         };
-        let filter = value
-            .get("Filter")
-            .and_then(|value| match value {
-                Value::Name(name) => Some(name.to_string()),
-                _ => None,
-            })
-            .map_or(ImageFilter::Raw, |name| match name.as_str() {
-                "DCTDecode" | "DCT" => ImageFilter::Dct,
-                "JPXDecode" => ImageFilter::Jpx,
-                "CCITTFaxDecode" | "CCF" => ImageFilter::Ccitt,
-                "JBIG2Decode" => ImageFilter::Jbig2,
-                _ => ImageFilter::Raw,
-            });
-        let components = if width == 0 || height == 0 {
-            1
-        } else if filter != ImageFilter::Raw {
-            value
-                .get("ColorSpace")
-                .and_then(|value| match value {
-                    Value::Name(name) => match name.as_ref() {
-                        "DeviceGray" => Some(1),
-                        "DeviceRGB" => Some(3),
-                        "DeviceCMYK" => Some(4),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .unwrap_or(1)
-        } else {
-            (data.len() as u32 / (width * height)).clamp(1, 4) as u8
-        };
+        let filter = ps_image_filter(&value).map_err(VmError::Unsupported)?;
+        let decode = ps_image_number_array(&value, &["Decode", "D"], "ps image /Decode")
+            .map_err(VmError::Unsupported)?;
         let matrix = value
             .get("ImageMatrix")
             .and_then(|value| match value {
@@ -3012,17 +2988,122 @@ impl<G: Clone> Vm<G> {
                     self.read_context(ContextRegister::MatrixF),
                 ]
             });
-        let image_id = self.images.last().map_or(1, |(id, _)| id.saturating_add(1));
-        self.define_image(
-            image_id,
-            ImageSpec {
+        let spec = if image_mask {
+            if value
+                .get("SMask")
+                .is_some_and(|value| !matches!(value, Value::Null))
+            {
+                return Err(VmError::Unsupported(
+                    "ps image mask /SMask is not lowered".to_string(),
+                ));
+            }
+            if value
+                .get("Mask")
+                .is_some_and(|value| !matches!(value, Value::Null))
+            {
+                return Err(VmError::Unsupported(
+                    "ps image mask /Mask is not lowered".to_string(),
+                ));
+            }
+            if value
+                .get("Matte")
+                .is_some_and(|value| !matches!(value, Value::Null))
+            {
+                return Err(VmError::Unsupported(
+                    "ps image mask /Matte requires an /SMask".to_string(),
+                ));
+            }
+            decode_image_request(ImageDecodeRequest {
                 width,
                 height,
-                components,
-                filter: ImageFilter::Raw,
+                bits: 1,
+                space: PdfColorSpace::Gray,
                 data,
-            },
-        );
+                decode,
+                filter,
+                image_mask: true,
+                mask: None,
+                smask: None,
+                context: "ps image mask",
+            })
+        } else {
+            let explicit_space = value
+                .get("ColorSpace")
+                .or_else(|| value.get("CS"))
+                .filter(|value| !matches!(value, Value::Null));
+            let has_smask = value
+                .get("SMask")
+                .is_some_and(|value| !matches!(value, Value::Null));
+            let has_mask = value
+                .get("Mask")
+                .is_some_and(|value| !matches!(value, Value::Null));
+            if explicit_space.is_none()
+                && filter == ImageFilter::Raw
+                && bits == 8
+                && decode.is_none()
+                && !has_smask
+                && !has_mask
+            {
+                let components = (data.len() as u32 / (width * height)).clamp(1, 4) as u8;
+                Ok(ImageSpec {
+                    width,
+                    height,
+                    components,
+                    filter: ImageFilter::Raw,
+                    data,
+                })
+            } else {
+                let space = match explicit_space {
+                    Some(space_value) => {
+                        ps_image_color_space(&space_value).map_err(VmError::Unsupported)?
+                    }
+                    None => PdfColorSpace::Gray,
+                };
+                let mut smask = match value.get("SMask") {
+                    Some(Value::Null) | None => None,
+                    Some(smask_value) => {
+                        ps_image_smask(&smask_value, width, height).map_err(VmError::Unsupported)?
+                    }
+                };
+                let top_matte = ps_image_number_array(&value, &["Matte"], "ps image /Matte")
+                    .map_err(VmError::Unsupported)?;
+                if let Some(matte) = top_matte {
+                    match &mut smask {
+                        Some(smask) => {
+                            if smask.matte.is_none() {
+                                smask.matte = Some(matte);
+                            }
+                        }
+                        None => {
+                            return Err(VmError::Unsupported(
+                                "ps image /Matte requires an /SMask".to_string(),
+                            ))
+                        }
+                    }
+                }
+                let mask = if smask.is_some() {
+                    None
+                } else {
+                    ps_image_mask(&value, width, height).map_err(VmError::Unsupported)?
+                };
+                decode_image_request(ImageDecodeRequest {
+                    width,
+                    height,
+                    bits,
+                    space,
+                    data,
+                    decode,
+                    filter,
+                    image_mask: false,
+                    mask,
+                    smask,
+                    context: "ps image",
+                })
+            }
+        }
+        .map_err(VmError::Unsupported)?;
+        let image_id = self.images.last().map_or(1, |(id, _)| id.saturating_add(1));
+        self.define_image(image_id, spec);
         self.emit_host_command(
             HostCommandOpcode::ShowImage,
             &[
@@ -4471,6 +4552,271 @@ impl<G: Clone> Vm<G> {
             }
         }
         out.resize(out.len() + outputs.saturating_sub(pushed), 0.0);
+    }
+}
+
+fn ps_dict_lookup(dict: &PsDict, keys: &[&str]) -> Option<Value> {
+    keys.iter()
+        .find_map(|key| dict.get(key).filter(|value| !matches!(value, Value::Null)))
+}
+
+fn ps_image_dimension(dict: &PsDict, keys: &[&str], default: u32) -> u32 {
+    ps_dict_lookup(dict, keys)
+        .and_then(|value| value.as_number())
+        .map_or(default, |value| {
+            if value.is_finite() {
+                value.max(1.0).min(u32::MAX as f32) as u32
+            } else {
+                1
+            }
+        })
+}
+
+fn ps_image_bool(dict: &PsDict, keys: &[&str]) -> Result<Option<bool>, String> {
+    let Some(value) = ps_dict_lookup(dict, keys) else {
+        return Ok(None);
+    };
+    match value {
+        Value::Bool(flag) => Ok(Some(flag)),
+        Value::Number(number) => Ok(Some(number != 0.0)),
+        _ => Err("ps image flag must be boolean".to_string()),
+    }
+}
+
+fn ps_image_bits(dict: &PsDict, keys: &[&str], default: u8, label: &str) -> Result<u8, String> {
+    let Some(value) = ps_dict_lookup(dict, keys).and_then(|value| value.as_number()) else {
+        return Ok(default);
+    };
+    if !value.is_finite() || value.fract() != 0.0 || !(1.0..=16.0).contains(&value) {
+        return Err(format!("{label} bit depth is invalid"));
+    }
+    Ok(value as u8)
+}
+
+fn ps_image_number_array(
+    dict: &PsDict,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(value) = ps_dict_lookup(dict, keys) else {
+        return Ok(None);
+    };
+    let Value::Array(items) = value else {
+        return Err(format!("{label} must be an array"));
+    };
+    let mut values = Vec::with_capacity(items.borrow().len());
+    for item in items.borrow().iter() {
+        match item {
+            Value::Number(number) => values.push(*number),
+            Value::Null => {}
+            _ => return Err(format!("{label} entries must be numbers")),
+        }
+    }
+    Ok(Some(values))
+}
+
+fn ps_image_filter_name(name: &str) -> ImageFilter {
+    match name {
+        "DCTDecode" | "DCT" => ImageFilter::Dct,
+        "JPXDecode" => ImageFilter::Jpx,
+        "CCITTFaxDecode" | "CCF" => ImageFilter::Ccitt,
+        "JBIG2Decode" => ImageFilter::Jbig2,
+        _ => ImageFilter::Raw,
+    }
+}
+
+fn ps_image_filter(dict: &PsDict) -> Result<ImageFilter, String> {
+    let Some(value) = ps_dict_lookup(dict, &["Filter"]) else {
+        return Ok(ImageFilter::Raw);
+    };
+    match value {
+        Value::Name(name) => Ok(ps_image_filter_name(name.as_ref())),
+        Value::Array(items) => {
+            let mut filter = ImageFilter::Raw;
+            for item in items.borrow().iter() {
+                match item {
+                    Value::Name(name) => {
+                        let parsed = ps_image_filter_name(name.as_ref());
+                        if parsed != ImageFilter::Raw {
+                            filter = parsed;
+                        }
+                    }
+                    Value::Null => {}
+                    _ => return Err("ps image /Filter entries must be names".to_string()),
+                }
+            }
+            Ok(filter)
+        }
+        _ => Err("ps image /Filter must be a name or array".to_string()),
+    }
+}
+
+fn ps_value_to_object(value: &Value, depth: u8) -> Option<LopdfObject> {
+    if depth > 8 {
+        return None;
+    }
+    Some(match value {
+        Value::Number(number) => {
+            if number.is_finite() && number.fract() == 0.0 && number.abs() <= 9.0e15 {
+                LopdfObject::Integer(*number as i64)
+            } else {
+                LopdfObject::Real(*number)
+            }
+        }
+        Value::Bool(flag) => LopdfObject::Boolean(*flag),
+        Value::Name(name) => LopdfObject::Name(name.as_bytes().to_vec().into()),
+        Value::String(bytes) => {
+            LopdfObject::String(bytes.borrow().clone().into(), LopdfStringFormat::Literal)
+        }
+        Value::Array(items) => {
+            let mut objects = Vec::with_capacity(items.borrow().len());
+            for item in items.borrow().iter() {
+                objects.push(ps_value_to_object(item, depth + 1)?);
+            }
+            LopdfObject::Array(objects)
+        }
+        Value::Dict(dict) => {
+            let mut object = LopdfDictionary::new();
+            for (key, value) in dict.0.borrow().iter() {
+                object.set(key.as_str(), ps_value_to_object(value, depth + 1)?);
+            }
+            LopdfObject::Dictionary(object)
+        }
+        Value::Null => LopdfObject::Null,
+        Value::Exec(_) | Value::Mark | Value::Save(_) => return None,
+    })
+}
+
+fn ps_image_color_space(value: &Value) -> Result<PdfColorSpace, String> {
+    if let Value::Name(name) = value {
+        if let Some(space) = PdfColorSpace::from_name(name.as_bytes()) {
+            return Ok(space);
+        }
+        if name.eq_ignore_ascii_case("Lab") {
+            return Ok(PdfColorSpace::Lab);
+        }
+    }
+    let object = ps_value_to_object(value, 0)
+        .ok_or_else(|| "ps image colour space is not a direct object".to_string())?;
+    resolve_inline_color_space(&object, &|_| None)
+        .ok_or_else(|| "ps image colour space is not resolved".to_string())
+}
+
+fn ps_image_data(dict: &PsDict, label: &str) -> Result<Vec<u8>, String> {
+    match dict.get("DataSource") {
+        Some(Value::String(bytes)) => Ok(bytes.borrow().clone()),
+        Some(_) => Err(format!("{label} DataSource must be a string")),
+        None => Err(format!("{label} has no DataSource")),
+    }
+}
+
+fn ps_image_mask(
+    dict: &PsDict,
+    base_width: u32,
+    base_height: u32,
+) -> Result<Option<ImageMaskSpec>, String> {
+    let Some(value) = ps_dict_lookup(dict, &["Mask"]) else {
+        return Ok(None);
+    };
+    match value {
+        Value::Array(items) => {
+            let mut ranges = Vec::with_capacity(items.borrow().len());
+            for item in items.borrow().iter() {
+                match item {
+                    Value::Number(number) => ranges.push(*number as i64),
+                    Value::Null => {}
+                    _ => return Err("ps image /Mask array entries must be numbers".to_string()),
+                }
+            }
+            Ok(Some(ImageMaskSpec::Ranges(ranges)))
+        }
+        Value::Dict(mask) => {
+            let width = ps_image_dimension(&mask, &["Width", "W"], base_width);
+            let height = ps_image_dimension(&mask, &["Height", "H"], base_height);
+            if ps_image_bool(&mask, &["ImageMask", "IM"])?.is_some_and(|flag| !flag) {
+                return Err("ps image /Mask stencil must be an image mask".to_string());
+            }
+            let bits = ps_image_bits(&mask, &["BitsPerComponent", "BPC"], 1, "ps image /Mask")?;
+            if bits != 1 {
+                return Err(format!(
+                    "ps image /Mask stencil uses {bits} bits per component; only 1-bit stencils are supported"
+                ));
+            }
+            let filter = ps_image_filter(&mask)?;
+            if filter != ImageFilter::Raw {
+                return Err(format!(
+                    "ps image /Mask with {filter:?} codec is not lowered without a rasterizer"
+                ));
+            }
+            let decode = ps_image_number_array(&mask, &["Decode", "D"], "ps image /Mask /Decode")?;
+            let data = ps_image_data(&mask, "ps image /Mask")?;
+            Ok(Some(ImageMaskSpec::Stencil(MaskStencilSpec {
+                width,
+                height,
+                data,
+                decode,
+            })))
+        }
+        Value::String(bytes) => Ok(Some(ImageMaskSpec::Stencil(MaskStencilSpec {
+            width: base_width,
+            height: base_height,
+            data: bytes.borrow().clone(),
+            decode: None,
+        }))),
+        _ => Err("ps image /Mask must be an array or stencil dictionary".to_string()),
+    }
+}
+
+fn ps_image_smask(
+    value: &Value,
+    base_width: u32,
+    base_height: u32,
+) -> Result<Option<SoftMaskSpec>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(bytes) => Ok(Some(SoftMaskSpec {
+            width: base_width,
+            height: base_height,
+            bits: 8,
+            space: PdfColorSpace::Gray,
+            data: bytes.borrow().clone(),
+            decode: None,
+            matte: None,
+        })),
+        Value::Dict(mask) => {
+            let width = ps_image_dimension(mask, &["Width", "W"], base_width);
+            let height = ps_image_dimension(mask, &["Height", "H"], base_height);
+            if ps_image_bool(mask, &["ImageMask", "IM"])?.is_some_and(|flag| flag) {
+                return Err("ps image /SMask image mask stencil is not lowered".to_string());
+            }
+            let filter = ps_image_filter(mask)?;
+            if filter != ImageFilter::Raw {
+                return Err(format!(
+                    "ps image /SMask with {filter:?} codec is not lowered without a rasterizer"
+                ));
+            }
+            let bits = ps_image_bits(mask, &["BitsPerComponent", "BPC"], 8, "ps image /SMask")?;
+            let space = match ps_dict_lookup(mask, &["ColorSpace", "CS"]) {
+                Some(space) => ps_image_color_space(&space)?,
+                None => PdfColorSpace::Gray,
+            };
+            if !matches!(space, PdfColorSpace::Gray) {
+                return Err("ps image /SMask requires a DeviceGray colour space".to_string());
+            }
+            let decode = ps_image_number_array(mask, &["Decode", "D"], "ps image /SMask /Decode")?;
+            let matte = ps_image_number_array(mask, &["Matte"], "ps image /SMask /Matte")?;
+            let data = ps_image_data(mask, "ps image /SMask")?;
+            Ok(Some(SoftMaskSpec {
+                width,
+                height,
+                bits,
+                space,
+                data,
+                decode,
+                matte,
+            }))
+        }
+        _ => Err("ps image /SMask must be a dictionary or string".to_string()),
     }
 }
 

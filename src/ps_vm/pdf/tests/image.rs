@@ -1,8 +1,8 @@
 use super::*;
-use crate::ps_vm::pdf_resources::{build_page_resources, ResourceMaps};
+use crate::ps_vm::pdf_resources::{build_page_resources, inline_image_spec, ResourceMaps};
 use crate::ps_vm::{
     compile_program, parse_ps_program, ContextRegisters, ImageFilter, ImageSpec, PageSnapshot,
-    RunOutcome, Vm, VmCheckpoint, VmMode,
+    RunOutcome, Vm, VmCheckpoint, VmError, VmMode,
 };
 use std::sync::Arc;
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, Stream};
@@ -751,4 +751,438 @@ fn masked_image_lowers_through_pspc_and_runs_show_image() {
         .expect("show_image");
     assert_eq!(show.args[0] as u32, content.images()[0].0);
     assert_eq!(show.args[1..7], [2.0, 0.0, 0.0, 2.0, 10.0, 20.0]);
+}
+
+fn run_ps_source(source: &str) -> Result<Vm<()>, VmError> {
+    let tokens = parse_ps_program(source).expect("parse ps image source");
+    let mut vm = Vm::<()>::default();
+    vm.push_program(&tokens);
+    vm.run()?;
+    Ok(vm)
+}
+
+fn ps_image_spec(source: &str) -> ImageSpec {
+    let vm = run_ps_source(source).expect("ps image source runs");
+    assert_eq!(vm.host_commands().len(), 1);
+    assert_eq!(vm.host_commands()[0].opcode_name(), Some("show_image"));
+    vm.image_spec(1).expect("ps image 1").clone()
+}
+
+fn ps_image_error(source: &str) -> VmError {
+    let tokens = parse_ps_program(source).expect("parse ps image source");
+    let mut vm = Vm::<()>::default();
+    vm.push_program(&tokens);
+    vm.run().expect_err("ps image source should reject")
+}
+
+#[test]
+fn ps_image_dictionary_stencils_bit_depths_and_decode_match_pdf() {
+    let mask = ps_image_spec("<< /Width 5 /Height 1 /ImageMask true /DataSource <A8> >> image");
+    assert_eq!(mask.filter, ImageFilter::Mask);
+    assert_eq!((mask.width, mask.height, mask.components), (5, 1, 1));
+    assert_eq!(mask.data, vec![0, 255, 0, 255, 0]);
+    let inverted = ps_image_spec(
+        "<< /Width 5 /Height 1 /ImageMask true /Decode [1 0] /DataSource <A8> >> image",
+    );
+    assert_eq!(inverted.filter, ImageFilter::Mask);
+    assert_eq!(inverted.data, vec![255, 0, 255, 0, 255]);
+
+    let rgb2 = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 2 /ColorSpace /DeviceRGB /DataSource <1BC0> >> image",
+    );
+    assert_eq!((rgb2.components, rgb2.filter), (3, ImageFilter::Raw));
+    assert_eq!(rgb2.data, vec![0, 85, 170, 255, 255, 0]);
+    let gray4 = ps_image_spec(
+        "<< /Width 3 /Height 1 /BitsPerComponent 4 /ColorSpace /DeviceGray /DataSource <01F0> >> image",
+    );
+    assert_eq!(gray4.data, vec![0, 17, 255]);
+    let shifted = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 4 /ColorSpace /DeviceGray /Decode [0.5 1] /DataSource <0F> >> image",
+    );
+    assert_eq!(shifted.data, vec![128, 255]);
+    let inverted8 = ps_image_spec(
+        "<< /Width 3 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Decode [1 0] /DataSource <0080FF> >> image",
+    );
+    assert_eq!(inverted8.data, vec![255, 127, 0]);
+    let rgb16 = ps_image_spec(
+        "<< /Width 1 /Height 1 /BitsPerComponent 16 /ColorSpace /DeviceRGB /DataSource <00008000FFFF> >> image",
+    );
+    assert_eq!(rgb16.data, vec![0, 128, 255]);
+
+    let inline_mask = inline_image_spec(
+        &Stream::new(
+            dictionary! {
+                "Width" => 5,
+                "Height" => 1,
+                "ImageMask" => true,
+            },
+            vec![0xA8],
+        ),
+        &|_| None,
+    )
+    .expect("inline mask");
+    assert_eq!(inline_mask, mask);
+    let inline_shifted = inline_image_spec(
+        &Stream::new(
+            dictionary! {
+                "Width" => 2,
+                "Height" => 1,
+                "BitsPerComponent" => 4,
+                "ColorSpace" => "DeviceGray",
+                "Decode" => vec![0.5.into(), 1.into()],
+            },
+            vec![0x0F],
+        ),
+        &|_| None,
+    )
+    .expect("inline shifted");
+    assert_eq!(inline_shifted, shifted);
+}
+
+#[test]
+fn ps_image_dictionary_non_device_colour_spaces_convert() {
+    let indexed = ps_image_spec(
+        "<< /Width 3 /Height 1 /BitsPerComponent 4 \
+            /ColorSpace [/Indexed /DeviceRGB 2 <FF000000FF000000FF>] \
+            /DataSource <0120> >> image",
+    );
+    assert_eq!((indexed.components, indexed.filter), (3, ImageFilter::Raw));
+    assert_eq!(indexed.data, vec![255, 0, 0, 0, 255, 0, 0, 0, 255]);
+
+    let lab = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 4 \
+            /ColorSpace [/Lab << /WhitePoint [0.9505 1 1.089] /Range [-100 100 -100 100] >>] \
+            /DataSource <FFF000> >> image",
+    );
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&lab_bytes([100.0, 127.0, 127.0]));
+    expected.extend_from_slice(&lab_bytes([0.0, -128.0, -128.0]));
+    assert_eq!(lab.components, 3);
+    assert_eq!(lab.data, expected);
+
+    let separation = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 4 \
+            /ColorSpace [/Separation /Spot /DeviceRGB << /FunctionType 2 /Domain [0 1] \
+            /C0 [0 0 0] /C1 [1 0 0] /N 1 >>] /DataSource <0F> >> image",
+    );
+    assert_eq!(separation.components, 3);
+    assert_eq!(separation.data, vec![0, 0, 0, 255, 0, 0]);
+
+    let device_n = ps_image_spec(
+        "<< /Width 3 /Height 1 /BitsPerComponent 2 \
+            /ColorSpace [/DeviceN [/A /B] /DeviceRGB << /FunctionType 2 /Domain [0 1] \
+            /C0 [0 0 0] /C1 [0 1 0] /N 1 >>] /DataSource <3C30> >> image",
+    );
+    assert_eq!(device_n.components, 3);
+    assert_eq!(device_n.data, vec![0, 0, 0, 0, 255, 0, 0, 0, 0]);
+
+    let cmyk = ps_image_spec(
+        "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK \
+            /DataSource <0000FF00> >> image",
+    );
+    assert_eq!(cmyk.components, 4);
+    assert_eq!(cmyk.data, vec![0, 0, 255, 0]);
+
+    let inline_indexed = inline_image_spec(
+        &Stream::new(
+            dictionary! {
+                "Width" => 3,
+                "Height" => 1,
+                "BitsPerComponent" => 4,
+                "ColorSpace" => Object::Array(vec![
+                    Object::Name("Indexed".into()),
+                    Object::Name("DeviceRGB".into()),
+                    Object::Integer(2),
+                    Object::string_literal(vec![255, 0, 0, 0, 255, 0, 0, 0, 255]),
+                ]),
+            },
+            vec![0x01, 0x20],
+        ),
+        &|_| None,
+    )
+    .expect("inline indexed");
+    assert_eq!(inline_indexed, indexed);
+}
+
+#[test]
+fn ps_image_dictionary_smask_masks_and_matte_reduce_to_rgba() {
+    let smask = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <0A141E28323C> \
+            /SMask << /Width 2 /Height 1 /DataSource <00FF> >> >> image",
+    );
+    assert_eq!((smask.components, smask.filter), (4, ImageFilter::Raw));
+    assert_eq!(smask.data, vec![10, 20, 30, 0, 40, 50, 60, 255]);
+
+    let keyed = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <0A141E28323C> /Mask [10 10 20 20 30 30] >> image",
+    );
+    assert_eq!(keyed.components, 4);
+    assert_eq!(keyed.data, vec![10, 20, 30, 0, 40, 50, 60, 255]);
+    let inline_keyed = inline_image_spec(
+        &Stream::new(
+            dictionary! {
+                "Width" => 2,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+                "Mask" => vec![
+                    10.into(),
+                    10.into(),
+                    20.into(),
+                    20.into(),
+                    30.into(),
+                    30.into()
+                ],
+            },
+            vec![10, 20, 30, 40, 50, 60],
+        ),
+        &|_| None,
+    )
+    .expect("inline keyed mask");
+    assert_eq!(inline_keyed, keyed);
+
+    let decoded_mask = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray \
+            /Decode [1 0] /DataSource <00FF> /Mask [0 0] >> image",
+    );
+    assert_eq!(decoded_mask.data, vec![255, 255, 255, 0, 0, 0, 0, 255]);
+    let indexed_mask = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 \
+            /ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF00>] \
+            /DataSource <0001> /Mask [0 0] >> image",
+    );
+    assert_eq!(indexed_mask.data, vec![255, 0, 0, 0, 0, 255, 0, 255]);
+
+    let stencil = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <0A141E28323C> /Mask << /Width 2 /Height 1 /DataSource <80> >> >> image",
+    );
+    assert_eq!(stencil.components, 4);
+    assert_eq!(stencil.data, vec![10, 20, 30, 0, 40, 50, 60, 255]);
+
+    let string_stencil = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <0A141E28323C> /Mask <80> >> image",
+    );
+    assert_eq!(string_stencil, stencil);
+
+    let matte = ps_image_spec(
+        "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <404040404040> \
+            /SMask << /Width 2 /Height 1 /DataSource <00FF> /Matte [0.5 0.5 0.5] >> >> image",
+    );
+    assert_eq!(
+        matte.data,
+        vec![255, 255, 255, 0, 64, 64, 64, 255],
+        "alpha zero becomes white and alpha 255 keeps the matte-corrected colour"
+    );
+    let partial = ps_image_spec(
+        "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <404040> /Matte [0.5 0.5 0.5] \
+            /SMask << /DataSource <80> >> >> image",
+    );
+    assert_eq!(partial.data, vec![1, 1, 1, 128]);
+}
+
+#[test]
+fn ps_image_dictionary_mat_and_codec_limits_reject_clearly() {
+    let error = ps_image_error(
+        "<< /Width 1 /Height 1 /ColorSpace /DeviceCMYK /DataSource <00000000> \
+            /SMask << /DataSource <80> /Matte [0.5 0.5 0.5 0.5] >> >> image",
+    );
+    let message = error.to_string();
+    assert!(message.contains("Matte"), "{message}");
+    assert!(message.contains("SMask"), "{message}");
+
+    let error = ps_image_error(
+        "<< /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
+            /Filter /DCTDecode /SMask << /DataSource <80> >> /DataSource <FFD8FFD9> >> image",
+    );
+    assert!(error.to_string().contains("SMask"), "{error}");
+
+    let error = ps_image_error(
+        "<< /Width 1 /Height 1 /ColorSpace [/Indexed /DeviceRGB 0 <000000>] \
+            /BitsPerComponent 1 /DataSource <80> /Filter /DCTDecode >> image",
+    );
+    assert!(error.to_string().contains("device colour space"), "{error}");
+
+    let dct = ps_image_spec(
+        "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /Filter /DCTDecode /DataSource <FFD8FFD9> >> image",
+    );
+    assert_eq!(dct.filter, ImageFilter::Dct);
+    assert_eq!(dct.components, 3);
+    assert_eq!(dct.data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+
+    let chained = ps_image_spec(
+        "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /Filter [/ASCII85Decode /DCTDecode] /DataSource <FFD8FFD9> >> image",
+    );
+    assert_eq!(chained.filter, ImageFilter::Dct);
+    assert_eq!(chained.data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+
+    let masked_codec = ps_image_error(
+        "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /Filter /DCTDecode /Mask [0 0 0 0 0 0] /DataSource <FFD8FFD9> >> image",
+    );
+    assert!(masked_codec.to_string().contains("Mask"));
+}
+
+#[test]
+fn xobject_mask_arrays_stencils_smask_precedence_and_matte() {
+    let (document, page_id) = page_document(
+        |document| {
+            let mask_stream = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ImageMask" => true,
+                },
+                vec![0x80],
+            );
+            let smask_stream = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "BitsPerComponent" => 8,
+                    "ColorSpace" => "DeviceGray",
+                    "Matte" => vec![0.5.into(), 0.5.into(), 0.5.into()],
+                },
+                vec![128],
+            ));
+            let keyed = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Mask" => vec![
+                        10.into(), 10.into(), 20.into(), 20.into(), 30.into(), 30.into()
+                    ],
+                },
+                vec![10, 20, 30, 40, 50, 60],
+            );
+            let stencil = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Mask" => mask_stream,
+                },
+                vec![10, 20, 30, 40, 50, 60],
+            );
+            let matte = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "SMask" => smask_stream,
+                },
+                vec![64, 64, 64],
+            );
+            let plain_smask = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "BitsPerComponent" => 8,
+                    "ColorSpace" => "DeviceGray",
+                },
+                vec![255],
+            ));
+            let smask_wins = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Mask" => vec![10.into(), 10.into(), 20.into(), 20.into(), 30.into(), 30.into()],
+                    "SMask" => plain_smask,
+                },
+                vec![10, 20, 30],
+            );
+            dictionary! {
+                "XObject" => dictionary! {
+                    "Keyed" => keyed,
+                    "Stencil" => stencil,
+                    "Matte" => matte,
+                    "Wins" => smask_wins,
+                }
+            }
+        },
+        b"/Keyed Do /Stencil Do /Matte Do /Wins Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let keyed = image_spec_by_name(&resources, &images, b"Keyed");
+    assert_eq!(keyed.components, 4);
+    assert_eq!(keyed.data, vec![10, 20, 30, 0, 40, 50, 60, 255]);
+    let stencil = image_spec_by_name(&resources, &images, b"Stencil");
+    assert_eq!(stencil.components, 4);
+    assert_eq!(stencil.data, vec![10, 20, 30, 0, 40, 50, 60, 255]);
+    let matte = image_spec_by_name(&resources, &images, b"Matte");
+    assert_eq!(matte.components, 4);
+    assert_eq!(matte.data, vec![1, 1, 1, 128]);
+    let wins = image_spec_by_name(&resources, &images, b"Wins");
+    assert_eq!(wins.components, 4);
+    assert_eq!(wins.data, vec![10, 20, 30, 255]);
+}
+
+#[test]
+fn ps_image_results_roundtrip_all_snapshot_formats() {
+    let source = "<< /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+            /DataSource <0A141E28323C> /Mask [10 10 20 20 30 30] >> image";
+    let program = compile_program(&parse_ps_program(source).expect("parse ps image"));
+    let mut vm = Vm::<()>::default();
+    vm.push_compiled(Arc::clone(&program));
+    assert_eq!(vm.run().expect("run ps image"), RunOutcome::Completed);
+    let snapshot = vm.page_snapshot().expect("psps");
+    assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
+    assert_eq!(snapshot.as_bytes()[4], 8);
+    let mut restored = Vm::<()>::default();
+    restored
+        .restore_page_snapshot(&snapshot, Arc::clone(&program))
+        .expect("restore psps");
+    assert_eq!(restored.image_spec(1), vm.image_spec(1));
+
+    let checkpoint = vm.checkpoint();
+    let bytes = checkpoint.encode().expect("psvc");
+    assert_eq!(&bytes[..4], b"PSVC");
+    assert_eq!(
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        11
+    );
+    let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode psvc");
+    let mut restored = Vm::<()>::default();
+    restored.restore_checkpoint(decoded);
+    assert_eq!(restored.image_spec(1), vm.image_spec(1));
+
+    let content = PageContent::from_vm(&vm).expect("pspc");
+    let bytes = content.encode().expect("encode pspc");
+    assert_eq!(bytes[4], 10);
+    let decoded = PageContent::decode(&bytes).expect("decode pspc");
+    let mut restored = Vm::<()>::default();
+    decoded.restore_vm(&mut restored).expect("restore pspc");
+    assert_eq!(restored.image_spec(1), vm.image_spec(1));
 }

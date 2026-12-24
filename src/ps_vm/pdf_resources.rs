@@ -20,10 +20,11 @@ use super::{
 };
 
 mod image;
-use crate::interp::{
-    image_xobject_data, parse_default_color_spaces, DefaultColorSpaces, ShadingFunction,
-};
+use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
 use image::image_spec;
+pub(crate) use image::{
+    decode_image_request, ImageDecodeRequest, ImageMaskSpec, MaskStencilSpec, SoftMaskSpec,
+};
 pub use image::{inline_image_spec, rasterizer_inline_image};
 
 fn deref<'a>(document: &'a Document, object: &'a Object) -> &'a Object {
@@ -47,6 +48,45 @@ fn name_bytes(operand: &Object) -> Option<Vec<u8>> {
     match operand {
         Object::Name(name) => Some(name.as_slice().to_vec()),
         _ => None,
+    }
+}
+
+/// A tint transform stored opaquely so colour-space resolution does not
+/// couple the VM image path back to the shading evaluator.
+pub struct PdfTintFunction {
+    eval: Arc<dyn Fn(&[f32]) -> Vec<f32> + Send + Sync>,
+}
+
+impl Clone for PdfTintFunction {
+    fn clone(&self) -> Self {
+        Self {
+            eval: Arc::clone(&self.eval),
+        }
+    }
+}
+
+impl std::fmt::Debug for PdfTintFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PdfTintFunction")
+    }
+}
+
+impl PdfTintFunction {
+    fn new<F>(eval: F) -> Arc<Self>
+    where
+        F: Fn(&[f32]) -> Vec<f32> + Send + Sync + 'static,
+    {
+        Arc::new(Self {
+            eval: Arc::new(eval),
+        })
+    }
+
+    fn eval(&self, t: f32) -> Vec<f32> {
+        (self.eval)(&[t])
+    }
+
+    fn eval_inputs(&self, inputs: &[f32]) -> Vec<f32> {
+        (self.eval)(inputs)
     }
 }
 
@@ -76,12 +116,12 @@ pub enum PdfColorSpace {
     },
     Separation {
         alternate: Box<PdfColorSpace>,
-        tint: Option<Arc<ShadingFunction>>,
+        tint: Option<Arc<PdfTintFunction>>,
     },
     DeviceN {
         count: usize,
         alternate: Box<PdfColorSpace>,
-        tint: Option<Arc<ShadingFunction>>,
+        tint: Option<Arc<PdfTintFunction>>,
     },
     Pattern {
         base: Option<Box<PdfColorSpace>>,
@@ -268,7 +308,10 @@ fn from_interp_space(space: &crate::interp::PdfColorSpace) -> Option<PdfColorSpa
         },
         crate::interp::PdfColorSpace::Separation { alternate, tint } => PdfColorSpace::Separation {
             alternate: Box::new(from_interp_space(alternate)?),
-            tint: tint.clone().map(Arc::new),
+            tint: tint.as_ref().map(|function| {
+                let function = function.clone();
+                PdfTintFunction::new(move |inputs| function.eval_inputs(inputs))
+            }),
         },
         crate::interp::PdfColorSpace::DeviceN {
             count,
@@ -277,14 +320,17 @@ fn from_interp_space(space: &crate::interp::PdfColorSpace) -> Option<PdfColorSpa
         } => PdfColorSpace::DeviceN {
             count: *count,
             alternate: Box::new(from_interp_space(alternate)?),
-            tint: tint.clone().map(Arc::new),
+            tint: tint.as_ref().map(|function| {
+                let function = function.clone();
+                PdfTintFunction::new(move |inputs| function.eval_inputs(inputs))
+            }),
         },
     })
 }
 
 /// Parses a FunctionType 2 (exponential interpolation) dictionary without a
 /// document, which is what inline images can carry.
-fn parse_inline_exponential_function(object: &Object) -> Option<Arc<ShadingFunction>> {
+fn parse_inline_exponential_function(object: &Object) -> Option<Arc<PdfTintFunction>> {
     let dict = match object {
         Object::Dictionary(dict) => dict,
         _ => return None,
@@ -318,7 +364,14 @@ fn parse_inline_exponential_function(object: &Object) -> Option<Arc<ShadingFunct
         .ok()
         .and_then(|value| value.as_float().ok())
         .unwrap_or(1.0);
-    Some(Arc::new(ShadingFunction::Exponential { c0, c1, n }))
+    Some(PdfTintFunction::new(move |inputs| {
+        let t = inputs.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let factor = t.powf(n);
+        c0.iter()
+            .zip(c1.iter())
+            .map(|(start, end)| start + (end - start) * factor)
+            .collect()
+    }))
 }
 
 /// Resolves an inline-image colour-space object (name or array) without a
