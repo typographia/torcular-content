@@ -76,7 +76,7 @@ fn run_page(document: &Document, page_id: ObjectId) -> (PageContent, Vm<()>) {
     .expect("lower tiling pattern page");
     let bytes = content.encode().expect("encode tiling pattern page");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 12);
+    assert_eq!(bytes[4], 13);
     let decoded = PageContent::decode(&bytes).expect("decode tiling pattern page");
     assert_eq!(decoded.patterns(), content.patterns());
     let mut vm = Vm::<()>::default();
@@ -598,7 +598,7 @@ fn pdf_tiling_pattern_roundtrips_psvc_psps_and_page_content() {
     let checkpoint_bytes = vm.checkpoint().encode().expect("PSVC");
     assert_eq!(&checkpoint_bytes[..4], b"PSVC");
     let mut old_checkpoint = checkpoint_bytes.clone();
-    old_checkpoint[4..8].copy_from_slice(&12u32.to_le_bytes());
+    old_checkpoint[4..8].copy_from_slice(&13u32.to_le_bytes());
     assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
     let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
@@ -607,9 +607,9 @@ fn pdf_tiling_pattern_roundtrips_psvc_psps_and_page_content() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 10);
+    assert_eq!(snapshot.as_bytes()[4], 11);
     let mut old_snapshot = snapshot.as_bytes().to_vec();
-    old_snapshot[4] = 9;
+    old_snapshot[4] = 10;
     assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
     let mut jumped = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
     jumped
@@ -620,9 +620,9 @@ fn pdf_tiling_pattern_roundtrips_psvc_psps_and_page_content() {
     let content = PageContent::from_vm_minimal(&vm);
     let encoded = content.encode().expect("PSPC");
     assert_eq!(&encoded[..4], b"PSPC");
-    assert_eq!(encoded[4], 12);
+    assert_eq!(encoded[4], 13);
     let mut old_content = encoded.clone();
-    old_content[4] = 11;
+    old_content[4] = 12;
     assert!(PageContent::decode(&old_content).is_err());
     let decoded = PageContent::decode(&encoded).expect("decode PSPC");
     assert_eq!(decoded.patterns(), vm.patterns());

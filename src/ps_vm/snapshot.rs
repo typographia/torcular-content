@@ -25,7 +25,8 @@ use super::{
     put_font_metrics_extra, put_shading, put_u32, put_var_len, put_var_u32, put_var_u64,
     CheckpointError, CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FileTable,
     FontMetrics, HostCommand, HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict,
-    PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmPattern, VmShading, HOST_COMMAND_ARGS,
+    PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmPattern, VmShading, VmSoftMask,
+    HOST_COMMAND_ARGS,
 };
 
 mod jit;
@@ -33,7 +34,8 @@ mod tables;
 mod validate;
 pub use jit::{JitPageState, PageTarget};
 use tables::{
-    get_snapshot_image, get_snapshot_patterns, put_snapshot_image, put_snapshot_patterns,
+    get_snapshot_image, get_snapshot_patterns, get_snapshot_soft_masks, put_snapshot_image,
+    put_snapshot_patterns, put_snapshot_soft_masks,
 };
 #[cfg(test)]
 use validate::validate_proc_ref;
@@ -43,8 +45,8 @@ use validate::{validate_snap_exec, validate_snap_object, validate_snap_undo, val
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-/// PSPS v10 adds the tiling-pattern table and cell command snapshots.
-const SNAPSHOT_VERSION: u8 = 10;
+/// PSPS v11 adds the soft-mask table and mask-group command snapshots.
+const SNAPSHOT_VERSION: u8 = 11;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -878,6 +880,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             put_shading(shading, &mut body)?;
         }
         put_snapshot_patterns(&self.patterns, &mut body)?;
+        put_snapshot_soft_masks(&self.soft_masks, &mut body)?;
         put_file_table(self.file_table(), &mut body)?;
 
         let mut out = Vec::new();
@@ -947,6 +950,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         self.images = decoded.images;
         self.shadings = decoded.shadings;
         self.patterns = decoded.patterns;
+        self.soft_masks = decoded.soft_masks;
         self.set_file_table(decoded.files);
         self.pages_emitted = decoded.pages_emitted;
         self.step_limit = decoded.step_limit;
@@ -977,6 +981,7 @@ struct Decoded<G> {
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
+    soft_masks: Vec<(u32, VmSoftMask)>,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -1276,6 +1281,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         shadings.push((id, get_shading(&mut reader)?));
     }
     let patterns = get_snapshot_patterns(&mut reader, bytes.len(), "page snapshot")?;
+    let soft_masks = get_snapshot_soft_masks(&mut reader, bytes.len(), "page snapshot")?;
     let files = get_file_table(&mut reader)?;
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
@@ -1300,6 +1306,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         images,
         shadings,
         patterns,
+        soft_masks,
         files,
         pages_emitted,
         step_limit,
@@ -1307,7 +1314,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 12;
+const CONTENT_VERSION: u8 = 13;
 
 /// Serializable page content for either execution target.
 ///
@@ -1333,6 +1340,7 @@ pub struct PageContent {
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
+    soft_masks: Vec<(u32, VmSoftMask)>,
     files: FileTable,
     vm_snapshot: Option<PageSnapshot>,
     jit: Option<JitPageState>,
@@ -1353,6 +1361,7 @@ impl PageContent {
             images: vm.images.clone(),
             shadings: vm.shadings().to_vec(),
             patterns: vm.patterns().to_vec(),
+            soft_masks: vm.soft_masks().to_vec(),
             files: vm.file_table().clone(),
             vm_snapshot: Some(snapshot),
             jit: None,
@@ -1375,6 +1384,7 @@ impl PageContent {
             images: vm.images.clone(),
             shadings: vm.shadings().to_vec(),
             patterns: vm.patterns().to_vec(),
+            soft_masks: vm.soft_masks().to_vec(),
             files: vm.file_table().clone(),
             vm_snapshot: None,
             jit: None,
@@ -1398,6 +1408,7 @@ impl PageContent {
             images: Vec::new(),
             shadings: Vec::new(),
             patterns: Vec::new(),
+            soft_masks: Vec::new(),
             files: FileTable::new(),
             vm_snapshot: None,
             jit: None,
@@ -1491,6 +1502,7 @@ impl PageContent {
             images: Vec::new(),
             shadings: Vec::new(),
             patterns: Vec::new(),
+            soft_masks: Vec::new(),
             files: FileTable::new(),
             vm_snapshot: None,
             jit: Some(state),
@@ -1564,6 +1576,11 @@ impl PageContent {
             .iter()
             .map(|(_, pattern)| 4 + pattern.estimated_bytes())
             .sum::<usize>();
+        let soft_masks = 4 + self
+            .soft_masks
+            .iter()
+            .map(|(_, mask)| 4 + mask.estimated_bytes())
+            .sum::<usize>();
         let files = self.files.estimated_bytes();
         6 + 1
             + 2
@@ -1574,6 +1591,7 @@ impl PageContent {
             + images
             + shadings
             + patterns
+            + soft_masks
             + files
             + payload
     }
@@ -1648,6 +1666,16 @@ impl PageContent {
         &self.patterns
     }
 
+    pub fn with_soft_masks(mut self, soft_masks: Vec<(u32, VmSoftMask)>) -> Self {
+        self.soft_masks = soft_masks;
+        self
+    }
+
+    #[must_use]
+    pub fn soft_masks(&self) -> &[(u32, VmSoftMask)] {
+        &self.soft_masks
+    }
+
     #[must_use]
     pub fn vm_snapshot(&self) -> Option<&PageSnapshot> {
         self.vm_snapshot.as_ref()
@@ -1664,7 +1692,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v12 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v13 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1702,6 +1730,7 @@ impl PageContent {
             put_shading(shading, &mut out)?;
         }
         put_snapshot_patterns(&self.patterns, &mut out)?;
+        put_snapshot_soft_masks(&self.soft_masks, &mut out)?;
         put_file_table(&self.files, &mut out)?;
         match self.target {
             PageTarget::Vm => match &self.vm_snapshot {
@@ -1730,7 +1759,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v12 page content blob.
+    /// Decodes a `PSPC` v13 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1827,6 +1856,7 @@ impl PageContent {
             shadings.push((id, get_shading(&mut reader)?));
         }
         let patterns = get_snapshot_patterns(&mut reader, bytes.len(), "page content")?;
+        let soft_masks = get_snapshot_soft_masks(&mut reader, bytes.len(), "page content")?;
         let files = get_file_table(&mut reader)?;
         let (vm_snapshot, jit) = match target {
             PageTarget::Vm => {
@@ -1872,6 +1902,7 @@ impl PageContent {
             images,
             shadings,
             patterns,
+            soft_masks,
             files,
             vm_snapshot,
             jit,
@@ -1906,6 +1937,9 @@ impl PageContent {
             if !self.patterns.is_empty() {
                 vm.restore_patterns(self.patterns.clone());
             }
+            if !self.soft_masks.is_empty() {
+                vm.restore_soft_masks(self.soft_masks.clone());
+            }
             vm.images = self.images.clone();
             vm.set_file_table(self.files.clone());
             return Ok(());
@@ -1919,6 +1953,7 @@ impl PageContent {
         vm.images = self.images.clone();
         vm.restore_shadings(self.shadings.clone());
         vm.restore_patterns(self.patterns.clone());
+        vm.restore_soft_masks(self.soft_masks.clone());
         vm.set_file_table(self.files.clone());
         vm.reset_transient_page_state();
         vm.push_compiled(Arc::clone(&self.program));

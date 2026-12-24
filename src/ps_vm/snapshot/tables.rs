@@ -1,8 +1,8 @@
 //! Compact snapshot table codecs shared by `PSPS` and `PSPC`.
 
 use crate::ps_vm::{
-    get_pattern, put_bytes, put_pattern, put_var_len, put_var_u32, CheckpointError, CpReader,
-    ImageFilter, ImageSpec, VmPattern,
+    get_pattern, get_soft_mask, put_bytes, put_pattern, put_soft_mask, put_var_len, put_var_u32,
+    CheckpointError, CpReader, ImageFilter, ImageSpec, VmPattern, VmSoftMask,
 };
 
 /// Writes one image registry entry in the compact `PSPS` varint layout.
@@ -63,4 +63,35 @@ pub(super) fn get_snapshot_patterns(
         patterns.push((id, get_pattern(reader)?));
     }
     Ok(patterns)
+}
+
+pub(super) fn put_snapshot_soft_masks(
+    masks: &[(u32, VmSoftMask)],
+    out: &mut Vec<u8>,
+) -> Result<(), CheckpointError> {
+    put_var_len(out, masks.len())?;
+    for (id, mask) in masks {
+        put_var_u32(out, *id);
+        put_soft_mask(mask, out)?;
+    }
+    Ok(())
+}
+
+pub(super) fn get_snapshot_soft_masks(
+    reader: &mut CpReader<'_>,
+    bytes_len: usize,
+    label: &str,
+) -> Result<Vec<(u32, VmSoftMask)>, CheckpointError> {
+    let count = reader.var_u32()? as usize;
+    if count > bytes_len {
+        return Err(CheckpointError(format!(
+            "{label} soft mask table is invalid"
+        )));
+    }
+    let mut masks = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let id = reader.var_u32()?;
+        masks.push((id, get_soft_mask(reader)?));
+    }
+    Ok(masks)
 }

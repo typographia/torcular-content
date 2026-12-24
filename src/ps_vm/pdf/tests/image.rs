@@ -618,7 +618,7 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
             checkpoint_bytes[6],
             checkpoint_bytes[7]
         ]),
-        13
+        14
     );
     let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
@@ -628,7 +628,7 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 10);
+    assert_eq!(snapshot.as_bytes()[4], 11);
     let mut restored = Vm::<()>::default();
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -639,7 +639,7 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
     let content = PageContent::from_vm(&vm).expect("PSPC full");
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 12);
+    assert_eq!(bytes[4], 13);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     assert_eq!(decoded.images(), content.images());
     let mut restored = Vm::<()>::default();
@@ -662,7 +662,7 @@ fn ps_formats_reject_old_versions_and_unknown_image_filters() {
 
     let checkpoint_bytes = vm.checkpoint().encode().expect("encode PSVC");
     let mut old_checkpoint = checkpoint_bytes.clone();
-    old_checkpoint[4..8].copy_from_slice(&10u32.to_le_bytes());
+    old_checkpoint[4..8].copy_from_slice(&13u32.to_le_bytes());
     assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
     let marker = [1u8, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
     let pos = checkpoint_bytes
@@ -675,7 +675,7 @@ fn ps_formats_reject_old_versions_and_unknown_image_filters() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     let mut old_snapshot = snapshot.as_bytes().to_vec();
-    old_snapshot[4] = 7;
+    old_snapshot[4] = 10;
     assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
     let snapshot_marker = [9u8, 2, 2, 1, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
     let pos = snapshot
@@ -698,7 +698,7 @@ fn ps_formats_reject_old_versions_and_unknown_image_filters() {
     .with_images(vec![(9, mask_spec(vec![0xDE, 0xAD, 0xBE, 0xEF]))]);
     let bytes = minimal.encode().expect("encode PSPC");
     let mut old_content = bytes.clone();
-    old_content[4] = 9;
+    old_content[4] = 12;
     assert!(PageContent::decode(&old_content).is_err());
     let content_marker = [9u8, 2, 2, 1, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
     let pos = bytes
@@ -1159,7 +1159,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
     assert_eq!(vm.run().expect("run ps image"), RunOutcome::Completed);
     let snapshot = vm.page_snapshot().expect("psps");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 10);
+    assert_eq!(snapshot.as_bytes()[4], 11);
     let mut restored = Vm::<()>::default();
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -1171,7 +1171,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
     assert_eq!(&bytes[..4], b"PSVC");
     assert_eq!(
         u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        13
+        14
     );
     let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode psvc");
     let mut restored = Vm::<()>::default();
@@ -1180,7 +1180,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
 
     let content = PageContent::from_vm(&vm).expect("pspc");
     let bytes = content.encode().expect("encode pspc");
-    assert_eq!(bytes[4], 12);
+    assert_eq!(bytes[4], 13);
     let decoded = PageContent::decode(&bytes).expect("decode pspc");
     let mut restored = Vm::<()>::default();
     decoded.restore_vm(&mut restored).expect("restore pspc");

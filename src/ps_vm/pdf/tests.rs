@@ -68,6 +68,8 @@ fn ext_gstate_emits_line_and_dash_operators_and_keeps_alpha_parseable() {
             fill_alpha: Some(0.5),
             stroke_alpha: Some(0.25),
             blend_mode: Some(b"Multiply".to_vec()),
+            soft_mask_specified: false,
+            soft_mask: None,
             unsupported_soft_mask: false,
         },
     );
@@ -1793,5 +1795,6 @@ fn sparse_w2_without_cid0_falls_back_to_horizontal_half_and_dw2() {
 mod image;
 mod pattern;
 mod shading;
+mod soft_mask;
 
 mod type3_annotations;

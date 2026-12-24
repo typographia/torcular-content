@@ -8,6 +8,17 @@
 //! are parsed but not lowerable because the shared IR has no operator for
 //! them; those pages still lower with the other ExtGState fields applied.
 
+mod api;
+pub use api::{
+    compile_pdf_content, compile_pdf_content_with_fonts, compile_pdf_content_with_resources,
+    lower_pdf_content_to_ps, lower_pdf_content_with_fonts, lower_pdf_content_with_resources,
+    pdf_page_content, pdf_page_content_with_rasterizer,
+};
+pub(crate) use api::{
+    lower_full, lower_full_with_ctm, lower_full_with_ctm_and_annotations, lower_with_fonts,
+    lower_with_provider, LowerOutput,
+};
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -22,13 +33,13 @@ use super::pdf_resources::{
     build_page_resources_with_annotations, inline_image_spec, merged_page_resources,
     rasterizer_inline_image, resolve_inline_color_space, ExtGState, PdfAnnotationAppearance,
     PdfColorSpace, PdfForm, PdfPatternResource, PdfResourceProvider, PdfShadingResource,
-    PdfTilingPattern, PdfType3Font,
+    PdfSoftMaskSource, PdfTilingPattern, PdfType3Font, ResourceMaps,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
     blend_mode_code, compile_program, parse_ps_program, ContextRegisters, FontMetrics,
     HostCommandOpcode, ImageSpec, PageContent, StepOutcome, Vm, VmMode, VmPattern, VmShading,
-    VmTileCommand, VmTileStyle, TILE_PATTERN_MAX_COMMANDS,
+    VmSoftMask, VmTileCommand, VmTileStyle, TILE_PATTERN_MAX_COMMANDS,
 };
 use crate::Matrix;
 use torcular_display::ImageRasterizer;
@@ -376,6 +387,7 @@ fn lower_text_operation<P>(
     operation: &Operation,
     state: &mut LowerState,
     provider: &P,
+    page_maps: Option<&ResourceMaps>,
     out: &mut String,
     inline: Option<&InlineRaster<'_, '_>>,
 ) -> Result<bool, String>
@@ -461,7 +473,7 @@ where
                 return Err("pdf operator \"Tj\" expects one string".to_string());
             };
             let bytes = operand_string(operator, value)?;
-            state.show_bytes(&bytes, provider, out, inline)?;
+            state.show_bytes(&bytes, provider, page_maps, out, inline)?;
         }
         "TJ" => {
             let [Object::Array(items)] = operation.operands.as_slice() else {
@@ -471,7 +483,7 @@ where
                 match item {
                     Object::String(value, _) => {
                         let bytes = value.as_slice();
-                        state.show_bytes(bytes, provider, out, inline)?;
+                        state.show_bytes(bytes, provider, page_maps, out, inline)?;
                     }
                     Object::Integer(_) | Object::Real(_) => {
                         let adjustment = operand_number(operator, item)?;
@@ -491,7 +503,7 @@ where
             };
             state.text.next_line();
             let bytes = operand_string(operator, value)?;
-            state.show_bytes(&bytes, provider, out, inline)?;
+            state.show_bytes(&bytes, provider, page_maps, out, inline)?;
         }
         "\"" => {
             let [word, character, value] = operation.operands.as_slice() else {
@@ -506,7 +518,7 @@ where
             out.push_str("setcharspacing\n");
             state.text.next_line();
             let bytes = operand_string(operator, value)?;
-            state.show_bytes(&bytes, provider, out, inline)?;
+            state.show_bytes(&bytes, provider, page_maps, out, inline)?;
         }
         other => return Err(format!("pdf text operator {other:?} is not lowered yet")),
     }
@@ -532,12 +544,15 @@ struct LowerState {
     stream_ctm: Matrix,
     shadings: BTreeMap<u32, VmShading>,
     patterns: BTreeMap<u32, VmPattern>,
+    soft_masks: Vec<(u32, VmSoftMask)>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     next_image_id: u32,
+    next_soft_mask_id: u32,
     form_depth: u8,
     type3_depth: u8,
     in_pattern_cell: bool,
+    in_soft_mask_cell: bool,
 }
 
 impl Default for LowerState {
@@ -551,12 +566,15 @@ impl Default for LowerState {
             stream_ctm: Matrix::IDENTITY,
             shadings: BTreeMap::new(),
             patterns: BTreeMap::new(),
+            soft_masks: Vec::new(),
             fonts: Vec::new(),
             images: Vec::new(),
             next_image_id: 1,
+            next_soft_mask_id: 1,
             form_depth: 0,
             type3_depth: 0,
             in_pattern_cell: false,
+            in_soft_mask_cell: false,
         }
     }
 }
@@ -592,6 +610,13 @@ impl LowerState {
             self.patterns.insert(id, pattern.clone());
         }
         Ok(())
+    }
+
+    fn register_soft_mask(&mut self, mask: VmSoftMask) -> u32 {
+        let id = self.next_soft_mask_id;
+        self.next_soft_mask_id = self.next_soft_mask_id.saturating_add(1);
+        self.soft_masks.push((id, mask));
+        id
     }
 
     fn restore_gstate(&mut self, entry: GStateEntry) {
@@ -659,6 +684,7 @@ impl LowerState {
         &mut self,
         bytes: &[u8],
         provider: &P,
+        page_maps: Option<&ResourceMaps>,
         out: &mut String,
         inline: Option<&InlineRaster<'_, '_>>,
     ) -> Result<(), String>
@@ -673,7 +699,7 @@ impl LowerState {
             let had_codes = !codes.is_empty();
             for code in codes {
                 if self.text.render_mode() != 3 {
-                    self.paint_type3_glyph(type3, code, provider, out, inline)?;
+                    self.paint_type3_glyph(type3, code, provider, page_maps, out, inline)?;
                 }
                 let width = self.text.width_for_code(code);
                 self.text.advance_type3_code(code, width);
@@ -691,6 +717,7 @@ impl LowerState {
         font: &PdfType3Font,
         code: u32,
         provider: &P,
+        page_maps: Option<&ResourceMaps>,
         out: &mut String,
         inline: Option<&InlineRaster<'_, '_>>,
     ) -> Result<(), String>
@@ -721,9 +748,9 @@ impl LowerState {
             } else {
                 None
             };
-            lower_operations(data, resources, self, out, scope)
+            lower_operations(data, resources, page_maps, self, out, scope)
         } else {
-            lower_operations(data, provider, self, out, inline)
+            lower_operations(data, provider, page_maps, self, out, inline)
         };
         self.type3_depth -= 1;
         self.end_isolated_gstate(out);
@@ -745,6 +772,7 @@ impl LowerState {
             images: self.images,
             shadings: self.shadings.into_iter().collect(),
             patterns: self.patterns.into_iter().collect(),
+            soft_masks: self.soft_masks,
         }
     }
 
@@ -907,6 +935,7 @@ where
 fn lower_operations<P>(
     data: &[u8],
     provider: &P,
+    page_maps: Option<&ResourceMaps>,
     state: &mut LowerState,
     out: &mut String,
     inline: Option<&InlineRaster<'_, '_>>,
@@ -918,7 +947,7 @@ where
     let content = Content::decode_with_inline_colorspaces(data, &resolver)
         .map_err(|error| format!("pdf content decode: {error}"))?;
     for operation in &content.operations {
-        lower_operation(operation, provider, state, out, inline)?;
+        lower_operation(operation, provider, page_maps, state, out, inline)?;
     }
     Ok(())
 }
@@ -926,6 +955,7 @@ where
 fn lower_operation<P>(
     operation: &Operation,
     provider: &P,
+    page_maps: Option<&ResourceMaps>,
     state: &mut LowerState,
     out: &mut String,
     inline: Option<&InlineRaster<'_, '_>>,
@@ -938,7 +968,8 @@ where
     match operator {
         "BT" | "ET" | "Tf" | "Tr" | "Tc" | "Tw" | "Tz" | "TL" | "Tm" | "Td" | "TD" | "T*"
         | "Tj" | "TJ" | "'" | "\"" => {
-            return lower_text_operation(operation, state, provider, out, inline).map(|_| ());
+            return lower_text_operation(operation, state, provider, page_maps, out, inline)
+                .map(|_| ());
         }
         _ => {}
     }
@@ -1107,10 +1138,37 @@ where
                 .ok_or_else(|| format!("pdf ExtGState resource {name:?} is not resolved"))?;
             if gstate.unsupported_soft_mask {
                 return Err(format!(
-                    "pdf ExtGState resource {name:?} uses a soft mask, which the PS VM does not lower"
+                    "pdf ExtGState resource {name:?} uses an unsupported soft mask"
                 ));
             }
+            if gstate.soft_mask_specified && state.in_soft_mask_cell {
+                return Err("soft masks inside soft mask groups are not supported".to_string());
+            }
+            if gstate.soft_mask_specified && state.in_pattern_cell {
+                return Err("soft masks inside tiling pattern cells are not supported".to_string());
+            }
             emit_ext_gstate(&gstate, out);
+            if gstate.soft_mask_specified {
+                if let Some(mask) = &gstate.soft_mask {
+                    let (vm_mask, fonts, images, next_image_id) = state
+                        .capture_soft_mask_group(mask, page_maps, inline)
+                        .map_err(|reason| format!("pdf ExtGState resource {name:?}: {reason}"))?;
+                    for (id, metrics) in fonts {
+                        state.record_font(id, &metrics);
+                    }
+                    for (id, image) in images {
+                        if !state.images.iter().any(|(existing, _)| *existing == id) {
+                            state.images.push((id, image));
+                        }
+                    }
+                    state.next_image_id = state.next_image_id.max(next_image_id);
+                    let mask_id = state.register_soft_mask(vm_mask);
+                    write_numbers(out, &[mask_id as f32]);
+                    out.push_str("setsoftmask\n");
+                } else {
+                    out.push_str("clearsoftmask\n");
+                }
+            }
         }
         "w" => {
             write_numbers(out, &exact(operator, &operation.operands, 1)?);
@@ -1232,7 +1290,7 @@ where
             };
             let name = operand_name(operator, value)?;
             if let Some(form) = provider.form(&name) {
-                lower_form(form, state, out, inline)?;
+                lower_form(form, state, out, inline, page_maps)?;
             } else if let Some(id) = provider.image(&name) {
                 write_numbers(out, &[id as f32]);
                 out.push_str("showimageid\n");
@@ -1254,6 +1312,7 @@ fn lower_form(
     state: &mut LowerState,
     out: &mut String,
     inline: Option<&InlineRaster<'_, '_>>,
+    page_maps: Option<&ResourceMaps>,
 ) -> Result<(), String> {
     if state.form_depth >= 8 {
         return Err("pdf Form XObject nesting is too deep".to_string());
@@ -1289,293 +1348,17 @@ fn lower_form(
     } else {
         None
     };
-    let result = lower_operations(&form.content, &form.resources, state, out, inline);
+    let result = lower_operations(
+        &form.content,
+        &form.resources,
+        page_maps,
+        state,
+        out,
+        inline,
+    );
     state.end_isolated_gstate(out);
     state.form_depth -= 1;
     result
-}
-
-struct ClosureProvider<F, I> {
-    font_for: F,
-    image_for: I,
-}
-
-impl<F, I> PdfResourceProvider for ClosureProvider<F, I>
-where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-    I: Fn(&str) -> Option<u32>,
-{
-    fn font(&self, name: &str) -> Option<(u32, FontMetrics)> {
-        (self.font_for)(name)
-    }
-    fn image(&self, name: &str) -> Option<u32> {
-        (self.image_for)(name)
-    }
-    fn color_space(&self, name: &str) -> Option<PdfColorSpace> {
-        PdfColorSpace::from_name(name.as_bytes())
-    }
-    fn ext_gstate(&self, _name: &str) -> Option<ExtGState> {
-        None
-    }
-    fn form(&self, _name: &str) -> Option<&PdfForm> {
-        None
-    }
-}
-
-struct LowerOutput {
-    source: String,
-    fonts: Vec<(u32, FontMetrics)>,
-    images: Vec<(u32, ImageSpec)>,
-    shadings: Vec<(u32, VmShading)>,
-    patterns: Vec<(u32, VmPattern)>,
-}
-
-fn lower_full<P>(
-    data: &[u8],
-    provider: &P,
-    next_image_id: u32,
-    inline: Option<&InlineRaster<'_, '_>>,
-) -> Result<LowerOutput, String>
-where
-    P: PdfResourceProvider + ?Sized,
-{
-    lower_full_with_ctm(data, provider, next_image_id, inline, Matrix::IDENTITY)
-}
-
-fn lower_full_with_ctm<P>(
-    data: &[u8],
-    provider: &P,
-    next_image_id: u32,
-    inline: Option<&InlineRaster<'_, '_>>,
-    ctm: Matrix,
-) -> Result<LowerOutput, String>
-where
-    P: PdfResourceProvider + ?Sized,
-{
-    lower_full_with_ctm_and_annotations(data, provider, next_image_id, inline, ctm, &[])
-}
-
-const ANNOTATION_DEFAULT_STATE: &str = "0 setfillgray\n0 setstrokegray\n1 setlinewidth\n0 setlinecap\n0 setlinejoin\n10 setmiterlimit\n[] 0 setdash\n0 setflat\nfalse setoverprint\nfalse setstrokeadjust\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n0 settextrendermode\n0 setcharspacing\n0 setwordspacing\n100 sethorizontalscale\n1 0 0 1 0 0 settextmatrix\n0 setfontsize\n0 setfontid\n";
-
-fn lower_annotation_appearances(
-    annotations: &[PdfAnnotationAppearance],
-    state: &mut LowerState,
-    out: &mut String,
-    inline: Option<&InlineRaster<'_, '_>>,
-) -> Result<(), String> {
-    for annotation in annotations {
-        state.reset_for_annotation();
-        state.push_gstate(out, true);
-        out.push_str(ANNOTATION_DEFAULT_STATE);
-        let [x0, y0, x1, y1] = annotation.rect;
-        write_numbers(out, &[x0, y0, x1 - x0, y1 - y0]);
-        out.push_str("rect clip newpath\n");
-        state.apply_annotation_placement(annotation.placement, out);
-        let result = lower_form(&annotation.form, state, out, inline);
-        state.end_isolated_gstate(out);
-        result?;
-    }
-    Ok(())
-}
-
-fn lower_full_with_ctm_and_annotations<P>(
-    data: &[u8],
-    provider: &P,
-    next_image_id: u32,
-    inline: Option<&InlineRaster<'_, '_>>,
-    ctm: Matrix,
-    annotations: &[PdfAnnotationAppearance],
-) -> Result<LowerOutput, String>
-where
-    P: PdfResourceProvider + ?Sized,
-{
-    let mut state = LowerState::new_for_page(ctm, next_image_id);
-    let mut out = String::new();
-    let wrap_page = !annotations.is_empty();
-    if wrap_page {
-        state.push_gstate(&mut out, true);
-    }
-    let result = lower_operations(data, provider, &mut state, &mut out, inline);
-    if wrap_page {
-        state.end_isolated_gstate(&mut out);
-    }
-    result?;
-    if wrap_page {
-        lower_annotation_appearances(annotations, &mut state, &mut out, inline)?;
-    }
-    Ok(state.into_output(out))
-}
-
-fn lower_with_provider<P>(
-    data: &[u8],
-    provider: &P,
-) -> Result<(String, Vec<(u32, FontMetrics)>), String>
-where
-    P: PdfResourceProvider + ?Sized,
-{
-    lower_full(data, provider, 1, None).map(|lowered| (lowered.source, lowered.fonts))
-}
-
-fn lower_with_fonts<F, I>(
-    data: &[u8],
-    font_for: F,
-    image_for: I,
-) -> Result<(String, Vec<(u32, FontMetrics)>), String>
-where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-    I: Fn(&str) -> Option<u32>,
-{
-    let provider = ClosureProvider {
-        font_for,
-        image_for,
-    };
-    lower_with_provider(data, &provider)
-}
-
-/// Lowers a PDF content stream's path/state subset to PostScript source.
-/// Text operators are rejected because no font resolver is supplied.
-pub fn lower_pdf_content_to_ps(data: &[u8]) -> Result<String, String> {
-    lower_with_fonts(data, |_| None, |_| None).map(|(source, _)| source)
-}
-
-/// Lowers a PDF content stream, resolving `Tf` names through `font_for`.
-/// The returned table must be registered on the VM before running the program.
-pub fn lower_pdf_content_with_fonts<F>(
-    data: &[u8],
-    font_for: F,
-) -> Result<(String, Vec<(u32, FontMetrics)>), String>
-where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-{
-    lower_with_fonts(data, font_for, |_| None)
-}
-
-/// Lowers a PDF content stream with both font and image XObject resolvers.
-pub fn lower_pdf_content_with_resources<F, I>(
-    data: &[u8],
-    font_for: F,
-    image_for: I,
-) -> Result<String, String>
-where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-    I: Fn(&str) -> Option<u32>,
-{
-    lower_with_fonts(data, font_for, image_for).map(|(source, _)| source)
-}
-
-/// Lowers and compiles a PDF content stream with font and image resolvers.
-pub fn compile_pdf_content_with_resources<F, I>(
-    data: &[u8],
-    _mode: VmMode,
-    font_for: F,
-    image_for: I,
-) -> Result<(Arc<PsProgram>, Vec<(u32, FontMetrics)>), String>
-where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-    I: Fn(&str) -> Option<u32>,
-{
-    let (source, fonts) = lower_with_fonts(data, font_for, image_for)?;
-    let tokens = parse_ps_program(&source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
-    Ok((compile_program(&tokens), fonts))
-}
-
-/// Lowers and compiles a PDF content stream for the shared VM.
-pub fn compile_pdf_content(data: &[u8], mode: VmMode) -> Result<Arc<PsProgram>, String> {
-    compile_pdf_content_with_fonts(data, mode, |_| None).map(|(program, _)| program)
-}
-
-/// Lowers and compiles a PDF content stream with a font resolver.
-pub fn compile_pdf_content_with_fonts<F>(
-    data: &[u8],
-    _mode: VmMode,
-    font_for: F,
-) -> Result<(Arc<PsProgram>, Vec<(u32, FontMetrics)>), String>
-where
-    F: Fn(&str) -> Option<(u32, FontMetrics)>,
-{
-    let (source, fonts) = lower_with_fonts(data, font_for, |_| None)?;
-    let tokens = parse_ps_program(&source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
-    Ok((compile_program(&tokens), fonts))
-}
-
-/// Builds page content for a PDF page using the page's full resource
-/// dictionaries: fonts, images (including form-scoped images), resource
-/// colour spaces, ExtGState and Form XObjects.
-pub fn pdf_page_content(
-    document: &Document,
-    page_id: ObjectId,
-    context: ContextRegisters,
-    mode: VmMode,
-) -> Result<PageContent, String> {
-    build_pdf_page_content(document, page_id, context, mode, None)
-}
-
-/// Like [`pdf_page_content`], but pre-decodes image XObjects through
-/// `rasterizer` so terminal codecs (CCITT/JBIG2/DCT/JPX) and host-managed
-/// colour spaces/masks become raw RGBA `ImageSpec`s (components = 4,
-/// filter = Raw) for the page renderer.  Images the rasterizer cannot decode
-/// keep the existing compressed/raw spec as the fallback.
-pub fn pdf_page_content_with_rasterizer(
-    document: &Document,
-    page_id: ObjectId,
-    context: ContextRegisters,
-    mode: VmMode,
-    rasterizer: &dyn ImageRasterizer,
-) -> Result<PageContent, String> {
-    build_pdf_page_content(document, page_id, context, mode, Some(rasterizer))
-}
-
-fn build_pdf_page_content(
-    document: &Document,
-    page_id: ObjectId,
-    context: ContextRegisters,
-    mode: VmMode,
-    rasterizer: Option<&dyn ImageRasterizer>,
-) -> Result<PageContent, String> {
-    let content = document.get_page_content(page_id);
-    let (resources, fonts, mut images, annotations) = match rasterizer {
-        Some(rasterizer) => {
-            build_page_resources_with_annotations(document, page_id, Some(rasterizer))?
-        }
-        None => build_page_resources_with_annotations(document, page_id, None)?,
-    };
-    let inline_scope = rasterizer.map(|rasterizer| InlineRaster {
-        document,
-        resources: merged_page_resources(document, page_id),
-        rasterizer,
-    });
-    let next_image_id = images
-        .iter()
-        .map(|(id, _)| *id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    let initial_matrix = Matrix::new(
-        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixA)),
-        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixB)),
-        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixC)),
-        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixD)),
-        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixE)),
-        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixF)),
-    );
-    let lowered = lower_full_with_ctm_and_annotations(
-        &content,
-        &resources,
-        next_image_id,
-        inline_scope.as_ref(),
-        initial_matrix,
-        &annotations,
-    )?;
-    images.extend(lowered.images);
-    let tokens =
-        parse_ps_program(&lowered.source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
-    Ok(
-        PageContent::from_page_program(compile_program(&tokens), context, mode)
-            .with_fonts(fonts)
-            .with_images(images)
-            .with_shadings(lowered.shadings)
-            .with_patterns(lowered.patterns),
-    )
 }
 
 #[cold]
@@ -1671,6 +1454,7 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
     lower_operations(
         &pattern.form.content,
         &pattern.form.resources,
+        None,
         &mut cell_state,
         &mut source,
         None,
@@ -1746,6 +1530,11 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
                     HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
                         return Err("nested tiling patterns are not supported".to_string());
                     }
+                    HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
+                        return Err(
+                            "soft masks inside a tiling pattern cell are not supported".to_string()
+                        );
+                    }
                     HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                         return Err(
                             "page-device commands inside a tiling pattern cell are not supported"
@@ -1796,13 +1585,220 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
     })
 }
 
-pub(crate) mod annotations;
-pub(crate) use annotations::{
-    annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
-    annotation_need_appearances, annotation_needs_generated_appearance,
-    annotation_normal_appearance_stream, annotation_rect, annotation_stream_matrix, find_font_dict,
-    page_rotation, transform_annotation_bbox,
-};
+impl LowerState {
+    fn capture_soft_mask_group(
+        &mut self,
+        mask: &PdfSoftMaskSource,
+        page_maps: Option<&ResourceMaps>,
+        inline: Option<&InlineRaster<'_, '_>>,
+    ) -> Result<
+        (
+            VmSoftMask,
+            Vec<(u32, FontMetrics)>,
+            Vec<(u32, ImageSpec)>,
+            u32,
+        ),
+        String,
+    > {
+        let provider: &ResourceMaps = if mask.page_fallback {
+            page_maps.ok_or_else(|| {
+                "soft mask form without /Resources requires page resources".to_string()
+            })?
+        } else {
+            &mask.form.resources
+        };
+        let bbox = mask
+            .form
+            .bbox
+            .ok_or_else(|| "soft mask form has no /BBox".to_string())?;
+        let form_matrix = mask
+            .form
+            .matrix
+            .map(|matrix| {
+                Matrix::new(
+                    f64::from(matrix[0]),
+                    f64::from(matrix[1]),
+                    f64::from(matrix[2]),
+                    f64::from(matrix[3]),
+                    f64::from(matrix[4]),
+                    f64::from(matrix[5]),
+                )
+            })
+            .unwrap_or(Matrix::IDENTITY);
+        let placement = form_matrix.then(self.ctm);
+        let mut cell_state = LowerState::default();
+        cell_state.in_soft_mask_cell = true;
+        cell_state.ctm = placement;
+        cell_state.stream_ctm = placement;
+        cell_state.next_image_id = self.next_image_id;
+        let mut source = String::new();
+        write_numbers(
+            &mut source,
+            &[
+                placement.a as f32,
+                placement.b as f32,
+                placement.c as f32,
+                placement.d as f32,
+                placement.e as f32,
+                placement.f as f32,
+            ],
+        );
+        source.push_str("concat\n");
+        let [left, bottom, right, top] = bbox;
+        write_numbers(&mut source, &[left, bottom, right - left, top - bottom]);
+        source.push_str("rect clip newpath\n");
+        let child_inline;
+        let inline_scope = if let (Some(parent), Some(raw)) = (inline, &mask.form.raw_resources) {
+            child_inline = InlineRaster {
+                document: parent.document,
+                resources: raw.clone(),
+                rasterizer: parent.rasterizer,
+            };
+            Some(&child_inline)
+        } else {
+            None
+        };
+        lower_operations(
+            &mask.form.content,
+            provider,
+            page_maps,
+            &mut cell_state,
+            &mut source,
+            inline_scope,
+        )?;
+        if !cell_state.patterns.is_empty() || !cell_state.shadings.is_empty() {
+            return Err(
+                "shadings and tiling patterns inside a soft mask group are not supported"
+                    .to_string(),
+            );
+        }
+        let tokens =
+            parse_ps_program(&source).map_err(|error| format!("soft mask group PS: {error}"))?;
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<()>::default();
+        for (id, metrics) in &cell_state.fonts {
+            vm.define_font(*id, metrics.clone());
+        }
+        vm.push_compiled(program);
+        let mut commands = Vec::new();
+        let mut steps = 0u64;
+        loop {
+            let outcome = vm.step().map_err(tile_vm_error)?;
+            steps = steps.saturating_add(1);
+            if steps > 1_000_000 {
+                return Err("soft mask group exceeded its step limit".to_string());
+            }
+            let emitted = vm.take_host_commands();
+            if !emitted.is_empty() {
+                let mut cached_style: Option<VmTileStyle> = None;
+                for command in emitted {
+                    let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
+                        return Err(tile_opcode_error(command.opcode));
+                    };
+                    let needs_style = match opcode {
+                        HostCommandOpcode::MoveTo
+                        | HostCommandOpcode::LineTo
+                        | HostCommandOpcode::CurveTo
+                        | HostCommandOpcode::ClosePath
+                        | HostCommandOpcode::Rect
+                        | HostCommandOpcode::NewPath
+                        | HostCommandOpcode::SaveState
+                        | HostCommandOpcode::RestoreState => Some(false),
+                        HostCommandOpcode::Fill
+                        | HostCommandOpcode::Eofill
+                        | HostCommandOpcode::Stroke
+                        | HostCommandOpcode::Clip
+                        | HostCommandOpcode::Eoclip
+                        | HostCommandOpcode::ShowText
+                        | HostCommandOpcode::ShowTextWide
+                        | HostCommandOpcode::ShowImage => Some(true),
+                        HostCommandOpcode::BeginText
+                        | HostCommandOpcode::EndText
+                        | HostCommandOpcode::SetFont
+                        | HostCommandOpcode::SetTextMatrix
+                        | HostCommandOpcode::Concat
+                        | HostCommandOpcode::SetFillColorSpace
+                        | HostCommandOpcode::SetStrokeColorSpace
+                        | HostCommandOpcode::SetFillColor
+                        | HostCommandOpcode::SetStrokeColor
+                        | HostCommandOpcode::SetLineWidth
+                        | HostCommandOpcode::SetLineCap
+                        | HostCommandOpcode::SetLineJoin
+                        | HostCommandOpcode::SetMiterLimit
+                        | HostCommandOpcode::SetDash
+                        | HostCommandOpcode::SetFlat
+                        | HostCommandOpcode::SetStrokeAdjust
+                        | HostCommandOpcode::SetOverprint => None,
+                        HostCommandOpcode::ShowShading
+                        | HostCommandOpcode::SetFillShading
+                        | HostCommandOpcode::SetStrokeShading => {
+                            return Err(
+                                "shadings inside a soft mask group are not supported".to_string()
+                            );
+                        }
+                        HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
+                            return Err(
+                                "tiling patterns inside a soft mask group are not supported"
+                                    .to_string(),
+                            );
+                        }
+                        HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
+                            return Err("nested soft masks are not supported".to_string());
+                        }
+                        HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
+                            return Err(
+                                "page-device commands inside a soft mask group are not supported"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let Some(needs_style) = needs_style else {
+                        continue;
+                    };
+                    let style = if needs_style {
+                        Some(
+                            cached_style
+                                .get_or_insert_with(|| vm.tile_style_snapshot())
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
+                    commands.push(VmTileCommand {
+                        opcode: opcode as u16,
+                        args: command.args,
+                        style,
+                    });
+                    if commands.len() > TILE_PATTERN_MAX_COMMANDS {
+                        return Err("soft mask group has too many commands".to_string());
+                    }
+                }
+            }
+            match outcome {
+                StepOutcome::Executed => {}
+                StepOutcome::Completed => break,
+                StepOutcome::PageBoundary => {
+                    return Err("showpage inside a soft mask group is not supported".to_string())
+                }
+                StepOutcome::Breakpoint => {
+                    return Err("soft mask group stopped at a breakpoint".to_string())
+                }
+            }
+        }
+        Ok((
+            VmSoftMask {
+                bbox,
+                luminosity: mask.luminosity,
+                backdrop: mask.backdrop,
+                transfer: mask.transfer,
+                commands,
+            },
+            cell_state.fonts,
+            cell_state.images,
+            cell_state.next_image_id,
+        ))
+    }
+}
 
 #[cfg(test)]
 mod tests;

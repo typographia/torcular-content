@@ -15,7 +15,7 @@ use torcular_display::{Bpc, ImageRasterizer, ShadingData, ShadingKind};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
-use super::pdf::{
+use super::annotations::{
     annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
     annotation_need_appearances, annotation_needs_generated_appearance,
     annotation_normal_appearance_stream, annotation_rect, annotation_stream_matrix, find_font_dict,
@@ -26,9 +26,12 @@ use super::{
     SHADING_RASTER_MAX_PIXELS,
 };
 
+mod geometry;
 mod image;
+mod soft_mask;
 mod tiling;
 use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
+pub(crate) use geometry::{bbox_from_stream, matrix_from_stream, stream_for};
 use image::image_spec;
 pub(crate) use image::{
     decode_image_request, ImageDecodeRequest, ImageMaskSpec, MaskStencilSpec, SoftMaskSpec,
@@ -624,9 +627,22 @@ fn resolve_color_space_fallback(
     }
 }
 
+/// A resolved ExtGState soft-mask group ready for lowering.
+#[derive(Clone, Debug)]
+pub struct PdfSoftMaskSource {
+    pub luminosity: bool,
+    pub form: PdfForm,
+    /// True when the mask form has no `/Resources` and uses the page scope.
+    pub page_fallback: bool,
+    /// Opaque `/BC` backdrop converted to RGB for a luminosity mask.
+    pub backdrop: Option<[f32; 4]>,
+    /// Optional transfer function sampled to 256 bytes.
+    pub transfer: Option<[u8; 256]>,
+}
+
 /// A parsed ExtGState dictionary.  Alpha/blend fields are retained for
 /// diagnostics even though the shared PS VM has no alpha/blend operator yet.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ExtGState {
     pub line_width: Option<f32>,
     pub line_cap: Option<f32>,
@@ -637,6 +653,8 @@ pub struct ExtGState {
     pub fill_alpha: Option<f32>,
     pub stroke_alpha: Option<f32>,
     pub blend_mode: Option<Vec<u8>>,
+    pub soft_mask_specified: bool,
+    pub soft_mask: Option<PdfSoftMaskSource>,
     pub unsupported_soft_mask: bool,
 }
 
@@ -682,6 +700,7 @@ pub fn parse_ext_gstate(document: &Document, object: &Object) -> ExtGState {
         (Some(false), _) | (_, Some(false)) => Some(false),
         _ => None,
     };
+    state.soft_mask_specified = dict.get_opt(b"SMask").is_some();
     state.unsupported_soft_mask = match dict.get_deref(b"SMask", document) {
         Ok(Object::Name(name)) => name.as_slice() != b"None",
         Ok(_) => true,
@@ -1376,7 +1395,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 self.collect_fonts(dict, &mut maps.fonts, &mut maps.type3_fonts, depth);
             }
             self.collect_color_spaces(dict, &mut maps.color_spaces);
-            self.collect_ext_gstates(dict, &mut maps.ext_gstates);
+            self.collect_ext_gstates(dict, &mut maps.ext_gstates, depth);
             self.collect_shadings(dict, &mut maps.shadings);
         }
         for dict in dicts {
@@ -1649,7 +1668,12 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
     }
 
-    fn collect_ext_gstates(&self, dict: &Dictionary, out: &mut BTreeMap<Vec<u8>, ExtGState>) {
+    fn collect_ext_gstates(
+        &mut self,
+        dict: &Dictionary,
+        out: &mut BTreeMap<Vec<u8>, ExtGState>,
+        depth: u8,
+    ) {
         let Ok(states) = dict
             .get_deref(b"ExtGState", self.document)
             .and_then(Object::as_dict)
@@ -1660,7 +1684,8 @@ impl<'a, 'r> Builder<'a, 'r> {
             if out.contains_key(name.as_slice()) {
                 continue;
             }
-            out.insert(name.to_vec(), parse_ext_gstate(self.document, value));
+            let state = self.ext_gstate_resource(value, depth);
+            out.insert(name.to_vec(), state);
         }
     }
 
@@ -1956,38 +1981,4 @@ impl<'a, 'r> Builder<'a, 'r> {
             );
         }
     }
-}
-
-fn stream_for<'a>(
-    document: &'a Document,
-    object: &'a Object,
-) -> Option<&'a torcular_syntax::lopdf::Stream> {
-    match deref(document, object) {
-        Object::Stream(stream) => Some(stream),
-        _ => None,
-    }
-}
-
-fn matrix_from_stream(stream: &torcular_syntax::lopdf::Stream) -> Option<[f32; 6]> {
-    let values = stream.dict.get(b"Matrix").ok()?.as_array().ok()?;
-    if values.len() != 6 {
-        return None;
-    }
-    let mut matrix = [0.0f32; 6];
-    for (slot, value) in matrix.iter_mut().zip(values.iter()) {
-        *slot = number("Matrix", value).ok()?;
-    }
-    Some(matrix)
-}
-
-fn bbox_from_stream(stream: &torcular_syntax::lopdf::Stream) -> Option<[f32; 4]> {
-    let values = stream.dict.get(b"BBox").ok()?.as_array().ok()?;
-    if values.len() != 4 {
-        return None;
-    }
-    let mut bbox = [0.0f32; 4];
-    for (slot, value) in bbox.iter_mut().zip(values.iter()) {
-        *slot = number("BBox", value).ok()?;
-    }
-    Some(bbox)
 }
