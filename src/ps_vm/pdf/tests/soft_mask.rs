@@ -319,7 +319,7 @@ fn pdf_soft_mask_none_clears_and_page_scope_fallback_resolves_page_xobject() {
 }
 
 #[test]
-fn pdf_soft_mask_rejects_nested_and_malformed_inputs() {
+fn pdf_soft_mask_allows_nested_and_rejects_malformed_inputs() {
     let inner = mask_form(
         b"0.5 g 0 0 10 10 re f".to_vec(),
         [0.0, 0.0, 10.0, 10.0],
@@ -349,17 +349,15 @@ fn pdf_soft_mask_rejects_nested_and_malformed_inputs() {
     };
     let (document, page_id) =
         soft_mask_page_document(b"/GS1 gs 0 0 10 10 re f".to_vec(), resources);
-    let error = pdf_page_content(
-        &document,
-        page_id,
-        ContextRegisters::default(),
-        VmMode::PostScript,
-    )
-    .expect_err("nested soft mask must reject");
-    assert!(
-        error.contains("soft masks inside soft mask groups"),
-        "{error}"
-    );
+    let (content, _vm) = run_page(&document, page_id);
+    assert_eq!(content.soft_masks().len(), 2);
+    let nested_ids: Vec<u32> = content.soft_masks().iter().map(|(id, _)| *id).collect();
+    assert!(content.soft_masks().iter().any(|(_, mask)| {
+        mask.commands.iter().any(|command| {
+            command.opcode == HostCommandOpcode::SetSoftMask as u16
+                && nested_ids.contains(&(command.args[0] as u32))
+        })
+    }));
 
     let malformed = dictionary! {
         "ExtGState" => dictionary! {

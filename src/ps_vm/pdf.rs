@@ -553,7 +553,7 @@ struct LowerState {
     type3_depth: u8,
     pattern_depth: u8,
     in_pattern_cell: bool,
-    in_soft_mask_cell: bool,
+    soft_mask_depth: u8,
 }
 
 impl Default for LowerState {
@@ -576,7 +576,7 @@ impl Default for LowerState {
             type3_depth: 0,
             pattern_depth: 0,
             in_pattern_cell: false,
-            in_soft_mask_cell: false,
+            soft_mask_depth: 0,
         }
     }
 }
@@ -1143,16 +1143,25 @@ where
                     "pdf ExtGState resource {name:?} uses an unsupported soft mask"
                 ));
             }
-            if gstate.soft_mask_specified && state.in_soft_mask_cell {
-                return Err("soft masks inside soft mask groups are not supported".to_string());
-            }
             if gstate.soft_mask_specified && state.in_pattern_cell {
                 return Err("soft masks inside tiling pattern cells are not supported".to_string());
+            }
+            if gstate.soft_mask_specified && state.soft_mask_depth >= 4 {
+                return Err("nested soft masks are too deep".to_string());
             }
             emit_ext_gstate(&gstate, out);
             if gstate.soft_mask_specified {
                 if let Some(mask) = &gstate.soft_mask {
-                    let (vm_mask, fonts, images, shadings, patterns, next_image_id) = state
+                    let (
+                        vm_mask,
+                        fonts,
+                        images,
+                        shadings,
+                        patterns,
+                        soft_masks,
+                        next_soft_mask_id,
+                        next_image_id,
+                    ) = state
                         .capture_soft_mask_group(mask, page_maps, inline)
                         .map_err(|reason| format!("pdf ExtGState resource {name:?}: {reason}"))?;
                     for (id, metrics) in fonts {
@@ -1183,6 +1192,12 @@ where
                     if let Some(reason) = pattern_error {
                         return Err(ext_gstate_resource_error(&name, reason));
                     }
+                    for (id, nested_mask) in soft_masks {
+                        if !state.soft_masks.iter().any(|(existing, _)| *existing == id) {
+                            state.soft_masks.push((id, nested_mask));
+                        }
+                    }
+                    state.next_soft_mask_id = state.next_soft_mask_id.max(next_soft_mask_id);
                     state.next_image_id = state.next_image_id.max(next_image_id);
                     let mask_id = state.register_soft_mask(vm_mask);
                     write_numbers(out, &[mask_id as f32]);
@@ -1707,6 +1722,8 @@ impl LowerState {
             Vec<(u32, ImageSpec)>,
             BTreeMap<u32, VmShading>,
             BTreeMap<u32, VmPattern>,
+            Vec<(u32, VmSoftMask)>,
+            u32,
             u32,
         ),
         String,
@@ -1738,7 +1755,8 @@ impl LowerState {
             .unwrap_or(Matrix::IDENTITY);
         let placement = form_matrix.then(self.ctm);
         let mut cell_state = LowerState::default();
-        cell_state.in_soft_mask_cell = true;
+        cell_state.soft_mask_depth = self.soft_mask_depth + 1;
+        cell_state.next_soft_mask_id = self.next_soft_mask_id;
         cell_state.ctm = placement;
         cell_state.stream_ctm = placement;
         cell_state.next_image_id = self.next_image_id;
@@ -1812,7 +1830,9 @@ impl LowerState {
                         | HostCommandOpcode::SetFillShading
                         | HostCommandOpcode::SetStrokeShading
                         | HostCommandOpcode::SetFillPattern
-                        | HostCommandOpcode::SetStrokePattern => Some(false),
+                        | HostCommandOpcode::SetStrokePattern
+                        | HostCommandOpcode::SetSoftMask
+                        | HostCommandOpcode::ClearSoftMask => Some(false),
                         HostCommandOpcode::Fill
                         | HostCommandOpcode::Eofill
                         | HostCommandOpcode::Stroke
@@ -1841,9 +1861,6 @@ impl LowerState {
                         | HostCommandOpcode::SetFlat
                         | HostCommandOpcode::SetStrokeAdjust
                         | HostCommandOpcode::SetOverprint => None,
-                        HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
-                            return Err("nested soft masks are not supported".to_string());
-                        }
                         HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                             return Err(
                                 "page-device commands inside a soft mask group are not supported"
@@ -1896,6 +1913,8 @@ impl LowerState {
             cell_state.images,
             cell_state.shadings,
             cell_state.patterns,
+            cell_state.soft_masks,
+            cell_state.next_soft_mask_id,
             cell_state.next_image_id,
         ))
     }
