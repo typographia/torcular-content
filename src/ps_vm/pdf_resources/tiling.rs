@@ -136,6 +136,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 matrix: None,
                 resources,
                 bbox: Some(bbox),
+                group: None,
                 raw_resources: Some(raw_resources),
             },
             matrix,

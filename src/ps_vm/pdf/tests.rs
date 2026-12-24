@@ -145,6 +145,7 @@ fn form_xobject_is_inlined_between_implicit_save_and_restore() {
             matrix: Some([2.0, 0.0, 0.0, 2.0, 5.0, 6.0]),
             resources: inner,
             bbox: Some([0.0, 0.0, 10.0, 20.0]),
+            group: None,
             raw_resources: None,
         },
     );

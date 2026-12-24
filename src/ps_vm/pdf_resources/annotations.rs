@@ -218,6 +218,12 @@ fn appearance_from_generated(
             matrix: Some(matrix),
             resources,
             bbox: Some([min_x, min_y, max_x, max_y]),
+            group: form.group.as_ref().map(|group| PdfFormGroup {
+                isolated: group.isolated,
+                knockout: group.knockout,
+                gray: group.gray,
+                cmyk: group.cmyk,
+            }),
             raw_resources: None,
         },
         rect: [
@@ -384,6 +390,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 matrix: parsed_matrix,
                 resources,
                 bbox: Some([min_x, min_y, max_x, max_y]),
+                group: form_group(document, &stream.dict),
                 raw_resources: Some(raw_resources),
             };
             out.push(PdfAnnotationAppearance {

@@ -108,6 +108,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 matrix,
                 resources,
                 bbox: Some(bbox),
+                group: None,
                 raw_resources,
             },
             page_fallback,

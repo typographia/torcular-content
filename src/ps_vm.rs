@@ -688,10 +688,12 @@ pub enum HostCommandOpcode {
     ClearSoftMask,
     FillStroke,
     EofillStroke,
+    BeginGroup,
+    EndGroup,
 }
 
 impl HostCommandOpcode {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 46] = [
         Self::MoveTo,
         Self::LineTo,
         Self::CurveTo,
@@ -736,6 +738,8 @@ impl HostCommandOpcode {
         Self::ClearSoftMask,
         Self::FillStroke,
         Self::EofillStroke,
+        Self::BeginGroup,
+        Self::EndGroup,
     ];
 
     pub fn from_u16(value: u16) -> Option<Self> {
@@ -784,6 +788,8 @@ impl HostCommandOpcode {
             41 => Self::ClearSoftMask,
             42 => Self::FillStroke,
             43 => Self::EofillStroke,
+            44 => Self::BeginGroup,
+            45 => Self::EndGroup,
             _ => return None,
         })
     }
@@ -834,6 +840,8 @@ impl HostCommandOpcode {
             Self::ClearSoftMask => "clear_soft_mask",
             Self::FillStroke => "fill_stroke",
             Self::EofillStroke => "eofill_stroke",
+            Self::BeginGroup => "begin_group",
+            Self::EndGroup => "end_group",
         }
     }
 }
@@ -2255,7 +2263,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v15/v12/v14 layouts.
+    /// width table in the current v16/v13/v15 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -3844,6 +3852,12 @@ impl<G: Clone> Vm<G> {
         if name == "clearsoftmask" {
             return self.execute_clear_soft_mask();
         }
+        if name == "begingroup" {
+            return self.execute_begin_group();
+        }
+        if name == "endgroup" {
+            return self.execute_end_group();
+        }
         if name == "fillstroke" {
             return self.execute_fill_stroke(false);
         }
@@ -3880,6 +3894,12 @@ impl<G: Clone> Vm<G> {
         }
         if name == "clearsoftmask" {
             return self.execute_clear_soft_mask();
+        }
+        if name == "begingroup" {
+            return self.execute_begin_group();
+        }
+        if name == "endgroup" {
+            return self.execute_end_group();
         }
         if name == "fillstroke" {
             return self.execute_fill_stroke(false);
@@ -4346,6 +4366,19 @@ impl<G: Clone> Vm<G> {
             HostCommandOpcode::ClearSoftMask,
             &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         )?;
+        Ok(false)
+    }
+
+    fn execute_begin_group(&mut self) -> Result<bool, VmError> {
+        let flags = self.pop_number("begingroup")?.max(0.0).trunc() as u32;
+        let mut args = [0.0f32; HOST_COMMAND_ARGS];
+        args[0] = (flags & 0xff) as f32;
+        self.emit_host_command(HostCommandOpcode::BeginGroup, &args)?;
+        Ok(false)
+    }
+
+    fn execute_end_group(&mut self) -> Result<bool, VmError> {
+        self.emit_host_command(HostCommandOpcode::EndGroup, &[0.0; HOST_COMMAND_ARGS])?;
         Ok(false)
     }
 
@@ -7354,7 +7387,7 @@ pub(crate) fn get_soft_mask(reader: &mut CpReader<'_>) -> Result<VmSoftMask, Che
 }
 
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v15, PSPS v12 and PSPC v14.
+/// in PSVC v16, PSPS v13 and PSPC v15.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -7588,8 +7621,8 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v15 adds fill+stroke commands alongside the soft-mask tables.
-const CHECKPOINT_VERSION: u32 = 15;
+/// PSVC v16 adds fill+stroke and transparency-group commands alongside the soft-mask tables.
+const CHECKPOINT_VERSION: u32 = 16;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -9040,7 +9073,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 12);
+        assert_eq!(snapshot.as_bytes()[4], 13);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -9050,7 +9083,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 14);
+        assert_eq!(encoded[4], 15);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -9209,7 +9242,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 12);
+        assert_eq!(snapshot.as_bytes()[4], 13);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -9221,7 +9254,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 14);
+        assert_eq!(encoded[4], 15);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();
@@ -9233,13 +9266,13 @@ mod tests {
         assert_eq!(content_vm.shading_spec(3), Some(&raster));
 
         let mut old_checkpoint = checkpoint_bytes.clone();
-        old_checkpoint[4..8].copy_from_slice(&14u32.to_le_bytes());
+        old_checkpoint[4..8].copy_from_slice(&15u32.to_le_bytes());
         assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
         let mut old_snapshot = snapshot.as_bytes().to_vec();
-        old_snapshot[4] = 11;
+        old_snapshot[4] = 12;
         assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
         let mut old_content = encoded.clone();
-        old_content[4] = 13;
+        old_content[4] = 14;
         assert!(PageContent::decode(&old_content).is_err());
     }
 

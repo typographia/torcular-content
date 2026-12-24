@@ -888,6 +888,49 @@ pub struct ResourceMaps {
     pub type3_fonts: BTreeMap<u32, PdfType3Font>,
 }
 
+/// Parsed `/Group << /S /Transparency ... >>` properties for a form or
+/// annotation appearance.
+#[derive(Clone, Debug, Default)]
+pub struct PdfFormGroup {
+    pub isolated: bool,
+    pub knockout: bool,
+    pub gray: bool,
+    pub cmyk: bool,
+}
+
+pub(crate) fn form_group(document: &Document, dict: &Dictionary) -> Option<PdfFormGroup> {
+    let group = dict.get_deref(b"Group", document).ok()?;
+    let group = group.as_dict().ok()?;
+    let subtype = group.get_deref(b"S", document).ok()?;
+    if subtype.as_name().ok() != Some(b"Transparency".as_slice()) {
+        return None;
+    }
+    let flag = |key: &[u8]| {
+        group
+            .get_deref(key, document)
+            .ok()
+            .and_then(|object| object.as_bool().ok())
+            .unwrap_or(false)
+    };
+    let isolated = flag(b"I");
+    let knockout = flag(b"K");
+    let components = if isolated {
+        group
+            .get_deref(b"CS", document)
+            .ok()
+            .and_then(|space| resolve_color_space(document, &space, 0))
+            .map(|space| space.components())
+    } else {
+        None
+    };
+    Some(PdfFormGroup {
+        isolated,
+        knockout,
+        gray: components == Some(1),
+        cmyk: components == Some(4),
+    })
+}
+
 /// A PDF Form XObject ready for inlining by the lowering.
 #[derive(Clone, Debug)]
 pub struct PdfForm {
@@ -895,6 +938,7 @@ pub struct PdfForm {
     pub matrix: Option<[f32; 6]>,
     pub resources: ResourceMaps,
     pub bbox: Option<[f32; 4]>,
+    pub group: Option<PdfFormGroup>,
     /// The form's effective raw `/Resources` dictionary (its own, or the
     /// inherited parent dictionaries), kept so inline images inside the form
     /// can be rasterized with the same resource scope.
@@ -1825,6 +1869,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     matrix,
                     resources,
                     bbox,
+                    group: form_group(self.document, &stream.dict),
                     raw_resources: Some(raw_resources),
                 },
             );

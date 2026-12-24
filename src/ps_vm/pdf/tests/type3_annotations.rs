@@ -1162,3 +1162,108 @@ fn annotation_generated_free_text_uses_type3_font() {
     assert!(!commands_named(&vm, "fill").is_empty(), "{names:?}");
     assert!(!commands_named(&vm, "concat").is_empty(), "{names:?}");
 }
+
+fn annotation_group_document(group: Dictionary) -> (Document, ObjectId) {
+    let mut document = Document::with_version("1.7");
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Group" => group,
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "F" => 4,
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
+    });
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+#[test]
+fn annotation_appearance_group_emits_begin_and_end_group() {
+    let (document, page_id) = annotation_group_document(dictionary! {
+        "S" => "Transparency",
+        "I" => true,
+        "CS" => "DeviceGray",
+    });
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    let begin = names
+        .iter()
+        .position(|name| *name == "begin_group")
+        .expect("begin_group command");
+    let fill = names
+        .iter()
+        .position(|name| *name == "fill")
+        .expect("fill command");
+    let end = names
+        .iter()
+        .position(|name| *name == "end_group")
+        .expect("end_group command");
+    assert!(begin < fill && fill < end, "{names:?}");
+    let begin_command = &commands_named(&vm, "begin_group")[0];
+    assert_eq!(begin_command.args[0], 3.0);
+    let names_after_begin: Vec<&str> = names[begin + 1..fill].to_vec();
+    assert!(names_after_begin.contains(&"clear_soft_mask"), "{names:?}");
+    assert!(names_after_begin.contains(&"set_fill_color"), "{names:?}");
+}
+
+#[test]
+fn annotation_appearance_knockout_and_cmyk_groups_reject_page() {
+    for (group, expected) in [
+        (
+            dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "K" => true,
+            },
+            "knockout",
+        ),
+        (
+            dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => "DeviceCMYK",
+            },
+            "DeviceCMYK",
+        ),
+    ] {
+        let (document, page_id) = annotation_group_document(group);
+        let error = pdf_page_content(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+        )
+        .expect_err("unsupported transparency group must reject the page");
+        assert!(error.contains(expected), "{error}");
+    }
+}

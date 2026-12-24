@@ -1380,8 +1380,28 @@ fn lower_form(
     if state.form_depth >= 8 {
         return Err("pdf Form XObject nesting is too deep".to_string());
     }
+    if let Some(group) = &form.group {
+        if state.soft_mask_depth > 0 || state.pattern_depth > 0 {
+            return Err(
+                "transparency groups inside pattern or soft mask cells are not supported"
+                    .to_string(),
+            );
+        }
+        if group.knockout {
+            return Err("knockout transparency groups are not supported".to_string());
+        }
+        if group.cmyk {
+            return Err("DeviceCMYK transparency groups are not supported".to_string());
+        }
+    }
     state.form_depth += 1;
     state.push_gstate(out, true);
+    if let Some(group) = &form.group {
+        let flags = u32::from(group.isolated) | (u32::from(group.isolated && group.gray) << 1);
+        write_numbers(out, &[flags as f32]);
+        out.push_str("begingroup\n");
+        out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
+    }
     if let Some(matrix) = form.matrix {
         write_numbers(out, &matrix);
         out.push_str("concat\n");
@@ -1419,6 +1439,9 @@ fn lower_form(
         out,
         inline,
     );
+    if form.group.is_some() {
+        out.push_str("endgroup\n");
+    }
     state.end_isolated_gstate(out);
     state.form_depth -= 1;
     result
@@ -1661,6 +1684,12 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SetFlat
                     | HostCommandOpcode::SetStrokeAdjust
                     | HostCommandOpcode::SetOverprint => None,
+                    HostCommandOpcode::BeginGroup | HostCommandOpcode::EndGroup => {
+                        return Err(
+                            "transparency groups inside a tiling pattern cell are not supported"
+                                .to_string(),
+                        );
+                    }
                     HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                         return Err(
                             "page-device commands inside a tiling pattern cell are not supported"
@@ -1872,6 +1901,12 @@ impl LowerState {
                         | HostCommandOpcode::SetFlat
                         | HostCommandOpcode::SetStrokeAdjust
                         | HostCommandOpcode::SetOverprint => None,
+                        HostCommandOpcode::BeginGroup | HostCommandOpcode::EndGroup => {
+                            return Err(
+                                "transparency groups inside a soft mask group are not supported"
+                                    .to_string(),
+                            );
+                        }
                         HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                             return Err(
                                 "page-device commands inside a soft mask group are not supported"
