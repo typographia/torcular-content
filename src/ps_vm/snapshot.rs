@@ -21,17 +21,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    get_font_metrics_extra, program_digest, put_bytes, put_font_metrics_extra, put_u32,
-    put_var_len, put_var_u32, put_var_u64, CheckpointError, CheckpointHostCodec, ContextRegisters,
-    CpReader, ExecFrame, FontMetrics, HostCommand, HostRegisters, ImageFilter, ImageSpec,
-    NumericGState, PsDict, PsProgram, SaveFrame, Undo, Value, Vm, VmMode, HOST_COMMAND_ARGS,
+    get_font_metrics_extra, get_shading, program_digest, put_bytes, put_font_metrics_extra,
+    put_shading, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
+    CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FontMetrics, HostCommand,
+    HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo,
+    Value, Vm, VmMode, VmShading, HOST_COMMAND_ARGS,
 };
 
 /// Content identity of the program a page snapshot belongs to.
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-const SNAPSHOT_VERSION: u8 = 5;
+const SNAPSHOT_VERSION: u8 = 6;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -851,6 +852,11 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             }
             put_font_metrics_extra(metrics, &mut body)?;
         }
+        put_var_len(&mut body, self.shadings.len())?;
+        for (id, shading) in &self.shadings {
+            put_var_u32(&mut body, *id);
+            put_shading(shading, &mut body)?;
+        }
 
         let mut out = Vec::new();
         out.extend_from_slice(SNAPSHOT_MAGIC);
@@ -916,6 +922,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         self.numeric_gstates = decoded.numeric_gstates;
         self.host_commands = decoded.host_commands;
         self.fonts = decoded.fonts;
+        self.shadings = decoded.shadings;
         self.pages_emitted = decoded.pages_emitted;
         self.step_limit = decoded.step_limit;
         self.debug_enabled = false;
@@ -942,6 +949,7 @@ struct Decoded<G> {
     numeric_gstates: Vec<NumericGState>,
     host_commands: Vec<HostCommand>,
     fonts: Vec<(u32, FontMetrics)>,
+    shadings: Vec<(u32, VmShading)>,
     pages_emitted: u32,
     step_limit: u64,
 }
@@ -1289,6 +1297,17 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         get_font_metrics_extra(&mut metrics, &mut reader)?;
         fonts.push((id, metrics));
     }
+    let shading_count = reader.var_u32()? as usize;
+    if shading_count > bytes.len() {
+        return Err(CheckpointError(
+            "page snapshot shading table is invalid".to_string(),
+        ));
+    }
+    let mut shadings = Vec::with_capacity(shading_count.min(1024));
+    for _ in 0..shading_count {
+        let id = reader.var_u32()?;
+        shadings.push((id, get_shading(&mut reader)?));
+    }
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
             "trailing bytes in page snapshot".to_string(),
@@ -1309,6 +1328,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         numeric_gstates,
         host_commands,
         fonts,
+        shadings,
         pages_emitted,
         step_limit,
     })
@@ -1379,7 +1399,7 @@ impl JitPageState {
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 8;
+const CONTENT_VERSION: u8 = 9;
 
 /// Serializable page content for either execution target.
 ///
@@ -1403,6 +1423,7 @@ pub struct PageContent {
     device_flags: u64,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
+    shadings: Vec<(u32, VmShading)>,
     vm_snapshot: Option<PageSnapshot>,
     jit: Option<JitPageState>,
 }
@@ -1420,6 +1441,7 @@ impl PageContent {
             device_flags: vm.device_flags,
             fonts: vm.fonts.clone(),
             images: vm.images.clone(),
+            shadings: vm.shadings().to_vec(),
             vm_snapshot: Some(snapshot),
             jit: None,
         })
@@ -1439,6 +1461,7 @@ impl PageContent {
             device_flags: vm.device_flags,
             fonts: vm.fonts.clone(),
             images: vm.images.clone(),
+            shadings: vm.shadings().to_vec(),
             vm_snapshot: None,
             jit: None,
         }
@@ -1459,6 +1482,7 @@ impl PageContent {
             device_flags: 0,
             fonts: Vec::new(),
             images: Vec::new(),
+            shadings: Vec::new(),
             vm_snapshot: None,
             jit: None,
         }
@@ -1549,6 +1573,7 @@ impl PageContent {
             device_flags: 0,
             fonts: Vec::new(),
             images: Vec::new(),
+            shadings: Vec::new(),
             vm_snapshot: None,
             jit: Some(state),
         }
@@ -1611,7 +1636,12 @@ impl PageContent {
             .iter()
             .map(|(_, image)| 4 + 4 + 4 + 1 + 4 + image.data.len())
             .sum::<usize>();
-        6 + 1 + 2 + program + context + host + fonts + images + payload
+        let shadings = 4 + self
+            .shadings
+            .iter()
+            .map(|(_, shading)| 4 + 1 + 24 + 4 + shading.stops.len() * 20 + 2 + 4 + 4)
+            .sum::<usize>();
+        6 + 1 + 2 + program + context + host + fonts + images + shadings + payload
     }
 
     #[must_use]
@@ -1664,6 +1694,16 @@ impl PageContent {
         &self.images
     }
 
+    pub fn with_shadings(mut self, shadings: Vec<(u32, VmShading)>) -> Self {
+        self.shadings = shadings;
+        self
+    }
+
+    #[must_use]
+    pub fn shadings(&self) -> &[(u32, VmShading)] {
+        &self.shadings
+    }
+
     #[must_use]
     pub fn vm_snapshot(&self) -> Option<&PageSnapshot> {
         self.vm_snapshot.as_ref()
@@ -1680,7 +1720,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v8 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v9 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1712,6 +1752,11 @@ impl PageContent {
             out.push(image.filter as u8);
             put_bytes(&mut out, &image.data)?;
         }
+        put_var_len(&mut out, self.shadings.len())?;
+        for (id, shading) in &self.shadings {
+            put_var_u32(&mut out, *id);
+            put_shading(shading, &mut out)?;
+        }
         match self.target {
             PageTarget::Vm => match &self.vm_snapshot {
                 Some(snapshot) => {
@@ -1739,7 +1784,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v8 page content blob.
+    /// Decodes a `PSPC` v9 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1824,6 +1869,17 @@ impl PageContent {
                 },
             ));
         }
+        let shading_count = reader.var_u32()? as usize;
+        if shading_count > bytes.len() {
+            return Err(CheckpointError(
+                "page content shading table is invalid".to_string(),
+            ));
+        }
+        let mut shadings = Vec::with_capacity(shading_count.min(1024));
+        for _ in 0..shading_count {
+            let id = reader.var_u32()?;
+            shadings.push((id, get_shading(&mut reader)?));
+        }
         let (vm_snapshot, jit) = match target {
             PageTarget::Vm => {
                 let snapshot = if reader.u8()? != 0 {
@@ -1866,6 +1922,7 @@ impl PageContent {
             device_flags,
             fonts,
             images,
+            shadings,
             vm_snapshot,
             jit,
         })
@@ -1893,6 +1950,9 @@ impl PageContent {
             if !self.fonts.is_empty() {
                 vm.fonts = self.fonts.clone();
             }
+            if !self.shadings.is_empty() {
+                vm.restore_shadings(self.shadings.clone());
+            }
             vm.images = self.images.clone();
             return Ok(());
         }
@@ -1903,12 +1963,13 @@ impl PageContent {
         vm.device_flags = self.device_flags;
         vm.fonts = self.fonts.clone();
         vm.images = self.images.clone();
+        vm.restore_shadings(self.shadings.clone());
         vm.debug_enabled = false;
         vm.sample_period = 0;
         vm.breakpoints.clear();
         vm.skip_breakpoint = None;
         vm.clear_watchpoints();
-        vm.debug = Default::default();
+        vm.reset_debug();
         vm.push_compiled(Arc::clone(&self.program));
         Ok(())
     }

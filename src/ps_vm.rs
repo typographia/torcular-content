@@ -658,10 +658,13 @@ pub enum HostCommandOpcode {
     SetFlat,
     SetStrokeAdjust,
     SetOverprint,
+    ShowShading,
+    SetFillShading,
+    SetStrokeShading,
 }
 
 impl HostCommandOpcode {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 37] = [
         Self::MoveTo,
         Self::LineTo,
         Self::CurveTo,
@@ -696,6 +699,9 @@ impl HostCommandOpcode {
         Self::SetFlat,
         Self::SetStrokeAdjust,
         Self::SetOverprint,
+        Self::ShowShading,
+        Self::SetFillShading,
+        Self::SetStrokeShading,
     ];
 
     pub fn from_u16(value: u16) -> Option<Self> {
@@ -734,6 +740,9 @@ impl HostCommandOpcode {
             31 => Self::SetFlat,
             32 => Self::SetStrokeAdjust,
             33 => Self::SetOverprint,
+            34 => Self::ShowShading,
+            35 => Self::SetFillShading,
+            36 => Self::SetStrokeShading,
             _ => return None,
         })
     }
@@ -774,6 +783,9 @@ impl HostCommandOpcode {
             Self::SetFlat => "set_flat",
             Self::SetStrokeAdjust => "set_stroke_adjust",
             Self::SetOverprint => "set_overprint",
+            Self::ShowShading => "show_shading",
+            Self::SetFillShading => "set_fill_shading",
+            Self::SetStrokeShading => "set_stroke_shading",
         }
     }
 }
@@ -1161,6 +1173,7 @@ pub struct VmCheckpoint<G = ()> {
     numeric_gstates: Vec<NumericGState>,
     host_commands: Vec<HostCommand>,
     fonts: Vec<(u32, FontMetrics)>,
+    shadings: Vec<(u32, VmShading)>,
     pages_emitted: u32,
     step_limit: u64,
     debug_enabled: bool,
@@ -1196,6 +1209,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             numeric_gstates: self.numeric_gstates.clone(),
             host_commands: self.host_commands.clone(),
             fonts: self.fonts.clone(),
+            shadings: self.shadings.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
             debug_enabled: self.debug_enabled,
@@ -1273,6 +1287,14 @@ impl<G: Clone> VmCheckpoint<G> {
                         + metrics.width_overrides.len() * 8
                         + metrics.vertical_origins.len() * 12
                         + metrics.horizontal_width_overrides.len() * 8
+                })
+                .sum::<usize>()
+            + self
+                .shadings
+                .iter()
+                .map(|(_, shading)| {
+                    std::mem::size_of::<(u32, VmShading)>()
+                        + shading.stops.len() * std::mem::size_of::<(f32, [f32; 4])>()
                 })
                 .sum::<usize>()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
@@ -1552,7 +1574,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v8/v5/v8 layouts.
+    /// width table in the current v9/v6/v9 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -1778,6 +1800,30 @@ pub struct ImageSpec {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum VmShadingKind {
+    Axial {
+        start: [f32; 2],
+        end: [f32; 2],
+    },
+    Radial {
+        start: [f32; 2],
+        start_radius: f32,
+        end: [f32; 2],
+        end_radius: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VmShading {
+    pub kind: VmShadingKind,
+    pub matrix: [f32; 6],
+    pub stops: Vec<(f32, [f32; 4])>,
+    pub extend: [bool; 2],
+    pub background: Option<[f32; 4]>,
+    pub bbox: Option<[f32; 4]>,
+}
+
 /// Explicit PostScript-style VM.  `G` is the host graphics/device state that
 /// travels with every checkpoint (Type 4 uses `()`).
 #[derive(Clone, Debug)]
@@ -1800,6 +1846,7 @@ pub struct Vm<G = ()> {
     host_commands: Vec<HostCommand>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
+    shadings: Vec<(u32, VmShading)>,
     pages_emitted: u32,
     step_limit: u64,
     debug_enabled: bool,
@@ -1848,6 +1895,7 @@ impl<G: Clone> Vm<G> {
             host_commands: Vec::new(),
             fonts: Vec::new(),
             images: Vec::new(),
+            shadings: Vec::new(),
             pages_emitted: 0,
             step_limit: 10_000_000,
             debug_enabled: false,
@@ -2113,6 +2161,46 @@ impl<G: Clone> Vm<G> {
 
     pub fn clear_images(&mut self) {
         self.images.clear();
+    }
+
+    pub fn define_shading(&mut self, shading_id: u32, shading: VmShading) {
+        match self
+            .shadings
+            .binary_search_by_key(&shading_id, |(id, _)| *id)
+        {
+            Ok(index) => self.shadings[index].1 = shading,
+            Err(index) => self.shadings.insert(index, (shading_id, shading)),
+        }
+    }
+
+    pub fn remove_shading(&mut self, shading_id: u32) {
+        if let Ok(index) = self
+            .shadings
+            .binary_search_by_key(&shading_id, |(id, _)| *id)
+        {
+            self.shadings.remove(index);
+        }
+    }
+
+    #[must_use]
+    pub fn shading_spec(&self, shading_id: u32) -> Option<&VmShading> {
+        self.shadings
+            .binary_search_by_key(&shading_id, |(id, _)| *id)
+            .ok()
+            .map(|index| &self.shadings[index].1)
+    }
+
+    #[must_use]
+    pub fn shadings(&self) -> &[(u32, VmShading)] {
+        &self.shadings
+    }
+
+    pub fn clear_shadings(&mut self) {
+        self.shadings.clear();
+    }
+
+    pub(crate) fn restore_shadings(&mut self, shadings: Vec<(u32, VmShading)>) {
+        self.shadings = shadings;
     }
 
     pub fn push(&mut self, value: Value) {
@@ -2397,6 +2485,7 @@ impl<G: Clone> Vm<G> {
             numeric_gstates: self.numeric_gstates.clone(),
             host_commands: self.host_commands.clone(),
             fonts: self.fonts.clone(),
+            shadings: self.shadings.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
             debug_enabled: self.debug_enabled,
@@ -2424,6 +2513,7 @@ impl<G: Clone> Vm<G> {
         self.numeric_gstates = checkpoint.numeric_gstates;
         self.host_commands = checkpoint.host_commands;
         self.fonts = checkpoint.fonts;
+        self.shadings = checkpoint.shadings;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
         self.debug_enabled = checkpoint.debug_enabled;
@@ -2766,6 +2856,15 @@ impl<G: Clone> Vm<G> {
         if name == "showimageid" {
             return self.execute_show_image();
         }
+        if name == "showshading" {
+            return self.execute_show_shading();
+        }
+        if name == "setfillshading" {
+            return self.execute_set_shading_pattern(true);
+        }
+        if name == "setstrokeshading" {
+            return self.execute_set_shading_pattern(false);
+        }
         if name == "image" {
             return self.execute_image();
         }
@@ -2921,6 +3020,43 @@ impl<G: Clone> Vm<G> {
             HostCommandOpcode::ShowImage,
             &[image_id as f32, a, b, c, d, e, f, 0.0],
         )?;
+        Ok(false)
+    }
+
+    fn execute_show_shading(&mut self) -> Result<bool, VmError> {
+        let shading_id = self.pop_number("showshading")?.max(0.0).trunc() as u32;
+        let a = self.read_context(ContextRegister::MatrixA);
+        let b = self.read_context(ContextRegister::MatrixB);
+        let c = self.read_context(ContextRegister::MatrixC);
+        let d = self.read_context(ContextRegister::MatrixD);
+        let e = self.read_context(ContextRegister::MatrixE);
+        let f = self.read_context(ContextRegister::MatrixF);
+        self.emit_host_command(
+            HostCommandOpcode::ShowShading,
+            &[shading_id as f32, a, b, c, d, e, f, 0.0],
+        )?;
+        Ok(false)
+    }
+
+    fn execute_set_shading_pattern(&mut self, fill: bool) -> Result<bool, VmError> {
+        let operator = if fill {
+            "setfillshading"
+        } else {
+            "setstrokeshading"
+        };
+        let f = self.pop_number(operator)?;
+        let e = self.pop_number(operator)?;
+        let d = self.pop_number(operator)?;
+        let c = self.pop_number(operator)?;
+        let b = self.pop_number(operator)?;
+        let a = self.pop_number(operator)?;
+        let shading_id = self.pop_number(operator)?.max(0.0).trunc() as u32;
+        let opcode = if fill {
+            HostCommandOpcode::SetFillShading
+        } else {
+            HostCommandOpcode::SetStrokeShading
+        };
+        self.emit_host_command(opcode, &[shading_id as f32, a, b, c, d, e, f, 1.0])?;
         Ok(false)
     }
 
@@ -4990,8 +5126,144 @@ impl<'a> CpReader<'a> {
     }
 }
 
+fn put_shading(shading: &VmShading, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
+    match &shading.kind {
+        VmShadingKind::Axial { start, end } => {
+            out.push(2);
+            for value in [start[0], start[1], end[0], end[1]] {
+                put_u32(out, value.to_bits());
+            }
+        }
+        VmShadingKind::Radial {
+            start,
+            start_radius,
+            end,
+            end_radius,
+        } => {
+            out.push(3);
+            for value in [
+                start[0],
+                start[1],
+                *start_radius,
+                end[0],
+                end[1],
+                *end_radius,
+            ] {
+                put_u32(out, value.to_bits());
+            }
+        }
+    }
+    for value in shading.matrix {
+        put_u32(out, value.to_bits());
+    }
+    put_var_len(out, shading.stops.len())?;
+    for (offset, color) in &shading.stops {
+        put_u32(out, offset.to_bits());
+        for value in color {
+            put_u32(out, value.to_bits());
+        }
+    }
+    out.push(u8::from(shading.extend[0]) | (u8::from(shading.extend[1]) << 1));
+    match shading.background {
+        Some(color) => {
+            out.push(1);
+            for value in color {
+                put_u32(out, value.to_bits());
+            }
+        }
+        None => out.push(0),
+    }
+    match shading.bbox {
+        Some(bbox) => {
+            out.push(1);
+            for value in bbox {
+                put_u32(out, value.to_bits());
+            }
+        }
+        None => out.push(0),
+    }
+    Ok(())
+}
+
+fn get_shading(reader: &mut CpReader<'_>) -> Result<VmShading, CheckpointError> {
+    let kind = match reader.u8()? {
+        2 => {
+            let start = [f32::from_bits(reader.u32()?), f32::from_bits(reader.u32()?)];
+            let end = [f32::from_bits(reader.u32()?), f32::from_bits(reader.u32()?)];
+            VmShadingKind::Axial { start, end }
+        }
+        3 => {
+            let start = [f32::from_bits(reader.u32()?), f32::from_bits(reader.u32()?)];
+            let start_radius = f32::from_bits(reader.u32()?);
+            let end = [f32::from_bits(reader.u32()?), f32::from_bits(reader.u32()?)];
+            let end_radius = f32::from_bits(reader.u32()?);
+            VmShadingKind::Radial {
+                start,
+                start_radius,
+                end,
+                end_radius,
+            }
+        }
+        tag => return Err(CheckpointError(format!("unknown shading kind tag {tag}"))),
+    };
+    let mut matrix = [0.0f32; 6];
+    for value in &mut matrix {
+        *value = f32::from_bits(reader.u32()?);
+    }
+    let stop_count = reader.var_len()?;
+    if stop_count > reader.bytes.len().saturating_sub(reader.pos) / 20 {
+        return Err(CheckpointError("shading stop table is invalid".to_string()));
+    }
+    let mut stops = Vec::with_capacity(stop_count);
+    for _ in 0..stop_count {
+        let offset = f32::from_bits(reader.u32()?);
+        let color = [
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+        ];
+        stops.push((offset, color));
+    }
+    let extend_bits = reader.u8()?;
+    if extend_bits & !0b11 != 0 {
+        return Err(CheckpointError(
+            "shading extend flags are invalid".to_string(),
+        ));
+    }
+    let extend = [extend_bits & 1 != 0, extend_bits & 2 != 0];
+    let background = if reader.u8()? != 0 {
+        Some([
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+        ])
+    } else {
+        None
+    };
+    let bbox = if reader.u8()? != 0 {
+        Some([
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+        ])
+    } else {
+        None
+    };
+    Ok(VmShading {
+        kind,
+        matrix,
+        stops,
+        extend,
+        background,
+        bbox,
+    })
+}
+
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v8, PSPS v5 and PSPC v8.
+/// in PSVC v9, PSPS v6 and PSPC v9.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -5233,7 +5505,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PSVC");
-        put_u32(&mut out, 8);
+        put_u32(&mut out, 9);
         put_u8(&mut out, self.mode as u8);
         self.context.encode(&mut out);
         self.host_registers.encode(&mut out);
@@ -5259,6 +5531,11 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
                 put_u32(&mut out, width.to_bits());
             }
             put_font_metrics_extra(metrics, &mut out)?;
+        }
+        put_u32(&mut out, self.shadings.len() as u32);
+        for (id, shading) in &self.shadings {
+            put_u32(&mut out, *id);
+            put_shading(shading, &mut out)?;
         }
         put_bytes(&mut out, &self.program.encode()?)?;
         put_u32(&mut out, self.operands.len() as u32);
@@ -5319,7 +5596,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             return Err(CheckpointError("bad checkpoint magic".to_string()));
         }
         let version = reader.u32()?;
-        if version != 8 {
+        if version != 9 {
             return Err(CheckpointError(
                 "unsupported checkpoint version".to_string(),
             ));
@@ -5358,6 +5635,12 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
                 FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes);
             get_font_metrics_extra(&mut metrics, &mut reader)?;
             fonts.push((id, metrics));
+        }
+        let shading_count = reader.u32()? as usize;
+        let mut shadings = Vec::with_capacity(shading_count.min(1024));
+        for _ in 0..shading_count {
+            let id = reader.u32()?;
+            shadings.push((id, get_shading(&mut reader)?));
         }
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
@@ -5443,6 +5726,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             numeric_gstates,
             host_commands,
             fonts,
+            shadings,
             pages_emitted,
             step_limit,
             debug_enabled,
@@ -6509,7 +6793,7 @@ mod tests {
         assert_eq!(&bytes[..4], b"PSVC");
         assert_eq!(
             u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            8
+            9
         );
         let checkpoint = VmCheckpoint::<()>::decode(&bytes).expect("decode checkpoint");
         let mut restored = Vm::<()>::default();
@@ -6518,7 +6802,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 5);
+        assert_eq!(snapshot.as_bytes()[4], 6);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -6528,7 +6812,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 8);
+        assert_eq!(encoded[4], 9);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -6585,6 +6869,120 @@ mod tests {
                 "{source}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn shading_registry_host_commands_and_protocol_roundtrip() {
+        let axial = VmShading {
+            kind: VmShadingKind::Axial {
+                start: [0.0, 0.0],
+                end: [100.0, 0.0],
+            },
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            stops: vec![
+                (0.0, [0.0, 0.0, 0.0, 1.0]),
+                (0.5, [1.0, 0.0, 0.0, 1.0]),
+                (1.0, [1.0, 1.0, 1.0, 1.0]),
+            ],
+            extend: [true, false],
+            background: Some([0.25, 0.5, 0.75, 1.0]),
+            bbox: Some([0.0, -10.0, 100.0, 10.0]),
+        };
+        let radial = VmShading {
+            kind: VmShadingKind::Radial {
+                start: [10.0, 20.0],
+                start_radius: 5.0,
+                end: [10.0, 20.0],
+                end_radius: 40.0,
+            },
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            stops: vec![(0.0, [1.0, 1.0, 1.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+            extend: [false, false],
+            background: None,
+            bbox: None,
+        };
+        let mut vm = Vm::<()>::default();
+        vm.define_shading(1, axial.clone());
+        vm.define_shading(2, radial.clone());
+        assert_eq!(vm.shading_spec(1), Some(&axial));
+        assert_eq!(vm.shadings().len(), 2);
+        vm.push_program(
+            &parse_ps_program(
+                "1 2 0 0 2 10 20 setfillshading 2 0 1 1 0 3 4 setstrokeshading                  2 0 0 2 10 20 concat 2 showshading",
+            )
+            .expect("parse shading pseudo ops"),
+        );
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        let names: Vec<&str> = commands
+            .iter()
+            .filter_map(HostCommand::opcode_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "set_fill_shading",
+                "set_stroke_shading",
+                "concat",
+                "show_shading",
+            ]
+        );
+        assert_eq!(commands[0].args[..7], [1.0, 2.0, 0.0, 0.0, 2.0, 10.0, 20.0]);
+        assert_eq!(commands[0].args[7], 1.0);
+        assert_eq!(commands[1].args[..7], [2.0, 0.0, 1.0, 1.0, 0.0, 3.0, 4.0]);
+        assert_eq!(commands[1].args[7], 1.0);
+        assert_eq!(commands[3].args[..7], [2.0, 2.0, 0.0, 0.0, 2.0, 10.0, 20.0]);
+        assert_eq!(commands[3].args[7], 0.0);
+
+        let checkpoint_bytes = vm.checkpoint().encode().expect("encode checkpoint");
+        assert_eq!(&checkpoint_bytes[..4], b"PSVC");
+        assert_eq!(
+            u32::from_le_bytes([
+                checkpoint_bytes[4],
+                checkpoint_bytes[5],
+                checkpoint_bytes[6],
+                checkpoint_bytes[7],
+            ]),
+            9
+        );
+        let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode checkpoint");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(checkpoint);
+        assert_eq!(restored.shading_spec(1), Some(&axial));
+        assert_eq!(restored.shading_spec(2), Some(&radial));
+
+        let snapshot = vm.page_snapshot().expect("page snapshot");
+        assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
+        assert_eq!(snapshot.as_bytes()[4], 6);
+        let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
+        jumped
+            .restore_page_snapshot(&snapshot, vm.program.clone())
+            .expect("restore page snapshot");
+        assert_eq!(jumped.shading_spec(1), Some(&axial));
+        assert_eq!(jumped.shading_spec(2), Some(&radial));
+
+        let content = PageContent::from_vm_minimal(&vm);
+        let encoded = content.encode().expect("encode page content");
+        assert_eq!(&encoded[..4], b"PSPC");
+        assert_eq!(encoded[4], 9);
+        let decoded = PageContent::decode(&encoded).expect("decode page content");
+        assert_eq!(decoded.shadings(), vm.shadings());
+        let mut content_vm = Vm::<()>::default();
+        decoded
+            .restore_vm(&mut content_vm)
+            .expect("restore content");
+        assert_eq!(content_vm.shading_spec(1), Some(&axial));
+        assert_eq!(content_vm.shading_spec(2), Some(&radial));
+
+        let mut old_checkpoint = checkpoint_bytes.clone();
+        old_checkpoint[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
+        let mut old_snapshot = snapshot.as_bytes().to_vec();
+        old_snapshot[4] = 5;
+        assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
+        let mut old_content = encoded.clone();
+        old_content[4] = 8;
+        assert!(PageContent::decode(&old_content).is_err());
     }
 
     #[test]

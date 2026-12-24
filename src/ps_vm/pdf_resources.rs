@@ -10,11 +10,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use torcular_display::{Bpc, ImageRasterizer};
+use torcular_display::{Bpc, ImageRasterizer, ShadingData, ShadingKind};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
-use super::{CodespaceRange, FontMetrics, ImageFilter, ImageSpec};
+use super::{CodespaceRange, FontMetrics, ImageFilter, ImageSpec, VmShading, VmShadingKind};
 use crate::interp::{
     image_xobject_data, parse_default_color_spaces, DefaultColorSpaces, ShadingFunction,
 };
@@ -76,6 +76,9 @@ pub enum PdfColorSpace {
         alternate: Box<PdfColorSpace>,
         tint: Option<Arc<ShadingFunction>>,
     },
+    Pattern {
+        base: Option<Box<PdfColorSpace>>,
+    },
 }
 
 impl PdfColorSpace {
@@ -86,6 +89,7 @@ impl PdfColorSpace {
             b"DeviceGray" | b"G" | b"CalGray" | b"Gray" => Some(Self::Gray),
             b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Self::Rgb),
             b"DeviceCMYK" | b"CMYK" => Some(Self::Cmyk),
+            b"Pattern" => Some(Self::Pattern { base: None }),
             _ => None,
         }
     }
@@ -100,6 +104,7 @@ impl PdfColorSpace {
             Self::Cmyk => 4,
             Self::Indexed { .. } | Self::IndexedPalette { .. } | Self::Separation { .. } => 1,
             Self::DeviceN { count, .. } => *count,
+            Self::Pattern { base } => base.as_ref().map_or(0, |base| base.components()),
         }
     }
 
@@ -190,6 +195,9 @@ impl PdfColorSpace {
                     Ok(resolved) => Ok(resolved),
                     Err(_) => Ok((Self::Gray, vec![input])),
                 }
+            }
+            Self::Pattern { .. } => {
+                Err("pdf Pattern colour space requires a pattern name".to_string())
             }
             Self::DeviceN {
                 count,
@@ -438,7 +446,23 @@ pub fn resolve_color_space(
     }
     match deref(document, object) {
         Object::Name(name) => PdfColorSpace::from_name(name.as_slice()),
-        Object::Array(_) => {
+        Object::Array(items) => {
+            if items
+                .first()
+                .and_then(|item| deref(document, item).as_name().ok())
+                == Some(b"Pattern".as_slice())
+            {
+                let base = if let Some(base_object) = items.get(1) {
+                    let base = resolve_color_space(document, base_object, depth + 1)?;
+                    if matches!(base, PdfColorSpace::Pattern { .. }) {
+                        return None;
+                    }
+                    Some(Box::new(base))
+                } else {
+                    None
+                };
+                return Some(PdfColorSpace::Pattern { base });
+            }
             if let Some(space) = crate::interp::parse_color_space(document, object) {
                 if let Some(converted) = from_interp_space(&space) {
                     return Some(converted);
@@ -470,6 +494,7 @@ fn resolve_color_space_fallback(
         return None;
     }
     match first.as_slice() {
+        b"Pattern" => Some(PdfColorSpace::Pattern { base: None }),
         b"DeviceGray" | b"G" | b"CalGray" | b"Gray" => Some(PdfColorSpace::Gray),
         b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(PdfColorSpace::Rgb),
         b"DeviceCMYK" | b"CMYK" => Some(PdfColorSpace::Cmyk),
@@ -527,7 +552,6 @@ fn resolve_color_space_fallback(
             }
         }
         b"Separation" | b"DeviceN" => Some(PdfColorSpace::Gray),
-        b"Pattern" => None,
         _ => None,
     }
 }
@@ -545,6 +569,7 @@ pub struct ExtGState {
     pub fill_alpha: Option<f32>,
     pub stroke_alpha: Option<f32>,
     pub blend_mode: Option<Vec<u8>>,
+    pub unsupported_soft_mask: bool,
 }
 
 impl ExtGState {
@@ -589,6 +614,11 @@ pub fn parse_ext_gstate(document: &Document, object: &Object) -> ExtGState {
         (Some(false), _) | (_, Some(false)) => Some(false),
         _ => None,
     };
+    state.unsupported_soft_mask = match dict.get_deref(b"SMask", document) {
+        Ok(Object::Name(name)) => name.as_slice() != b"None",
+        Ok(_) => true,
+        Err(_) => false,
+    };
     if let Ok(value) = dict.get_deref(b"BM", document) {
         match value {
             Object::Name(name) => state.blend_mode = Some(name.as_slice().to_vec()),
@@ -617,6 +647,79 @@ pub fn parse_ext_gstate(document: &Document, object: &Object) -> ExtGState {
     state
 }
 
+#[derive(Clone, Debug)]
+pub struct PdfShadingDef {
+    pub id: u32,
+    pub shading: VmShading,
+}
+
+#[derive(Clone, Debug)]
+pub enum PdfShadingResource {
+    Supported(PdfShadingDef),
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PdfShadingPattern {
+    pub shading: PdfShadingDef,
+    pub matrix: [f32; 6],
+}
+
+#[derive(Clone, Debug)]
+pub enum PdfPatternResource {
+    Shading(PdfShadingPattern),
+    Unsupported(String),
+}
+
+fn matrix_values(document: &Document, object: &Object) -> Option<[f32; 6]> {
+    let array = deref(document, object).as_array().ok()?;
+    if array.len() != 6 {
+        return None;
+    }
+    let mut matrix = [0.0f32; 6];
+    for (slot, value) in matrix.iter_mut().zip(array.iter()) {
+        *slot = deref(document, value).as_float().ok()?;
+    }
+    Some(matrix)
+}
+
+fn vm_shading_from_data(data: &ShadingData) -> Option<VmShading> {
+    let kind = match &data.kind {
+        ShadingKind::Axial { start, end } => VmShadingKind::Axial {
+            start: *start,
+            end: *end,
+        },
+        ShadingKind::Radial {
+            start,
+            start_radius,
+            end,
+            end_radius,
+        } => VmShadingKind::Radial {
+            start: *start,
+            start_radius: *start_radius,
+            end: *end,
+            end_radius: *end_radius,
+        },
+        ShadingKind::Sampled { .. } => return None,
+    };
+    let bbox = data.bbox.map(|rect| {
+        [
+            rect.left as f32 / 1_000_000.0,
+            rect.bottom as f32 / 1_000_000.0,
+            rect.right as f32 / 1_000_000.0,
+            rect.top as f32 / 1_000_000.0,
+        ]
+    });
+    Some(VmShading {
+        kind,
+        matrix: data.matrix,
+        stops: data.stops.clone(),
+        extend: data.extend,
+        background: data.background,
+        bbox,
+    })
+}
+
 /// The resource dictionary categories needed by the lowering.
 #[derive(Clone, Debug, Default)]
 pub struct ResourceMaps {
@@ -624,6 +727,8 @@ pub struct ResourceMaps {
     pub images: BTreeMap<Vec<u8>, u32>,
     pub color_spaces: BTreeMap<Vec<u8>, PdfColorSpace>,
     pub ext_gstates: BTreeMap<Vec<u8>, ExtGState>,
+    pub shadings: BTreeMap<Vec<u8>, PdfShadingResource>,
+    pub patterns: BTreeMap<Vec<u8>, PdfPatternResource>,
     pub forms: BTreeMap<Vec<u8>, PdfForm>,
 }
 
@@ -649,6 +754,12 @@ pub trait PdfResourceProvider {
     fn color_space(&self, name: &str) -> Option<PdfColorSpace>;
     fn ext_gstate(&self, name: &str) -> Option<ExtGState>;
     fn form(&self, name: &str) -> Option<&PdfForm>;
+    fn shading(&self, _name: &str) -> Option<PdfShadingResource> {
+        None
+    }
+    fn pattern(&self, _name: &str) -> Option<PdfPatternResource> {
+        None
+    }
 }
 
 impl PdfResourceProvider for ResourceMaps {
@@ -669,6 +780,12 @@ impl PdfResourceProvider for ResourceMaps {
     }
     fn form(&self, name: &str) -> Option<&PdfForm> {
         self.forms.get(name.as_bytes())
+    }
+    fn shading(&self, name: &str) -> Option<PdfShadingResource> {
+        self.shadings.get(name.as_bytes()).cloned()
+    }
+    fn pattern(&self, name: &str) -> Option<PdfPatternResource> {
+        self.patterns.get(name.as_bytes()).cloned()
     }
 }
 
@@ -713,6 +830,7 @@ fn build_page_resources_inner(
         rasterizer,
         next_font_id: fonts.len() as u32 + 1,
         next_image_id: 1,
+        next_shading_id: 1,
         fonts,
         images: Vec::new(),
         visiting: Vec::new(),
@@ -723,6 +841,8 @@ fn build_page_resources_inner(
     maps.images = built.images;
     maps.color_spaces = built.color_spaces;
     maps.ext_gstates = built.ext_gstates;
+    maps.shadings = built.shadings;
+    maps.patterns = built.patterns;
     maps.forms = built.forms;
     (maps, builder.fonts, builder.images)
 }
@@ -995,6 +1115,7 @@ struct Builder<'a, 'r> {
     rasterizer: Option<&'r dyn ImageRasterizer>,
     next_font_id: u32,
     next_image_id: u32,
+    next_shading_id: u32,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     visiting: Vec<ObjectId>,
@@ -1013,6 +1134,8 @@ impl<'a, 'r> Builder<'a, 'r> {
             }
             self.collect_color_spaces(dict, &mut maps.color_spaces);
             self.collect_ext_gstates(dict, &mut maps.ext_gstates);
+            self.collect_shadings(dict, &mut maps.shadings);
+            self.collect_patterns(dict, &mut maps.patterns);
         }
         for dict in dicts {
             let color_spaces = &maps.color_spaces;
@@ -1077,6 +1200,137 @@ impl<'a, 'r> Builder<'a, 'r> {
                 continue;
             }
             out.insert(name.to_vec(), parse_ext_gstate(self.document, value));
+        }
+    }
+
+    fn collect_shadings(
+        &mut self,
+        dict: &Dictionary,
+        out: &mut BTreeMap<Vec<u8>, PdfShadingResource>,
+    ) {
+        let Ok(entries) = dict
+            .get_deref(b"Shading", self.document)
+            .and_then(Object::as_dict)
+        else {
+            return;
+        };
+        for (name, value) in entries.iter() {
+            if out.contains_key(name.as_slice()) {
+                continue;
+            }
+            out.insert(name.to_vec(), self.shading_resource(value));
+        }
+    }
+
+    fn collect_patterns(
+        &mut self,
+        dict: &Dictionary,
+        out: &mut BTreeMap<Vec<u8>, PdfPatternResource>,
+    ) {
+        let Ok(entries) = dict
+            .get_deref(b"Pattern", self.document)
+            .and_then(Object::as_dict)
+        else {
+            return;
+        };
+        for (name, value) in entries.iter() {
+            if out.contains_key(name.as_slice()) {
+                continue;
+            }
+            out.insert(name.to_vec(), self.pattern_resource(value));
+        }
+    }
+
+    fn shading_resource(&mut self, object: &Object) -> PdfShadingResource {
+        let object = deref(self.document, object);
+        let (dict, stream) = match object {
+            Object::Dictionary(dict) => (dict, None),
+            Object::Stream(stream) => (&stream.dict, Some(stream)),
+            _ => {
+                return PdfShadingResource::Unsupported(
+                    "pdf shading resource is not a dictionary or stream".to_string(),
+                )
+            }
+        };
+        let shading_type = dict
+            .get_deref(b"ShadingType", self.document)
+            .ok()
+            .and_then(|value| value.as_i64().ok());
+        let Some(shading_type) = shading_type else {
+            return PdfShadingResource::Unsupported("pdf shading has no ShadingType".to_string());
+        };
+        if shading_type == 1 {
+            return PdfShadingResource::Unsupported(
+                "pdf sampled shading (ShadingType 1) is not lowered".to_string(),
+            );
+        }
+        if matches!(shading_type, 4..=7) {
+            return PdfShadingResource::Unsupported(format!(
+                "pdf mesh shading (ShadingType {shading_type}) is not lowered"
+            ));
+        }
+        if shading_type != 2 && shading_type != 3 {
+            return PdfShadingResource::Unsupported(format!(
+                "pdf shading type {shading_type} is not supported"
+            ));
+        }
+        let Some(data) = crate::interp::parse_shading(self.document, dict, stream) else {
+            return PdfShadingResource::Unsupported(
+                "pdf shading dictionary could not be parsed".to_string(),
+            );
+        };
+        let Some(shading) = vm_shading_from_data(&data) else {
+            return PdfShadingResource::Unsupported(
+                "pdf shading geometry is not axial or radial".to_string(),
+            );
+        };
+        let id = self.next_shading_id;
+        self.next_shading_id = self.next_shading_id.saturating_add(1);
+        PdfShadingResource::Supported(PdfShadingDef { id, shading })
+    }
+
+    fn pattern_resource(&mut self, object: &Object) -> PdfPatternResource {
+        let object = deref(self.document, object);
+        let dict = match object {
+            Object::Dictionary(dict) => dict,
+            Object::Stream(stream) => &stream.dict,
+            _ => {
+                return PdfPatternResource::Unsupported(
+                    "pdf pattern resource is not a dictionary or stream".to_string(),
+                )
+            }
+        };
+        let pattern_type = dict
+            .get_deref(b"PatternType", self.document)
+            .ok()
+            .and_then(|value| value.as_i64().ok());
+        match pattern_type {
+            Some(1) => PdfPatternResource::Unsupported(
+                "pdf tiling pattern (PatternType 1) is not lowered".to_string(),
+            ),
+            Some(2) => {
+                let Ok(shading_object) = dict.get_deref(b"Shading", self.document) else {
+                    return PdfPatternResource::Unsupported(
+                        "pdf shading pattern has no Shading".to_string(),
+                    );
+                };
+                let shading = match self.shading_resource(shading_object) {
+                    PdfShadingResource::Supported(shading) => shading,
+                    PdfShadingResource::Unsupported(reason) => {
+                        return PdfPatternResource::Unsupported(reason)
+                    }
+                };
+                let matrix = dict
+                    .get_deref(b"Matrix", self.document)
+                    .ok()
+                    .and_then(|object| matrix_values(self.document, object))
+                    .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                PdfPatternResource::Shading(PdfShadingPattern { shading, matrix })
+            }
+            Some(other) => {
+                PdfPatternResource::Unsupported(format!("pdf pattern type {other} is not lowered"))
+            }
+            None => PdfPatternResource::Unsupported("pdf pattern has no PatternType".to_string()),
         }
     }
 

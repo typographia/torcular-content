@@ -8,6 +8,7 @@
 //! are parsed but not lowerable because the shared IR has no operator for
 //! them; those pages still lower with the other ExtGState fields applied.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -19,13 +20,14 @@ use torcular_syntax::{Document, ObjectId};
 use super::pdf_resources::{
     build_page_resources, build_page_resources_with_rasterizer, inline_image_spec,
     merged_page_resources, rasterizer_inline_image, resolve_inline_color_space, ExtGState,
-    PdfColorSpace, PdfForm, PdfResourceProvider,
+    PdfColorSpace, PdfForm, PdfPatternResource, PdfResourceProvider, PdfShadingResource,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
     blend_mode_code, compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec,
-    PageContent, VmMode,
+    PageContent, VmMode, VmShading,
 };
+use crate::Matrix;
 use torcular_display::ImageRasterizer;
 
 fn operand_number(operator: &str, operand: &Object) -> Result<f32, String> {
@@ -369,7 +371,10 @@ struct LowerState {
     text: TextState,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
-    space_stack: Vec<(PdfColorSpace, PdfColorSpace)>,
+    space_stack: Vec<(PdfColorSpace, PdfColorSpace, Matrix)>,
+    ctm: Matrix,
+    stream_ctm: Matrix,
+    shadings: BTreeMap<u32, VmShading>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     next_image_id: u32,
@@ -383,6 +388,9 @@ impl Default for LowerState {
             fill_space: PdfColorSpace::Gray,
             stroke_space: PdfColorSpace::Gray,
             space_stack: Vec::new(),
+            ctm: Matrix::IDENTITY,
+            stream_ctm: Matrix::IDENTITY,
+            shadings: BTreeMap::new(),
             fonts: Vec::new(),
             images: Vec::new(),
             next_image_id: 1,
@@ -400,6 +408,17 @@ impl LowerState {
             .color_space(name)
             .or_else(|| PdfColorSpace::from_name(name.as_bytes()))
             .ok_or_else(|| format!("pdf colour space resource {name:?} is not resolved"))
+    }
+
+    fn record_shading(&mut self, id: u32, shading: &VmShading) -> Result<(), String> {
+        if let Some(existing) = self.shadings.get(&id) {
+            if existing != shading {
+                return Err(format!("pdf shading id {id} is registered twice"));
+            }
+        } else {
+            self.shadings.insert(id, shading.clone());
+        }
+        Ok(())
     }
 }
 
@@ -568,22 +587,35 @@ where
     match operator {
         "q" => {
             exact(operator, &operation.operands, 0)?;
-            state
-                .space_stack
-                .push((state.fill_space.clone(), state.stroke_space.clone()));
+            state.space_stack.push((
+                state.fill_space.clone(),
+                state.stroke_space.clone(),
+                state.ctm,
+            ));
             out.push_str("gsave\n");
         }
         "Q" => {
             exact(operator, &operation.operands, 0)?;
-            if let Some((fill, stroke)) = state.space_stack.pop() {
+            if let Some((fill, stroke, ctm)) = state.space_stack.pop() {
                 state.fill_space = fill;
                 state.stroke_space = stroke;
+                state.ctm = ctm;
             }
             out.push_str("grestore\n");
         }
         "cm" => {
-            write_numbers(out, &exact(operator, &operation.operands, 6)?);
+            let values = exact(operator, &operation.operands, 6)?;
+            write_numbers(out, &values);
             out.push_str("concat\n");
+            let matrix = Matrix::new(
+                f64::from(values[0]),
+                f64::from(values[1]),
+                f64::from(values[2]),
+                f64::from(values[3]),
+                f64::from(values[4]),
+                f64::from(values[5]),
+            );
+            state.ctm = matrix.then(state.ctm);
         }
         "cs" => {
             let [value] = operation.operands.as_slice() else {
@@ -601,12 +633,72 @@ where
         }
         "sc" | "scn" | "SC" | "SCN" => {
             let stroke = operator.starts_with('S');
-            let values = numbers(operator, &operation.operands)?;
             let space = if stroke {
                 state.stroke_space.clone()
             } else {
                 state.fill_space.clone()
             };
+            if matches!(space, PdfColorSpace::Pattern { .. }) {
+                if matches!(operator, "sc" | "SC") {
+                    return Err(format!(
+                        "pdf operator {operator:?} cannot select a pattern; use scn/SCN"
+                    ));
+                }
+                let Some((name_object, components)) = operation.operands.split_last() else {
+                    return Err(format!(
+                        "pdf operator {operator:?} with a Pattern colour space expects a pattern name"
+                    ));
+                };
+                let Object::Name(name) = name_object else {
+                    return Err(format!(
+                        "pdf operator {operator:?} with a Pattern colour space expects a pattern name"
+                    ));
+                };
+                if !components.is_empty() {
+                    let _ = numbers(operator, components)?;
+                }
+                let name = std::str::from_utf8(name)
+                    .map_err(|_| "pdf pattern name is not UTF-8".to_string())?;
+                let pattern = provider
+                    .pattern(name)
+                    .ok_or_else(|| format!("pdf Pattern resource {name:?} is not resolved"))?;
+                match pattern {
+                    PdfPatternResource::Unsupported(reason) => {
+                        return Err(format!("pdf Pattern resource {name:?}: {reason}"));
+                    }
+                    PdfPatternResource::Shading(pattern) => {
+                        state.record_shading(pattern.shading.id, &pattern.shading.shading)?;
+                        let combined = Matrix::new(
+                            f64::from(pattern.matrix[0]),
+                            f64::from(pattern.matrix[1]),
+                            f64::from(pattern.matrix[2]),
+                            f64::from(pattern.matrix[3]),
+                            f64::from(pattern.matrix[4]),
+                            f64::from(pattern.matrix[5]),
+                        )
+                        .then(state.stream_ctm);
+                        write_numbers(
+                            out,
+                            &[
+                                pattern.shading.id as f32,
+                                combined.a as f32,
+                                combined.b as f32,
+                                combined.c as f32,
+                                combined.d as f32,
+                                combined.e as f32,
+                                combined.f as f32,
+                            ],
+                        );
+                        out.push_str(if stroke {
+                            "setstrokeshading\n"
+                        } else {
+                            "setfillshading\n"
+                        });
+                    }
+                }
+                return Ok(());
+            }
+            let values = numbers(operator, &operation.operands)?;
             let (base, components) = space.resolve(&values)?;
             if components.len() != base.components() {
                 return Err(format!(
@@ -649,6 +741,11 @@ where
             let gstate = provider
                 .ext_gstate(&name)
                 .ok_or_else(|| format!("pdf ExtGState resource {name:?} is not resolved"))?;
+            if gstate.unsupported_soft_mask {
+                return Err(format!(
+                    "pdf ExtGState resource {name:?} uses a soft mask, which the PS VM does not lower"
+                ));
+            }
             emit_ext_gstate(&gstate, out);
         }
         "w" => {
@@ -737,6 +834,25 @@ where
             exact(operator, &operation.operands, 0)?;
             out.push_str("eoclip\n");
         }
+        "sh" => {
+            let [value] = operation.operands.as_slice() else {
+                return Err("pdf operator \"sh\" expects a shading name".to_string());
+            };
+            let name = operand_name(operator, value)?;
+            match provider.shading(&name) {
+                Some(PdfShadingResource::Supported(shading)) => {
+                    state.record_shading(shading.id, &shading.shading)?;
+                    write_numbers(out, &[shading.id as f32]);
+                    out.push_str("showshading\n");
+                }
+                Some(PdfShadingResource::Unsupported(reason)) => {
+                    return Err(format!("pdf shading resource {name:?}: {reason}"));
+                }
+                None => {
+                    return Err(format!("pdf shading resource {name:?} is not resolved"));
+                }
+            }
+        }
         "BI" => {
             let [Object::Stream(stream)] = operation.operands.as_slice() else {
                 return Err("pdf inline image BI has no decoded stream".to_string());
@@ -781,14 +897,27 @@ fn lower_form(
         return Err("pdf Form XObject nesting is too deep".to_string());
     }
     state.form_depth += 1;
-    state
-        .space_stack
-        .push((state.fill_space.clone(), state.stroke_space.clone()));
+    let previous_stream_ctm = state.stream_ctm;
+    state.space_stack.push((
+        state.fill_space.clone(),
+        state.stroke_space.clone(),
+        state.ctm,
+    ));
     out.push_str("gsave\n");
     if let Some(matrix) = form.matrix {
         write_numbers(out, &matrix);
         out.push_str("concat\n");
+        state.ctm = Matrix::new(
+            f64::from(matrix[0]),
+            f64::from(matrix[1]),
+            f64::from(matrix[2]),
+            f64::from(matrix[3]),
+            f64::from(matrix[4]),
+            f64::from(matrix[5]),
+        )
+        .then(state.ctm);
     }
+    state.stream_ctm = state.ctm;
     if let Some([x0, y0, x1, y1]) = form.bbox {
         write_numbers(out, &[x0, y0, x1 - x0, y1 - y0]);
         out.push_str("rect clip newpath\n");
@@ -806,10 +935,12 @@ fn lower_form(
     };
     let result = lower_operations(&form.content, &form.resources, state, out, inline);
     out.push_str("grestore\n");
-    if let Some((fill, stroke)) = state.space_stack.pop() {
+    if let Some((fill, stroke, ctm)) = state.space_stack.pop() {
         state.fill_space = fill;
         state.stroke_space = stroke;
+        state.ctm = ctm;
     }
+    state.stream_ctm = previous_stream_ctm;
     state.form_depth -= 1;
     result
 }
@@ -845,6 +976,7 @@ struct LowerOutput {
     source: String,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
+    shadings: Vec<(u32, VmShading)>,
 }
 
 fn lower_full<P>(
@@ -856,7 +988,22 @@ fn lower_full<P>(
 where
     P: PdfResourceProvider + ?Sized,
 {
+    lower_full_with_ctm(data, provider, next_image_id, inline, Matrix::IDENTITY)
+}
+
+fn lower_full_with_ctm<P>(
+    data: &[u8],
+    provider: &P,
+    next_image_id: u32,
+    inline: Option<&InlineRaster<'_, '_>>,
+    ctm: Matrix,
+) -> Result<LowerOutput, String>
+where
+    P: PdfResourceProvider + ?Sized,
+{
     let mut state = LowerState::default();
+    state.ctm = ctm;
+    state.stream_ctm = ctm;
     state.next_image_id = next_image_id;
     let mut out = String::new();
     lower_operations(data, provider, &mut state, &mut out, inline)?;
@@ -864,6 +1011,7 @@ where
         source: out,
         fonts: state.fonts,
         images: state.images,
+        shadings: state.shadings.into_iter().collect(),
     })
 }
 
@@ -1009,14 +1157,29 @@ fn build_pdf_page_content(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
-    let lowered = lower_full(&content, &resources, next_image_id, inline_scope.as_ref())?;
+    let initial_matrix = Matrix::new(
+        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixA)),
+        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixB)),
+        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixC)),
+        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixD)),
+        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixE)),
+        f64::from(context.read(crate::ps_vm::ContextRegister::MatrixF)),
+    );
+    let lowered = lower_full_with_ctm(
+        &content,
+        &resources,
+        next_image_id,
+        inline_scope.as_ref(),
+        initial_matrix,
+    )?;
     images.extend(lowered.images);
     let tokens =
         parse_ps_program(&lowered.source).map_err(|error| format!("pdf-lowered PS: {error}"))?;
     Ok(
         PageContent::from_page_program(compile_program(&tokens), context, mode)
             .with_fonts(fonts)
-            .with_images(images),
+            .with_images(images)
+            .with_shadings(lowered.shadings),
     )
 }
 
