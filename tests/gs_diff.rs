@@ -15,6 +15,18 @@ fn gs_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+fn skip_gs_diff() -> bool {
+    std::env::var_os("TORCULAR_SKIP_GS_DIFF").is_some() || !gs_available()
+}
+
+fn parse_gs_value(line: &str) -> Option<f64> {
+    match line.trim() {
+        "true" => Some(1.0),
+        "false" => Some(0.0),
+        other => other.parse::<f64>().ok(),
+    }
+}
+
 fn gs_eval(source: &str) -> Option<f64> {
     let output = Command::new("gs")
         .args([
@@ -32,7 +44,32 @@ fn gs_eval(source: &str) -> Option<f64> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let line = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
-    line.trim().parse::<f64>().ok()
+    parse_gs_value(line)
+}
+
+fn gs_eval_many(cases: &[String]) -> Option<Vec<f64>> {
+    let mut source = String::new();
+    for case in cases {
+        source.push_str(case);
+        source.push_str(" ==\n");
+    }
+    source.push_str("quit\n");
+    let output = Command::new("gs")
+        .args(["-q", "-dNODISPLAY", "-dBATCH", "-dNOPAUSE", "-c", &source])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut values = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        values.push(parse_gs_value(line)?);
+    }
+    Some(values)
 }
 
 fn vm_eval(source: &str) -> Vec<f32> {
@@ -56,9 +93,42 @@ fn close(left: f64, right: f64) -> bool {
     (left - right).abs() <= 1e-4 * scale
 }
 
+fn compare_cases<S: AsRef<str>>(label: &str, cases: &[S]) {
+    if skip_gs_diff() {
+        return;
+    }
+    let cases: Vec<String> = cases
+        .iter()
+        .map(|source| source.as_ref().to_string())
+        .collect();
+    let expected = match gs_eval_many(&cases) {
+        Some(values) if values.len() == cases.len() => values,
+        _ => cases
+            .iter()
+            .map(|source| {
+                gs_eval(source)
+                    .unwrap_or_else(|| panic!("ghostscript rejected {label} case {source:?}"))
+            })
+            .collect(),
+    };
+    for (source, want) in cases.iter().zip(expected) {
+        let values = vm_eval(source);
+        assert_eq!(
+            values.len(),
+            1,
+            "vm should leave one value for {label} case {source:?}, got {values:?}"
+        );
+        let actual = f64::from(values[0]);
+        assert!(
+            close(actual, want),
+            "mismatch for {label} case {source:?}: vm={actual} gs={want}"
+        );
+    }
+}
+
 #[test]
 fn core_postscript_matches_ghostscript() {
-    if std::env::var_os("TORCULAR_SKIP_GS_DIFF").is_some() || !gs_available() {
+    if skip_gs_diff() {
         return;
     }
     let cases = [
@@ -100,20 +170,384 @@ fn core_postscript_matches_ghostscript() {
         "1 2 moveto currentpoint add",
         "3 setlinewidth gsave 9 setlinewidth grestore currentlinewidth",
     ];
-    for source in cases {
-        let Some(expected) = gs_eval(source) else {
-            panic!("ghostscript rejected {source:?}");
-        };
-        let values = vm_eval(source);
-        assert_eq!(
-            values.len(),
-            1,
-            "vm should leave one value for {source:?}, got {values:?}"
-        );
-        let actual = f64::from(values[0]);
-        assert!(
-            close(actual, expected),
-            "mismatch for {source:?}: vm={actual} gs={expected}"
-        );
+    compare_cases("core", &cases);
+}
+
+#[test]
+fn numeric_edge_cases_match_ghostscript() {
+    if skip_gs_diff() {
+        return;
     }
+    let cases = [
+        "-5 neg",
+        "-7 abs",
+        "7 3 idiv",
+        "7 -3 idiv",
+        "-7 3 idiv",
+        "-7 -3 idiv",
+        "7 3 mod",
+        "7 -3 mod",
+        "-7 3 mod",
+        "-7 -3 mod",
+        "2 -2 exp",
+        "9 0.5 exp",
+        "0 3 exp",
+        "-2 3 exp",
+        "0 sqrt",
+        "0.25 sqrt",
+        "2 sqrt",
+        "45 sin",
+        "60 cos",
+        "180 sin",
+        "180 cos",
+        "1 ln",
+        "2 ln",
+        "10 log",
+        "100 log",
+        "2.5 floor",
+        "-2.5 floor",
+        "2.5 ceiling",
+        "-2.5 ceiling",
+        "2.9 truncate",
+        "-2.9 truncate",
+        "0.5 round",
+        "2.5 round",
+        "3.5 round",
+        "1 1 atan",
+        "1 -1 atan",
+        "-1 1 atan",
+        "-1 -1 atan",
+        "1 0 atan",
+        "0 1 atan",
+        "3.9 cvi",
+        "-3.9 cvi",
+        "0.5 cvi",
+        "4 cvr",
+        "-2 cvr",
+        "5 5 eq",
+        "5 4 ne",
+        "5 4 gt",
+        "3 3 ge",
+        "1 2 lt",
+        "3 4 le",
+        "5 3 and",
+        "5 2 or",
+        "1 4 bitshift",
+        "16 -2 bitshift",
+        "-8 1 bitshift",
+        "5 not",
+        "-1 not",
+        "true false and",
+        "false true or",
+    ];
+    compare_cases("numeric", &cases);
+}
+
+#[test]
+fn strings_arrays_and_dictionaries_match_ghostscript() {
+    if skip_gs_diff() {
+        return;
+    }
+    let cases = [
+        "() length",
+        "(abc) length",
+        "(abc) 0 get",
+        "(abc) 2 get",
+        "(abc) dup 1 90 put 1 get",
+        "0 (abc) {add} forall",
+        "0 (xyz) {add} forall",
+        "/abcdef length",
+        "[1 2 3] length",
+        "[1 2 3] 0 get",
+        "[1 2 3] 2 get",
+        "[1 2 3] dup 1 9 put 1 get",
+        "3 array length",
+        "3 array dup 1 7 put 1 get",
+        "5 array dup 4 11 put 4 get",
+        "0 [1 2 3] {add} forall",
+        "<< /a 1 /b 2 >> length",
+        "<< /a 1 /b 2 >> /a get",
+        "<< /a 1 /b 2 >> /b get",
+        "<< /a 1 /b 2 >> /a known",
+        "<< /a 1 /b 2 >> /c known",
+        "1 dict dup /a 5 put /a get",
+        "1 dict dup /a 5 put length",
+        "1 dict dup /a 1 put dup /b 2 put length",
+        "1 dict dup /a 5 put dup /a undef /a known",
+        "1 dict dup /a 5 put dup /a undef length",
+        "0 << /a 1 /b 2 >> {exch pop add} forall",
+        "2 dict begin /x 5 def currentdict /x get end",
+        "2 dict begin /x 5 def x end",
+        "1 dict begin /x 1 def /x where {pop 1}{0}ifelse end",
+        "/missing where {pop 1}{0}ifelse",
+        "1 dict begin countdictstack end countdictstack sub",
+    ];
+    compare_cases("strings-arrays-dicts", &cases);
+}
+
+#[test]
+fn control_stack_loops_and_save_restore_match_ghostscript() {
+    if skip_gs_diff() {
+        return;
+    }
+    let cases = [
+        "true {10}{20} ifelse",
+        "false {10}{20} ifelse",
+        "1 1 eq {10}{20} ifelse",
+        "1 2 lt {10}{20} ifelse",
+        "true {7} if",
+        "false {999} if 5",
+        "{2 3 add} exec",
+        "{2 3 add} bind exec",
+        "7 3 {3 add} repeat",
+        "7 0 {1 add} repeat",
+        "0 5 -2 1 {add} for",
+        "0 0 0.5 1 {add} for",
+        "0 1 1 3 {add} for",
+        "0 /i 0 def {i 4 ge {exit} if i add /i i 1 add def} loop",
+        "0 [1 2 3] {add} forall",
+        "0 << /a 1 /b 2 >> {exch pop add} forall",
+        "1 2 3 count add add add",
+        "1 2 mark 3 4 counttomark /n exch def cleartomark add n add",
+        "1 2 3 4 2 copy add add add add add",
+        "1 2 3 2 index add add add",
+        "1 2 3 3 1 roll sub sub",
+        "1 2 3 3 -1 roll sub sub",
+        "1 2 3 3 2 roll sub sub",
+        "1 2 3 3 3 roll sub sub",
+        "{1 2 add pop} stopped",
+        "{badname pop} stopped",
+        "/x 1 def save /s exch def /x 2 def s restore x",
+        "/x 1 def save /a exch def /x 2 def save /b exch def /x 3 def b restore a restore x",
+        "/a [1 2] def save /s exch def a 0 9 put s restore a 0 get",
+        "/a [1 2 3] def save /s1 exch def a 0 9 put save /s2 exch def a 1 8 put s1 restore a 0 get a 1 get add a 2 get add",
+        "/d 1 dict def d /k 1 put save /s exch def d /k 9 put s restore d /k get",
+        "/x 1 def save /s exch def 2 dict begin /y 3 def end s restore x",
+    ];
+    compare_cases("control-stack-save", &cases);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut value = self.0;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        self.0 = value;
+        value
+    }
+
+    fn pick(&mut self, count: usize) -> usize {
+        (self.next() % count as u64) as usize
+    }
+}
+
+const INT_LEAVES: &[&str] = &["-7", "-3", "-1", "0", "1", "2", "3", "4", "5", "8", "12"];
+const REAL_LEAVES: &[&str] = &[
+    "-3.5", "-1.25", "-0.5", "0", "0.25", "0.5", "1", "2", "3.5", "7", "12",
+];
+const NONZERO_LEAVES: &[&str] = &["-4", "-3", "-2", "-1", "1", "2", "3", "4"];
+const NONZERO_REALS: &[&str] = &["-4", "-2", "-0.5", "0.5", "2", "4"];
+const POSITIVE_REALS: &[&str] = &["0.25", "1", "2", "4", "9", "10"];
+const ANGLES: &[&str] = &[
+    "-180", "-90", "-60", "-45", "-30", "0", "30", "45", "60", "90", "180",
+];
+const EXP_PAIRS: &[&str] = &[
+    "2 0.5", "4 0.5", "9 0.5", "2 3", "-2 3", "1.5 2", "0 3", "3 0",
+];
+const ATAN_PAIRS: &[&str] = &[
+    "1 1", "1 -1", "-1 1", "-1 -1", "1 0", "0 1", "-2 3", "5 2", "0.5 -2",
+];
+
+fn gen_int_expr(rng: &mut Rng, depth: u32) -> String {
+    if depth == 0 || rng.pick(5) == 0 {
+        return INT_LEAVES[rng.pick(INT_LEAVES.len())].to_string();
+    }
+    match rng.pick(10) {
+        0..=2 => {
+            let left = gen_int_expr(rng, depth - 1);
+            let right = gen_int_expr(rng, depth - 1);
+            let op = ["add", "sub", "mul"][rng.pick(3)];
+            format!("{left} {right} {op}")
+        }
+        3 | 4 => {
+            let left = gen_int_expr(rng, depth - 1);
+            let right = NONZERO_LEAVES[rng.pick(NONZERO_LEAVES.len())];
+            let op = if rng.pick(2) == 0 { "idiv" } else { "mod" };
+            format!("{left} {right} {op}")
+        }
+        5 => {
+            let left = gen_int_expr(rng, depth - 1);
+            let shift = rng.pick(7) as i32 - 3;
+            format!("{left} {shift} bitshift")
+        }
+        6 => {
+            let left = gen_int_expr(rng, depth - 1);
+            let right = gen_int_expr(rng, depth - 1);
+            let op = if rng.pick(2) == 0 { "and" } else { "or" };
+            format!("{left} {right} {op}")
+        }
+        7 => {
+            let value = gen_int_expr(rng, depth - 1);
+            format!("{value} neg")
+        }
+        8 => {
+            let value = gen_int_expr(rng, depth - 1);
+            format!("{value} abs")
+        }
+        _ => {
+            let value = gen_int_expr(rng, depth - 1);
+            format!("{value} not")
+        }
+    }
+}
+
+fn gen_real_expr(rng: &mut Rng, depth: u32) -> String {
+    if depth == 0 || rng.pick(5) == 0 {
+        return REAL_LEAVES[rng.pick(REAL_LEAVES.len())].to_string();
+    }
+    match rng.pick(15) {
+        0..=2 => {
+            let left = gen_real_expr(rng, depth - 1);
+            let right = gen_real_expr(rng, depth - 1);
+            let op = ["add", "sub", "mul"][rng.pick(3)];
+            format!("{left} {right} {op}")
+        }
+        3 => {
+            let left = gen_real_expr(rng, depth - 1);
+            let right = NONZERO_REALS[rng.pick(NONZERO_REALS.len())];
+            format!("{left} {right} div")
+        }
+        4 => {
+            let pair = EXP_PAIRS[rng.pick(EXP_PAIRS.len())];
+            format!("{pair} exp")
+        }
+        5 => {
+            let value = gen_real_expr(rng, depth - 1);
+            format!("{value} neg")
+        }
+        6 => {
+            let value = gen_real_expr(rng, depth - 1);
+            format!("{value} abs")
+        }
+        7 => {
+            let value = gen_real_expr(rng, depth - 1);
+            format!("{value} floor")
+        }
+        8 => {
+            let value = gen_real_expr(rng, depth - 1);
+            format!("{value} ceiling")
+        }
+        9 => {
+            let value = gen_real_expr(rng, depth - 1);
+            format!("{value} truncate")
+        }
+        10 | 11 => {
+            let base = POSITIVE_REALS[rng.pick(POSITIVE_REALS.len())];
+            let op = ["sqrt", "ln", "log"][rng.pick(3)];
+            format!("{base} {op}")
+        }
+        12 | 13 => {
+            let angle = ANGLES[rng.pick(ANGLES.len())];
+            let op = if rng.pick(2) == 0 { "sin" } else { "cos" };
+            format!("{angle} {op}")
+        }
+        _ => {
+            if rng.pick(2) == 0 {
+                let pair = ATAN_PAIRS[rng.pick(ATAN_PAIRS.len())];
+                format!("{pair} atan")
+            } else {
+                let values = ["0.5", "1.5", "2.5", "3.25", "4.75"];
+                let value = values[rng.pick(values.len())];
+                format!("{value} round")
+            }
+        }
+    }
+}
+
+fn gen_conditional(rng: &mut Rng) -> String {
+    let left = REAL_LEAVES[rng.pick(REAL_LEAVES.len())];
+    let right = REAL_LEAVES[rng.pick(REAL_LEAVES.len())];
+    let op = ["eq", "ne", "gt", "ge", "lt", "le"][rng.pick(6)];
+    let then_branch = gen_real_expr(rng, 1);
+    let else_branch = gen_real_expr(rng, 1);
+    format!("{left} {right} {op} {{{then_branch}}} {{{else_branch}}} ifelse")
+}
+
+#[test]
+fn randomized_expressions_match_ghostscript() {
+    if skip_gs_diff() {
+        return;
+    }
+    let mut rng = Rng(0x5eed_cafe_2026);
+    let mut cases = Vec::new();
+    for _ in 0..20 {
+        cases.push(gen_int_expr(&mut rng, 2));
+    }
+    for _ in 0..20 {
+        cases.push(gen_real_expr(&mut rng, 2));
+    }
+    for _ in 0..20 {
+        cases.push(gen_conditional(&mut rng));
+    }
+    assert_eq!(cases.len(), 60);
+    compare_cases("random", &cases);
+}
+
+#[test]
+#[ignore = "VM f32::round rounds negative halves away from zero; Ghostscript 10.06 uses floor(x+0.5): -2.5 round is -3 vs -2"]
+fn known_gap_negative_half_round_matches_ghostscript() {
+    compare_cases(
+        "known-gap-round",
+        &["-0.5 round", "-1.5 round", "-2.5 round", "-3.5 round"],
+    );
+}
+
+#[test]
+#[ignore = "VM maxlength reports the current entry count; Ghostscript reports the dictionary capacity (3 dict maxlength is 0 vs 3)"]
+fn known_gap_dict_maxlength_matches_ghostscript() {
+    compare_cases(
+        "known-gap-maxlength",
+        &["3 dict maxlength", "1 dict maxlength"],
+    );
+}
+
+#[test]
+#[ignore = "VM exit only unwinds loop frames; Ghostscript exits for/forall loops too (ExitOutsideLoop vs 3 and 2)"]
+fn known_gap_exit_in_for_and_forall_matches_ghostscript() {
+    compare_cases(
+        "known-gap-exit",
+        &[
+            "0 1 1 5 {dup 3 eq {exit} if add} for",
+            "0 [1 2 3] {dup 2 eq {exit} if add} forall",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "VM arithmetic/domain errors return values/clamps instead of raising; Ghostscript stopped returns true for div/mod/idiv/sqrt/ln/atan errors"]
+fn known_gap_domain_errors_match_ghostscript() {
+    compare_cases(
+        "known-gap-domain",
+        &[
+            "{1 0 div pop} stopped",
+            "{1 0 mod pop} stopped",
+            "{1 0 idiv pop} stopped",
+            "{-1 sqrt pop} stopped",
+            "{-1 ln pop} stopped",
+            "{0 0 atan pop} stopped",
+            "{7 -2 {pop 1} repeat pop} stopped",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "known reference discrepancy: Ghostscript 10.06 keeps string put across save/restore (90); VM restores it (97) as its save-restore test expects"]
+fn known_gap_string_save_restore_matches_ghostscript() {
+    compare_cases(
+        "known-gap-string-save",
+        &["/a (ab) def save /s exch def a 0 90 put s restore a 0 get"],
+    );
 }
