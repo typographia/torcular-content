@@ -39,13 +39,9 @@ fn blend_mode_name(mode: torcular_display::BlendMode) -> Vec<u8> {
     name.to_vec()
 }
 
-fn generated_resources(
-    form: &FormData,
-    next_font_id: &mut u32,
-    fonts: &mut Vec<(u32, FontMetrics)>,
-) -> Result<ResourceMaps, String> {
+fn legacy_extgstate_resources(scope: &crate::interp::ResourceMaps) -> ResourceMaps {
     let mut resources = ResourceMaps::default();
-    for (name, state) in form.resources.extgstates.iter() {
+    for (name, state) in scope.extgstates.iter() {
         resources.ext_gstates.insert(
             name.clone(),
             ExtGState {
@@ -56,17 +52,81 @@ fn generated_resources(
             },
         );
     }
-    for (name, font) in form.resources.fonts.iter() {
-        if font.type3 {
-            return Err(
-                "pdf generated annotation appearance uses an unsupported Type3 font".to_string(),
-            );
+    resources
+}
+
+fn legacy_type3_font(
+    font: &crate::Font,
+    next_font_id: &mut u32,
+    fonts: &mut Vec<(u32, FontMetrics)>,
+    depth: u8,
+) -> Result<PdfType3Font, String> {
+    if depth > 4 {
+        return Err("pdf generated annotation Type3 font nesting is too deep".to_string());
+    }
+    let mut charprocs = BTreeMap::new();
+    for (code, name) in font.type3_encoding.iter().enumerate() {
+        if name.is_empty() {
+            continue;
         }
+        if let Some(data) = font.type3_charprocs.get(name) {
+            charprocs.insert(code as u32, data.as_slice().to_vec());
+        }
+    }
+    let resources = match font.type3_scope.get() {
+        Some(scope) => Some(legacy_scope_resources(
+            scope,
+            next_font_id,
+            fonts,
+            depth + 1,
+        )?),
+        None => None,
+    };
+    Ok(PdfType3Font {
+        font_matrix: font.font_matrix.map(|value| value as f32),
+        charprocs,
+        resources,
+        raw_resources: None,
+    })
+}
+
+fn legacy_scope_resources(
+    scope: &crate::interp::ResourceMaps,
+    next_font_id: &mut u32,
+    fonts: &mut Vec<(u32, FontMetrics)>,
+    depth: u8,
+) -> Result<ResourceMaps, String> {
+    let mut resources = legacy_extgstate_resources(scope);
+    for (name, font) in scope.fonts.iter() {
         let id = *next_font_id;
         *next_font_id = next_font_id.saturating_add(1);
         let metrics = font_metrics(font);
         resources.fonts.insert(name.clone(), (id, metrics.clone()));
         fonts.push((id, metrics));
+        if font.type3 {
+            let info = legacy_type3_font(font, next_font_id, fonts, depth)?;
+            resources.type3_fonts.insert(id, info);
+        }
+    }
+    Ok(resources)
+}
+
+fn generated_resources(
+    form: &FormData,
+    next_font_id: &mut u32,
+    fonts: &mut Vec<(u32, FontMetrics)>,
+) -> Result<ResourceMaps, String> {
+    let mut resources = legacy_extgstate_resources(&form.resources);
+    for (name, font) in form.resources.fonts.iter() {
+        let id = *next_font_id;
+        *next_font_id = next_font_id.saturating_add(1);
+        let metrics = font_metrics(font);
+        resources.fonts.insert(name.clone(), (id, metrics.clone()));
+        fonts.push((id, metrics));
+        if font.type3 {
+            let info = legacy_type3_font(font, next_font_id, fonts, 0)?;
+            resources.type3_fonts.insert(id, info);
+        }
     }
     Ok(resources)
 }

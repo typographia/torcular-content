@@ -1089,3 +1089,76 @@ fn generated_vector_annotations_lower_as_appearances() {
         "{names:?}"
     );
 }
+
+#[test]
+fn annotation_generated_free_text_uses_type3_font() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let charproc_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"1000 0 d0 0 0 1000 1000 re f".to_vec(),
+    ));
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+        "FontMatrix" => vec![
+            Object::Real(0.001),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(0.001),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ],
+        "CharProcs" => dictionary! {
+            "A" => Object::Reference(charproc_id),
+        },
+        "Encoding" => dictionary! {
+            "Differences" => vec![Object::Integer(65), Object::Name("A".as_bytes().to_vec().into())],
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![1000.into()],
+    });
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "FreeText",
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "Contents" => Object::string_literal("A"),
+        "DA" => Object::string_literal("/F3 12 Tf 0 g"),
+        "F" => 4,
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => dictionary! {
+            "DR" => dictionary! {
+                "Font" => dictionary! {
+                    "F3" => Object::Reference(font_id),
+                },
+            },
+        },
+    });
+    document.trailer.set("Root", catalog_id);
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    assert!(!commands_named(&vm, "fill").is_empty(), "{names:?}");
+    assert!(!commands_named(&vm, "concat").is_empty(), "{names:?}");
+}
