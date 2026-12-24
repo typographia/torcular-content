@@ -1514,6 +1514,8 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
                     HostCommandOpcode::Fill
                     | HostCommandOpcode::Eofill
                     | HostCommandOpcode::Stroke
+                    | HostCommandOpcode::FillStroke
+                    | HostCommandOpcode::EofillStroke
                     | HostCommandOpcode::Clip
                     | HostCommandOpcode::Eoclip
                     | HostCommandOpcode::ShowText
@@ -1549,12 +1551,6 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
                     HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
                         return Err(
                             "soft masks inside a tiling pattern cell are not supported".to_string()
-                        );
-                    }
-                    HostCommandOpcode::FillStroke | HostCommandOpcode::EofillStroke => {
-                        return Err(
-                            "fill+stroke paths inside a tiling pattern cell are not supported"
-                                .to_string(),
                         );
                     }
                     HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
@@ -1729,6 +1725,8 @@ impl LowerState {
                         HostCommandOpcode::Fill
                         | HostCommandOpcode::Eofill
                         | HostCommandOpcode::Stroke
+                        | HostCommandOpcode::FillStroke
+                        | HostCommandOpcode::EofillStroke
                         | HostCommandOpcode::Clip
                         | HostCommandOpcode::Eoclip
                         | HostCommandOpcode::ShowText
@@ -1766,12 +1764,6 @@ impl LowerState {
                         }
                         HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
                             return Err("nested soft masks are not supported".to_string());
-                        }
-                        HostCommandOpcode::FillStroke | HostCommandOpcode::EofillStroke => {
-                            return Err(
-                                "fill+stroke paths inside a soft mask group are not supported"
-                                    .to_string(),
-                            );
                         }
                         HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                             return Err(

@@ -690,3 +690,27 @@ fn vm_tiling_pattern_step_capture_handles_empty_and_unsupported_cells() {
         "{error}"
     );
 }
+
+#[test]
+fn tiling_pattern_cells_allow_combined_fill_and_stroke() {
+    let pattern = tiling_pattern_stream(1, b"1 0 0 RG 0 0 10 10 re B".to_vec(), None, None);
+    let resources = dictionary! {
+        "Pattern" => dictionary! { "P" => pattern },
+    };
+    let (document, page_id) =
+        pattern_page_document(b"/Pattern cs /P scn 0 0 10 10 re f".to_vec(), resources);
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.patterns().len(), 1);
+    let pattern = &content.patterns()[0].1;
+    let combined = pattern
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::FillStroke as u16)
+        .expect("combined fill+stroke command");
+    assert!(combined.style.is_some());
+    assert_eq!(combined.args, [0.0; 8]);
+    assert!(vm
+        .host_commands()
+        .iter()
+        .any(|command| { command.opcode_name() == Some("set_fill_pattern") }));
+}

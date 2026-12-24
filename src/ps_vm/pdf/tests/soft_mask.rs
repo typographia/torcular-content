@@ -538,3 +538,38 @@ fn pdf_soft_mask_uses_own_form_resources_and_rejects_group_shadings() {
     .expect_err("shading inside mask group must reject");
     assert!(error.contains("soft mask group"), "{error}");
 }
+
+#[test]
+fn soft_mask_groups_allow_combined_fill_and_stroke() {
+    let form = mask_form(
+        b"1 0 0 RG 0 0 100 100 re B".to_vec(),
+        [0.0, 0.0, 100.0, 100.0],
+        None,
+        None,
+        None,
+    );
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! {
+                "SMask" => soft_mask_dict(form, false, None, None),
+            },
+        },
+    };
+    let (document, page_id) =
+        soft_mask_page_document(b"/GS1 gs 0 0 100 100 re f".to_vec(), resources);
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.soft_masks().len(), 1);
+    let mask = &content.soft_masks()[0].1;
+    let combined = mask
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::FillStroke as u16)
+        .expect("combined fill+stroke command");
+    let style = combined.style.as_ref().expect("combined style");
+    assert_eq!(style.fill[0..4], [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(style.stroke[0..4], [1.0, 0.0, 0.0, 3.0]);
+    assert!(vm
+        .host_commands()
+        .iter()
+        .any(|command| command.opcode_name() == Some("set_soft_mask")));
+}
