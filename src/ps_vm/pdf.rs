@@ -1264,6 +1264,20 @@ where
             exact(operator, &operation.operands, 0)?;
             out.push_str("closepath eofillstroke\n");
         }
+        "BMC" => {
+            if operation.operands.len() != 1 {
+                return Err(format!(
+                    "pdf operator {operator:?} expects 1 operand, got {}",
+                    operation.operands.len()
+                ));
+            }
+            if operation.operands[0].as_name().is_err() {
+                return Err(format!("pdf operator {operator:?} expects a name tag"));
+            }
+        }
+        "EMC" => {
+            exact(operator, &operation.operands, 0)?;
+        }
         "W" => {
             exact(operator, &operation.operands, 0)?;
             out.push_str("clip\n");

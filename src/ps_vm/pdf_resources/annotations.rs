@@ -7,7 +7,7 @@ use torcular_syntax::lopdf::{Dictionary, Object, Stream};
 use torcular_syntax::{Document, ObjectId};
 
 use super::super::annotations::{
-    annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
+    annotation_acroform, annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
     annotation_need_appearances, annotation_needs_generated_appearance,
     annotation_normal_appearance_stream, annotation_rect, annotation_stream_matrix, page_rotation,
     transform_annotation_bbox,
@@ -39,7 +39,11 @@ fn blend_mode_name(mode: torcular_display::BlendMode) -> Vec<u8> {
     name.to_vec()
 }
 
-fn generated_resources(form: &FormData) -> ResourceMaps {
+fn generated_resources(
+    form: &FormData,
+    next_font_id: &mut u32,
+    fonts: &mut Vec<(u32, FontMetrics)>,
+) -> Result<ResourceMaps, String> {
     let mut resources = ResourceMaps::default();
     for (name, state) in form.resources.extgstates.iter() {
         resources.ext_gstates.insert(
@@ -52,7 +56,19 @@ fn generated_resources(form: &FormData) -> ResourceMaps {
             },
         );
     }
-    resources
+    for (name, font) in form.resources.fonts.iter() {
+        if font.type3 {
+            return Err(
+                "pdf generated annotation appearance uses an unsupported Type3 font".to_string(),
+            );
+        }
+        let id = *next_font_id;
+        *next_font_id = next_font_id.saturating_add(1);
+        let metrics = font_metrics(font);
+        resources.fonts.insert(name.clone(), (id, metrics.clone()));
+        fonts.push((id, metrics));
+    }
+    Ok(resources)
 }
 
 fn appearance_placement(
@@ -111,6 +127,7 @@ fn appearance_placement(
 
 fn appearance_from_generated(
     form: FormData,
+    resources: ResourceMaps,
     bbox: Rect,
     rect: Rect,
     flags: i64,
@@ -139,7 +156,7 @@ fn appearance_from_generated(
         form: PdfForm {
             content: form.content.as_ref().clone(),
             matrix: Some(matrix),
-            resources: generated_resources(&form),
+            resources,
             bbox: Some([min_x, min_y, max_x, max_y]),
             raw_resources: None,
         },
@@ -209,41 +226,66 @@ impl<'a, 'r> Builder<'a, 'r> {
             let Some(rect) = annotation_rect(document, annotation) else {
                 continue;
             };
+            let subtype = annotation_subtype(annotation);
+            let generated_rect = if subtype == Some(b"Text".as_slice()) {
+                Rect::new(
+                    rect.left,
+                    rect.bottom,
+                    rect.left + 20_000_000,
+                    rect.bottom + 20_000_000,
+                )
+            } else {
+                rect
+            };
+            let acroform = annotation_acroform(document);
+            let search = FontSearch::default();
             if need_appearances && annotation_has_generated_widget(document, annotation) {
-                return Err(
-                    "pdf annotation needs a generated appearance under /NeedAppearances"
-                        .to_string(),
-                );
+                if let Some((form, bbox)) = crate::interp::generated_annotation_appearance(
+                    document,
+                    annotation,
+                    generated_rect,
+                    acroform.as_ref(),
+                    &search,
+                ) {
+                    let resources =
+                        generated_resources(&form, &mut self.next_font_id, &mut self.fonts)?;
+                    out.push(appearance_from_generated(
+                        form,
+                        resources,
+                        bbox,
+                        generated_rect,
+                        flags,
+                        rotation,
+                    ));
+                    continue;
+                }
             }
             let Some(stream) = annotation_normal_appearance_stream(document, annotation) else {
                 if annotation_needs_generated_appearance(document, annotation) {
-                    let subtype = annotation_subtype(annotation);
-                    if annotation_has_generated_widget(document, annotation)
-                        || subtype == Some(b"FreeText".as_slice())
-                    {
-                        return Err("pdf annotation needs a generated appearance".to_string());
-                    }
-                    let generated_rect = if subtype == Some(b"Text".as_slice()) {
-                        Rect::new(
-                            rect.left,
-                            rect.bottom,
-                            rect.left + 20_000_000,
-                            rect.bottom + 20_000_000,
-                        )
-                    } else {
-                        rect
-                    };
-                    let Some((form, bbox)) = crate::interp::generated_shape_appearance(
+                    let generated = crate::interp::generated_annotation_appearance(
                         document,
                         annotation,
                         generated_rect,
-                        None,
-                        &FontSearch::default(),
-                    ) else {
+                        acroform.as_ref(),
+                        &search,
+                    )
+                    .or_else(|| {
+                        crate::interp::generated_shape_appearance_from_page_fonts(
+                            document,
+                            annotation,
+                            generated_rect,
+                            &self.page_legacy_fonts,
+                            &search,
+                        )
+                    });
+                    let Some((form, bbox)) = generated else {
                         return Err("pdf annotation needs a generated appearance".to_string());
                     };
+                    let resources =
+                        generated_resources(&form, &mut self.next_font_id, &mut self.fonts)?;
                     out.push(appearance_from_generated(
                         form,
+                        resources,
                         bbox,
                         generated_rect,
                         flags,

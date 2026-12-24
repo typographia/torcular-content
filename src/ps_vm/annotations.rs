@@ -32,6 +32,14 @@ pub(crate) fn find_font_dict<'a>(
     None
 }
 
+pub(crate) fn annotation_acroform(document: &Document) -> Option<Dictionary> {
+    document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get_deref(b"AcroForm", document).ok())
+        .and_then(|object| object.as_dict().ok().cloned())
+}
+
 pub(crate) fn annotation_need_appearances(document: &Document) -> bool {
     document
         .catalog()

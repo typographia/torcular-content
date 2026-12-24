@@ -26,6 +26,7 @@ use torcular_syntax::{Dictionary, Document, Object, ObjectId, PdfName};
 
 use crate::font::Font;
 use crate::to_micro;
+
 use crate::{
     clamp_i32, column_length, is_rtl_char, round_to_i64, ContentInterpreter, GlyphInput,
     GlyphMetrics, Matrix, TextState,
@@ -1068,7 +1069,7 @@ pub struct Interpreter {
 }
 
 mod api;
-mod appearance;
+pub(crate) mod appearance;
 mod color;
 mod ops;
 mod resources;

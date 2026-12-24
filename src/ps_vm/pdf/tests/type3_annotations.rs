@@ -458,13 +458,14 @@ fn annotation_unsupported_appearance_resource_rejects_page() {
 }
 
 #[test]
-fn annotation_missing_appearance_needing_generation_rejects_page() {
+fn annotation_missing_free_text_appearance_generates_text() {
     let mut document = Document::with_version("1.7");
     let pages_id = document.new_object_id();
     let annot_id = document.add_object(dictionary! {
         "Type" => "Annot",
         "Subtype" => "FreeText",
         "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "Contents" => Object::string_literal("Free text note"),
         "F" => 4,
     });
     let content_id = document.add_object(Stream::new(
@@ -492,14 +493,137 @@ fn annotation_missing_appearance_needing_generation_rejects_page() {
         "Pages" => pages_id,
     });
     document.trailer.set("Root", catalog_id);
-    let error = pdf_page_content(
-        &document,
-        page_id,
-        ContextRegisters::default(),
-        VmMode::PostScript,
-    )
-    .expect_err("generated appearance must reject the page");
-    assert!(error.contains("generated appearance"), "{error}");
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    assert!(!commands_named(&vm, "show_text").is_empty(), "{names:?}");
+    assert!(!commands_named(&vm, "fill").is_empty(), "{names:?}");
+}
+
+#[test]
+fn annotation_missing_widget_appearance_generates_text_and_border() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::string_literal("Name"),
+        "V" => Object::string_literal("Hello field"),
+        "DA" => Object::string_literal("/Helv 12 Tf 0 g"),
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "F" => 4,
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => dictionary! {
+            "DR" => dictionary! {
+                "Font" => dictionary! {
+                    "Helv" => dictionary! {
+                        "Type" => "Font",
+                        "Subtype" => "Type1",
+                        "BaseFont" => "Helvetica",
+                    },
+                },
+            },
+        },
+    });
+    document.trailer.set("Root", catalog_id);
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    assert!(!commands_named(&vm, "show_text").is_empty(), "{names:?}");
+    assert!(
+        !vm.fonts.is_empty(),
+        "generated widget registers its /DA font"
+    );
+}
+
+#[test]
+fn annotation_widget_with_need_appearances_generates_over_stored_appearance() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let stored_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        },
+        b"0 1 0 rg 0 0 100 100 re f".to_vec(),
+    ));
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::string_literal("Name"),
+        "V" => Object::string_literal("Generated"),
+        "DA" => Object::string_literal("/Helv 12 Tf 0 g"),
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
+        "F" => 4,
+        "AP" => dictionary! {
+            "N" => Object::Reference(stored_id),
+        },
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => dictionary! {
+            "NeedAppearances" => true,
+            "DR" => dictionary! {
+                "Font" => dictionary! {
+                    "Helv" => dictionary! {
+                        "Type" => "Font",
+                        "Subtype" => "Type1",
+                        "BaseFont" => "Helvetica",
+                    },
+                },
+            },
+        },
+    });
+    document.trailer.set("Root", catalog_id);
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    assert!(!commands_named(&vm, "show_text").is_empty(), "{names:?}");
+    let stored_green = commands_named(&vm, "set_fill_color")
+        .iter()
+        .any(|command| command.args[..4] == [COLOR_SPACE_RGB, 0.0, 1.0, 0.0]);
+    assert!(
+        !stored_green,
+        "NeedAppearances regenerates the widget instead of using stored /AP"
+    );
 }
 
 #[test]

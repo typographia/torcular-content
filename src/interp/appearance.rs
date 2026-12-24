@@ -224,6 +224,24 @@ pub(crate) fn generated_text_note_appearance(
     ))
 }
 
+pub(crate) type PageFontMap = BTreeMap<Vec<u8>, Font>;
+
+pub(crate) trait GeneratedFontSource {
+    fn generated_font(&self, name: &[u8]) -> Option<Arc<Font>>;
+}
+
+impl GeneratedFontSource for BTreeMap<Vec<u8>, Arc<Font>> {
+    fn generated_font(&self, name: &[u8]) -> Option<Arc<Font>> {
+        self.get(name).cloned()
+    }
+}
+
+impl GeneratedFontSource for BTreeMap<Vec<u8>, Font> {
+    fn generated_font(&self, name: &[u8]) -> Option<Arc<Font>> {
+        self.get(name).map(|font| Arc::new(font.clone()))
+    }
+}
+
 pub(crate) fn generated_shape_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
@@ -243,6 +261,23 @@ pub(crate) fn generated_shape_appearance(
             generated_markup_appearance(doc, annotation, rect)
         }
         _ => generated_box_appearance(doc, annotation, rect),
+    }
+}
+
+pub(crate) fn generated_shape_appearance_from_page_fonts(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    fonts: &BTreeMap<Vec<u8>, Font>,
+    search: &crate::substitute::FontSearch,
+) -> Option<(FormData, Rect)> {
+    let subtype = annotation
+        .get_opt(b"Subtype")
+        .and_then(|object| object.as_name().ok())?;
+    if subtype == b"FreeText" {
+        generated_free_text_appearance(doc, annotation, rect, fonts, search)
+    } else {
+        generated_shape_appearance(doc, annotation, rect, None, search)
     }
 }
 
@@ -622,15 +657,15 @@ pub(crate) fn identity_h_font(
     )))
 }
 
-pub(crate) fn free_text_font(
+pub(crate) fn free_text_font<F: GeneratedFontSource + ?Sized>(
     doc: &Document,
     name: &[u8],
-    fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
+    fonts: &F,
     acroform: Option<&torcular_syntax::Dictionary>,
     search: &crate::substitute::FontSearch,
 ) -> Arc<Font> {
-    if let Some(font) = fonts.get(name) {
-        return Arc::clone(font);
+    if let Some(font) = fonts.generated_font(name) {
+        return font;
     }
     if let Some(dict) = acroform
         .and_then(|acroform| acroform.get_deref(b"DR", doc).ok())
@@ -3429,11 +3464,11 @@ pub(crate) fn turn_about(center: (f64, f64), degrees: f64) -> Matrix {
     )
 }
 
-pub(crate) fn generated_free_text_appearance(
+pub(crate) fn generated_free_text_appearance<F: GeneratedFontSource + ?Sized>(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
-    fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
+    fonts: &F,
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
     let acroform = doc
@@ -4806,7 +4841,7 @@ pub(crate) fn generated_annotation_appearance_with(
         None => free_text_font(
             doc,
             &parsed.font,
-            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::<Vec<u8>, Font>::new(),
             acroform,
             search,
         ),
