@@ -26,6 +26,8 @@ use pdf_resources::{
     decode_image_request, resolve_inline_color_space, ImageDecodeRequest, ImageMaskSpec,
     MaskStencilSpec, PdfColorSpace, SoftMaskSpec,
 };
+#[cfg(test)]
+mod file_tests;
 mod snapshot;
 pub use pdf::{
     compile_pdf_content, compile_pdf_content_with_fonts, compile_pdf_content_with_resources,
@@ -73,6 +75,10 @@ pub enum VmError {
     TypeMismatch(String),
     Undefined(String),
     Unsupported(String),
+    InvalidAccess(String),
+    UndefinedFilename(String),
+    RangeError(String),
+    IoError(String),
     RestoreMismatch,
     ExitOutsideLoop,
     LimitExceeded,
@@ -85,6 +91,10 @@ impl fmt::Display for VmError {
             Self::TypeMismatch(op) => write!(f, "vm type mismatch in {op}"),
             Self::Undefined(name) => write!(f, "vm undefined name {name:?}"),
             Self::Unsupported(message) => write!(f, "vm unsupported: {message}"),
+            Self::InvalidAccess(message) => write!(f, "vm invalidaccess: {message}"),
+            Self::UndefinedFilename(name) => write!(f, "vm undefinedfilename: {name:?}"),
+            Self::RangeError(op) => write!(f, "vm rangecheck in {op}"),
+            Self::IoError(message) => write!(f, "vm ioerror: {message}"),
             Self::RestoreMismatch => f.write_str("vm restore without matching save"),
             Self::ExitOutsideLoop => f.write_str("vm exit outside loop"),
             Self::LimitExceeded => f.write_str("vm execution limit exceeded"),
@@ -1065,6 +1075,612 @@ impl Value {
     }
 }
 
+const STDIN_NAME: &str = "%stdin";
+const STDOUT_NAME: &str = "%stdout";
+const STDERR_NAME: &str = "%stderr";
+const FILE_HANDLE_KEY: &str = "__torcular_file_handle__";
+const MAX_FILE_HANDLE_ID: u32 = 1 << 24;
+const MAX_VIRTUAL_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VirtualFile {
+    data: Vec<u8>,
+    readable: bool,
+    writable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenFile {
+    path: String,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    position: usize,
+    open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileTable {
+    files: Vec<(String, VirtualFile)>,
+    handles: Vec<OpenFile>,
+    current_input: Option<u32>,
+}
+
+fn file_entry<'a>(files: &'a [(String, VirtualFile)], name: &str) -> Option<&'a VirtualFile> {
+    let index = files
+        .binary_search_by(|(key, _)| key.as_str().cmp(name))
+        .ok()?;
+    Some(&files[index].1)
+}
+
+fn file_entry_mut<'a>(
+    files: &'a mut [(String, VirtualFile)],
+    name: &str,
+) -> Option<&'a mut VirtualFile> {
+    let index = files
+        .binary_search_by(|(key, _)| key.as_str().cmp(name))
+        .ok()?;
+    Some(&mut files[index].1)
+}
+
+fn file_index(files: &[(String, VirtualFile)], name: &str) -> Option<usize> {
+    files
+        .binary_search_by(|(key, _)| key.as_str().cmp(name))
+        .ok()
+}
+
+fn handle_index(id: u32) -> Option<usize> {
+    id.checked_sub(1).map(|index| index as usize)
+}
+
+fn is_standard_stream(name: &str) -> bool {
+    matches!(name, STDIN_NAME | STDOUT_NAME | STDERR_NAME)
+}
+
+impl FileTable {
+    fn new() -> Self {
+        let mut table = Self {
+            files: Vec::new(),
+            handles: Vec::new(),
+            current_input: None,
+        };
+        table.insert_file(
+            STDIN_NAME,
+            VirtualFile {
+                data: Vec::new(),
+                readable: true,
+                writable: false,
+            },
+        );
+        table.insert_file(
+            STDOUT_NAME,
+            VirtualFile {
+                data: Vec::new(),
+                readable: false,
+                writable: true,
+            },
+        );
+        table.insert_file(
+            STDERR_NAME,
+            VirtualFile {
+                data: Vec::new(),
+                readable: false,
+                writable: true,
+            },
+        );
+        table
+    }
+
+    fn insert_file(&mut self, name: &str, file: VirtualFile) {
+        match self
+            .files
+            .binary_search_by(|(key, _)| key.as_str().cmp(name))
+        {
+            Ok(index) => self.files[index].1 = file,
+            Err(index) => self.files.insert(index, (name.to_string(), file)),
+        }
+    }
+
+    fn lookup_file(&self, name: &str) -> Option<&VirtualFile> {
+        file_entry(&self.files, name)
+    }
+
+    fn remove_file_entry(&mut self, name: &str) -> Option<VirtualFile> {
+        let index = file_index(&self.files, name)?;
+        let (_, file) = self.files.remove(index);
+        Some(file)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .files
+                .iter()
+                .map(|(name, file)| {
+                    name.len() + file.data.len() + std::mem::size_of::<VirtualFile>() + 16
+                })
+                .sum::<usize>()
+            + self
+                .handles
+                .iter()
+                .map(|handle| handle.path.len() + std::mem::size_of::<OpenFile>())
+                .sum::<usize>()
+    }
+
+    fn open_handle(&mut self, name: String, access: &str) -> Result<u32, VmError> {
+        let (readable, writable, append, truncate) = match access {
+            "r" => (true, false, false, false),
+            "w" => (false, true, false, true),
+            "a" => (false, true, true, false),
+            "r+" => (true, true, false, false),
+            "w+" => (true, true, false, true),
+            "a+" => (true, true, true, false),
+            _ => {
+                return Err(VmError::InvalidAccess(format!(
+                    "invalid file access {access:?}"
+                )))
+            }
+        };
+        let position = {
+            let Some(file) = file_entry_mut(&mut self.files, &name) else {
+                return Err(VmError::UndefinedFilename(name));
+            };
+            if readable && !file.readable {
+                return Err(VmError::InvalidAccess(format!(
+                    "file {name:?} is not readable"
+                )));
+            }
+            if writable && !file.writable {
+                return Err(VmError::InvalidAccess(format!(
+                    "file {name:?} is not writable"
+                )));
+            }
+            if truncate {
+                file.data.clear();
+            }
+            if append {
+                file.data.len()
+            } else {
+                0
+            }
+        };
+        let next = u32::try_from(self.handles.len().saturating_add(1))
+            .map_err(|_| VmError::LimitExceeded)?;
+        if next > MAX_FILE_HANDLE_ID {
+            return Err(VmError::LimitExceeded);
+        }
+        self.handles.push(OpenFile {
+            path: name,
+            readable,
+            writable,
+            append,
+            position,
+            open: true,
+        });
+        Ok(next)
+    }
+
+    fn handle(&self, id: u32) -> Option<&OpenFile> {
+        let index = handle_index(id)?;
+        self.handles.get(index)
+    }
+
+    fn handle_mut(&mut self, id: u32) -> Option<&mut OpenFile> {
+        let index = handle_index(id)?;
+        self.handles.get_mut(index)
+    }
+
+    fn require_open_handle(&mut self, id: u32, operator: &str) -> Result<&mut OpenFile, VmError> {
+        let Some(handle) = self.handle_mut(id) else {
+            return Err(VmError::InvalidAccess(format!(
+                "{operator}: unknown file handle"
+            )));
+        };
+        if !handle.open {
+            return Err(VmError::InvalidAccess(format!(
+                "{operator}: file is closed"
+            )));
+        }
+        Ok(handle)
+    }
+
+    fn close_handle(&mut self, id: u32) -> Result<(), VmError> {
+        let Some(handle) = self.handle_mut(id) else {
+            return Err(VmError::InvalidAccess(
+                "closefile: unknown file handle".to_string(),
+            ));
+        };
+        handle.open = false;
+        Ok(())
+    }
+
+    fn read_byte(&mut self, id: u32) -> Result<Option<u8>, VmError> {
+        let Self { files, handles, .. } = self;
+        let index = handle_index(id)
+            .ok_or_else(|| VmError::InvalidAccess("read: unknown file handle".to_string()))?;
+        let handle = handles
+            .get_mut(index)
+            .ok_or_else(|| VmError::InvalidAccess("read: unknown file handle".to_string()))?;
+        if !handle.open {
+            return Err(VmError::InvalidAccess("read: file is closed".to_string()));
+        }
+        if !handle.readable {
+            return Err(VmError::InvalidAccess(
+                "read: file is not open for reading".to_string(),
+            ));
+        }
+        let Some(file) = file_entry(files, &handle.path) else {
+            return Err(VmError::InvalidAccess(
+                "read: file no longer exists".to_string(),
+            ));
+        };
+        let position = handle.position;
+        let Some(byte) = file.data.get(position).copied() else {
+            return Ok(None);
+        };
+        handle.position = position + 1;
+        Ok(Some(byte))
+    }
+
+    fn read_upto(&mut self, id: u32, max: usize) -> Result<Vec<u8>, VmError> {
+        let mut bytes = Vec::with_capacity(max.min(1024));
+        for _ in 0..max {
+            match self.read_byte(id)? {
+                Some(byte) => bytes.push(byte),
+                None => break,
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn read_line(&mut self, id: u32, max_len: usize) -> Result<(Vec<u8>, bool), VmError> {
+        let Self { files, handles, .. } = self;
+        let index = handle_index(id)
+            .ok_or_else(|| VmError::InvalidAccess("readline: unknown file handle".to_string()))?;
+        let handle = handles
+            .get_mut(index)
+            .ok_or_else(|| VmError::InvalidAccess("readline: unknown file handle".to_string()))?;
+        if !handle.open {
+            return Err(VmError::InvalidAccess(
+                "readline: file is closed".to_string(),
+            ));
+        }
+        if !handle.readable {
+            return Err(VmError::InvalidAccess(
+                "readline: file is not open for reading".to_string(),
+            ));
+        }
+        let Some(file) = file_entry(files, &handle.path) else {
+            return Err(VmError::InvalidAccess(
+                "readline: file no longer exists".to_string(),
+            ));
+        };
+        let start = handle.position;
+        let rest = file.data.get(start..).unwrap_or(&[]);
+        if let Some(offset) = rest.iter().position(|byte| *byte == b'\n') {
+            if offset > max_len {
+                return Err(VmError::RangeError("readline".to_string()));
+            }
+            let line = rest[..offset].to_vec();
+            handle.position = start + offset + 1;
+            Ok((line, true))
+        } else {
+            if rest.len() > max_len {
+                return Err(VmError::RangeError("readline".to_string()));
+            }
+            let line = rest.to_vec();
+            handle.position = start + rest.len();
+            Ok((line, false))
+        }
+    }
+
+    fn read_hex(&mut self, id: u32, max_len: usize) -> Result<(Vec<u8>, bool), VmError> {
+        let mut bytes = Vec::with_capacity(max_len.min(1024));
+        let mut high: Option<u8> = None;
+        while bytes.len() < max_len {
+            let Some(byte) = self.read_byte(id)? else {
+                break;
+            };
+            let Some(nibble) = hex_nibble(byte) else {
+                continue;
+            };
+            if let Some(high_nibble) = high.take() {
+                bytes.push((high_nibble << 4) | nibble);
+            } else {
+                high = Some(nibble);
+            }
+        }
+        let filled = bytes.len() == max_len;
+        Ok((bytes, filled))
+    }
+
+    fn write_bytes(&mut self, id: u32, bytes: &[u8]) -> Result<(), VmError> {
+        let Self { files, handles, .. } = self;
+        let index = handle_index(id)
+            .ok_or_else(|| VmError::InvalidAccess("write: unknown file handle".to_string()))?;
+        let handle = handles
+            .get_mut(index)
+            .ok_or_else(|| VmError::InvalidAccess("write: unknown file handle".to_string()))?;
+        if !handle.open {
+            return Err(VmError::InvalidAccess("write: file is closed".to_string()));
+        }
+        if !handle.writable {
+            return Err(VmError::InvalidAccess(
+                "write: file is not open for writing".to_string(),
+            ));
+        }
+        let Some(file) = file_entry_mut(files, &handle.path) else {
+            return Err(VmError::InvalidAccess(
+                "write: file no longer exists".to_string(),
+            ));
+        };
+        if handle.append {
+            handle.position = file.data.len();
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let position = handle.position;
+        let end = position
+            .checked_add(bytes.len())
+            .ok_or(VmError::LimitExceeded)?;
+        if end > MAX_VIRTUAL_FILE_BYTES {
+            return Err(VmError::LimitExceeded);
+        }
+        if position > file.data.len() {
+            file.data.resize(position, 0);
+        }
+        if end > file.data.len() {
+            file.data.resize(end, 0);
+        }
+        file.data[position..end].copy_from_slice(bytes);
+        handle.position = end;
+        Ok(())
+    }
+
+    fn position(&self, id: u32) -> Result<usize, VmError> {
+        let handle = self.handle(id).ok_or_else(|| {
+            VmError::InvalidAccess("fileposition: unknown file handle".to_string())
+        })?;
+        if !handle.open {
+            return Err(VmError::InvalidAccess(
+                "fileposition: file is closed".to_string(),
+            ));
+        }
+        Ok(handle.position)
+    }
+
+    fn set_position(&mut self, id: u32, position: usize) -> Result<(), VmError> {
+        let handle = self.require_open_handle(id, "setfileposition")?;
+        handle.position = position;
+        Ok(())
+    }
+
+    fn status_handle(&self, id: u32) -> bool {
+        self.handle(id).is_some_and(|handle| handle.open)
+    }
+
+    fn current_input(&mut self) -> Result<u32, VmError> {
+        if let Some(id) = self.current_input {
+            if self.handle(id).is_some() {
+                return Ok(id);
+            }
+        }
+        let id = self.open_handle(STDIN_NAME.to_string(), "r")?;
+        self.current_input = Some(id);
+        Ok(id)
+    }
+
+    fn delete_file(&mut self, name: &str) -> Result<(), VmError> {
+        if is_standard_stream(name) {
+            return Err(VmError::InvalidAccess(format!(
+                "deletefile: standard stream {name:?} is protected"
+            )));
+        }
+        let Some(index) = file_index(&self.files, name) else {
+            return Err(VmError::UndefinedFilename(name.to_string()));
+        };
+        if !self.files[index].1.writable {
+            return Err(VmError::InvalidAccess(format!(
+                "deletefile: file {name:?} is not writable"
+            )));
+        }
+        self.files.remove(index);
+        for handle in &mut self.handles {
+            if handle.path == name {
+                handle.open = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_file(&mut self, old: &str, new: &str) -> Result<(), VmError> {
+        if is_standard_stream(old) || is_standard_stream(new) {
+            return Err(VmError::InvalidAccess(
+                "renamefile: standard stream is protected".to_string(),
+            ));
+        }
+        let Some(index) = file_index(&self.files, old) else {
+            return Err(VmError::UndefinedFilename(old.to_string()));
+        };
+        if !self.files[index].1.writable {
+            return Err(VmError::InvalidAccess(format!(
+                "renamefile: file {old:?} is not writable"
+            )));
+        }
+        if old == new {
+            return Ok(());
+        }
+        if file_index(&self.files, new).is_some() {
+            return Err(VmError::InvalidAccess(format!(
+                "renamefile: target {new:?} already exists"
+            )));
+        }
+        let (_, file) = self.files.remove(index);
+        self.insert_file(new, file);
+        for handle in &mut self.handles {
+            if handle.path == old {
+                handle.path = new.to_string();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_file_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "file"
+            | "closefile"
+            | "read"
+            | "readline"
+            | "readstring"
+            | "readhexstring"
+            | "write"
+            | "writestring"
+            | "writehexstring"
+            | "flushfile"
+            | "fileposition"
+            | "setfileposition"
+            | "status"
+            | "currentfile"
+            | "deletefile"
+            | "renamefile"
+    )
+}
+
+fn file_handle_value(id: u32) -> Value {
+    let dict = PsDict::new();
+    dict.0
+        .borrow_mut()
+        .insert(FILE_HANDLE_KEY.to_string(), Value::Number(id as f32));
+    Value::Dict(dict)
+}
+
+fn file_handle_id(value: &Value) -> Option<u32> {
+    let Value::Dict(dict) = value else {
+        return None;
+    };
+    let marker = dict.get(FILE_HANDLE_KEY)?;
+    let Value::Number(number) = marker else {
+        return None;
+    };
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || number < 1.0
+        || number > MAX_FILE_HANDLE_ID as f32
+    {
+        return None;
+    }
+    Some(number as u32)
+}
+
+fn put_file_table(table: &FileTable, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
+    put_var_len(out, table.files.len())?;
+    for (name, file) in &table.files {
+        put_bytes(out, name.as_bytes())?;
+        put_bytes(out, &file.data)?;
+        out.push(u8::from(file.readable) | (u8::from(file.writable) << 1));
+    }
+    put_var_len(out, table.handles.len())?;
+    for handle in &table.handles {
+        put_bytes(out, handle.path.as_bytes())?;
+        let flags = u8::from(handle.readable)
+            | (u8::from(handle.writable) << 1)
+            | (u8::from(handle.append) << 2)
+            | (u8::from(handle.open) << 3);
+        out.push(flags);
+        put_var_u64(out, handle.position as u64);
+    }
+    match table.current_input {
+        Some(id) => {
+            out.push(1);
+            put_var_u32(out, id);
+        }
+        None => out.push(0),
+    }
+    Ok(())
+}
+
+fn get_file_table(reader: &mut CpReader<'_>) -> Result<FileTable, CheckpointError> {
+    let file_count = reader.var_len()?;
+    if file_count > reader.bytes.len() {
+        return Err(CheckpointError("file table is invalid".to_string()));
+    }
+    let mut files = Vec::with_capacity(file_count.min(1024));
+    for _ in 0..file_count {
+        let name = String::from_utf8(reader.bytes()?)
+            .map_err(|_| CheckpointError("file name is not UTF-8".to_string()))?;
+        let data = reader.bytes()?;
+        let flags = reader.u8()?;
+        if flags & !0b11 != 0 {
+            return Err(CheckpointError("file flags are invalid".to_string()));
+        }
+        files.push((
+            name,
+            VirtualFile {
+                data,
+                readable: flags & 1 != 0,
+                writable: flags & 2 != 0,
+            },
+        ));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    if files.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(CheckpointError("duplicate file name".to_string()));
+    }
+    let handle_count = reader.var_len()?;
+    if handle_count > MAX_FILE_HANDLE_ID as usize || handle_count > reader.bytes.len() {
+        return Err(CheckpointError("file handle table is invalid".to_string()));
+    }
+    let mut handles = Vec::with_capacity(handle_count);
+    for _ in 0..handle_count {
+        let path = String::from_utf8(reader.bytes()?)
+            .map_err(|_| CheckpointError("file handle path is not UTF-8".to_string()))?;
+        let flags = reader.u8()?;
+        if flags & !0b1111 != 0 {
+            return Err(CheckpointError("file handle flags are invalid".to_string()));
+        }
+        let position = usize::try_from(reader.var_u64()?)
+            .map_err(|_| CheckpointError("file position overflow".to_string()))?;
+        handles.push(OpenFile {
+            path,
+            readable: flags & 1 != 0,
+            writable: flags & 2 != 0,
+            append: flags & 4 != 0,
+            position,
+            open: flags & 8 != 0,
+        });
+    }
+    let current_input = match reader.u8()? {
+        0 => None,
+        1 => {
+            let id = reader.var_u32()?;
+            if id == 0 || id as usize > handles.len() {
+                return Err(CheckpointError(
+                    "current input handle is invalid".to_string(),
+                ));
+            }
+            Some(id)
+        }
+        _ => return Err(CheckpointError("current input flag is invalid".to_string())),
+    };
+    Ok(FileTable {
+        files,
+        handles,
+        current_input,
+    })
+}
+
 const EMPTY_PROC: u32 = u32::MAX;
 
 #[derive(Clone, Debug)]
@@ -1162,6 +1778,7 @@ impl Undo {
 struct SaveFrame {
     id: u32,
     dicts: Vec<PsDict>,
+    files: FileTable,
     undo: Vec<Undo>,
 }
 
@@ -1188,6 +1805,7 @@ pub struct VmCheckpoint<G = ()> {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
     debug_enabled: bool,
@@ -1211,6 +1829,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
                 .map(|frame| SaveFrame {
                     id: frame.id,
                     dicts: frame.dicts.iter().map(PsDict::snapshot).collect(),
+                    files: frame.files.clone(),
                     undo: frame.undo.iter().map(Undo::snapshot).collect(),
                 })
                 .collect(),
@@ -1225,6 +1844,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             fonts: self.fonts.clone(),
             images: self.images.clone(),
             shadings: self.shadings.clone(),
+            files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
             debug_enabled: self.debug_enabled,
@@ -1274,6 +1894,7 @@ impl<G: Clone> VmCheckpoint<G> {
                         .iter()
                         .map(PsDict::estimated_bytes)
                         .sum::<usize>()
+                    + frame.files.estimated_bytes()
                     + frame.undo.len() * std::mem::size_of::<Undo>()
             })
             .sum::<usize>();
@@ -1317,6 +1938,7 @@ impl<G: Clone> VmCheckpoint<G> {
                         + shading.stops.len() * std::mem::size_of::<(f32, [f32; 4])>()
                 })
                 .sum::<usize>()
+            + self.files.estimated_bytes()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
     }
 }
@@ -1594,7 +2216,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v11/v8/v10 layouts.
+    /// width table in the current v12/v9/v11 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -1889,6 +2511,7 @@ pub struct Vm<G = ()> {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
     debug_enabled: bool,
@@ -1938,6 +2561,7 @@ impl<G: Clone> Vm<G> {
             fonts: Vec::new(),
             images: Vec::new(),
             shadings: Vec::new(),
+            files: FileTable::new(),
             pages_emitted: 0,
             step_limit: 10_000_000,
             debug_enabled: false,
@@ -2245,6 +2869,94 @@ impl<G: Clone> Vm<G> {
         self.shadings = shadings;
     }
 
+    /// Registers or replaces a sandboxed virtual file.  PostScript `file`
+    /// only resolves names in this host table; no host filesystem path is
+    /// ever opened.
+    pub fn define_file(
+        &mut self,
+        name: &str,
+        bytes: impl AsRef<[u8]>,
+        readable: bool,
+        writable: bool,
+    ) {
+        self.files.insert_file(
+            name,
+            VirtualFile {
+                data: bytes.as_ref().to_vec(),
+                readable,
+                writable,
+            },
+        );
+    }
+
+    /// Returns the current bytes of a registered virtual file (including
+    /// `%stdin`, `%stdout` and `%stderr`).
+    pub fn file_contents(&self, name: &str) -> Option<&[u8]> {
+        self.files
+            .lookup_file(name)
+            .map(|file| file.data.as_slice())
+    }
+
+    /// Returns whether a virtual file name is registered.
+    pub fn file_exists(&self, name: &str) -> bool {
+        self.files.lookup_file(name).is_some()
+    }
+
+    /// Removes a host-registered virtual file and closes its open handles.
+    pub fn remove_file(&mut self, name: &str) -> bool {
+        if self.files.remove_file_entry(name).is_none() {
+            return false;
+        }
+        for handle in &mut self.files.handles {
+            if handle.path == name {
+                handle.open = false;
+            }
+        }
+        true
+    }
+
+    /// Bytes written to the standard output stream so far.
+    pub fn stdout_bytes(&self) -> &[u8] {
+        self.file_contents(STDOUT_NAME).unwrap_or(&[])
+    }
+
+    /// Bytes written to the standard error stream so far.
+    pub fn stderr_bytes(&self) -> &[u8] {
+        self.file_contents(STDERR_NAME).unwrap_or(&[])
+    }
+
+    /// Alias for [`Self::file_contents`].
+    pub fn file_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.file_contents(name)
+    }
+
+    /// Alias for [`Self::stdout_bytes`].
+    pub fn stdout(&self) -> &[u8] {
+        self.stdout_bytes()
+    }
+
+    /// Alias for [`Self::stderr_bytes`].
+    pub fn stderr(&self) -> &[u8] {
+        self.stderr_bytes()
+    }
+
+    pub(crate) fn file_table(&self) -> &FileTable {
+        &self.files
+    }
+
+    pub(crate) fn set_file_table(&mut self, files: FileTable) {
+        self.files = files;
+    }
+
+    pub(crate) fn reset_transient_page_state(&mut self) {
+        self.debug_enabled = false;
+        self.sample_period = 0;
+        self.breakpoints.clear();
+        self.skip_breakpoint = None;
+        self.clear_watchpoints();
+        self.reset_debug();
+    }
+
     pub fn push(&mut self, value: Value) {
         self.operands.push(value);
     }
@@ -2515,6 +3227,7 @@ impl<G: Clone> Vm<G> {
                 .map(|frame| SaveFrame {
                     id: frame.id,
                     dicts: frame.dicts.iter().map(PsDict::snapshot).collect(),
+                    files: frame.files.clone(),
                     undo: frame.undo.iter().map(Undo::snapshot).collect(),
                 })
                 .collect(),
@@ -2529,6 +3242,7 @@ impl<G: Clone> Vm<G> {
             fonts: self.fonts.clone(),
             images: self.images.clone(),
             shadings: self.shadings.clone(),
+            files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
             debug_enabled: self.debug_enabled,
@@ -2558,6 +3272,7 @@ impl<G: Clone> Vm<G> {
         self.fonts = checkpoint.fonts;
         self.images = checkpoint.images;
         self.shadings = checkpoint.shadings;
+        self.files = checkpoint.files;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
         self.debug_enabled = checkpoint.debug_enabled;
@@ -2897,6 +3612,12 @@ impl<G: Clone> Vm<G> {
                 return self.push_or_exec(value);
             }
         }
+        if is_file_operator(name) {
+            if self.mode == VmMode::Type4 {
+                return Ok(false);
+            }
+            return self.execute_file_operator(name);
+        }
         if name == "showimageid" {
             return self.execute_show_image();
         }
@@ -2928,6 +3649,12 @@ impl<G: Clone> Vm<G> {
                 return self.push_or_exec(value);
             }
         }
+        if is_file_operator(name) {
+            if self.mode == VmMode::Type4 {
+                return Ok(false);
+            }
+            return self.execute_file_operator(name);
+        }
         if let Some(op) = OpCode::from_name(name) {
             return self.execute_op(op);
         }
@@ -2936,6 +3663,203 @@ impl<G: Clone> Vm<G> {
         } else {
             Err(VmError::Undefined(name.to_string()))
         }
+    }
+
+    fn pop_file_string(&mut self, operator: &str) -> Result<Vec<u8>, VmError> {
+        match self.operands.pop() {
+            Some(Value::String(bytes)) => Ok(bytes.borrow().clone()),
+            Some(_) => Err(VmError::TypeMismatch(operator.to_string())),
+            None => Err(VmError::StackUnderflow(operator.to_string())),
+        }
+    }
+
+    fn pop_file_name(&mut self, operator: &str) -> Result<String, VmError> {
+        let bytes = self.pop_file_string(operator)?;
+        String::from_utf8(bytes).map_err(|error| {
+            VmError::UndefinedFilename(String::from_utf8_lossy(error.as_bytes()).into_owned())
+        })
+    }
+
+    fn pop_file_handle(&mut self, operator: &str) -> Result<u32, VmError> {
+        match self.operands.pop() {
+            Some(value) => {
+                file_handle_id(&value).ok_or_else(|| VmError::TypeMismatch(operator.to_string()))
+            }
+            None => Err(VmError::StackUnderflow(operator.to_string())),
+        }
+    }
+
+    fn pop_file_target(&mut self, operator: &str) -> Result<(u32, Value), VmError> {
+        let target = match self.operands.pop() {
+            Some(value @ Value::String(_)) => value,
+            Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+            None => return Err(VmError::StackUnderflow(operator.to_string())),
+        };
+        let handle = self.pop_file_handle(operator)?;
+        Ok((handle, target))
+    }
+
+    fn execute_file_operator(&mut self, operator: &str) -> Result<bool, VmError> {
+        match operator {
+            "file" => {
+                let access = self.pop_file_string(operator)?;
+                let name = self.pop_file_name(operator)?;
+                let access = std::str::from_utf8(&access).map_err(|_| {
+                    VmError::InvalidAccess("file access string is not UTF-8".to_string())
+                })?;
+                let id = self.files.open_handle(name, access)?;
+                self.operands.push(file_handle_value(id));
+            }
+            "closefile" => {
+                let id = self.pop_file_handle(operator)?;
+                self.files.close_handle(id)?;
+            }
+            "read" => {
+                let id = self.pop_file_handle(operator)?;
+                match self.files.read_byte(id)? {
+                    Some(byte) => {
+                        self.operands.push(Value::Number(f32::from(byte)));
+                        self.operands.push(Value::Bool(true));
+                    }
+                    None => self.operands.push(Value::Bool(false)),
+                }
+            }
+            "readstring" => {
+                let (id, target) = self.pop_file_target(operator)?;
+                let Value::String(target) = target else {
+                    unreachable!("pop_file_target validated string")
+                };
+                let max_len = target.borrow().len();
+                if max_len == 0 {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let bytes = self.files.read_upto(id, max_len)?;
+                let filled = bytes.len() == max_len;
+                {
+                    let mut buffer = target.borrow_mut();
+                    buffer[..bytes.len()].copy_from_slice(&bytes);
+                }
+                self.operands.push(Value::string(bytes));
+                self.operands.push(Value::Bool(filled));
+            }
+            "readline" => {
+                let (id, target) = self.pop_file_target(operator)?;
+                let Value::String(target) = target else {
+                    unreachable!("pop_file_target validated string")
+                };
+                let max_len = target.borrow().len();
+                if max_len == 0 {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let (line, newline) = self.files.read_line(id, max_len)?;
+                {
+                    let mut buffer = target.borrow_mut();
+                    buffer[..line.len()].copy_from_slice(&line);
+                }
+                self.operands.push(Value::string(line));
+                self.operands.push(Value::Bool(newline));
+            }
+            "readhexstring" => {
+                let (id, target) = self.pop_file_target(operator)?;
+                let Value::String(target) = target else {
+                    unreachable!("pop_file_target validated string")
+                };
+                let max_len = target.borrow().len();
+                if max_len == 0 {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let (bytes, filled) = self.files.read_hex(id, max_len)?;
+                {
+                    let mut buffer = target.borrow_mut();
+                    buffer[..bytes.len()].copy_from_slice(&bytes);
+                }
+                self.operands.push(Value::string(bytes));
+                self.operands.push(Value::Bool(filled));
+            }
+            "write" => {
+                let value = match self.operands.pop() {
+                    Some(Value::Number(value)) => value,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let id = self.pop_file_handle(operator)?;
+                let byte = if value.is_finite() {
+                    value.trunc() as i64 as u8
+                } else {
+                    0
+                };
+                self.files.write_bytes(id, &[byte])?;
+            }
+            "writestring" => {
+                let bytes = self.pop_file_string(operator)?;
+                let id = self.pop_file_handle(operator)?;
+                self.files.write_bytes(id, &bytes)?;
+            }
+            "writehexstring" => {
+                let bytes = self.pop_file_string(operator)?;
+                let id = self.pop_file_handle(operator)?;
+                let digits = b"0123456789abcdef";
+                let mut hex = Vec::with_capacity(bytes.len().saturating_mul(2));
+                for byte in bytes {
+                    hex.push(digits[usize::from(byte >> 4)]);
+                    hex.push(digits[usize::from(byte & 0x0f)]);
+                }
+                self.files.write_bytes(id, &hex)?;
+            }
+            "flushfile" => {
+                let id = self.pop_file_handle(operator)?;
+                let _ = self.files.require_open_handle(id, operator)?;
+            }
+            "fileposition" => {
+                let id = self.pop_file_handle(operator)?;
+                let position = self.files.position(id)?;
+                self.operands.push(Value::Number(position as f32));
+            }
+            "setfileposition" => {
+                let value = match self.operands.pop() {
+                    Some(Value::Number(value)) => value,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let id = self.pop_file_handle(operator)?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let position = value.trunc() as usize;
+                self.files.set_position(id, position)?;
+            }
+            "status" => {
+                let Some(value) = self.operands.pop() else {
+                    return Err(VmError::StackUnderflow(operator.to_string()));
+                };
+                let status = if let Some(id) = file_handle_id(&value) {
+                    self.files.status_handle(id)
+                } else if let Value::String(bytes) = value {
+                    let bytes = bytes.borrow().clone();
+                    std::str::from_utf8(&bytes)
+                        .ok()
+                        .is_some_and(|name| self.files.lookup_file(name).is_some())
+                } else {
+                    return Err(VmError::TypeMismatch(operator.to_string()));
+                };
+                self.operands.push(Value::Bool(status));
+            }
+            "currentfile" => {
+                let id = self.files.current_input()?;
+                self.operands.push(file_handle_value(id));
+            }
+            "deletefile" => {
+                let name = self.pop_file_name(operator)?;
+                self.files.delete_file(&name)?;
+            }
+            "renamefile" => {
+                let new = self.pop_file_name(operator)?;
+                let old = self.pop_file_name(operator)?;
+                self.files.rename_file(&old, &new)?;
+            }
+            _ => return Err(VmError::Undefined(operator.to_string())),
+        }
+        Ok(false)
     }
 
     fn execute_image(&mut self) -> Result<bool, VmError> {
@@ -3755,6 +4679,7 @@ impl<G: Clone> Vm<G> {
                 self.saves.push(SaveFrame {
                     id,
                     dicts: self.dicts.iter().map(PsDict::snapshot).collect(),
+                    files: self.files.clone(),
                     undo: Vec::new(),
                 });
                 self.operands.push(Value::Save(id));
@@ -3777,6 +4702,7 @@ impl<G: Clone> Vm<G> {
                 }
                 self.saves.truncate(position);
                 self.dicts = frame.dicts;
+                self.files = frame.files;
                 self.dict_bindings = self.dicts.iter().map(PsDict::len).sum();
             }
             OpCode::Showpage => {
@@ -5717,7 +6643,7 @@ fn get_shading(reader: &mut CpReader<'_>) -> Result<VmShading, CheckpointError> 
 }
 
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v11, PSPS v8 and PSPC v10.
+/// in PSVC v12, PSPS v9 and PSPC v11.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -5951,8 +6877,8 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v11 adds the image registry table (including mask stencils).
-const CHECKPOINT_VERSION: u32 = 11;
+/// PSVC v12 adds the sandboxed virtual file table and open-handle state.
+const CHECKPOINT_VERSION: u32 = 12;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -6003,6 +6929,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             put_u32(&mut out, *id);
             put_shading(shading, &mut out)?;
         }
+        put_file_table(&self.files, &mut out)?;
         put_bytes(&mut out, &self.program.encode()?)?;
         put_u32(&mut out, self.operands.len() as u32);
         for value in &self.operands {
@@ -6024,6 +6951,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             for dict in &frame.dicts {
                 put_dict(&mut out, dict)?;
             }
+            put_file_table(&frame.files, &mut out)?;
             put_u32(&mut out, frame.undo.len() as u32);
             for undo in &frame.undo {
                 put_undo(&mut out, undo)?;
@@ -6129,6 +7057,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             let id = reader.u32()?;
             shadings.push((id, get_shading(&mut reader)?));
         }
+        let files = get_file_table(&mut reader)?;
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
         let operand_count = reader.u32()? as usize;
@@ -6156,12 +7085,18 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             for _ in 0..dict_count {
                 dicts.push(get_dict(&mut reader)?);
             }
+            let files = get_file_table(&mut reader)?;
             let undo_count = reader.u32()? as usize;
             let mut undo = Vec::with_capacity(undo_count);
             for _ in 0..undo_count {
                 undo.push(get_undo(&mut reader)?);
             }
-            saves.push(SaveFrame { id, dicts, undo });
+            saves.push(SaveFrame {
+                id,
+                dicts,
+                files,
+                undo,
+            });
         }
         let next_save = reader.u32()?;
         let pages_emitted = reader.u32()?;
@@ -6215,6 +7150,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             fonts,
             images,
             shadings,
+            files,
             pages_emitted,
             step_limit,
             debug_enabled,
@@ -7359,7 +8295,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 8);
+        assert_eq!(snapshot.as_bytes()[4], 9);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -7369,7 +8305,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 10);
+        assert_eq!(encoded[4], 11);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -7528,7 +8464,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 8);
+        assert_eq!(snapshot.as_bytes()[4], 9);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -7540,7 +8476,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 10);
+        assert_eq!(encoded[4], 11);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();

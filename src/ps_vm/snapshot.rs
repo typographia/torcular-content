@@ -21,11 +21,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    get_font_metrics_extra, get_shading, program_digest, put_bytes, put_font_metrics_extra,
-    put_shading, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
-    CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FontMetrics, HostCommand,
-    HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo,
-    Value, Vm, VmMode, VmShading, HOST_COMMAND_ARGS,
+    get_file_table, get_font_metrics_extra, get_shading, program_digest, put_bytes, put_file_table,
+    put_font_metrics_extra, put_shading, put_u32, put_var_len, put_var_u32, put_var_u64,
+    CheckpointError, CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FileTable,
+    FontMetrics, HostCommand, HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict,
+    PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmShading, HOST_COMMAND_ARGS,
 };
 
 mod jit;
@@ -61,8 +61,8 @@ fn get_snapshot_image(reader: &mut CpReader<'_>) -> Result<ImageSpec, Checkpoint
 }
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-/// PSPS v8 adds the image registry table (including mask stencils).
-const SNAPSHOT_VERSION: u8 = 8;
+/// PSPS v9 adds the sandboxed virtual file table and open-handle state.
+const SNAPSHOT_VERSION: u8 = 9;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -205,6 +205,7 @@ enum SnapUndo {
 struct SnapSaveFrame {
     id: u32,
     dicts: Vec<u32>,
+    files: FileTable,
     undo: Vec<SnapUndo>,
 }
 
@@ -363,6 +364,7 @@ impl Capture {
         Ok(SnapSaveFrame {
             id: frame.id,
             dicts,
+            files: frame.files.clone(),
             undo,
         })
     }
@@ -855,6 +857,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             for id in &frame.dicts {
                 put_var_u32(&mut body, *id);
             }
+            put_file_table(&frame.files, &mut body)?;
             put_var_len(&mut body, frame.undo.len())?;
             for undo in &frame.undo {
                 put_undo(&mut body, undo, &mut strings)?;
@@ -892,6 +895,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             put_var_u32(&mut body, *id);
             put_shading(shading, &mut body)?;
         }
+        put_file_table(self.file_table(), &mut body)?;
 
         let mut out = Vec::new();
         out.extend_from_slice(SNAPSHOT_MAGIC);
@@ -959,6 +963,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         self.fonts = decoded.fonts;
         self.images = decoded.images;
         self.shadings = decoded.shadings;
+        self.set_file_table(decoded.files);
         self.pages_emitted = decoded.pages_emitted;
         self.step_limit = decoded.step_limit;
         self.debug_enabled = false;
@@ -987,6 +992,7 @@ struct Decoded<G> {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
 }
@@ -1261,6 +1267,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         for _ in 0..dict_count {
             save_dicts.push(shell_dict(&shells, reader.var_u32()?)?);
         }
+        let save_files = get_file_table(&mut reader)?;
         let undo_count = reader.var_u32()? as usize;
         if undo_count > bytes.len() {
             return Err(CheckpointError(
@@ -1276,6 +1283,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         saves.push(SaveFrame {
             id,
             dicts: save_dicts,
+            files: save_files,
             undo,
         });
     }
@@ -1356,6 +1364,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         let id = reader.var_u32()?;
         shadings.push((id, get_shading(&mut reader)?));
     }
+    let files = get_file_table(&mut reader)?;
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
             "trailing bytes in page snapshot".to_string(),
@@ -1378,13 +1387,14 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         fonts,
         images,
         shadings,
+        files,
         pages_emitted,
         step_limit,
     })
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 10;
+const CONTENT_VERSION: u8 = 11;
 
 /// Serializable page content for either execution target.
 ///
@@ -1409,6 +1419,7 @@ pub struct PageContent {
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
+    files: FileTable,
     vm_snapshot: Option<PageSnapshot>,
     jit: Option<JitPageState>,
 }
@@ -1427,6 +1438,7 @@ impl PageContent {
             fonts: vm.fonts.clone(),
             images: vm.images.clone(),
             shadings: vm.shadings().to_vec(),
+            files: vm.file_table().clone(),
             vm_snapshot: Some(snapshot),
             jit: None,
         })
@@ -1447,6 +1459,7 @@ impl PageContent {
             fonts: vm.fonts.clone(),
             images: vm.images.clone(),
             shadings: vm.shadings().to_vec(),
+            files: vm.file_table().clone(),
             vm_snapshot: None,
             jit: None,
         }
@@ -1468,6 +1481,7 @@ impl PageContent {
             fonts: Vec::new(),
             images: Vec::new(),
             shadings: Vec::new(),
+            files: FileTable::new(),
             vm_snapshot: None,
             jit: None,
         }
@@ -1559,6 +1573,7 @@ impl PageContent {
             fonts: Vec::new(),
             images: Vec::new(),
             shadings: Vec::new(),
+            files: FileTable::new(),
             vm_snapshot: None,
             jit: Some(state),
         }
@@ -1626,7 +1641,8 @@ impl PageContent {
                 4 + 1 + 24 + raster + 4 + shading.stops.len() * 20 + 2 + 4 + 4
             })
             .sum::<usize>();
-        6 + 1 + 2 + program + context + host + fonts + images + shadings + payload
+        let files = self.files.estimated_bytes();
+        6 + 1 + 2 + program + context + host + fonts + images + shadings + files + payload
     }
 
     #[must_use]
@@ -1705,7 +1721,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v10 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v11 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1742,6 +1758,7 @@ impl PageContent {
             put_var_u32(&mut out, *id);
             put_shading(shading, &mut out)?;
         }
+        put_file_table(&self.files, &mut out)?;
         match self.target {
             PageTarget::Vm => match &self.vm_snapshot {
                 Some(snapshot) => {
@@ -1769,7 +1786,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v10 page content blob.
+    /// Decodes a `PSPC` v11 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1865,6 +1882,7 @@ impl PageContent {
             let id = reader.var_u32()?;
             shadings.push((id, get_shading(&mut reader)?));
         }
+        let files = get_file_table(&mut reader)?;
         let (vm_snapshot, jit) = match target {
             PageTarget::Vm => {
                 let snapshot = if reader.u8()? != 0 {
@@ -1908,6 +1926,7 @@ impl PageContent {
             fonts,
             images,
             shadings,
+            files,
             vm_snapshot,
             jit,
         })
@@ -1939,6 +1958,7 @@ impl PageContent {
                 vm.restore_shadings(self.shadings.clone());
             }
             vm.images = self.images.clone();
+            vm.set_file_table(self.files.clone());
             return Ok(());
         }
         vm.mode = self.mode;
@@ -1949,12 +1969,8 @@ impl PageContent {
         vm.fonts = self.fonts.clone();
         vm.images = self.images.clone();
         vm.restore_shadings(self.shadings.clone());
-        vm.debug_enabled = false;
-        vm.sample_period = 0;
-        vm.breakpoints.clear();
-        vm.skip_breakpoint = None;
-        vm.clear_watchpoints();
-        vm.reset_debug();
+        vm.set_file_table(self.files.clone());
+        vm.reset_transient_page_state();
         vm.push_compiled(Arc::clone(&self.program));
         Ok(())
     }

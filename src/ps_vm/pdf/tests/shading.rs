@@ -492,7 +492,7 @@ fn pdf_lowering_emits_sampled_and_mesh_raster_shadings_and_patterns() {
 
     let bytes = content.encode().expect("encode raster shading page");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 10);
+    assert_eq!(bytes[4], 11);
     let decoded = PageContent::decode(&bytes).expect("decode raster shading page");
     assert_eq!(decoded.shadings(), content.shadings());
     let mut vm = Vm::<()>::default();
@@ -552,7 +552,7 @@ fn pdf_sh_operator_lowers_to_show_shading_with_ctm_and_serializes_table() {
 
     let bytes = content.encode().expect("encode sh page");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 10);
+    assert_eq!(bytes[4], 11);
     let decoded = PageContent::decode(&bytes).expect("decode sh page");
     assert_eq!(decoded.shadings(), content.shadings());
     let mut vm = Vm::<()>::default();
