@@ -728,27 +728,43 @@ fn build_page_resources_inner(
 }
 
 fn font_metrics(font: &crate::Font) -> FontMetrics {
-    // Fixed two-byte codes cover CID/Identity fonts.  Variable-length legacy
-    // encodings (Shift-JIS/GBK) and embedded CMaps with mixed codespace widths
-    // cannot be represented by the VM's fixed stride; they keep the one-byte
-    // table and reject visually rather than silently mis-advancing.
-    let two_byte = font.composite
-        && font.code_len >= 2
-        && !font.shift_jis
-        && !font.gbk
-        && font.embedded_cmap.is_none();
-    let code_bytes = if two_byte { 2 } else { 1 };
-    let count = 1usize << (usize::from(code_bytes) * 8);
+    // Shift-JIS/GBK-style CMaps use mixed one/two-byte source codes; fixed
+    // Identity/other CID fonts use two-byte codes.  Embedded CMaps with
+    // arbitrary codespace ranges cannot be described by the VM's code-shape
+    // field, so they keep the one-byte table and stay on the legacy path.
+    let code_bytes = if font.composite {
+        if font.shift_jis {
+            3
+        } else if font.gbk {
+            4
+        } else if font.code_len >= 2 && font.embedded_cmap.is_none() {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    let count = if code_bytes >= 2 { 65536 } else { 256 };
+    let vertical = font.vertical && font.composite;
     let mut widths = Vec::with_capacity(count);
     for code in 0..count {
-        widths.push((font.width(code as u32) * font.font_matrix_a) as f32);
+        let code = code as u32;
+        let advance = if vertical {
+            font.vertical_width(code)
+        } else {
+            font.width(code)
+        };
+        widths.push((advance * font.font_matrix_a) as f32);
     }
-    let default_width = if two_byte {
+    let default_width = if vertical {
+        (font.default_vertical_width * font.font_matrix_a) as f32
+    } else if code_bytes >= 2 {
         (font.default_width * font.font_matrix_a) as f32
     } else {
         0.0
     };
-    FontMetrics::new_with_code_bytes(widths, default_width, code_bytes)
+    FontMetrics::new_with_encoding(widths, default_width, code_bytes, vertical)
 }
 
 fn page_resource_dicts(document: &Document, page_id: ObjectId) -> Vec<&Dictionary> {

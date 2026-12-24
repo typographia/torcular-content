@@ -844,7 +844,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
         for (id, metrics) in &self.fonts {
             put_var_u32(&mut body, *id);
             put_u32(&mut body, metrics.default_width.to_bits());
-            body.push(metrics.code_bytes());
+            body.push(metrics.encoded_code_bytes());
             put_var_len(&mut body, metrics.widths.len())?;
             for width in &metrics.widths {
                 put_u32(&mut body, width.to_bits());
@@ -1286,7 +1286,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         }
         fonts.push((
             id,
-            FontMetrics::new_with_code_bytes(widths, default_width, code_bytes),
+            FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes),
         ));
     }
     if reader.pos != bytes.len() {
@@ -1687,7 +1687,7 @@ impl PageContent {
         for (id, metrics) in &self.fonts {
             put_var_u32(&mut out, *id);
             put_u32(&mut out, metrics.default_width.to_bits());
-            out.push(metrics.code_bytes());
+            out.push(metrics.encoded_code_bytes());
             put_var_len(&mut out, metrics.widths.len())?;
             for width in &metrics.widths {
                 put_u32(&mut out, width.to_bits());
@@ -1785,7 +1785,7 @@ impl PageContent {
             }
             fonts.push((
                 id,
-                FontMetrics::new_with_code_bytes(widths, default_width, code_bytes),
+                FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes),
             ));
         }
         let image_count = reader.var_u32()? as usize;

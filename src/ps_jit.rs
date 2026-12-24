@@ -267,7 +267,9 @@ const STOP_SAMPLE_GLOBAL: u32 = 2;
 const RUNTIME_ERROR_GLOBAL: u32 = 3;
 const LOOP_DEPTH_GLOBAL: u32 = 4;
 const EXIT_TARGET_GLOBAL: u32 = 5;
+const SNAPSHOT_DEPTH_GLOBAL: u32 = 6;
 const MAX_PROC_CALL_DEPTH: u32 = 64;
+const MAX_SNAPSHOT_DEPTH: u32 = 128;
 
 /// `eval` result for exhausting the fixed host-command queue at runtime.
 pub const EVAL_ERROR_COMMAND_QUEUE: i32 = 1;
@@ -1205,7 +1207,7 @@ impl<'a> Compiler<'a> {
         }
 
         let mut globals = GlobalSection::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             globals.global(
                 GlobalType {
                     val_type: ValType::I32,
@@ -1315,6 +1317,9 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::GlobalSet(LOOP_DEPTH_GLOBAL));
         self.i32_const(0);
         self.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
+        self.i32_const(0);
+        self.body
+            .push(Instruction::GlobalSet(SNAPSHOT_DEPTH_GLOBAL));
 
         if self.instrument {
             self.emit_state_addr(SAMPLE_COUNT_OFFSET);
@@ -3555,6 +3560,7 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::I32Mul);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::I32Load(mem_arg()));
+        self.emit_call_helper(Helper::DeepSnapshot);
         self.body.push(Instruction::I32Store(mem_arg()));
         self.local_get(idx);
         self.i32_const(1);
@@ -3641,6 +3647,7 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::I32Mul);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::I32Load(mem_arg()));
+        self.emit_call_helper(Helper::DeepSnapshot);
         self.body.push(Instruction::I32Store(mem_arg()));
         self.local_get(idx);
         self.i32_const(1);
@@ -3797,6 +3804,7 @@ impl<'a> Compiler<'a> {
         self.local_get(best);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::I32Load(mem_arg_off(8)));
+        self.emit_call_helper(Helper::DeepSnapshot);
         self.body.push(Instruction::I32Store(mem_arg_off(4)));
         self.local_get(out_index);
         self.i32_const(1);
@@ -5338,6 +5346,7 @@ enum Helper {
     SelectOutputs,
     LoopProc,
     ExecName,
+    DeepSnapshot,
     CallProc,
 }
 
@@ -5354,7 +5363,8 @@ impl Helper {
             | Self::Length
             | Self::Where
             | Self::Load
-            | Self::Restore => 3,
+            | Self::Restore
+            | Self::DeepSnapshot => 3,
             Self::NewDict | Self::CountDict | Self::CurrentDict | Self::Save => 4,
             Self::DictFind
             | Self::DictDelete
@@ -7560,6 +7570,247 @@ fn build_helpers(
         }
         h.get(1);
         out.push((ExecName, h));
+    }
+    // DeepSnapshot(word) -> word. Recursively clones arrays/dicts/strings to
+    // match VM Value::snapshot semantics for forall; a depth cap makes cycles
+    // a deterministic runtime error instead of unbounded recursion.
+    {
+        let mut h = Hb::new(1);
+        let word = h.local(ValType::I32);
+        let typ = h.local(ValType::I32);
+        let len = h.local(ValType::I32);
+        let i = h.local(ValType::I32);
+        let clone = h.local(ValType::I32);
+        let entry = h.local(ValType::I32);
+        let child = h.local(ValType::I32);
+        let val = h.local(ValType::I32);
+        let name_id = h.local(ValType::I32);
+
+        h.get(0);
+        h.set(word);
+        h.is_tagged(word);
+        h.eqz();
+        h.if_empty();
+        h.get(word);
+        h.return_();
+        h.end();
+        h.get(word);
+        h.i32c(TAG_TYPE_SHIFT as i32);
+        h.shr_u();
+        h.i32c(TAG_TYPE_MASK as i32);
+        h.and();
+        h.set(typ);
+
+        // String: copy bytes.
+        h.get(typ);
+        h.i32c(TAG_STRING as i32);
+        h.eq();
+        h.if_empty();
+        h.heap_base();
+        h.payload_of(word);
+        h.add();
+        h.load(4);
+        h.set(len);
+        h.get(len);
+        h.call(NewString);
+        h.set(clone);
+        h.i32c(0);
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(len);
+        h.ge_s();
+        h.br_if(1);
+        h.heap_base();
+        h.get(clone);
+        h.add();
+        h.i32c(8);
+        h.add();
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.heap_base();
+        h.payload_of(word);
+        h.add();
+        h.i32c(8);
+        h.add();
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.store(0);
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(clone);
+        h.i32c(TAG_STRING_BASE as i32);
+        h.or();
+        h.return_();
+        h.end();
+
+        // Array: clone the element words recursively.
+        h.get(typ);
+        h.i32c(TAG_ARRAY as i32);
+        h.eq();
+        h.if_empty();
+        h.body.push(Instruction::GlobalGet(SNAPSHOT_DEPTH_GLOBAL));
+        h.i32c(MAX_SNAPSHOT_DEPTH as i32);
+        h.ge_s();
+        h.if_empty();
+        h.i32c(EVAL_ERROR_RECURSION_DEPTH);
+        h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        h.get(word);
+        h.return_();
+        h.end();
+        h.body.push(Instruction::GlobalGet(SNAPSHOT_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.add();
+        h.body.push(Instruction::GlobalSet(SNAPSHOT_DEPTH_GLOBAL));
+        h.heap_base();
+        h.payload_of(word);
+        h.add();
+        h.load(4);
+        h.set(len);
+        h.get(len);
+        h.i32c(2);
+        h.add();
+        h.call(Alloc);
+        h.set(clone);
+        h.heap_base();
+        h.get(clone);
+        h.add();
+        h.i32c(KIND_ARRAY as i32);
+        h.store(0);
+        h.heap_base();
+        h.get(clone);
+        h.add();
+        h.get(len);
+        h.store(4);
+        h.i32c(0);
+        h.set(i);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(len);
+        h.ge_s();
+        h.br_if(1);
+        h.heap_base();
+        h.payload_of(word);
+        h.add();
+        h.i32c(8);
+        h.add();
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(child);
+        h.get(child);
+        h.call(DeepSnapshot);
+        h.set(child);
+        h.heap_base();
+        h.get(clone);
+        h.add();
+        h.i32c(8);
+        h.add();
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(child);
+        h.store(0);
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+        h.body.push(Instruction::GlobalGet(SNAPSHOT_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.sub();
+        h.body.push(Instruction::GlobalSet(SNAPSHOT_DEPTH_GLOBAL));
+        h.get(clone);
+        h.i32c(TAG_ARRAY_BASE as i32);
+        h.or();
+        h.return_();
+        h.end();
+
+        // Dict: clone values recursively through DictUpsert.
+        h.get(typ);
+        h.i32c(TAG_DICT as i32);
+        h.eq();
+        h.if_empty();
+        h.body.push(Instruction::GlobalGet(SNAPSHOT_DEPTH_GLOBAL));
+        h.i32c(MAX_SNAPSHOT_DEPTH as i32);
+        h.ge_s();
+        h.if_empty();
+        h.i32c(EVAL_ERROR_RECURSION_DEPTH);
+        h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        h.get(word);
+        h.return_();
+        h.end();
+        h.body.push(Instruction::GlobalGet(SNAPSHOT_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.add();
+        h.body.push(Instruction::GlobalSet(SNAPSHOT_DEPTH_GLOBAL));
+        h.call(NewDict);
+        h.set(clone);
+        h.heap_base();
+        h.payload_of(word);
+        h.add();
+        h.load(8);
+        h.set(entry);
+        h.block();
+        h.loop_();
+        h.get(entry);
+        h.i32c(0);
+        h.eq();
+        h.br_if(1);
+        h.heap_base();
+        h.get(entry);
+        h.add();
+        h.load(4);
+        h.set(name_id);
+        h.heap_base();
+        h.get(entry);
+        h.add();
+        h.load(8);
+        h.set(val);
+        h.get(val);
+        h.call(DeepSnapshot);
+        h.set(val);
+        h.get(clone);
+        h.get(name_id);
+        h.get(val);
+        h.call(DictUpsert);
+        h.heap_base();
+        h.get(entry);
+        h.add();
+        h.load(0);
+        h.set(entry);
+        h.br(0);
+        h.end();
+        h.end();
+        h.body.push(Instruction::GlobalGet(SNAPSHOT_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.sub();
+        h.body.push(Instruction::GlobalSet(SNAPSHOT_DEPTH_GLOBAL));
+        h.get(clone);
+        h.i32c(TAG_DICT_BASE as i32);
+        h.or();
+        h.return_();
+        h.end();
+
+        h.get(word);
+        out.push((DeepSnapshot, h));
     }
     // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.

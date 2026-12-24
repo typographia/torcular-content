@@ -1392,13 +1392,16 @@ pub struct NumericGState {
 
 /// Glyph advance metrics for one host-registered font.  Advances are in text
 /// space units at font size 1; [`Self::width`] returns `default_width` for
-/// codes outside the table.  `code_bytes` is the fixed source-code width
-/// (`1` for simple fonts, `2` for CID/Identity two-byte fonts).
+/// codes outside the table.  `code_bytes` is the source-code shape:
+/// `1` fixed one-byte, `2` fixed two-byte big-endian, `3` Shift-JIS-style
+/// mixed one/two-byte, `4` GBK-style mixed one/two-byte.  `vertical` selects
+/// the vertical-writing advance/origin convention.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FontMetrics {
     pub widths: Vec<f32>,
     pub default_width: f32,
     pub code_bytes: u8,
+    pub vertical: bool,
 }
 
 impl FontMetrics {
@@ -1413,13 +1416,48 @@ impl FontMetrics {
             widths,
             default_width,
             code_bytes: code_bytes.clamp(1, 2),
+            vertical: false,
         }
     }
 
-    /// The fixed source-code width in bytes, always 1 or 2.
+    /// Builds a variable-length/vertical font metric.  `code_bytes` is
+    /// clamped to the supported shapes 1..=4.
+    #[must_use]
+    pub fn new_with_encoding(
+        widths: Vec<f32>,
+        default_width: f32,
+        code_bytes: u8,
+        vertical: bool,
+    ) -> Self {
+        Self {
+            widths,
+            default_width,
+            code_bytes: code_bytes.clamp(1, 4),
+            vertical,
+        }
+    }
+
+    /// The source-code shape (1..=4).
     #[must_use]
     pub fn code_bytes(&self) -> u8 {
-        self.code_bytes.clamp(1, 2)
+        self.code_bytes.clamp(1, 4)
+    }
+
+    #[must_use]
+    pub fn is_vertical(&self) -> bool {
+        self.vertical
+    }
+
+    /// The one-byte field stored in PSVC/PSPS/PSPC.  The high bit carries the
+    /// vertical flag, so the existing v7/v4/v7 layout is unchanged.
+    #[must_use]
+    pub(crate) fn encoded_code_bytes(&self) -> u8 {
+        self.code_bytes() | if self.vertical { 0x80 } else { 0 }
+    }
+
+    #[must_use]
+    pub(crate) fn from_encoded_code_bytes(widths: Vec<f32>, default_width: f32, raw: u8) -> Self {
+        Self::new_with_encoding(widths, default_width, raw & 0x7f, raw & 0x80 != 0)
     }
 
     #[must_use]
@@ -1431,21 +1469,58 @@ impl FontMetrics {
     }
 }
 
-/// Splits a PostScript/PDF string into fixed-width big-endian source codes.
-/// A trailing odd byte in two-byte mode contributes its high byte only.
-pub(crate) fn font_codes(bytes: &[u8], code_bytes: u8) -> impl Iterator<Item = u16> + '_ {
-    let stride = usize::from(code_bytes.clamp(1, 2));
-    bytes.chunks(stride).map(move |chunk| {
-        if stride == 2 {
-            match chunk {
-                [high, low] => u16::from_be_bytes([*high, *low]),
-                [high] => u16::from(*high) << 8,
-                _ => 0,
-            }
-        } else {
-            u16::from(chunk[0])
+/// Iterator over big-endian source codes for the font's code shape.
+pub(crate) struct FontCodes<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    kind: u8,
+}
+
+impl Iterator for FontCodes<'_> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.bytes.len() {
+            return None;
         }
-    })
+        let byte = self.bytes[self.pos];
+        let length = match self.kind {
+            2 => 2,
+            3 => {
+                if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
+                    2
+                } else {
+                    1
+                }
+            }
+            4 => {
+                if (0x81..=0xfe).contains(&byte) {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        };
+        let end = (self.pos + length).min(self.bytes.len());
+        let chunk = &self.bytes[self.pos..end];
+        self.pos = end;
+        Some(match chunk {
+            [high, low] => u16::from_be_bytes([*high, *low]),
+            [high] if self.kind == 2 => u16::from(*high) << 8,
+            [high] => u16::from(*high),
+            _ => 0,
+        })
+    }
+}
+
+/// Splits a PostScript/PDF string into source codes using the code shape.
+pub(crate) fn font_codes(bytes: &[u8], code_bytes: u8) -> FontCodes<'_> {
+    FontCodes {
+        bytes,
+        pos: 0,
+        kind: code_bytes.clamp(1, 4),
+    }
 }
 
 fn collect_dict_save_ids(dict: &PsDict, live: &mut Vec<u32>, visited: &mut Vec<usize>) {
@@ -3891,6 +3966,7 @@ impl<G: Clone> Vm<G> {
                 let mut text_f = self.read_host(HostRegister::TextMatrixF);
                 let metrics = self.font_metrics(font_id).cloned();
                 let code_bytes = metrics.as_ref().map_or(1, FontMetrics::code_bytes);
+                let vertical = metrics.as_ref().is_some_and(FontMetrics::is_vertical);
                 for code in font_codes(&bytes, code_bytes) {
                     self.emit_host_command(
                         HostCommandOpcode::ShowText,
@@ -3911,9 +3987,18 @@ impl<G: Clone> Vm<G> {
                     } else {
                         0.0
                     };
-                    let advance = (width * size + char_spacing + word) * scale / 100.0;
-                    text_e += advance * text_a;
-                    text_f += advance * text_b;
+                    let advance = if vertical {
+                        width * size + char_spacing + word
+                    } else {
+                        (width * size + char_spacing + word) * scale / 100.0
+                    };
+                    if vertical {
+                        text_e += advance * text_c;
+                        text_f += advance * text_d;
+                    } else {
+                        text_e += advance * text_a;
+                        text_f += advance * text_b;
+                    }
                 }
                 self.write_host(HostRegister::TextMatrixA, text_a);
                 self.write_host(HostRegister::TextMatrixB, text_b);
@@ -4873,7 +4958,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
         for (id, metrics) in &self.fonts {
             put_u32(&mut out, *id);
             put_u32(&mut out, metrics.default_width.to_bits());
-            put_u8(&mut out, metrics.code_bytes());
+            put_u8(&mut out, metrics.encoded_code_bytes());
             put_u32(&mut out, metrics.widths.len() as u32);
             for width in &metrics.widths {
                 put_u32(&mut out, width.to_bits());
@@ -4975,7 +5060,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             }
             fonts.push((
                 id,
-                FontMetrics::new_with_code_bytes(widths, default_width, code_bytes),
+                FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes),
             ));
         }
         let program_bytes = reader.bytes()?;
@@ -5953,11 +6038,71 @@ mod tests {
     }
 
     #[test]
+    fn mixed_shift_jis_and_gbk_codes_advance_by_source_code() {
+        let mut vm = Vm::<()>::default();
+        let mut widths = vec![0.0; 65536];
+        widths[0x82a0] = 0.75;
+        widths[0x0041] = 0.5;
+        vm.define_font(1, FontMetrics::new_with_encoding(widths, 0.0, 3, false));
+        let tokens = parse_ps_program("1 setfontid 10 setfontsize (\\202\\240A) show")
+            .expect("parse shift-jis");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].args[7], 0x82a0 as f32);
+        assert_eq!(commands[1].args[7], 0x0041 as f32);
+        assert_eq!(commands[1].args[5], 7.5);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 12.5);
+
+        let mut vm = Vm::<()>::default();
+        let mut widths = vec![0.0; 65536];
+        widths[0xb0a1] = 0.25;
+        widths[0x0042] = 0.5;
+        vm.define_font(1, FontMetrics::new_with_encoding(widths, 0.0, 4, false));
+        let tokens =
+            parse_ps_program("1 setfontid 10 setfontsize (\\260\\241B) show").expect("parse gbk");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].args[7], 0xb0a1 as f32);
+        assert_eq!(commands[1].args[7], 0x0042 as f32);
+        assert_eq!(commands[1].args[5], 2.5);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 7.5);
+    }
+
+    #[test]
+    fn vertical_font_metrics_advance_along_the_text_matrix_vertical_axis() {
+        let mut vm = Vm::<()>::default();
+        let mut widths = vec![0.0; 65536];
+        widths[1] = -1.0;
+        vm.define_font(1, FontMetrics::new_with_encoding(widths, 0.0, 2, true));
+        let tokens = parse_ps_program(
+            "1 0 1 0 10 20 settextmatrix 1 setfontid 10 setfontsize (\\000\\001) show",
+        )
+        .expect("parse vertical show");
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args[7], 1.0);
+        assert_eq!(commands[0].args[5], 10.0);
+        assert_eq!(commands[0].args[6], 20.0);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixE), 0.0);
+        assert_eq!(vm.read_host(HostRegister::TextMatrixF), 20.0);
+    }
+
+    #[test]
     fn two_byte_font_metrics_roundtrip_serialization() {
         let tokens = parse_ps_program("/x 1 def").expect("parse");
         let program = compile_program(&tokens);
         let mut vm = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
         vm.define_font(7, FontMetrics::new_with_code_bytes(vec![0.1, 0.2], 0.3, 2));
+        vm.define_font(
+            8,
+            FontMetrics::new_with_encoding(vec![0.4, 0.5], 0.6, 3, true),
+        );
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
 
         let checkpoint = vm.checkpoint();
@@ -5968,6 +6113,9 @@ mod tests {
         assert_eq!(metrics.code_bytes(), 2);
         assert_eq!(metrics.width(0), 0.1);
         assert_eq!(metrics.default_width, 0.3);
+        let metrics = restored.font_metrics(8).expect("variable font checkpoint");
+        assert_eq!(metrics.code_bytes(), 3);
+        assert!(metrics.is_vertical());
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         let mut jumped = Vm::<()>::default();
@@ -5977,6 +6125,9 @@ mod tests {
         let metrics = jumped.font_metrics(7).expect("font snapshot");
         assert_eq!(metrics.code_bytes(), 2);
         assert_eq!(metrics.width(1), 0.2);
+        let metrics = jumped.font_metrics(8).expect("variable font snapshot");
+        assert_eq!(metrics.code_bytes(), 3);
+        assert!(metrics.is_vertical());
 
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
@@ -5986,6 +6137,9 @@ mod tests {
         let metrics = content_vm.font_metrics(7).expect("font page content");
         assert_eq!(metrics.code_bytes(), 2);
         assert_eq!(metrics.default_width, 0.3);
+        let metrics = content_vm.font_metrics(8).expect("variable font page");
+        assert_eq!(metrics.code_bytes(), 3);
+        assert!(metrics.is_vertical());
     }
 
     #[cfg(feature = "ps-jit")]

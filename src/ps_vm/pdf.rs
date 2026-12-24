@@ -183,6 +183,7 @@ impl TextState {
             return Err("pdf text uses show before a resolved Tf".to_string());
         };
         let code_bytes = metrics.code_bytes();
+        let vertical = metrics.is_vertical();
         for code in crate::ps_vm::font_codes(bytes, code_bytes) {
             let width = metrics.width(code);
             let word = if code_bytes == 1 && code == 0x20 {
@@ -190,9 +191,18 @@ impl TextState {
             } else {
                 0.0
             };
-            let advance = (width * self.size + self.char_spacing + word) * self.scale / 100.0;
-            self.e += advance * self.a;
-            self.f += advance * self.b;
+            let advance = if vertical {
+                width * self.size + self.char_spacing + word
+            } else {
+                (width * self.size + self.char_spacing + word) * self.scale / 100.0
+            };
+            if vertical {
+                self.e += advance * self.c;
+                self.f += advance * self.d;
+            } else {
+                self.e += advance * self.a;
+                self.f += advance * self.b;
+            }
         }
         Ok(())
     }

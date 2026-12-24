@@ -1130,3 +1130,170 @@ fn pdf_cid_font_metrics_and_two_byte_show() {
     assert_eq!(commands[0].args[7], 1.0);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 5.0).abs() < 1e-4);
 }
+
+#[test]
+fn pdf_vertical_cid_font_uses_vertical_advance() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestCIDV",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Identity",
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+        "DW2" => vec![Object::Integer(880), Object::Integer(-1000)],
+        "W" => vec![
+            Object::Integer(1),
+            Object::Array(vec![Object::Integer(500)]),
+        ],
+        "W2" => vec![
+            Object::Integer(1),
+            Object::Array(vec![
+                Object::Integer(-1000),
+                Object::Integer(250),
+                Object::Integer(750),
+            ]),
+        ],
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestCIDV",
+        "Encoding" => "Identity-V",
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <0001> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("vertical CID page content");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("vertical CID font metrics");
+    assert!(metrics.is_vertical());
+    assert_eq!(metrics.code_bytes(), 2);
+    assert!((metrics.width(1) - -1.0).abs() < 1e-4);
+
+    let bytes = page.encode().expect("encode vertical page");
+    let decoded = PageContent::decode(&bytes).expect("decode vertical page");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore vertical page");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let commands = vm.host_commands();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].args[7], 1.0);
+    assert_eq!(commands[0].args[5], 0.0);
+    assert_eq!(commands[0].args[6], 0.0);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixF) - -10.0).abs() < 1e-4);
+}
+
+#[test]
+fn pdf_shift_jis_font_lowers_mixed_one_and_two_byte_codes() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestRKSJ",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Japan1",
+            "Supplement" => 6,
+        },
+        "DW" => 1000,
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestRKSJ",
+        "Encoding" => "90ms-RKSJ-H",
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <82A041> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("shift-jis CID page content");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("shift-jis metrics");
+    assert_eq!(metrics.code_bytes(), 3);
+    assert!(!metrics.is_vertical());
+    assert_eq!(metrics.widths.len(), 65536);
+
+    let bytes = page.encode().expect("encode shift-jis page");
+    let decoded = PageContent::decode(&bytes).expect("decode shift-jis page");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore shift-jis page");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let commands = vm.host_commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].args[7], 0x82a0 as f32);
+    assert_eq!(commands[1].args[7], 0x0041 as f32);
+    assert!((commands[1].args[5] - 10.0).abs() < 1e-4);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 20.0).abs() < 1e-4);
+}
