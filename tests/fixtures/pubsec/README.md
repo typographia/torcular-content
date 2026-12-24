@@ -19,10 +19,12 @@ returns a 24-byte DES-EDE3 key, its CBC IV and the 32-byte enveloped payload;
 EnvelopedContent::decrypt_payload decrypts that payload (DES-EDE3-CBC,
 PKCS#7) to the 24-byte file key.  Note the fixture labels /CFM AESV2 with a
 128-bit length while the CMS payload actually yields a 24-byte key, an FRC
-conformance inconsistency.  Object-level decryption and security-handler
-integration are still pending; the CLI keeps
-rejecting the file with "unsupported security handler: Adobe.PubSec"
-(crates/torcular-cli/tests/pubsec.rs pins the diagnostic).
+conformance inconsistency.  Object-level decryption and security-handler integration are implemented for
+S5: `document_with_pubsec_key` opens the compliant fixture and the CLI accepts
+`--pubsec-key` for text/layout/render/xfa.  The FRC fixture's 24-byte key vs
+`/CFM /AESV2` mismatch still prevents extracting its text; without a key the
+CLI rejects it with "unsupported security handler: Adobe.PubSec"
+(crates/torcular-cli/tests/pubsec.rs pins that diagnostic).
 
 ## Compliant S5 fixture
 
