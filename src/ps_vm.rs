@@ -392,6 +392,13 @@ pub const COLOR_SPACE_GRAY: f32 = 1.0;
 pub const COLOR_SPACE_RGB: f32 = 3.0;
 pub const COLOR_SPACE_CMYK: f32 = 4.0;
 
+/// Maps a PDF `/BM` blend-mode name to the numeric code stored in
+/// [`HostRegister::BlendMode`].  Codes follow `torcular_display::BlendMode`.
+#[must_use]
+pub fn blend_mode_code(name: &[u8]) -> f32 {
+    torcular_display::BlendMode::from_pdf_name(name) as u8 as f32
+}
+
 impl HostRegister {
     pub const ALL: [Self; HOST_REGISTER_COUNT] = [
         Self::LineCap,
@@ -815,7 +822,7 @@ pub const HOST_COMMAND_LIMIT: usize = 65_536;
 /// allocation).
 pub const TRACE_CAPACITY: usize = 64;
 pub const SAMPLE_CAPACITY: usize = 128;
-const OPCODE_COUNT: usize = 128;
+const OPCODE_COUNT: usize = 136;
 
 /// One entry of the optional execution trace ring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3398,6 +3405,29 @@ impl<G: Clone> Vm<G> {
                 self.write_host(HostRegister::Overprint, value);
                 self.emit_line_state(HostCommandOpcode::SetOverprint, value)?;
             }
+            OpCode::SetFillAlpha => {
+                let value = self.pop_number(operator)?.clamp(0.0, 1.0);
+                self.write_context(ContextRegister::FillAlpha, value);
+            }
+            OpCode::SetStrokeAlpha => {
+                let value = self.pop_number(operator)?.clamp(0.0, 1.0);
+                self.write_context(ContextRegister::StrokeAlpha, value);
+            }
+            OpCode::SetBlendMode => {
+                let value = match self.operands.pop() {
+                    Some(Value::Number(value)) => value.max(0.0),
+                    Some(Value::Name(name)) => blend_mode_code(name.as_bytes()),
+                    Some(Value::String(bytes)) => blend_mode_code(&bytes.borrow()),
+                    Some(_) | None if self.mode == VmMode::Type4 => 0.0,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                self.write_host(HostRegister::BlendMode, value);
+            }
+            OpCode::SetTextRenderMode => {
+                let value = self.pop_number(operator)?.max(0.0).trunc();
+                self.write_host(HostRegister::TextRenderMode, value);
+            }
             OpCode::SetGray => {
                 let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
                 self.write_context(ContextRegister::FillRed, gray);
@@ -3597,6 +3627,22 @@ impl<G: Clone> Vm<G> {
             OpCode::CurrentOverprint => {
                 let value = self.read_host(HostRegister::Overprint) != 0.0;
                 self.operands.push(Value::Bool(value));
+            }
+            OpCode::CurrentFillAlpha => {
+                let value = self.read_context(ContextRegister::FillAlpha);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentStrokeAlpha => {
+                let value = self.read_context(ContextRegister::StrokeAlpha);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentBlendMode => {
+                let value = self.read_host(HostRegister::BlendMode);
+                self.operands.push(Value::Number(value));
+            }
+            OpCode::CurrentTextRenderMode => {
+                let value = self.read_host(HostRegister::TextRenderMode);
+                self.operands.push(Value::Number(value));
             }
             OpCode::CurrentRgbColor => {
                 let red = self.read_context(ContextRegister::FillRed);
@@ -5888,6 +5934,77 @@ mod tests {
     }
 
     #[test]
+    fn fidelity_state_operators_write_registers_and_survive_gsave_grestore() {
+        let tokens = parse_ps_program(
+            "0.5 setfillalpha 0.25 setstrokealpha /Multiply setblendmode 2 settextrendermode \
+             currentfillalpha currentstrokealpha currentblendmode currenttextrendermode",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(
+            vm.operands(),
+            &[
+                Value::Number(0.5),
+                Value::Number(0.25),
+                Value::Number(1.0),
+                Value::Number(2.0),
+            ]
+        );
+        assert_eq!(vm.read_context(ContextRegister::FillAlpha), 0.5);
+        assert_eq!(vm.read_context(ContextRegister::StrokeAlpha), 0.25);
+        assert_eq!(vm.read_host(HostRegister::BlendMode), 1.0);
+        assert_eq!(vm.read_host(HostRegister::TextRenderMode), 2.0);
+
+        let tokens = parse_ps_program(
+            "0.3 setfillalpha 0.4 setstrokealpha /Screen setblendmode 5 settextrendermode \
+             gsave 0.9 setfillalpha 1 setstrokealpha /Multiply setblendmode 0 settextrendermode \
+             grestore",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.read_context(ContextRegister::FillAlpha), 0.3);
+        assert_eq!(vm.read_context(ContextRegister::StrokeAlpha), 0.4);
+        assert_eq!(
+            vm.read_host(HostRegister::BlendMode),
+            blend_mode_code(b"Screen")
+        );
+        assert_eq!(vm.read_host(HostRegister::TextRenderMode), 5.0);
+    }
+
+    #[test]
+    fn fidelity_state_registers_roundtrip_through_checkpoints_and_pages() {
+        let tokens = parse_ps_program(
+            "0.5 setfillalpha 0.25 setstrokealpha /Multiply setblendmode 3 settextrendermode",
+        )
+        .expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&tokens);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let checkpoint = vm.checkpoint();
+        let bytes = checkpoint.encode().expect("encode");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(VmCheckpoint::<()>::decode(&bytes).expect("decode"));
+        assert_eq!(restored.read_context(ContextRegister::FillAlpha), 0.5);
+        assert_eq!(restored.read_context(ContextRegister::StrokeAlpha), 0.25);
+        assert_eq!(restored.read_host(HostRegister::BlendMode), 1.0);
+        assert_eq!(restored.read_host(HostRegister::TextRenderMode), 3.0);
+
+        let snapshot = vm.page_snapshot().expect("snapshot");
+        let mut jumped = Vm::<()>::default();
+        jumped
+            .restore_page_snapshot(&snapshot, vm.program.clone())
+            .expect("restore snapshot");
+        assert_eq!(jumped.read_context(ContextRegister::FillAlpha), 0.5);
+        assert_eq!(jumped.read_context(ContextRegister::StrokeAlpha), 0.25);
+        assert_eq!(jumped.read_host(HostRegister::BlendMode), 1.0);
+        assert_eq!(jumped.read_host(HostRegister::TextRenderMode), 3.0);
+    }
+
+    #[test]
     fn graphics_state_operators_write_registers_and_host_commands() {
         let tokens = parse_ps_program(
             "0.5 setgray 1 0 0 setrgbcolor 3 setlinewidth 2 setlinecap 1 setlinejoin 4 setflat true setstrokeadjust false setoverprint newpath 1 2 moveto 3 4 lineto 5 6 7 8 9 10 curveto closepath 0 0 10 20 rect fill stroke clip showpage",
@@ -6263,6 +6380,26 @@ mod tests {
         let mut bad_magic = bytes.clone();
         bad_magic[0] = b'X';
         assert!(PageContent::decode(&bad_magic).is_err());
+    }
+
+    #[cfg(feature = "ps-jit")]
+    #[test]
+    fn jit_rejects_fidelity_state_operators() {
+        for source in [
+            "0.5 setfillalpha",
+            "0.5 setstrokealpha",
+            "/Multiply setblendmode",
+            "2 settextrendermode",
+            "currentfillalpha",
+        ] {
+            let program = compile_program(&parse_ps_program(source).expect("parse"));
+            let error = crate::ps_jit::compile_ir(&program, 1, 1)
+                .expect_err("JIT must reject the new fidelity operator");
+            assert!(
+                matches!(error, crate::ps_jit::Error::Unsupported(_)),
+                "{source}: {error:?}"
+            );
+        }
     }
 
     #[test]

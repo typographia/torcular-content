@@ -79,6 +79,9 @@ fn ext_gstate_emits_line_and_dash_operators_and_keeps_alpha_parseable() {
     assert!(source.contains("8 setmiterlimit"), "{source}");
     assert!(source.contains("[3 1 ] 0.5 setdash"), "{source}");
     assert!(source.contains("true setoverprint"), "{source}");
+    assert!(source.contains("0.5 setfillalpha"), "{source}");
+    assert!(source.contains("0.25 setstrokealpha"), "{source}");
+    assert!(source.contains("1 setblendmode"), "{source}");
     let vm = run_source(&source);
     assert_eq!(
         vm.read_context(crate::ps_vm::ContextRegister::LineWidth),
@@ -86,6 +89,15 @@ fn ext_gstate_emits_line_and_dash_operators_and_keeps_alpha_parseable() {
     );
     assert_eq!(vm.read_host(crate::ps_vm::HostRegister::LineCap), 1.0);
     assert_eq!(vm.read_host(crate::ps_vm::HostRegister::DashCount), 2.0);
+    assert_eq!(
+        vm.read_context(crate::ps_vm::ContextRegister::FillAlpha),
+        0.5
+    );
+    assert_eq!(
+        vm.read_context(crate::ps_vm::ContextRegister::StrokeAlpha),
+        0.25
+    );
+    assert_eq!(vm.read_host(crate::ps_vm::HostRegister::BlendMode), 1.0);
     let names = opcode_names(&vm);
     assert_eq!(
         names,
@@ -101,6 +113,19 @@ fn ext_gstate_emits_line_and_dash_operators_and_keeps_alpha_parseable() {
             "stroke",
         ]
     );
+}
+
+#[test]
+fn text_render_mode_lowers_to_its_operator() {
+    let source = lower_pdf_content_to_ps(b"BT 3 Tr 0 0 Td ET").expect("lower Tr");
+    assert!(source.contains("3 settextrendermode"), "{source}");
+    let vm = run_source(&source);
+    assert_eq!(
+        vm.read_host(crate::ps_vm::HostRegister::TextRenderMode),
+        3.0
+    );
+    let names = opcode_names(&vm);
+    assert!(!names.contains(&"show_text"));
 }
 
 #[test]

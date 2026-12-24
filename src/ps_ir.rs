@@ -148,6 +148,15 @@ pub enum OpCode {
     SetFontSize,
     SetFont,
     Show,
+    // Graphics/text fidelity state (numeric register slots).
+    SetFillAlpha,
+    SetStrokeAlpha,
+    SetBlendMode,
+    SetTextRenderMode,
+    CurrentFillAlpha,
+    CurrentStrokeAlpha,
+    CurrentBlendMode,
+    CurrentTextRenderMode,
 }
 
 impl OpCode {
@@ -281,6 +290,14 @@ impl OpCode {
             "setfontsize" => Self::SetFontSize,
             "setfont" => Self::SetFont,
             "show" => Self::Show,
+            "setfillalpha" => Self::SetFillAlpha,
+            "setstrokealpha" => Self::SetStrokeAlpha,
+            "setblendmode" => Self::SetBlendMode,
+            "settextrendermode" => Self::SetTextRenderMode,
+            "currentfillalpha" => Self::CurrentFillAlpha,
+            "currentstrokealpha" => Self::CurrentStrokeAlpha,
+            "currentblendmode" => Self::CurrentBlendMode,
+            "currenttextrendermode" => Self::CurrentTextRenderMode,
             _ => return None,
         })
     }
@@ -415,6 +432,14 @@ impl OpCode {
             Self::SetFontSize => "setfontsize",
             Self::SetFont => "setfont",
             Self::Show => "show",
+            Self::SetFillAlpha => "setfillalpha",
+            Self::SetStrokeAlpha => "setstrokealpha",
+            Self::SetBlendMode => "setblendmode",
+            Self::SetTextRenderMode => "settextrendermode",
+            Self::CurrentFillAlpha => "currentfillalpha",
+            Self::CurrentStrokeAlpha => "currentstrokealpha",
+            Self::CurrentBlendMode => "currentblendmode",
+            Self::CurrentTextRenderMode => "currenttextrendermode",
         }
     }
 
@@ -548,6 +573,14 @@ impl OpCode {
             125 => Self::SetFontSize,
             126 => Self::SetFont,
             127 => Self::Show,
+            128 => Self::SetFillAlpha,
+            129 => Self::SetStrokeAlpha,
+            130 => Self::SetBlendMode,
+            131 => Self::SetTextRenderMode,
+            132 => Self::CurrentFillAlpha,
+            133 => Self::CurrentStrokeAlpha,
+            134 => Self::CurrentBlendMode,
+            135 => Self::CurrentTextRenderMode,
             _ => return None,
         })
     }
@@ -1360,5 +1393,42 @@ mod tests {
                     | InstKind::Proc(_)
             )
         }));
+    }
+    #[test]
+    fn fidelity_operators_roundtrip_with_appended_ids() {
+        let tokens = crate::ps_vm::parse_ps_program(
+            "0.5 setfillalpha 0.25 setstrokealpha 1 setblendmode 2 settextrendermode \
+             currentfillalpha currentstrokealpha currentblendmode currenttextrendermode",
+        )
+        .expect("parse");
+        let program = compile_tokens(&tokens);
+        let operators: Vec<&str> = program
+            .instructions(program.entry())
+            .filter_map(|inst| match inst.decode() {
+                InstKind::Op(op) => Some(op.name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            operators,
+            vec![
+                "setfillalpha",
+                "setstrokealpha",
+                "setblendmode",
+                "settextrendermode",
+                "currentfillalpha",
+                "currentstrokealpha",
+                "currentblendmode",
+                "currenttextrendermode",
+            ]
+        );
+        assert_eq!(OpCode::from_u8(127), Some(OpCode::Show));
+        assert_eq!(OpCode::from_u8(128), Some(OpCode::SetFillAlpha));
+        assert_eq!(OpCode::from_u8(135), Some(OpCode::CurrentTextRenderMode));
+        assert_eq!(OpCode::from_u8(136), None);
+        let encoded = program.encode().expect("encode");
+        let decoded = PsProgram::decode(&encoded).expect("decode");
+        assert_eq!(decoded, program);
+        assert_eq!(decoded.encode().unwrap(), encoded);
     }
 }

@@ -265,15 +265,22 @@ const HEAP_GLOBAL: u32 = 0;
 const EXEC_DEPTH_GLOBAL: u32 = 1;
 const STOP_SAMPLE_GLOBAL: u32 = 2;
 const RUNTIME_ERROR_GLOBAL: u32 = 3;
+const LOOP_DEPTH_GLOBAL: u32 = 4;
+const EXIT_TARGET_GLOBAL: u32 = 5;
 const MAX_PROC_CALL_DEPTH: u32 = 64;
 
 /// `eval` result for exhausting the fixed host-command queue at runtime.
 pub const EVAL_ERROR_COMMAND_QUEUE: i32 = 1;
 /// `eval` result for exceeding the bounded runtime procedure recursion depth.
 pub const EVAL_ERROR_RECURSION_DEPTH: i32 = 2;
+/// `eval` result for a PostScript-mode runtime type error (for example
+/// `exec`/`if`/`ifelse`/`loop`/`for`/`forall` over a non-procedure value, or
+/// `exit` outside a dynamically dispatched loop).
+pub const EVAL_ERROR_TYPE: i32 = 3;
 const NAME_LEN_TABLE: u32 = 1024;
-const HEAP_OBJECT_BASE: u32 = 16 * 1024;
-const MAX_NAME_IDS: u32 = (HEAP_OBJECT_BASE - NAME_LEN_TABLE) / 4;
+const HEAP_OBJECT_BASE: u32 = 32 * 1024;
+const MAX_NAME_IDS: u32 = (HEAP_OBJECT_BASE - NAME_LEN_TABLE) / 8;
+const NAME_RANK_TABLE: u32 = NAME_LEN_TABLE + MAX_NAME_IDS * 4;
 
 // Runtime header stored at heap offset 0.  All values are relative heap
 // offsets except the counters.
@@ -288,7 +295,7 @@ const H_UNDO_HEAD: u32 = H_SAVE_FRAMES + MAX_SAVES * 16;
 const H_SAVE_NEXT: u32 = H_UNDO_HEAD + 4;
 const H_HEADER_END: u32 = H_SAVE_NEXT + 4;
 const _: () = assert!(H_HEADER_END <= NAME_LEN_TABLE);
-const _: () = assert!(NAME_LEN_TABLE + MAX_NAME_IDS * 4 <= HEAP_OBJECT_BASE);
+const _: () = assert!(NAME_RANK_TABLE + MAX_NAME_IDS * 4 <= HEAP_OBJECT_BASE);
 
 const SAVE_FRAME_BYTES: u32 = 16;
 
@@ -925,6 +932,8 @@ struct Compiler<'a> {
     command_sites: u32,
     /// True when the compiled body can dispatch to a runtime procedure value.
     dynamic_dispatch: bool,
+    /// True while emitting an internal procedure helper function.
+    is_proc_helper: bool,
     pc_map: Vec<PcMapEntry>,
 }
 
@@ -970,6 +979,7 @@ impl<'a> Compiler<'a> {
             mode,
             command_sites: 0,
             dynamic_dispatch: false,
+            is_proc_helper: false,
             pc_map: Vec::new(),
         }
     }
@@ -996,6 +1006,7 @@ impl<'a> Compiler<'a> {
             },
         );
         child.dynamic_stack = true;
+        child.is_proc_helper = true;
         let mut state = Vec::new();
         if child.compile_proc(proc_id, &mut state).is_err() {
             return None;
@@ -1129,7 +1140,7 @@ impl<'a> Compiler<'a> {
         }
 
         let mut globals = GlobalSection::new();
-        for _ in 0..4 {
+        for _ in 0..6 {
             globals.global(
                 GlobalType {
                     val_type: ValType::I32,
@@ -1228,6 +1239,10 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::GlobalSet(STOP_SAMPLE_GLOBAL));
         self.i32_const(0);
         self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(LOOP_DEPTH_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
 
         if self.instrument {
             self.emit_state_addr(SAMPLE_COUNT_OFFSET);
@@ -1266,6 +1281,8 @@ impl<'a> Compiler<'a> {
         self.sample_target = Some(self.nesting);
         self.i32_const(0);
         self.body.push(Instruction::GlobalSet(STOP_SAMPLE_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
         if self.page_state {
             // Type 4 resets the page counter and drains host commands per sample.
             self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
@@ -1979,15 +1996,15 @@ impl<'a> Compiler<'a> {
             }
             "loop" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "loop after a dynamic stack operation".to_string(),
-                    ));
+                    self.emit_runtime_loop();
+                    state.clear();
+                    return Ok(());
                 }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let Slot::Proc(body) = proc else {
-                    return Err(Error::Unsupported(
-                        "loop without a literal procedure".to_string(),
-                    ));
+                    state.clear();
+                    self.emit_runtime_loop();
+                    return Ok(());
                 };
                 let base = state.clone();
                 self.pop_runtime();
@@ -2018,20 +2035,42 @@ impl<'a> Compiler<'a> {
                 if let Some(&target) = self.loop_targets.last() {
                     let depth = self.nesting.saturating_sub(target) as u32;
                     self.body.push(Instruction::Br(depth));
+                } else if self.is_proc_helper {
+                    self.body.push(Instruction::GlobalGet(LOOP_DEPTH_GLOBAL));
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32Ne);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.body.push(Instruction::GlobalGet(LOOP_DEPTH_GLOBAL));
+                    self.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
+                    self.local_get(SP);
+                    self.body.push(Instruction::Return);
+                    self.body.push(Instruction::Else);
+                    if self.page_protocol() {
+                        self.i32_const(EVAL_ERROR_TYPE);
+                        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                        self.local_get(SP);
+                        self.body.push(Instruction::Return);
+                    }
+                    self.body.push(Instruction::End);
+                } else if self.page_protocol() {
+                    // PostScript exit outside a loop is an error; Type 4 is a
+                    // no-op.
+                    self.i32_const(EVAL_ERROR_TYPE);
+                    self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                    self.emit_abort_to_sample();
                 }
-                // Type 4: exit outside a loop is a no-op.
             }
             "stopped" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "stopped after a dynamic stack operation".to_string(),
-                    ));
+                    self.emit_runtime_stopped();
+                    state.clear();
+                    return Ok(());
                 }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let Slot::Proc(body) = proc else {
-                    return Err(Error::Unsupported(
-                        "stopped without a literal procedure".to_string(),
-                    ));
+                    state.clear();
+                    self.emit_runtime_stopped();
+                    return Ok(());
                 };
                 let saved_dynamic = self.dynamic_stack;
                 self.pop_runtime();
@@ -2050,9 +2089,9 @@ impl<'a> Compiler<'a> {
             }
             "for" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "for after a dynamic stack operation".to_string(),
-                    ));
+                    self.emit_runtime_for();
+                    state.clear();
+                    return Ok(());
                 }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let limit_slot = state.pop().ok_or_else(|| self.underflow(operator))?;
@@ -2067,9 +2106,9 @@ impl<'a> Compiler<'a> {
                     ));
                 }
                 let Slot::Proc(body) = proc else {
-                    return Err(Error::Unsupported(
-                        "for without a literal procedure".to_string(),
-                    ));
+                    state.clear();
+                    self.emit_runtime_for();
+                    return Ok(());
                 };
                 let base = state.clone();
                 self.pop_runtime();
@@ -2147,28 +2186,16 @@ impl<'a> Compiler<'a> {
             }
             "forall" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "forall after a dynamic stack operation".to_string(),
-                    ));
+                    self.emit_runtime_forall();
+                    state.clear();
+                    return Ok(());
                 }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let Slot::Proc(_body) = proc else {
-                    return Err(Error::Unsupported(
-                        "forall without a literal procedure".to_string(),
-                    ));
-                };
-                self.pop_runtime();
-                // Type 4 numeric stacks only hold numbers; forall over a
-                // number is a no-op.  If a collection slot is present, pop it
-                // from the runtime stack as well.
-                if let Some(slot) = state.pop() {
-                    if !matches!(slot, Slot::Number(_)) {
-                        return Err(Error::Unsupported(
-                            "forall over a non-numeric collection".to_string(),
-                        ));
-                    }
-                    self.pop_runtime();
-                }
+                let collection = state.pop().ok_or_else(|| self.underflow(operator))?;
+                let _ = (proc, collection);
+                state.clear();
+                self.emit_runtime_forall();
+                return Ok(());
             }
             "setlinewidth" | "setmiterlimit" | "setlinecap" | "setlinejoin" | "setflat"
             | "setoverprint" => {
@@ -3157,7 +3184,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_check_stop_and_error(&mut self) {
-        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL] {
+        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL, EXIT_TARGET_GLOBAL] {
             self.body.push(Instruction::GlobalGet(global));
             self.i32_const(0);
             self.body.push(Instruction::I32Ne);
@@ -3192,8 +3219,480 @@ impl<'a> Compiler<'a> {
         self.emit_call_helper(Helper::CallProc);
         self.local_set(SP);
         self.emit_check_stop_and_error();
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
         self.body.push(Instruction::End);
         self.nesting -= 1;
+    }
+
+    fn emit_control_proc_word(&mut self, word: u32, helper: Helper) {
+        self.dynamic_dispatch = true;
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_PROC as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(word);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.emit_call_helper(helper);
+        self.local_set(SP);
+        self.emit_check_stop_and_error();
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
+    fn emit_runtime_loop(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.emit_control_proc_word(word, Helper::LoopProc);
+        self.dynamic_stack = true;
+    }
+
+    fn emit_runtime_forall(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        let coll = self.alloc_local(ValType::I32);
+        let ctype = self.alloc_local(ValType::I32);
+        let obj = self.alloc_local(ValType::I32);
+        let len = self.alloc_local(ValType::I32);
+        let idx = self.alloc_local(ValType::I32);
+        let entry = self.alloc_local(ValType::I32);
+        let best = self.alloc_local(ValType::I32);
+        let best_rank = self.alloc_local(ValType::I32);
+        let last_rank = self.alloc_local(ValType::I32);
+        let name_id = self.alloc_local(ValType::I32);
+        let rank = self.alloc_local(ValType::I32);
+
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.load_bits_at_sp(4);
+        self.local_set(coll);
+        self.pop_runtime();
+        self.dynamic_dispatch = true;
+
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_PROC as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+
+        self.local_get(coll);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(coll);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.local_set(ctype);
+        self.body.push(Instruction::Else);
+        self.i32_const(0xff);
+        self.local_set(ctype);
+        self.body.push(Instruction::End);
+
+        // Array iteration.
+        self.local_get(ctype);
+        self.i32_const(TAG_ARRAY as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(coll);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::I32Add);
+        self.local_set(obj);
+        self.local_get(obj);
+        self.body.push(Instruction::I32Load(mem_arg_off(4)));
+        self.local_set(len);
+        self.i32_const(0);
+        self.local_set(idx);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(idx);
+        self.local_get(len);
+        self.body.push(Instruction::I32GeS);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(obj);
+        self.i32_const(8);
+        self.body.push(Instruction::I32Add);
+        self.local_get(idx);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.add_sp(4);
+        self.local_get(idx);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(idx);
+        self.emit_call_proc_word(word);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.nesting -= 2;
+        self.body.push(Instruction::Else);
+
+        // String iteration.
+        self.local_get(ctype);
+        self.i32_const(TAG_STRING as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(coll);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::I32Add);
+        self.local_set(obj);
+        self.local_get(obj);
+        self.body.push(Instruction::I32Load(mem_arg_off(4)));
+        self.local_set(len);
+        self.i32_const(0);
+        self.local_set(idx);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(idx);
+        self.local_get(len);
+        self.body.push(Instruction::I32GeS);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(obj);
+        self.i32_const(8);
+        self.body.push(Instruction::I32Add);
+        self.local_get(idx);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.body.push(Instruction::F32ConvertI32U);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.add_sp(4);
+        self.local_get(idx);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(idx);
+        self.emit_call_proc_word(word);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.nesting -= 2;
+        self.body.push(Instruction::Else);
+
+        // Dictionary iteration in VM/BTreeMap key order via name ranks.
+        self.local_get(ctype);
+        self.i32_const(TAG_DICT as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(coll);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::I32Add);
+        self.local_set(obj);
+        self.i32_const(-1);
+        self.local_set(last_rank);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(0);
+        self.local_set(best);
+        self.i32_const(0x7fff_ffff);
+        self.local_set(best_rank);
+        self.local_get(obj);
+        self.body.push(Instruction::I32Load(mem_arg_off(8)));
+        self.local_set(entry);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(entry);
+        self.i32_const(0);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::BrIf(1));
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(entry);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg_off(4)));
+        self.local_set(name_id);
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.i32_const(NAME_RANK_TABLE as i32);
+        self.body.push(Instruction::I32Add);
+        self.local_get(name_id);
+        self.i32_const(4);
+        self.body.push(Instruction::I32Mul);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(rank);
+        self.local_get(rank);
+        self.local_get(last_rank);
+        self.body.push(Instruction::I32GtS);
+        self.local_get(rank);
+        self.local_get(best_rank);
+        self.body.push(Instruction::I32LtS);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(entry);
+        self.local_set(best);
+        self.local_get(rank);
+        self.local_set(best_rank);
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(entry);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(entry);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.nesting -= 2;
+        self.local_get(best);
+        self.i32_const(0);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(best_rank);
+        self.local_set(last_rank);
+        // push key (name word)
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(best);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg_off(4)));
+        self.i32_const(TAG_NAME_BASE as i32);
+        self.body.push(Instruction::I32Or);
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.add_sp(4);
+        // push value word
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::GlobalGet(HEAP_GLOBAL));
+        self.local_get(best);
+        self.body.push(Instruction::I32Add);
+        self.body.push(Instruction::I32Load(mem_arg_off(8)));
+        self.body.push(Instruction::I32Store(mem_arg()));
+        self.add_sp(4);
+        self.emit_call_proc_word(word);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.nesting -= 2;
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End); // dictionary branch
+        self.nesting -= 1;
+        self.body.push(Instruction::End); // string branch
+        self.nesting -= 1;
+        self.body.push(Instruction::End); // array branch
+        self.nesting -= 1;
+        self.body.push(Instruction::Else); // procedure tag branch
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.dynamic_stack = true;
+    }
+
+    fn emit_runtime_stopped(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.dynamic_dispatch = true;
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_PROC as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(word);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.emit_call_helper(Helper::CallProc);
+        self.local_set(SP);
+        for global in [STOP_SAMPLE_GLOBAL, EXIT_TARGET_GLOBAL] {
+            self.body.push(Instruction::GlobalGet(global));
+            self.i32_const(0);
+            self.body.push(Instruction::I32Ne);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.emit_abort_to_sample();
+            self.body.push(Instruction::End);
+        }
+        self.body.push(Instruction::GlobalGet(RUNTIME_ERROR_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::I32Ne);
+        self.body
+            .push(Instruction::If(BlockType::Result(ValType::F32)));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.f32_const(1.0);
+        self.body.push(Instruction::Else);
+        self.f32_const(0.0);
+        self.body.push(Instruction::End);
+        self.store_at_sp(0);
+        self.add_sp(4);
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        } else {
+            self.push_number(0.0);
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.dynamic_stack = true;
+    }
+
+    fn emit_runtime_for(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        let current = self.alloc_local(ValType::F32);
+        let step = self.alloc_local(ValType::F32);
+        let limit = self.alloc_local(ValType::F32);
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.load_at_sp(4);
+        self.local_set(limit);
+        self.pop_runtime();
+        self.load_at_sp(4);
+        self.local_set(step);
+        self.pop_runtime();
+        self.load_at_sp(4);
+        self.local_set(current);
+        self.pop_runtime();
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_PROC as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(step);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Ne);
+        self.local_get(step);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Ge);
+        self.body
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
+        self.local_get(current);
+        self.local_get(limit);
+        self.body.push(Instruction::F32Le);
+        self.body.push(Instruction::Else);
+        self.local_get(current);
+        self.local_get(limit);
+        self.body.push(Instruction::F32Ge);
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::I32Eqz);
+        self.body.push(Instruction::BrIf(1));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.body.push(Instruction::I32Add);
+        self.local_get(current);
+        self.body.push(Instruction::F32Store(mem_arg()));
+        self.add_sp(4);
+        self.local_get(current);
+        self.local_get(step);
+        self.body.push(Instruction::F32Add);
+        self.local_set(current);
+        self.emit_call_proc_word(word);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.nesting -= 2;
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.dynamic_stack = true;
     }
 
     fn emit_dynamic_repeat(&mut self) {
@@ -4513,6 +5012,7 @@ enum Helper {
     RightDict,
     SetDash,
     SelectOutputs,
+    LoopProc,
     CallProc,
 }
 
@@ -4540,7 +5040,7 @@ impl Helper {
             | Self::Def
             | Self::RightArray
             | Self::RightDict => 5,
-            Self::DictSet | Self::CallProc => 6,
+            Self::DictSet | Self::CallProc | Self::LoopProc => 6,
             Self::UndoPush => 7,
             Self::UndoApply | Self::PushDict => 8,
             Self::DictUpsert | Self::Put => 9,
@@ -5947,13 +6447,22 @@ fn build_helpers(program: &PsProgram, proc_targets: &[u32]) -> Vec<(Helper, Hb)>
     {
         let mut h = Hb::new(0);
         let a = h.local(ValType::I32);
+        let mut names: Vec<&str> = Vec::new();
         let mut name_id = 0u32;
         while let Some(name) = program.name(name_id) {
             let length = name.chars().count() as i32;
             h.heap_addr(NAME_LEN_TABLE + name_id * 4);
             h.i32c(length);
             h.store(0);
+            names.push(name);
             name_id += 1;
+        }
+        let mut order: Vec<usize> = (0..names.len()).collect();
+        order.sort_by(|left, right| names[*left].cmp(names[*right]));
+        for (rank, original) in order.into_iter().enumerate() {
+            h.heap_addr(NAME_RANK_TABLE + original as u32 * 4);
+            h.i32c(rank as i32);
+            h.store(0);
         }
         h.header_addr(H_TOP);
         h.i32c(HEAP_OBJECT_BASE as i32);
@@ -6610,6 +7119,62 @@ fn build_helpers(program: &PsProgram, proc_targets: &[u32]) -> Vec<(Helper, Hb)>
         h.end();
 
         out.push((SelectOutputs, h));
+    }
+    // LoopProc(scratch, sp, proc_id) -> sp. Drives a dynamic `loop` body via
+    // CallProc and consumes an EXIT_TARGET targeted at this loop.
+    {
+        let mut h = Hb::new(3);
+        let my_depth = h.local(ValType::I32);
+        let decrement = |h: &mut Hb| {
+            h.body.push(Instruction::GlobalGet(LOOP_DEPTH_GLOBAL));
+            h.i32c(1);
+            h.sub();
+            h.body.push(Instruction::GlobalSet(LOOP_DEPTH_GLOBAL));
+        };
+        h.body.push(Instruction::GlobalGet(LOOP_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.add();
+        h.set(my_depth);
+        h.get(my_depth);
+        h.body.push(Instruction::GlobalSet(LOOP_DEPTH_GLOBAL));
+        h.block();
+        h.loop_();
+        h.get(0);
+        h.get(1);
+        h.get(2);
+        h.body.push(Instruction::Call(Helper::CallProc.index()));
+        h.set(1);
+        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL] {
+            h.body.push(Instruction::GlobalGet(global));
+            h.i32c(0);
+            h.ne();
+            h.if_empty();
+            decrement(&mut h);
+            h.get(1);
+            h.return_();
+            h.end();
+        }
+        h.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+        h.i32c(0);
+        h.ne();
+        h.if_empty();
+        h.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+        h.get(my_depth);
+        h.eq();
+        h.if_empty();
+        h.i32c(0);
+        h.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
+        h.end();
+        decrement(&mut h);
+        h.get(1);
+        h.return_();
+        h.end();
+        h.br(0);
+        h.end();
+        h.end();
+        decrement(&mut h);
+        h.get(1);
+        out.push((LoopProc, h));
     }
     // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.

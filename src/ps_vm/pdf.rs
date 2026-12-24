@@ -23,8 +23,8 @@ use super::pdf_resources::{
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
-    compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec, PageContent,
-    VmMode,
+    blend_mode_code, compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec,
+    PageContent, VmMode,
 };
 use torcular_display::ImageRasterizer;
 
@@ -244,6 +244,11 @@ where
             write_numbers(out, &[id as f32, size]);
             out.push_str("setfontsize setfontid\n");
         }
+        "Tr" => {
+            let value = exact(operator, &operation.operands, 1)?[0];
+            write_numbers(out, &[value]);
+            out.push_str("settextrendermode\n");
+        }
         "Tc" => {
             let value = exact(operator, &operation.operands, 1)?[0];
             state.char_spacing = value;
@@ -447,6 +452,18 @@ fn emit_ext_gstate(state: &ExtGState, out: &mut String) {
         out.push_str(if overprint { "true " } else { "false " });
         out.push_str("setoverprint\n");
     }
+    if let Some(alpha) = state.fill_alpha {
+        write_numbers(out, &[alpha]);
+        out.push_str("setfillalpha\n");
+    }
+    if let Some(alpha) = state.stroke_alpha {
+        write_numbers(out, &[alpha]);
+        out.push_str("setstrokealpha\n");
+    }
+    if let Some(blend) = &state.blend_mode {
+        write_numbers(out, &[blend_mode_code(blend)]);
+        out.push_str("setblendmode\n");
+    }
 }
 
 fn inline_colorspace_components<P>(object: &Object, provider: &P) -> Option<usize>
@@ -524,8 +541,8 @@ where
     let operator = operation.operator.as_ref();
     // Text operators are disjoint from path/state operators.
     match operator {
-        "BT" | "ET" | "Tf" | "Tc" | "Tw" | "Tz" | "TL" | "Tm" | "Td" | "TD" | "T*" | "Tj"
-        | "TJ" | "'" | "\"" => {
+        "BT" | "ET" | "Tf" | "Tr" | "Tc" | "Tw" | "Tz" | "TL" | "Tm" | "Td" | "TD" | "T*"
+        | "Tj" | "TJ" | "'" | "\"" => {
             return lower_text_operation(
                 operation,
                 &mut state.text,
