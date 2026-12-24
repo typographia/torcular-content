@@ -316,10 +316,14 @@ pub fn resolve_inline_color_space(
 ) -> Option<PdfColorSpace> {
     match object {
         Object::Name(name) => {
-            if let Some(space) = lookup(name.as_slice()) {
+            // Inline-images abbreviate the device spaces as `/G`, `/RGB` and
+            // `/CMYK`; those abbreviations are device spaces, not resource
+            // names, even if a resource dictionary happens to define a name
+            // that collides with them.
+            if let Some(space) = PdfColorSpace::from_name(name.as_slice()) {
                 return Some(space);
             }
-            PdfColorSpace::from_name(name.as_slice())
+            lookup(name.as_slice())
         }
         Object::Array(items) => {
             let kind = items.first()?.as_name().ok()?;
@@ -630,6 +634,10 @@ pub struct PdfForm {
     pub matrix: Option<[f32; 6]>,
     pub resources: ResourceMaps,
     pub bbox: Option<[f32; 4]>,
+    /// The form's effective raw `/Resources` dictionary (its own, or the
+    /// inherited parent dictionaries), kept so inline images inside the form
+    /// can be rasterized with the same resource scope.
+    pub raw_resources: Option<Dictionary>,
 }
 
 /// Interface used by the lowering to resolve resource names.  Implemented by
@@ -741,6 +749,56 @@ fn page_resource_dicts(document: &Document, page_id: ObjectId) -> Vec<&Dictionar
         }
     }
     dicts
+}
+
+/// Merges resource dictionaries (nearest first) into one owned dictionary for
+/// inline-image decoding.  The category dictionaries (`/ColorSpace`,
+/// `/ExtGState`, `/XObject`, `/Font`, etc.) are merged entry-by-entry with
+/// the nearest scope winning; other keys keep the first value seen.
+pub fn merged_page_resources(document: &Document, page_id: ObjectId) -> Dictionary {
+    merge_resource_dicts(&page_resource_dicts(document, page_id))
+}
+
+fn merge_resource_dicts(dicts: &[&Dictionary]) -> Dictionary {
+    let mut merged = Dictionary::new();
+    for dict in dicts {
+        for (key, value) in dict.iter() {
+            let key_slice: &[u8] = key.as_slice();
+            let category = matches!(
+                key_slice,
+                b"ColorSpace"
+                    | b"ExtGState"
+                    | b"XObject"
+                    | b"Font"
+                    | b"Shading"
+                    | b"Pattern"
+                    | b"Properties"
+            );
+            if !category {
+                if merged.get_opt(key_slice).is_none() {
+                    merged.set(key_slice, value.clone());
+                }
+                continue;
+            }
+            let Object::Dictionary(incoming) = value else {
+                if merged.get_opt(key_slice).is_none() {
+                    merged.set(key_slice, value.clone());
+                }
+                continue;
+            };
+            let mut combined = match merged.get_opt(key_slice) {
+                Some(Object::Dictionary(existing)) => existing.clone(),
+                _ => Dictionary::new(),
+            };
+            for (entry_key, entry_value) in incoming.iter() {
+                if combined.get_opt(entry_key.as_slice()).is_none() {
+                    combined.set(entry_key.as_slice(), entry_value.clone());
+                }
+            }
+            merged.set(key_slice, Object::Dictionary(combined));
+        }
+    }
+    merged
 }
 
 struct Builder<'a, 'r> {
@@ -952,6 +1010,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             if child_dicts.is_empty() {
                 child_dicts = parent_dicts.to_vec();
             }
+            let raw_resources = merge_resource_dicts(&child_dicts);
             if let Some(id) = object_id {
                 self.visiting.push(id);
             }
@@ -966,6 +1025,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     matrix,
                     resources,
                     bbox,
+                    raw_resources: Some(raw_resources),
                 },
             );
         }
@@ -1226,4 +1286,37 @@ pub fn inline_image_spec(
         .decompressed_content()
         .map_err(|error| format!("pdf inline image decode: {error}"))?;
     convert_raw_samples(width, height, &space, data, "inline image")
+}
+
+/// Decodes one inline image stream (`BI`/`ID`/`EI`) through a host
+/// rasterizer into a straight-RGBA [`ImageSpec`].  This covers terminal
+/// codecs, image masks, non-8-bit samples and non-device colour spaces that
+/// the content-side inline converter cannot handle.  `None` means the caller
+/// should use the existing inline path instead.
+pub fn rasterizer_inline_image(
+    document: &Document,
+    resources: &Dictionary,
+    stream: &torcular_syntax::lopdf::Stream,
+    rasterizer: &dyn ImageRasterizer,
+) -> Option<ImageSpec> {
+    let mut defaults = DefaultColorSpaces::default();
+    parse_default_color_spaces(document, resources, &mut defaults);
+    let (image, _note) = image_xobject_data(document, resources, stream, &defaults)?;
+    let (width, height, rgba) = rasterizer.decode(&image, 0, Bpc::Off)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    if rgba.len() != expected {
+        return None;
+    }
+    Some(ImageSpec {
+        width,
+        height,
+        components: 4,
+        filter: ImageFilter::Raw,
+        data: rgba,
+    })
 }

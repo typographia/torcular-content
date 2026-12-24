@@ -263,7 +263,14 @@ const HEAP_BYTES: u32 = HEAP_SIZE_BYTES;
 /// entry so helpers and literal stores address the caller's heap safely.
 const HEAP_GLOBAL: u32 = 0;
 const EXEC_DEPTH_GLOBAL: u32 = 1;
+const STOP_SAMPLE_GLOBAL: u32 = 2;
+const RUNTIME_ERROR_GLOBAL: u32 = 3;
 const MAX_PROC_CALL_DEPTH: u32 = 64;
+
+/// `eval` result for exhausting the fixed host-command queue at runtime.
+pub const EVAL_ERROR_COMMAND_QUEUE: i32 = 1;
+/// `eval` result for exceeding the bounded runtime procedure recursion depth.
+pub const EVAL_ERROR_RECURSION_DEPTH: i32 = 2;
 const NAME_LEN_TABLE: u32 = 1024;
 const HEAP_OBJECT_BASE: u32 = 16 * 1024;
 const MAX_NAME_IDS: u32 = (HEAP_OBJECT_BASE - NAME_LEN_TABLE) / 4;
@@ -993,11 +1000,6 @@ impl<'a> Compiler<'a> {
         if child.compile_proc(proc_id, &mut state).is_err() {
             return None;
         }
-        // Runtime procedure calls are not included in the straight-line host
-        // command budget; leave such bodies for the interpreter fallback.
-        if child.command_sites > 0 {
-            return None;
-        }
         let mut body = Vec::with_capacity(child.body.len() + 3);
         body.push(Instruction::LocalGet(1));
         body.push(Instruction::LocalSet(SP));
@@ -1013,7 +1015,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn finish(mut self) -> Result<Vec<u8>, Error> {
-        self.body.push(Instruction::I32Const(0));
+        self.body.push(Instruction::GlobalGet(RUNTIME_ERROR_GLOBAL));
         self.body.push(Instruction::End);
 
         let mut types = TypeSection::new();
@@ -1127,7 +1129,7 @@ impl<'a> Compiler<'a> {
         }
 
         let mut globals = GlobalSection::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             globals.global(
                 GlobalType {
                     val_type: ValType::I32,
@@ -1222,6 +1224,10 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::GlobalSet(HEAP_GLOBAL));
         self.i32_const(0);
         self.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(STOP_SAMPLE_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
 
         if self.instrument {
             self.emit_state_addr(SAMPLE_COUNT_OFFSET);
@@ -1258,6 +1264,8 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::Block(BlockType::Empty));
         self.nesting += 1;
         self.sample_target = Some(self.nesting);
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(STOP_SAMPLE_GLOBAL));
         if self.page_state {
             // Type 4 resets the page counter and drains host commands per sample.
             self.emit_state_addr(STATE_PAGE_COUNT_OFFSET);
@@ -1819,9 +1827,9 @@ impl<'a> Compiler<'a> {
             }
             "repeat" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "repeat after a dynamic stack operation".to_string(),
-                    ));
+                    self.emit_dynamic_repeat();
+                    state.clear();
+                    return Ok(());
                 }
                 let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
                 let count = state.pop().ok_or_else(|| self.underflow(operator))?;
@@ -1830,12 +1838,13 @@ impl<'a> Compiler<'a> {
                         "repeat expects a numeric count".to_string(),
                     ));
                 }
-                let count_value = count.number_value();
                 let Slot::Proc(body) = proc else {
-                    return Err(Error::Unsupported(
-                        "repeat without a literal procedure".to_string(),
-                    ));
+                    state.clear();
+                    self.dynamic_stack = true;
+                    self.emit_dynamic_repeat();
+                    return Ok(());
                 };
+                let count_value = count.number_value();
                 let base = state.clone();
                 let body_len = self.body.len();
                 let locals_len = self.locals.len();
@@ -1889,7 +1898,9 @@ impl<'a> Compiler<'a> {
                     self.local_set(counter);
                     self.body.push(Instruction::End);
                     self.body.push(Instruction::Block(BlockType::Empty));
+                    self.nesting += 1;
                     self.body.push(Instruction::Loop(BlockType::Empty));
+                    self.nesting += 1;
                     self.local_get(counter);
                     self.i32_const(0);
                     self.body.push(Instruction::I32LeS);
@@ -1909,6 +1920,7 @@ impl<'a> Compiler<'a> {
                     self.body.push(Instruction::Br(0));
                     self.body.push(Instruction::End);
                     self.body.push(Instruction::End);
+                    self.nesting -= 2;
                     self.dynamic_stack = true;
                     state.clear();
                     return Ok(());
@@ -1936,7 +1948,9 @@ impl<'a> Compiler<'a> {
                 self.local_set(counter);
                 self.body.push(Instruction::End);
                 self.body.push(Instruction::Block(BlockType::Empty));
+                self.nesting += 1;
                 self.body.push(Instruction::Loop(BlockType::Empty));
+                self.nesting += 1;
                 self.local_get(counter);
                 self.i32_const(0);
                 self.body.push(Instruction::I32LeS);
@@ -1960,6 +1974,7 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::Br(0));
                 self.body.push(Instruction::End);
                 self.body.push(Instruction::End);
+                self.nesting -= 2;
                 *state = base;
             }
             "loop" => {
@@ -2673,11 +2688,17 @@ impl<'a> Compiler<'a> {
             "showpage" => {
                 let page = self.emit_page_count();
                 self.emit_command(HostCommandOpcode::ShowPage, &[CommandArg::Local(page)]);
-                let target = self.sample_target.ok_or_else(|| {
-                    Error::Unsupported("showpage outside the eval sample".to_string())
-                })?;
-                let depth = self.nesting.saturating_sub(target) as u32;
-                self.body.push(Instruction::Br(depth));
+                if let Some(target) = self.sample_target {
+                    let depth = self.nesting.saturating_sub(target) as u32;
+                    self.body.push(Instruction::Br(depth));
+                } else {
+                    // Inside a runtime procedure helper: unwind to the caller
+                    // (and ultimately to the eval sample tail).
+                    self.i32_const(1);
+                    self.body.push(Instruction::GlobalSet(STOP_SAMPLE_GLOBAL));
+                    self.local_get(SP);
+                    self.body.push(Instruction::Return);
+                }
             }
             "mark" => {
                 self.push_number(f32::from_bits(MARK_BITS));
@@ -3125,6 +3146,27 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::Call(helper.index()));
     }
 
+    fn emit_abort_to_sample(&mut self) {
+        if let Some(target) = self.sample_target {
+            let depth = self.nesting.saturating_sub(target) as u32;
+            self.body.push(Instruction::Br(depth));
+        } else {
+            self.local_get(SP);
+            self.body.push(Instruction::Return);
+        }
+    }
+
+    fn emit_check_stop_and_error(&mut self) {
+        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL] {
+            self.body.push(Instruction::GlobalGet(global));
+            self.i32_const(0);
+            self.body.push(Instruction::I32Ne);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.emit_abort_to_sample();
+            self.body.push(Instruction::End);
+        }
+    }
+
     fn emit_call_proc_word(&mut self, word: u32) {
         self.dynamic_dispatch = true;
         self.local_get(word);
@@ -3141,6 +3183,7 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::I32Eq);
         self.body.push(Instruction::I32And);
         self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
         self.local_get(SCRATCH);
         self.local_get(SP);
         self.local_get(word);
@@ -3148,7 +3191,53 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::I32And);
         self.emit_call_helper(Helper::CallProc);
         self.local_set(SP);
+        self.emit_check_stop_and_error();
         self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
+    fn emit_dynamic_repeat(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        let counter = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.load_at_sp(4);
+        self.body.push(Instruction::I32TruncSatF32S);
+        self.local_set(counter);
+        self.pop_runtime();
+        self.local_get(counter);
+        self.i32_const(0);
+        self.body.push(Instruction::I32LtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.i32_const(0);
+        self.local_set(counter);
+        self.body.push(Instruction::End);
+        self.local_get(counter);
+        self.i32_const(10_000);
+        self.body.push(Instruction::I32GtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.i32_const(10_000);
+        self.local_set(counter);
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::Block(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::Loop(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(counter);
+        self.i32_const(0);
+        self.body.push(Instruction::I32LeS);
+        self.body.push(Instruction::BrIf(1));
+        self.emit_call_proc_word(word);
+        self.local_get(counter);
+        self.i32_const(1);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(counter);
+        self.body.push(Instruction::Br(0));
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+        self.nesting -= 2;
+        self.dynamic_stack = true;
     }
 
     fn emit_runtime_exec(&mut self) {
@@ -3169,8 +3258,10 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Ne);
         self.pop_runtime();
         self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
         self.emit_call_proc_word(word);
         self.body.push(Instruction::End);
+        self.nesting -= 1;
     }
 
     fn emit_runtime_bind(&mut self) {
@@ -3215,10 +3306,12 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Ne);
         self.pop_runtime();
         self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
         self.emit_call_proc_word(consequent);
         self.body.push(Instruction::Else);
         self.emit_call_proc_word(alternate);
         self.body.push(Instruction::End);
+        self.nesting -= 1;
     }
 
     fn emit_store_context_local(&mut self, register: ContextRegister, local: u32) {
@@ -3478,6 +3571,9 @@ impl<'a> Compiler<'a> {
         self.i32_const(1);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::I32Store(mem_arg()));
+        self.body.push(Instruction::Else);
+        self.i32_const(EVAL_ERROR_COMMAND_QUEUE);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
         self.body.push(Instruction::End);
     }
 
@@ -6249,7 +6345,8 @@ fn build_helpers(program: &PsProgram, proc_targets: &[u32]) -> Vec<(Helper, Hb)>
         h.add();
         h.store(0);
         h.else_();
-        h.body.push(Instruction::Unreachable);
+        h.i32c(EVAL_ERROR_COMMAND_QUEUE);
+        h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
         h.end();
         h.end();
 
@@ -6523,6 +6620,8 @@ fn build_helpers(program: &PsProgram, proc_targets: &[u32]) -> Vec<(Helper, Hb)>
         h.i32c(MAX_PROC_CALL_DEPTH as i32);
         h.ge_s();
         h.if_empty();
+        h.i32c(EVAL_ERROR_RECURSION_DEPTH);
+        h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
         h.get(1);
         h.return_();
         h.end();
