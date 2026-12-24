@@ -228,7 +228,7 @@ pub(crate) fn generated_shape_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
     rect: Rect,
-    fonts: &BTreeMap<Vec<u8>, Arc<Font>>,
+    fonts: Option<&BTreeMap<Vec<u8>, Arc<Font>>>,
     search: &crate::substitute::FontSearch,
 ) -> Option<(FormData, Rect)> {
     match annotation
@@ -236,7 +236,7 @@ pub(crate) fn generated_shape_appearance(
         .and_then(|object| object.as_name().ok())?
     {
         b"Text" => generated_text_note_appearance(annotation, rect),
-        b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts, search),
+        b"FreeText" => generated_free_text_appearance(doc, annotation, rect, fonts?, search),
         b"Ink" => generated_ink_appearance(doc, annotation),
         b"Redact" => generated_redact_appearance(doc, annotation, rect),
         b"Highlight" | b"Underline" | b"Squiggly" | b"StrikeOut" => {

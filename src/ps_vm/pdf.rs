@@ -1248,6 +1248,22 @@ where
             exact(operator, &operation.operands, 0)?;
             out.push_str("closepath stroke\n");
         }
+        "B" => {
+            exact(operator, &operation.operands, 0)?;
+            out.push_str("fillstroke\n");
+        }
+        "B*" => {
+            exact(operator, &operation.operands, 0)?;
+            out.push_str("eofillstroke\n");
+        }
+        "b" => {
+            exact(operator, &operation.operands, 0)?;
+            out.push_str("closepath fillstroke\n");
+        }
+        "b*" => {
+            exact(operator, &operation.operands, 0)?;
+            out.push_str("closepath eofillstroke\n");
+        }
         "W" => {
             exact(operator, &operation.operands, 0)?;
             out.push_str("clip\n");
@@ -1535,6 +1551,12 @@ fn capture_tiling_pattern(pattern: &PdfTilingPattern) -> Result<VmPattern, Strin
                             "soft masks inside a tiling pattern cell are not supported".to_string()
                         );
                     }
+                    HostCommandOpcode::FillStroke | HostCommandOpcode::EofillStroke => {
+                        return Err(
+                            "fill+stroke paths inside a tiling pattern cell are not supported"
+                                .to_string(),
+                        );
+                    }
                     HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                         return Err(
                             "page-device commands inside a tiling pattern cell are not supported"
@@ -1744,6 +1766,12 @@ impl LowerState {
                         }
                         HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
                             return Err("nested soft masks are not supported".to_string());
+                        }
+                        HostCommandOpcode::FillStroke | HostCommandOpcode::EofillStroke => {
+                            return Err(
+                                "fill+stroke paths inside a soft mask group are not supported"
+                                    .to_string(),
+                            );
                         }
                         HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
                             return Err(

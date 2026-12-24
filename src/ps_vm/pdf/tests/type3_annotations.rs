@@ -198,8 +198,11 @@ fn type3_charproc_reads_font_resource_colour_space() {
 
 #[test]
 fn type3_charproc_unsupported_operator_rejects_page() {
-    let (document, page_id) =
-        type3_document(b"BT /F3 10 Tf (A) Tj ET", &[("A", b"0 0 10 10 re B")], None);
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf (A) Tj ET",
+        &[("A", b"0 0 10 10 re BX")],
+        None,
+    );
     let error = pdf_page_content(
         &document,
         page_id,
@@ -460,7 +463,7 @@ fn annotation_missing_appearance_needing_generation_rejects_page() {
     let pages_id = document.new_object_id();
     let annot_id = document.add_object(dictionary! {
         "Type" => "Annot",
-        "Subtype" => "Square",
+        "Subtype" => "FreeText",
         "Rect" => vec![10.into(), 20.into(), 110.into(), 120.into()],
         "F" => 4,
     });
@@ -873,4 +876,92 @@ fn annotation_hidden_by_optional_content_is_skipped() {
     let (_content, vm) = run_page(&document, page_id);
     assert_eq!(commands_named(&vm, "fill").len(), 1);
     assert!(commands_named(&vm, "save_state").is_empty());
+}
+
+fn generated_annotation_document(annotations: Vec<Dictionary>) -> (Document, ObjectId) {
+    use torcular_syntax::lopdf::dictionary;
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let mut annots = Vec::new();
+    for mut annotation in annotations {
+        annotation.set("Type", "Annot");
+        annotation.set("F", 4);
+        let id = document.add_object(annotation);
+        annots.push(Object::Reference(id));
+    }
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => Object::Array(annots),
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+#[test]
+fn generated_vector_annotations_lower_as_appearances() {
+    use torcular_syntax::lopdf::dictionary;
+    let square = dictionary! {
+        "Subtype" => "Square",
+        "Rect" => vec![10.into(), 20.into(), 60.into(), 70.into()],
+        "C" => vec![0.into(), 0.into(), 1.into()],
+        "IC" => vec![1.into(), 0.into(), 0.into()],
+        "BS" => dictionary! { "W" => 2 },
+    };
+    let note = dictionary! {
+        "Subtype" => "Text",
+        "Rect" => vec![80.into(), 90.into(), 85.into(), 95.into()],
+    };
+    let highlight = dictionary! {
+        "Subtype" => "Highlight",
+        "Rect" => vec![10.into(), 20.into(), 100.into(), 120.into()],
+        "QuadPoints" => vec![
+            10.into(), 110.into(), 90.into(), 110.into(),
+            10.into(), 100.into(), 90.into(), 100.into(),
+        ],
+        "C" => vec![1.into(), 1.into(), 0.into()],
+    };
+    let (document, page_id) = generated_annotation_document(vec![square, note, highlight]);
+    let content = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("generated vector annotations lower");
+    let bytes = content.encode().expect("encode generated annotation page");
+    let decoded = PageContent::decode(&bytes).expect("decode generated annotation page");
+    let mut vm = Vm::<()>::default();
+    decoded
+        .restore_vm(&mut vm)
+        .expect("restore generated annotation page");
+    assert_eq!(
+        vm.run().expect("run generated annotations"),
+        RunOutcome::Completed
+    );
+    let names = command_names(&vm);
+    assert!(names.contains(&"fill"), "{names:?}");
+    assert!(names.contains(&"fill_stroke"), "{names:?}");
+    assert!(names.contains(&"eofill_stroke"), "{names:?}");
+    assert!(!commands_named(&vm, "fill_stroke").is_empty(), "{names:?}");
+    assert!(
+        !commands_named(&vm, "eofill_stroke").is_empty(),
+        "{names:?}"
+    );
 }

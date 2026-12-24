@@ -149,7 +149,7 @@ impl Interpreter {
             // Circle and the other geometric subtypes.
             .or_else(|| generated_annotation_appearance(doc, annotation, rect, acroform, search))
             .or_else(|| {
-                generated_shape_appearance(doc, annotation, rect, &self.res().fonts, search)
+                generated_shape_appearance(doc, annotation, rect, Some(&self.res().fonts), search)
             })
             .map_or((None, None), |(form, bbox)| (Some(form), Some(bbox)));
             let (Some(form), Some(bbox)) = (form, bbox) else {

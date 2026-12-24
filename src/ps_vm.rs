@@ -20,6 +20,7 @@ use torcular_syntax::lopdf::{
     Dictionary as LopdfDictionary, Object as LopdfObject, StringFormat as LopdfStringFormat,
 };
 
+mod annotations;
 mod pdf;
 pub mod pdf_resources;
 use pdf_resources::{
@@ -683,10 +684,14 @@ pub enum HostCommandOpcode {
     ShowTextWide,
     SetFillPattern,
     SetStrokePattern,
+    SetSoftMask,
+    ClearSoftMask,
+    FillStroke,
+    EofillStroke,
 }
 
 impl HostCommandOpcode {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 44] = [
         Self::MoveTo,
         Self::LineTo,
         Self::CurveTo,
@@ -727,6 +732,10 @@ impl HostCommandOpcode {
         Self::ShowTextWide,
         Self::SetFillPattern,
         Self::SetStrokePattern,
+        Self::SetSoftMask,
+        Self::ClearSoftMask,
+        Self::FillStroke,
+        Self::EofillStroke,
     ];
 
     pub fn from_u16(value: u16) -> Option<Self> {
@@ -771,6 +780,10 @@ impl HostCommandOpcode {
             37 => Self::ShowTextWide,
             38 => Self::SetFillPattern,
             39 => Self::SetStrokePattern,
+            40 => Self::SetSoftMask,
+            41 => Self::ClearSoftMask,
+            42 => Self::FillStroke,
+            43 => Self::EofillStroke,
             _ => return None,
         })
     }
@@ -817,6 +830,10 @@ impl HostCommandOpcode {
             Self::ShowTextWide => "show_text_wide",
             Self::SetFillPattern => "set_fill_pattern",
             Self::SetStrokePattern => "set_stroke_pattern",
+            Self::SetSoftMask => "set_soft_mask",
+            Self::ClearSoftMask => "clear_soft_mask",
+            Self::FillStroke => "fill_stroke",
+            Self::EofillStroke => "eofill_stroke",
         }
     }
 }
@@ -1814,6 +1831,7 @@ pub struct VmCheckpoint<G = ()> {
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
+    soft_masks: Vec<(u32, VmSoftMask)>,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -1854,6 +1872,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             images: self.images.clone(),
             shadings: self.shadings.clone(),
             patterns: self.patterns.clone(),
+            soft_masks: self.soft_masks.clone(),
             files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -1952,6 +1971,11 @@ impl<G: Clone> VmCheckpoint<G> {
                 .patterns
                 .iter()
                 .map(|(_, pattern)| pattern.estimated_bytes())
+                .sum::<usize>()
+            + self
+                .soft_masks
+                .iter()
+                .map(|(_, mask)| mask.estimated_bytes())
                 .sum::<usize>()
             + self.files.estimated_bytes()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
@@ -2231,7 +2255,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v13/v10/v12 layouts.
+    /// width table in the current v15/v12/v14 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -2558,6 +2582,26 @@ impl VmPattern {
     }
 }
 
+/// An ExtGState soft-mask group lowered for the VM host.  Command styles carry
+/// the mask form placement (form `/Matrix` composed with the CTM at `/SMask`
+/// selection) so every command paints into the mask surface in page space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VmSoftMask {
+    pub bbox: [f32; 4],
+    pub luminosity: bool,
+    pub backdrop: Option<[f32; 4]>,
+    pub transfer: Option<[u8; 256]>,
+    pub commands: Vec<VmTileCommand>,
+}
+
+impl VmSoftMask {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.commands.len()
+                * (std::mem::size_of::<VmTileCommand>() + std::mem::size_of::<VmTileStyle>())
+    }
+}
+
 /// Explicit PostScript-style VM.  `G` is the host graphics/device state that
 /// travels with every checkpoint (Type 4 uses `()`).
 #[derive(Clone, Debug)]
@@ -2582,6 +2626,7 @@ pub struct Vm<G = ()> {
     images: Vec<(u32, ImageSpec)>,
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
+    soft_masks: Vec<(u32, VmSoftMask)>,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -2633,6 +2678,7 @@ impl<G: Clone> Vm<G> {
             images: Vec::new(),
             shadings: Vec::new(),
             patterns: Vec::new(),
+            soft_masks: Vec::new(),
             files: FileTable::new(),
             pages_emitted: 0,
             step_limit: 10_000_000,
@@ -2979,6 +3025,46 @@ impl<G: Clone> Vm<G> {
 
     pub(crate) fn restore_patterns(&mut self, patterns: Vec<(u32, VmPattern)>) {
         self.patterns = patterns;
+    }
+
+    pub fn define_soft_mask(&mut self, mask_id: u32, mask: VmSoftMask) {
+        match self
+            .soft_masks
+            .binary_search_by_key(&mask_id, |(id, _)| *id)
+        {
+            Ok(index) => self.soft_masks[index].1 = mask,
+            Err(index) => self.soft_masks.insert(index, (mask_id, mask)),
+        }
+    }
+
+    pub fn remove_soft_mask(&mut self, mask_id: u32) {
+        if let Ok(index) = self
+            .soft_masks
+            .binary_search_by_key(&mask_id, |(id, _)| *id)
+        {
+            self.soft_masks.remove(index);
+        }
+    }
+
+    #[must_use]
+    pub fn soft_mask_spec(&self, mask_id: u32) -> Option<&VmSoftMask> {
+        self.soft_masks
+            .binary_search_by_key(&mask_id, |(id, _)| *id)
+            .ok()
+            .map(|index| &self.soft_masks[index].1)
+    }
+
+    #[must_use]
+    pub fn soft_masks(&self) -> &[(u32, VmSoftMask)] {
+        &self.soft_masks
+    }
+
+    pub fn clear_soft_masks(&mut self) {
+        self.soft_masks.clear();
+    }
+
+    pub(crate) fn restore_soft_masks(&mut self, soft_masks: Vec<(u32, VmSoftMask)>) {
+        self.soft_masks = soft_masks;
     }
 
     /// Registers or replaces a sandboxed virtual file.  PostScript `file`
@@ -3355,6 +3441,7 @@ impl<G: Clone> Vm<G> {
             images: self.images.clone(),
             shadings: self.shadings.clone(),
             patterns: self.patterns.clone(),
+            soft_masks: self.soft_masks.clone(),
             files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -3386,6 +3473,7 @@ impl<G: Clone> Vm<G> {
         self.images = checkpoint.images;
         self.shadings = checkpoint.shadings;
         self.patterns = checkpoint.patterns;
+        self.soft_masks = checkpoint.soft_masks;
         self.files = checkpoint.files;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
@@ -3750,6 +3838,18 @@ impl<G: Clone> Vm<G> {
         if name == "setstrokepattern" {
             return self.execute_set_pattern(false);
         }
+        if name == "setsoftmask" {
+            return self.execute_set_soft_mask();
+        }
+        if name == "clearsoftmask" {
+            return self.execute_clear_soft_mask();
+        }
+        if name == "fillstroke" {
+            return self.execute_fill_stroke(false);
+        }
+        if name == "eofillstroke" {
+            return self.execute_fill_stroke(true);
+        }
         if name == "image" {
             return self.execute_image();
         }
@@ -3774,6 +3874,18 @@ impl<G: Clone> Vm<G> {
                 return Ok(false);
             }
             return self.execute_file_operator(name);
+        }
+        if name == "setsoftmask" {
+            return self.execute_set_soft_mask();
+        }
+        if name == "clearsoftmask" {
+            return self.execute_clear_soft_mask();
+        }
+        if name == "fillstroke" {
+            return self.execute_fill_stroke(false);
+        }
+        if name == "eofillstroke" {
+            return self.execute_fill_stroke(true);
         }
         if let Some(op) = OpCode::from_name(name) {
             return self.execute_op(op);
@@ -4217,6 +4329,33 @@ impl<G: Clone> Vm<G> {
             HostCommandOpcode::SetStrokePattern
         };
         self.emit_host_command(opcode, &[pattern_id as f32, a, b, c, d, e, f, 1.0])?;
+        Ok(false)
+    }
+
+    fn execute_set_soft_mask(&mut self) -> Result<bool, VmError> {
+        let mask_id = self.pop_number("setsoftmask")?.max(0.0).trunc() as u32;
+        self.emit_host_command(
+            HostCommandOpcode::SetSoftMask,
+            &[mask_id as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )?;
+        Ok(false)
+    }
+
+    fn execute_clear_soft_mask(&mut self) -> Result<bool, VmError> {
+        self.emit_host_command(
+            HostCommandOpcode::ClearSoftMask,
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )?;
+        Ok(false)
+    }
+
+    fn execute_fill_stroke(&mut self, evenodd: bool) -> Result<bool, VmError> {
+        let opcode = if evenodd {
+            HostCommandOpcode::EofillStroke
+        } else {
+            HostCommandOpcode::FillStroke
+        };
+        self.emit_host_command(opcode, &[0.0; HOST_COMMAND_ARGS])?;
         Ok(false)
     }
 
@@ -6959,6 +7098,99 @@ fn tile_command_style_kind(opcode: u16) -> Option<bool> {
     }
 }
 
+#[cold]
+fn tile_codec_error(label: &str, detail: &str) -> CheckpointError {
+    CheckpointError(format!("{label} {detail}"))
+}
+
+#[cold]
+fn tile_opcode_codec_error(label: &str, opcode: u16) -> CheckpointError {
+    CheckpointError(format!("{label} command opcode {opcode} is invalid"))
+}
+
+fn put_tile_commands(
+    commands: &[VmTileCommand],
+    label: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), CheckpointError> {
+    put_var_len(out, commands.len())?;
+    for command in commands {
+        let Some(expects_style) = tile_command_style_kind(command.opcode) else {
+            return Err(tile_opcode_codec_error(label, command.opcode));
+        };
+        if expects_style != command.style.is_some() {
+            return Err(tile_codec_error(label, "command style presence is invalid"));
+        }
+        if !command.args.iter().all(|value| value.is_finite()) {
+            return Err(tile_codec_error(label, "command argument is not finite"));
+        }
+        put_u32(out, u32::from(command.opcode));
+        for value in command.args {
+            put_u32(out, value.to_bits());
+        }
+        if let Some(style) = &command.style {
+            let finite = style.ctm.iter().all(|value| value.is_finite())
+                && style.fill.iter().all(|value| value.is_finite())
+                && style.stroke.iter().all(|value| value.is_finite())
+                && style.line_width.is_finite()
+                && style.miter_limit.is_finite()
+                && style.line_cap.is_finite()
+                && style.line_join.is_finite()
+                && style.dash_phase.is_finite()
+                && style.dash_count <= 8
+                && style.dash.iter().all(|value| value.is_finite())
+                && style.fill_alpha.is_finite()
+                && style.stroke_alpha.is_finite()
+                && style.blend_mode.is_finite()
+                && style.text.iter().all(|value| value.is_finite());
+            if !finite {
+                return Err(tile_codec_error(label, "style is invalid"));
+            }
+            put_tile_style(style, out);
+        }
+    }
+    Ok(())
+}
+
+fn get_tile_commands(
+    reader: &mut CpReader<'_>,
+    label: &str,
+) -> Result<Vec<VmTileCommand>, CheckpointError> {
+    let command_count = reader.var_len()?;
+    if command_count > TILE_PATTERN_MAX_COMMANDS
+        || command_count > reader.bytes.len().saturating_sub(reader.pos)
+    {
+        return Err(tile_codec_error(label, "command table is invalid"));
+    }
+    let mut commands = Vec::with_capacity(command_count.min(1024));
+    for _ in 0..command_count {
+        let opcode =
+            u16::try_from(reader.u32()?).map_err(|_| tile_codec_error(label, "opcode overflow"))?;
+        let Some(expects_style) = tile_command_style_kind(opcode) else {
+            return Err(tile_opcode_codec_error(label, opcode));
+        };
+        let mut args = [0.0f32; 8];
+        for value in &mut args {
+            let number = f32::from_bits(reader.u32()?);
+            if !number.is_finite() {
+                return Err(tile_codec_error(label, "command argument is not finite"));
+            }
+            *value = number;
+        }
+        let style = if expects_style {
+            Some(get_tile_style(reader)?)
+        } else {
+            None
+        };
+        commands.push(VmTileCommand {
+            opcode,
+            args,
+            style,
+        });
+    }
+    Ok(commands)
+}
+
 pub(crate) fn put_pattern(pattern: &VmPattern, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     if !pattern.matrix.iter().all(|value| value.is_finite())
         || !pattern.bbox.iter().all(|value| value.is_finite())
@@ -6982,52 +7214,7 @@ pub(crate) fn put_pattern(pattern: &VmPattern, out: &mut Vec<u8>) -> Result<(), 
     put_u32(out, pattern.x_step.to_bits());
     put_u32(out, pattern.y_step.to_bits());
     out.push(u8::from(pattern.colored));
-    put_var_len(out, pattern.commands.len())?;
-    for command in &pattern.commands {
-        let Some(expects_style) = tile_command_style_kind(command.opcode) else {
-            return Err(CheckpointError(format!(
-                "tiling pattern command opcode {} is invalid",
-                command.opcode
-            )));
-        };
-        if expects_style != command.style.is_some() {
-            return Err(CheckpointError(
-                "tiling pattern command style presence is invalid".to_string(),
-            ));
-        }
-        if !command.args.iter().all(|value| value.is_finite()) {
-            return Err(CheckpointError(
-                "tiling pattern command argument is not finite".to_string(),
-            ));
-        }
-        put_u32(out, u32::from(command.opcode));
-        for value in command.args {
-            put_u32(out, value.to_bits());
-        }
-        if let Some(style) = &command.style {
-            let finite = style.ctm.iter().all(|value| value.is_finite())
-                && style.fill.iter().all(|value| value.is_finite())
-                && style.stroke.iter().all(|value| value.is_finite())
-                && style.line_width.is_finite()
-                && style.miter_limit.is_finite()
-                && style.line_cap.is_finite()
-                && style.line_join.is_finite()
-                && style.dash_phase.is_finite()
-                && style.dash_count <= 8
-                && style.dash.iter().all(|value| value.is_finite())
-                && style.fill_alpha.is_finite()
-                && style.stroke_alpha.is_finite()
-                && style.blend_mode.is_finite()
-                && style.text.iter().all(|value| value.is_finite());
-            if !finite {
-                return Err(CheckpointError(
-                    "tiling pattern style is invalid".to_string(),
-                ));
-            }
-            put_tile_style(style, out);
-        }
-    }
-    Ok(())
+    put_tile_commands(&pattern.commands, "tiling pattern", out)
 }
 
 fn get_pattern(reader: &mut CpReader<'_>) -> Result<VmPattern, CheckpointError> {
@@ -7063,44 +7250,7 @@ fn get_pattern(reader: &mut CpReader<'_>) -> Result<VmPattern, CheckpointError> 
             ))
         }
     };
-    let command_count = reader.var_len()?;
-    if command_count > TILE_PATTERN_MAX_COMMANDS
-        || command_count > reader.bytes.len().saturating_sub(reader.pos)
-    {
-        return Err(CheckpointError(
-            "tiling pattern command table is invalid".to_string(),
-        ));
-    }
-    let mut commands = Vec::with_capacity(command_count.min(1024));
-    for _ in 0..command_count {
-        let opcode = u16::try_from(reader.u32()?)
-            .map_err(|_| CheckpointError("tiling pattern opcode overflow".to_string()))?;
-        let Some(expects_style) = tile_command_style_kind(opcode) else {
-            return Err(CheckpointError(format!(
-                "tiling pattern command opcode {opcode} is invalid"
-            )));
-        };
-        let mut args = [0.0f32; 8];
-        for value in &mut args {
-            let number = f32::from_bits(reader.u32()?);
-            if !number.is_finite() {
-                return Err(CheckpointError(
-                    "tiling pattern command argument is not finite".to_string(),
-                ));
-            }
-            *value = number;
-        }
-        let style = if expects_style {
-            Some(get_tile_style(reader)?)
-        } else {
-            None
-        };
-        commands.push(VmTileCommand {
-            opcode,
-            args,
-            style,
-        });
-    }
+    let commands = get_tile_commands(reader, "tiling pattern")?;
     Ok(VmPattern {
         matrix,
         bbox,
@@ -7111,8 +7261,100 @@ fn get_pattern(reader: &mut CpReader<'_>) -> Result<VmPattern, CheckpointError> 
     })
 }
 
+pub(crate) fn put_soft_mask(mask: &VmSoftMask, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
+    if !mask.bbox.iter().all(|value| value.is_finite())
+        || mask.bbox[2] <= mask.bbox[0]
+        || mask.bbox[3] <= mask.bbox[1]
+        || mask
+            .backdrop
+            .is_some_and(|backdrop| !backdrop.iter().all(|value| value.is_finite()))
+    {
+        return Err(CheckpointError("soft mask geometry is invalid".to_string()));
+    }
+    for value in mask.bbox {
+        put_u32(out, value.to_bits());
+    }
+    out.push(u8::from(mask.luminosity));
+    match mask.backdrop {
+        Some(backdrop) => {
+            out.push(1);
+            for value in backdrop {
+                put_u32(out, value.to_bits());
+            }
+        }
+        None => out.push(0),
+    }
+    match &mask.transfer {
+        Some(table) => {
+            out.push(1);
+            out.extend_from_slice(table);
+        }
+        None => out.push(0),
+    }
+    put_tile_commands(&mask.commands, "soft mask", out)
+}
+
+pub(crate) fn get_soft_mask(reader: &mut CpReader<'_>) -> Result<VmSoftMask, CheckpointError> {
+    let mut bbox = [0.0f32; 4];
+    for value in &mut bbox {
+        *value = f32::from_bits(reader.u32()?);
+    }
+    if !bbox.iter().all(|value| value.is_finite()) || bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
+        return Err(CheckpointError("soft mask geometry is invalid".to_string()));
+    }
+    let luminosity = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(CheckpointError(
+                "soft mask luminosity flag is invalid".to_string(),
+            ))
+        }
+    };
+    let backdrop = match reader.u8()? {
+        0 => None,
+        1 => {
+            let mut backdrop = [0.0f32; 4];
+            for value in &mut backdrop {
+                *value = f32::from_bits(reader.u32()?);
+            }
+            if !backdrop.iter().all(|value| value.is_finite()) {
+                return Err(CheckpointError("soft mask backdrop is invalid".to_string()));
+            }
+            Some(backdrop)
+        }
+        _ => {
+            return Err(CheckpointError(
+                "soft mask backdrop flag is invalid".to_string(),
+            ))
+        }
+    };
+    let transfer = match reader.u8()? {
+        0 => None,
+        1 => {
+            let bytes = reader.take(256)?;
+            let mut table = [0u8; 256];
+            table.copy_from_slice(bytes);
+            Some(table)
+        }
+        _ => {
+            return Err(CheckpointError(
+                "soft mask transfer flag is invalid".to_string(),
+            ))
+        }
+    };
+    let commands = get_tile_commands(reader, "soft mask")?;
+    Ok(VmSoftMask {
+        bbox,
+        luminosity,
+        backdrop,
+        transfer,
+        commands,
+    })
+}
+
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v13, PSPS v10 and PSPC v12.
+/// in PSVC v15, PSPS v12 and PSPC v14.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -7346,8 +7588,8 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v13 adds the tiling-pattern table and cell command snapshots.
-const CHECKPOINT_VERSION: u32 = 13;
+/// PSVC v15 adds fill+stroke commands alongside the soft-mask tables.
+const CHECKPOINT_VERSION: u32 = 15;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -7402,6 +7644,11 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
         for (id, pattern) in &self.patterns {
             put_u32(&mut out, *id);
             put_pattern(pattern, &mut out)?;
+        }
+        put_u32(&mut out, self.soft_masks.len() as u32);
+        for (id, mask) in &self.soft_masks {
+            put_u32(&mut out, *id);
+            put_soft_mask(mask, &mut out)?;
         }
         put_file_table(&self.files, &mut out)?;
         put_bytes(&mut out, &self.program.encode()?)?;
@@ -7542,6 +7789,17 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             let id = reader.u32()?;
             patterns.push((id, get_pattern(&mut reader)?));
         }
+        let soft_mask_count = reader.u32()? as usize;
+        if soft_mask_count > bytes.len() {
+            return Err(CheckpointError(
+                "checkpoint soft mask table is invalid".to_string(),
+            ));
+        }
+        let mut soft_masks = Vec::with_capacity(soft_mask_count.min(1024));
+        for _ in 0..soft_mask_count {
+            let id = reader.u32()?;
+            soft_masks.push((id, get_soft_mask(&mut reader)?));
+        }
         let files = get_file_table(&mut reader)?;
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
@@ -7636,6 +7894,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             images,
             shadings,
             patterns,
+            soft_masks,
             files,
             pages_emitted,
             step_limit,
@@ -8781,7 +9040,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 10);
+        assert_eq!(snapshot.as_bytes()[4], 12);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -8791,7 +9050,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 12);
+        assert_eq!(encoded[4], 14);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -8950,7 +9209,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 10);
+        assert_eq!(snapshot.as_bytes()[4], 12);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -8962,7 +9221,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 12);
+        assert_eq!(encoded[4], 14);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();
@@ -8974,13 +9233,13 @@ mod tests {
         assert_eq!(content_vm.shading_spec(3), Some(&raster));
 
         let mut old_checkpoint = checkpoint_bytes.clone();
-        old_checkpoint[4..8].copy_from_slice(&9u32.to_le_bytes());
+        old_checkpoint[4..8].copy_from_slice(&14u32.to_le_bytes());
         assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
         let mut old_snapshot = snapshot.as_bytes().to_vec();
-        old_snapshot[4] = 6;
+        old_snapshot[4] = 11;
         assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
         let mut old_content = encoded.clone();
-        old_content[4] = 9;
+        old_content[4] = 13;
         assert!(PageContent::decode(&old_content).is_err());
     }
 
