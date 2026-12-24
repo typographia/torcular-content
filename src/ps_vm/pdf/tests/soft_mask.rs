@@ -630,3 +630,89 @@ fn soft_mask_groups_allow_tiling_patterns() {
         .iter()
         .any(|command| command.opcode_name() == Some("set_soft_mask")));
 }
+
+#[test]
+fn inlined_form_under_soft_mask_emits_single_mask_group() {
+    let mask = mask_form(
+        b"0.5 g 0 0 10 10 re f".to_vec(),
+        [0.0, 0.0, 10.0, 10.0],
+        None,
+        None,
+        None,
+    );
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        },
+        b"0 0 5 5 re f 0 0 10 10 re f".to_vec(),
+    ));
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! {
+                "SMask" => soft_mask_dict(mask, false, None, None),
+            },
+        },
+        "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+    };
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/GS1 gs /Fm1 Do".to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.0.into(), 100.into(), 100.0.into()],
+        "Contents" => content_id,
+        "Resources" => Object::Dictionary(resources),
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let (_content, vm) = run_page(&document, page_id);
+    let names = command_names(&vm);
+    let select = names
+        .iter()
+        .position(|name| *name == "set_soft_mask")
+        .expect("set_soft_mask");
+    let begin = names
+        .iter()
+        .position(|name| *name == "begin_group")
+        .expect("begin_group");
+    let end = names
+        .iter()
+        .position(|name| *name == "end_group")
+        .expect("end_group");
+    assert!(select < begin && begin < end, "{names:?}");
+    assert_eq!(names.iter().filter(|name| **name == "fill").count(), 2);
+    let begin = vm
+        .host_commands()
+        .iter()
+        .find(|command| command.opcode_name() == Some("begin_group"))
+        .expect("begin_group command");
+    assert_eq!(begin.args[0], 4.0);
+    let fills_inside = names
+        .iter()
+        .enumerate()
+        .filter(|(index, name)| *index > begin_index(&names, "begin_group") && **name == "fill")
+        .count();
+    assert!(fills_inside <= 2);
+}
+
+fn begin_index(names: &[&'static str], wanted: &str) -> usize {
+    names
+        .iter()
+        .position(|name| *name == wanted)
+        .expect("command")
+}

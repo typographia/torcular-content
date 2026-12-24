@@ -532,6 +532,7 @@ struct GStateEntry {
     ctm: Matrix,
     stream_ctm: Matrix,
     text: TextState,
+    soft_mask: Option<u32>,
     barrier: bool,
 }
 
@@ -553,6 +554,7 @@ struct LowerState {
     type3_depth: u8,
     pattern_depth: u8,
     soft_mask_depth: u8,
+    active_soft_mask: Option<u32>,
 }
 
 impl Default for LowerState {
@@ -575,6 +577,7 @@ impl Default for LowerState {
             type3_depth: 0,
             pattern_depth: 0,
             soft_mask_depth: 0,
+            active_soft_mask: None,
         }
     }
 }
@@ -625,6 +628,7 @@ impl LowerState {
         self.ctm = entry.ctm;
         self.stream_ctm = entry.stream_ctm;
         self.text = entry.text;
+        self.active_soft_mask = entry.soft_mask;
     }
 
     fn push_gstate(&mut self, out: &mut String, barrier: bool) {
@@ -634,6 +638,7 @@ impl LowerState {
             ctm: self.ctm,
             stream_ctm: self.stream_ctm,
             text: self.text.clone(),
+            soft_mask: self.active_soft_mask,
             barrier,
         });
         out.push_str("gsave\n");
@@ -1196,10 +1201,12 @@ where
                     state.next_soft_mask_id = state.next_soft_mask_id.max(next_soft_mask_id);
                     state.next_image_id = state.next_image_id.max(next_image_id);
                     let mask_id = state.register_soft_mask(vm_mask);
+                    state.active_soft_mask = Some(mask_id);
                     write_numbers(out, &[mask_id as f32]);
                     out.push_str("setsoftmask\n");
                 } else {
                     out.push_str("clearsoftmask\n");
+                    state.active_soft_mask = None;
                 }
             }
         }
@@ -1394,6 +1401,11 @@ fn lower_form(
             return Err("DeviceCMYK transparency groups are not supported".to_string());
         }
     }
+    let mask_group = form.group.is_none()
+        && state.active_soft_mask.is_some()
+        && state.soft_mask_depth == 0
+        && state.pattern_depth == 0;
+    let has_group = form.group.is_some() || mask_group;
     state.form_depth += 1;
     state.push_gstate(out, true);
     if let Some(group) = &form.group {
@@ -1401,6 +1413,10 @@ fn lower_form(
         write_numbers(out, &[flags as f32]);
         out.push_str("begingroup\n");
         out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
+        state.active_soft_mask = None;
+    } else if mask_group {
+        out.push_str("4 begingroup\n");
+        state.active_soft_mask = None;
     }
     if let Some(matrix) = form.matrix {
         write_numbers(out, &matrix);
@@ -1439,7 +1455,7 @@ fn lower_form(
         out,
         inline,
     );
-    if form.group.is_some() {
+    if has_group {
         out.push_str("endgroup\n");
     }
     state.end_isolated_gstate(out);
