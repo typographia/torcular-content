@@ -281,6 +281,7 @@ const RUNTIME_ERROR_GLOBAL: u32 = 3;
 const LOOP_DEPTH_GLOBAL: u32 = 4;
 const EXIT_TARGET_GLOBAL: u32 = 5;
 const SNAPSHOT_DEPTH_GLOBAL: u32 = 6;
+const FONT_CODE_GLOBAL_BASE: u32 = 7;
 const MAX_PROC_CALL_DEPTH: u32 = 64;
 const MAX_SNAPSHOT_DEPTH: u32 = 128;
 
@@ -733,8 +734,7 @@ pub fn compile_ir_with_compile_options(
 }
 
 /// Emit a module from explicit options while baking host-resolved font metrics
-/// for `show`.  Font definitions reachable through `setfont` remain rejected
-/// at compile time so the caller falls back to the VM.
+/// for `show` and statically known `setfont` operands.
 pub fn compile_ir_with_compile_options_and_fonts(
     program: &PsProgram,
     inputs: usize,
@@ -753,18 +753,24 @@ pub fn compile_ir_with_compile_options_and_fonts(
             "outputs must be 1..=32, got {outputs}"
         )));
     }
-    if program_uses_setfont(program) {
+    if program_uses_image_operator(program) {
         return Err(Error::Unsupported(
-            "operator \"setfont\" (dynamic font definitions cannot be baked)".to_string(),
+            "operator \"image\" (image dictionaries are not baked)".to_string(),
         ));
     }
-    let baked = if program_uses_show(program) {
+    let uses_show = program_uses_show(program);
+    let uses_setfont = program_uses_setfont(program);
+    let baked = if uses_show || uses_setfont {
         if fonts.is_empty() {
-            return Err(Error::Unsupported(
-                "operator \"show\" requires baked font metrics".to_string(),
-            ));
+            if uses_show {
+                return Err(Error::Unsupported(
+                    "operator \"show\" requires baked font metrics".to_string(),
+                ));
+            }
+            Vec::new()
+        } else {
+            bake_fonts(fonts)?
         }
-        bake_fonts(fonts)?
     } else {
         Vec::new()
     };
@@ -1005,7 +1011,7 @@ fn program_uses_host_state(program: &PsProgram) -> bool {
             }
         }
     }
-    program_names_any(program, op_uses_host_state)
+    program_uses_showimageid(program) || program_names_any(program, op_uses_host_state)
 }
 
 fn op_uses_heap(op: OpCode) -> bool {
@@ -1087,6 +1093,35 @@ fn program_uses_setfont(program: &PsProgram) -> bool {
     program_names_any(program, |op| op == OpCode::SetFont)
 }
 
+fn program_uses_image_operator(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Name(id) = inst.decode() {
+                if program.name(id) == Some("image") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn program_uses_showimageid(program: &PsProgram) -> bool {
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            match inst.decode() {
+                InstKind::Name(id) | InstKind::LiteralName(id)
+                    if program.name(id) == Some("showimageid") =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn program_uses_page_state(program: &PsProgram) -> bool {
     for proc in 0..program.proc_count() as u32 {
         for inst in program.instructions(proc) {
@@ -1109,7 +1144,7 @@ fn program_uses_page_state(program: &PsProgram) -> bool {
             }
         }
     }
-    program_names_any(program, op_uses_page_state_op)
+    program_uses_showimageid(program) || program_names_any(program, op_uses_page_state_op)
 }
 
 fn op_uses_page_state_op(op: OpCode) -> bool {
@@ -1219,6 +1254,20 @@ fn referenced_proc_ids(program: &PsProgram) -> Vec<u32> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum DictField {
+    KnownNumber(f32),
+    Other,
+    Dynamic,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StaticDict {
+    font_id: Option<DictField>,
+    code_bytes: Option<DictField>,
+    code_length: Option<DictField>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Slot {
     Number(Option<f32>),
     Proc(u32),
@@ -1226,7 +1275,7 @@ enum Slot {
     Name(u32),
     String(u32),
     Array,
-    Dict,
+    Dict(Option<StaticDict>),
     Save,
 }
 
@@ -1237,6 +1286,27 @@ impl Slot {
             _ => None,
         }
     }
+}
+
+fn parse_static_dict(program: &PsProgram, entries: &[Slot]) -> Option<StaticDict> {
+    let mut spec = StaticDict::default();
+    for pair in entries.chunks_exact(2) {
+        let Slot::Name(key_id) = &pair[0] else {
+            continue;
+        };
+        let field = match &pair[1] {
+            Slot::Number(Some(value)) => DictField::KnownNumber(*value),
+            Slot::Number(None) => DictField::Dynamic,
+            _ => DictField::Other,
+        };
+        match program.name(*key_id) {
+            Some("FontId") => spec.font_id = Some(field),
+            Some("CodeBytes") => spec.code_bytes = Some(field),
+            Some("CodeLength") => spec.code_length = Some(field),
+            _ => {}
+        }
+    }
+    Some(spec)
 }
 
 struct Compiler<'a> {
@@ -1515,9 +1585,14 @@ impl<'a> Compiler<'a> {
         let mut op_helpers = Vec::new();
         let mut name_id = 0u32;
         while let Some(name) = self.program.name(name_id) {
-            if OpCode::from_name(name).is_some() {
+            if let Some(op) = OpCode::from_name(name) {
                 if let Some(helper) = self.compile_op_helper(name_id, name) {
                     op_helpers.push(helper);
+                } else if op == OpCode::SetFont {
+                    return Err(Error::Unsupported(
+                        "operator \"setfont\" (dynamic font definitions cannot be baked)"
+                            .to_string(),
+                    ));
                 }
             }
             name_id += 1;
@@ -1559,7 +1634,7 @@ impl<'a> Compiler<'a> {
         }
 
         let mut globals = GlobalSection::new();
-        for _ in 0..7 {
+        for _ in 0..FONT_CODE_GLOBAL_BASE {
             globals.global(
                 GlobalType {
                     val_type: ValType::I32,
@@ -1567,6 +1642,16 @@ impl<'a> Compiler<'a> {
                     shared: false,
                 },
                 &ConstExpr::i32_const(0),
+            );
+        }
+        for font in self.fonts {
+            globals.global(
+                GlobalType {
+                    val_type: ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &ConstExpr::i32_const(i32::from(font.code_bytes)),
             );
         }
 
@@ -1820,7 +1905,12 @@ impl<'a> Compiler<'a> {
                             "executable name id exceeds the tagged payload".to_string(),
                         ));
                     }
-                    self.emit_exec_name_id(id);
+                    if self.program.name(id) == Some("image") {
+                        return Err(Error::Unsupported(
+                            "operator \"image\" (image dictionaries are not baked)".to_string(),
+                        ));
+                    }
+                    self.emit_dynamic_name_id(id);
                     state.clear();
                 }
             }
@@ -2271,7 +2361,7 @@ impl<'a> Compiler<'a> {
                         | Some(Slot::Name(_))
                         | Some(Slot::String(_))
                         | Some(Slot::Array)
-                        | Some(Slot::Dict)
+                        | Some(Slot::Dict(_))
                         | Some(Slot::Save) => {
                             state.pop();
                             self.pop_runtime();
@@ -2986,9 +3076,7 @@ impl<'a> Compiler<'a> {
                 self.emit_check_stop_and_error();
             }
             "setfont" => {
-                return Err(Error::Unsupported(
-                    "operator \"setfont\" (dynamic font definitions cannot be baked)".to_string(),
-                ));
+                self.compile_setfont(state)?;
             }
             "currentlinewidth"
             | "currentmiterlimit"
@@ -3238,7 +3326,7 @@ impl<'a> Compiler<'a> {
                 self.emit_call_helper(Helper::NewDict);
                 self.emit_push_result_tagged(TAG_DICT_BASE);
                 if !self.dynamic_stack {
-                    state.push(Slot::Dict);
+                    state.push(Slot::Dict(None));
                 }
             }
             "[" => {
@@ -3274,10 +3362,11 @@ impl<'a> Compiler<'a> {
                 self.local_set(SP);
                 if !self.dynamic_stack {
                     if let Some(position) = state.iter().rposition(|s| matches!(s, Slot::Mark)) {
+                        let spec = parse_static_dict(self.program, &state[position + 1..]);
                         state.truncate(position);
-                        state.push(Slot::Dict);
+                        state.push(Slot::Dict(spec));
                     } else {
-                        state.push(Slot::Dict);
+                        state.push(Slot::Dict(None));
                     }
                 }
             }
@@ -3434,7 +3523,7 @@ impl<'a> Compiler<'a> {
                 self.emit_call_helper(Helper::CurrentDict);
                 self.emit_push_result_tagged(TAG_DICT_BASE);
                 if !self.dynamic_stack {
-                    state.push(Slot::Dict);
+                    state.push(Slot::Dict(None));
                 }
             }
             "countdictstack" => {
@@ -3722,6 +3811,99 @@ impl<'a> Compiler<'a> {
         self.i32_const(name_id as i32);
         self.local_set(name_local);
         self.emit_exec_name_value(name_local);
+    }
+
+    fn emit_dynamic_name_id(&mut self, name_id: u32) {
+        self.dynamic_dispatch = true;
+        let name_local = self.alloc_local(ValType::I32);
+        self.i32_const(name_id as i32);
+        self.local_set(name_local);
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(name_local);
+        self.emit_call_helper(Helper::ExecDynamicName);
+        self.local_set(SP);
+        self.emit_check_stop_and_error();
+        self.dynamic_stack = true;
+    }
+
+    fn compile_setfont(&mut self, state: &mut StackState) -> Result<(), Error> {
+        if self.dynamic_stack {
+            return Err(Error::Unsupported(
+                "operator \"setfont\" requires a statically known font operand".to_string(),
+            ));
+        }
+        let operand = state
+            .pop()
+            .ok_or_else(|| Error::Unsupported("setfont: operand stack underflow".to_string()))?;
+        match operand {
+            Slot::Number(Some(value)) => {
+                let id = value.max(0.0).trunc();
+                let font_id = id as u32;
+                if !self.fonts.iter().any(|font| font.id == font_id) {
+                    return Err(Error::Unsupported(format!(
+                        "setfont references unbaked font {font_id}"
+                    )));
+                }
+                self.pop_runtime();
+                self.emit_store_host_const(HostRegister::TextFont, id);
+                self.emit_mark_text_present(host_text_bit(HostRegister::TextFont));
+                Ok(())
+            }
+            Slot::Dict(Some(spec)) => {
+                self.pop_runtime();
+                let font_value = match spec.font_id {
+                    Some(DictField::KnownNumber(value)) => Some(value),
+                    Some(DictField::Dynamic) => {
+                        return Err(Error::Unsupported(
+                            "setfont /FontId must be a compile-time constant".to_string(),
+                        ))
+                    }
+                    Some(DictField::Other) | None => None,
+                };
+                let Some(font_value) = font_value else {
+                    return Ok(());
+                };
+                let id = font_value.max(0.0).trunc();
+                let font_id = id as u32;
+                let Some(index) = self.fonts.iter().position(|font| font.id == font_id) else {
+                    return Err(Error::Unsupported(format!(
+                        "setfont references unbaked font {font_id}"
+                    )));
+                };
+                self.emit_store_host_const(HostRegister::TextFont, id);
+                self.emit_mark_text_present(host_text_bit(HostRegister::TextFont));
+                let code_field = match (&spec.code_bytes, &spec.code_length) {
+                    (Some(field), _) => Some(field),
+                    (None, Some(field)) => Some(field),
+                    _ => None,
+                };
+                match code_field {
+                    Some(DictField::Dynamic) => Err(Error::Unsupported(
+                        "setfont /CodeBytes must be a compile-time constant".to_string(),
+                    )),
+                    Some(DictField::KnownNumber(raw)) => {
+                        let code_bytes = raw.max(0.0).trunc() as u8;
+                        if matches!(code_bytes, 1 | 2) {
+                            let global = FONT_CODE_GLOBAL_BASE + index as u32;
+                            self.body.push(Instruction::I32Const(i32::from(code_bytes)));
+                            self.body.push(Instruction::GlobalSet(global));
+                        }
+                        Ok(())
+                    }
+                    Some(DictField::Other) | None => Ok(()),
+                }
+            }
+            Slot::Dict(None) => Err(Error::Unsupported(
+                "setfont dictionary is not statically known".to_string(),
+            )),
+            Slot::Number(None) => Err(Error::Unsupported(
+                "setfont font id is not a compile-time constant".to_string(),
+            )),
+            _ => Err(Error::Unsupported(
+                "setfont expects a numeric font id or dictionary".to_string(),
+            )),
+        }
     }
 
     fn emit_exec_word(&mut self, word: u32) {
@@ -5730,6 +5912,8 @@ enum Helper {
     FontInfo,
     FontWidth,
     Show,
+    ShowImage,
+    ExecDynamicName,
     CallProc,
 }
 
@@ -5759,7 +5943,13 @@ impl Helper {
             | Self::Def
             | Self::RightArray
             | Self::RightDict => 5,
-            Self::DictSet | Self::CallProc | Self::LoopProc | Self::ExecName | Self::Show => 6,
+            Self::DictSet
+            | Self::CallProc
+            | Self::LoopProc
+            | Self::ExecName
+            | Self::Show
+            | Self::ShowImage
+            | Self::ExecDynamicName => 6,
             Self::UndoPush => 7,
             Self::UndoApply | Self::PushDict => 8,
             Self::DictUpsert | Self::Put => 9,
@@ -7938,61 +8128,10 @@ fn build_helpers(
         h.get(1);
         out.push((LoopProc, h));
     }
-    // ExecName(scratch, sp, name_id) -> sp. Resolves an executable name via
-    // the dictionary stack, then falls back to a compiled operator helper.
-    {
-        let mut h = Hb::new(3);
-        let dict = h.local(ValType::I32);
-        let value = h.local(ValType::I32);
-        h.get(2);
-        h.call(Where);
-        h.set(dict);
-        h.get(dict);
-        h.i32c(0);
-        h.ne();
-        h.if_empty();
-        h.get(dict);
-        h.get(2);
-        h.call(DictGet);
-        h.set(value);
-        h.is_type(value, TAG_PROC);
-        h.if_empty();
-        h.get(0);
-        h.get(1);
-        h.payload_of(value);
-        h.body.push(Instruction::Call(Helper::CallProc.index()));
-        h.return_();
-        h.end();
-        h.get(0);
-        h.get(1);
-        h.add();
-        h.get(value);
-        h.store(0);
-        h.get(1);
-        h.i32c(4);
-        h.add();
-        h.return_();
-        h.end();
-        for (target_id, function) in op_targets {
-            h.get(2);
-            h.i32c(*target_id as i32);
-            h.eq();
-            h.if_empty();
-            h.get(0);
-            h.get(1);
-            h.i32c(0);
-            h.i32c(0);
-            h.body.push(Instruction::Call(*function));
-            h.return_();
-            h.end();
-        }
-        if page_protocol {
-            h.i32c(EVAL_ERROR_UNDEFINED);
-            h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
-        }
-        h.get(1);
-        out.push((ExecName, h));
-    }
+    out.push((
+        ExecName,
+        build_exec_name_helper(program, op_targets, page_protocol, false),
+    ));
     // DeepSnapshot(word) -> word. Recursively clones arrays/dicts/strings to
     // match VM Value::snapshot semantics for forall; a depth cap makes cycles
     // a deterministic runtime error instead of unbounded recursion.
@@ -8237,6 +8376,11 @@ fn build_helpers(
     out.push((FontInfo, build_font_info_helper(fonts)));
     out.push((FontWidth, build_font_width_helper(fonts)));
     out.push((Show, build_show_helper()));
+    out.push((ShowImage, build_show_image_helper()));
+    out.push((
+        ExecDynamicName,
+        build_exec_name_helper(program, op_targets, page_protocol, true),
+    ));
 
     // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.
@@ -8287,6 +8431,210 @@ fn build_helpers(
     out
 }
 
+fn build_exec_name_helper(
+    program: &PsProgram,
+    op_targets: &[(u32, u32)],
+    page_protocol: bool,
+    include_builtins: bool,
+) -> Hb {
+    let mut h = Hb::new(3);
+    let dict = h.local(ValType::I32);
+    let value = h.local(ValType::I32);
+    h.get(2);
+    h.call(Helper::Where);
+    h.set(dict);
+    h.get(dict);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.get(dict);
+    h.get(2);
+    h.call(Helper::DictGet);
+    h.set(value);
+    h.is_type(value, TAG_PROC);
+    h.if_empty();
+    h.get(0);
+    h.get(1);
+    h.payload_of(value);
+    h.body.push(Instruction::Call(Helper::CallProc.index()));
+    h.return_();
+    h.end();
+    h.get(0);
+    h.get(1);
+    h.add();
+    h.get(value);
+    h.store(0);
+    h.get(1);
+    h.i32c(4);
+    h.add();
+    h.return_();
+    h.end();
+    if include_builtins {
+        let mut name_id = 0u32;
+        let mut show_image_id = None;
+        while let Some(name) = program.name(name_id) {
+            if name == "showimageid" {
+                show_image_id = Some(name_id);
+                break;
+            }
+            name_id += 1;
+        }
+        if let Some(show_image_id) = show_image_id {
+            h.get(2);
+            h.i32c(show_image_id as i32);
+            h.eq();
+            h.if_empty();
+            h.get(0);
+            h.get(1);
+            h.i32c(i32::from(page_protocol));
+            h.body.push(Instruction::Call(Helper::ShowImage.index()));
+            h.return_();
+            h.end();
+        }
+    }
+    for (target_id, function) in op_targets {
+        h.get(2);
+        h.i32c(*target_id as i32);
+        h.eq();
+        h.if_empty();
+        h.get(0);
+        h.get(1);
+        h.i32c(0);
+        h.i32c(0);
+        h.body.push(Instruction::Call(*function));
+        h.return_();
+        h.end();
+    }
+    if page_protocol {
+        h.i32c(EVAL_ERROR_UNDEFINED);
+        h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    }
+    h.get(1);
+    h
+}
+
+fn build_show_image_helper() -> Hb {
+    let mut h = Hb::new(3);
+    let state = h.local(ValType::I32);
+    let word = h.local(ValType::I32);
+    let id = h.local(ValType::I32);
+    let id_f32 = h.local(ValType::F32);
+    let command_count = h.local(ValType::I32);
+    let command_base = h.local(ValType::I32);
+
+    h.get(0);
+    h.i32c(STATE_BASE_OFFSET as i32);
+    h.add();
+    h.set(state);
+
+    h.f32c(0.0);
+    h.set(id_f32);
+    h.get(1);
+    h.i32c(4);
+    h.ge_s();
+    h.if_empty();
+    h.get(1);
+    h.i32c(4);
+    h.sub();
+    h.set(1);
+    h.get(0);
+    h.get(1);
+    h.add();
+    h.load(0);
+    h.set(word);
+    h.is_numeric_word(word);
+    h.if_empty();
+    h.get(word);
+    h.f32_reinterpret_i32();
+    h.set(id_f32);
+    h.else_();
+    h.get(2);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.get(1);
+    h.return_();
+    h.end();
+    h.end();
+    h.else_();
+    h.get(2);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.i32c(EVAL_ERROR_TYPE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.get(1);
+    h.return_();
+    h.end();
+    h.end();
+
+    h.get(id_f32);
+    h.f32c(0.0);
+    h.f32_max();
+    h.f32_trunc();
+    h.i32_trunc_sat_f32_u();
+    h.set(id);
+    h.get(id);
+    h.f32_convert_i32_u();
+    h.set(id_f32);
+
+    h.get(state);
+    h.load(STATE_COMMAND_COUNT_OFFSET);
+    h.set(command_count);
+    h.get(command_count);
+    h.i32c(JIT_HOST_COMMAND_CAPACITY as i32);
+    h.lt_u();
+    h.if_empty();
+    h.get(state);
+    h.i32c(STATE_COMMAND_BASE_OFFSET as i32);
+    h.add();
+    h.get(command_count);
+    h.i32c(HOST_COMMAND_BYTES as i32);
+    h.mul();
+    h.add();
+    h.set(command_base);
+    h.get(command_base);
+    h.i32c((u32::from(HostCommandOpcode::ShowImage as u16) | (8u32 << 16)) as i32);
+    h.store(0);
+    h.get(command_base);
+    h.get(id_f32);
+    h.f32_store(4);
+    for (slot, register) in [
+        ContextRegister::MatrixA,
+        ContextRegister::MatrixB,
+        ContextRegister::MatrixC,
+        ContextRegister::MatrixD,
+        ContextRegister::MatrixE,
+        ContextRegister::MatrixF,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.get(command_base);
+        h.get(state);
+        h.f32_load(STATE_CONTEXT_OFFSET + register.index() as u32 * 4);
+        h.f32_store(4 + (slot as u32 + 1) * 4);
+    }
+    h.get(command_base);
+    h.f32c(0.0);
+    h.f32_store(4 + 7 * 4);
+    h.get(state);
+    h.get(command_count);
+    h.i32c(1);
+    h.add();
+    h.store(STATE_COMMAND_COUNT_OFFSET);
+    h.else_();
+    h.i32c(EVAL_ERROR_COMMAND_QUEUE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.get(1);
+    h.return_();
+    h.end();
+    h.get(1);
+    h
+}
+
 fn host_state_f32_offset(register: HostRegister) -> u32 {
     STATE_HOST_OFFSET + register.index() as u32 * 4
 }
@@ -8294,14 +8642,15 @@ fn host_state_f32_offset(register: HostRegister) -> u32 {
 fn build_font_info_helper(fonts: &[BakedFont]) -> Hb {
     let mut h = Hb::new(1);
     for (index, font) in fonts.iter().enumerate() {
-        let packed = (((index as u32) + 1) << 8)
-            | ((font.vertical as u32) << 3)
-            | u32::from(font.code_bytes);
+        let packed = (((index as u32) + 1) << 8) | ((font.vertical as u32) << 3);
         h.get(0);
         h.i32c(font.id as i32);
         h.eq();
         h.if_empty();
         h.i32c(packed as i32);
+        h.body
+            .push(Instruction::GlobalGet(FONT_CODE_GLOBAL_BASE + index as u32));
+        h.or();
         h.return_();
         h.end();
     }
@@ -8882,7 +9231,7 @@ fn same_slot_kind(left: &Slot, right: &Slot) -> bool {
             | (Slot::Name(_), Slot::Name(_))
             | (Slot::String(_), Slot::String(_))
             | (Slot::Array, Slot::Array)
-            | (Slot::Dict, Slot::Dict)
+            | (Slot::Dict(_), Slot::Dict(_))
             | (Slot::Save, Slot::Save)
             | (Slot::Proc(_), Slot::Proc(_))
     )
@@ -8909,7 +9258,8 @@ fn merge_states(left: &[Slot], right: &[Slot]) -> Result<StackState, Error> {
             (Slot::Name(id), _) => Slot::Name(*id),
             (Slot::String(id), _) => Slot::String(*id),
             (Slot::Array, _) => Slot::Array,
-            (Slot::Dict, _) => Slot::Dict,
+            (Slot::Dict(left), Slot::Dict(right)) if left == right => Slot::Dict(left.clone()),
+            (Slot::Dict(_), _) => Slot::Dict(None),
             (Slot::Save, _) => Slot::Save,
             _ => Slot::Number(None),
         })
