@@ -1269,6 +1269,10 @@ impl<G: Clone> VmCheckpoint<G> {
                 .map(|(_, metrics)| {
                     std::mem::size_of::<(u32, FontMetrics)>()
                         + metrics.widths.len() * std::mem::size_of::<f32>()
+                        + metrics.codespaces.len() * 9
+                        + metrics.width_overrides.len() * 8
+                        + metrics.vertical_origins.len() * 12
+                        + metrics.horizontal_width_overrides.len() * 8
                 })
                 .sum::<usize>()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
@@ -1390,18 +1394,68 @@ pub struct NumericGState {
     pub device_flags: u64,
 }
 
+/// Largest source code that can travel exactly in a `ShowText` host command
+/// argument.  Arguments are `f32`, whose integer range is exact through 2^24;
+/// three-byte CMap codes stop at `0xFF_FFFF`.  Four-byte CMap ranges are
+/// supported only while every code stays within this exact range; larger
+/// ranges keep the legacy one-byte fallback.
+pub const MAX_SHOW_TEXT_CODE: u32 = 1 << 24;
+
+/// One source-code codespace range `(low, high, bytes)` from an embedded CMap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodespaceRange {
+    pub low: u32,
+    pub high: u32,
+    pub bytes: u8,
+}
+
+impl CodespaceRange {
+    #[must_use]
+    pub const fn new(low: u32, high: u32, bytes: u8) -> Self {
+        Self { low, high, bytes }
+    }
+
+    /// A range can drive VM/PDF splitting only when its codes still fit the
+    /// exact `f32` `ShowText` argument range.
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        let max_value = match self.bytes {
+            1 => 0xff,
+            2 => 0xffff,
+            3 => 0x00ff_ffff,
+            4 => u32::MAX,
+            _ => return false,
+        };
+        self.low <= self.high && self.high <= max_value && self.high <= MAX_SHOW_TEXT_CODE
+    }
+}
+
 /// Glyph advance metrics for one host-registered font.  Advances are in text
 /// space units at font size 1; [`Self::width`] returns `default_width` for
-/// codes outside the table.  `code_bytes` is the source-code shape:
+/// codes outside the table.  `code_bytes` is the legacy source-code shape:
 /// `1` fixed one-byte, `2` fixed two-byte big-endian, `3` Shift-JIS-style
 /// mixed one/two-byte, `4` GBK-style mixed one/two-byte.  `vertical` selects
 /// the vertical-writing advance/origin convention.
+///
+/// When `codespaces` is non-empty it overrides `code_bytes` for source-code
+/// splitting (arbitrary embedded CMaps whose codes fit [`MAX_SHOW_TEXT_CODE`]).
+/// `widths`
+/// remains the dense table for codes `0..widths.len()`; `width_overrides`
+/// holds sparse codes outside it.  Vertical origins are explicit text-space
+/// `(x, y)` at font size 1 in `vertical_origins`; other codes fall back to
+/// `(horizontal_width(code) / 2, default_vertical_origin_y)`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FontMetrics {
     pub widths: Vec<f32>,
     pub default_width: f32,
     pub code_bytes: u8,
     pub vertical: bool,
+    pub codespaces: Vec<CodespaceRange>,
+    pub width_overrides: Vec<(u32, f32)>,
+    pub vertical_origins: Vec<(u32, f32, f32)>,
+    pub default_vertical_origin_y: f32,
+    pub default_horizontal_width: f32,
+    pub horizontal_width_overrides: Vec<(u32, f32)>,
 }
 
 impl FontMetrics {
@@ -1417,6 +1471,7 @@ impl FontMetrics {
             default_width,
             code_bytes: code_bytes.clamp(1, 2),
             vertical: false,
+            ..Self::default()
         }
     }
 
@@ -1434,10 +1489,52 @@ impl FontMetrics {
             default_width,
             code_bytes: code_bytes.clamp(1, 4),
             vertical,
+            ..Self::default()
         }
     }
 
-    /// The source-code shape (1..=4).
+    /// Installs arbitrary embedded-CMap codespace ranges.  Unsupported ranges
+    /// (four-byte or codes above [`MAX_SHOW_TEXT_CODE`]) are rejected as a
+    /// group, leaving the legacy shape splitter active.
+    #[must_use]
+    pub fn with_codespaces(mut self, codespaces: Vec<CodespaceRange>) -> Self {
+        if !codespaces.is_empty() && codespaces.iter().all(CodespaceRange::is_supported) {
+            self.codespaces = codespaces;
+        } else {
+            self.codespaces.clear();
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_width_overrides(mut self, mut overrides: Vec<(u32, f32)>) -> Self {
+        overrides.sort_by_key(|(code, _)| *code);
+        overrides.dedup_by_key(|(code, _)| *code);
+        self.width_overrides = overrides;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vertical_origins(
+        mut self,
+        mut origins: Vec<(u32, f32, f32)>,
+        default_vertical_origin_y: f32,
+        default_horizontal_width: f32,
+        mut horizontal_width_overrides: Vec<(u32, f32)>,
+    ) -> Self {
+        origins.sort_by_key(|(code, _, _)| *code);
+        origins.dedup_by_key(|(code, _, _)| *code);
+        horizontal_width_overrides.sort_by_key(|(code, _)| *code);
+        horizontal_width_overrides.dedup_by_key(|(code, _)| *code);
+        self.vertical_origins = origins;
+        self.default_vertical_origin_y = default_vertical_origin_y;
+        self.default_horizontal_width = default_horizontal_width;
+        self.horizontal_width_overrides = horizontal_width_overrides;
+        self
+    }
+
+    /// The legacy source-code shape (1..=4).  When [`Self::has_codespaces`]
+    /// is true, `codespaces` drives splitting instead.
     #[must_use]
     pub fn code_bytes(&self) -> u8 {
         self.code_bytes.clamp(1, 4)
@@ -1448,8 +1545,14 @@ impl FontMetrics {
         self.vertical
     }
 
-    /// The one-byte field stored in PSVC/PSPS/PSPC.  The high bit carries the
-    /// vertical flag, so the existing v7/v4/v7 layout is unchanged.
+    #[must_use]
+    pub fn has_codespaces(&self) -> bool {
+        !self.codespaces.is_empty()
+    }
+
+    /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
+    /// carries the vertical flag; extra codespace/origin metadata follows the
+    /// width table in the current v8/v5/v8 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -1462,64 +1565,133 @@ impl FontMetrics {
 
     #[must_use]
     pub fn width(&self, code: u16) -> f32 {
-        self.widths
-            .get(code as usize)
-            .copied()
-            .unwrap_or(self.default_width)
+        self.width_for_code(u32::from(code))
+    }
+
+    /// Width lookup for arbitrary three-byte CMap source codes.
+    #[must_use]
+    pub fn width_for_code(&self, code: u32) -> f32 {
+        if let Ok(index) = usize::try_from(code) {
+            if let Some(width) = self.widths.get(index) {
+                return *width;
+            }
+        }
+        if let Ok(index) = self
+            .width_overrides
+            .binary_search_by_key(&code, |(candidate, _)| *candidate)
+        {
+            return self.width_overrides[index].1;
+        }
+        self.default_width
+    }
+
+    /// Horizontal width used only as the default vertical-origin x fallback.
+    #[must_use]
+    pub fn horizontal_width(&self, code: u32) -> f32 {
+        if let Ok(index) = self
+            .horizontal_width_overrides
+            .binary_search_by_key(&code, |(candidate, _)| *candidate)
+        {
+            return self.horizontal_width_overrides[index].1;
+        }
+        self.default_horizontal_width
+    }
+
+    /// `(v1x, v1y)` in text-space units at font size 1.  A `/W2` entry is
+    /// carried explicitly by `vertical_origins`; otherwise the fallback is
+    /// half the horizontal width and the `/DW2` default y, matching the
+    /// interpreter's `Font::vertical_origin` semantics.
+    #[must_use]
+    pub fn vertical_origin(&self, code: u32) -> (f32, f32) {
+        if let Ok(index) = self
+            .vertical_origins
+            .binary_search_by_key(&code, |(candidate, _, _)| *candidate)
+        {
+            let (_, x, y) = self.vertical_origins[index];
+            return (x, y);
+        }
+        (
+            self.horizontal_width(code) / 2.0,
+            self.default_vertical_origin_y,
+        )
+    }
+
+    /// Splits raw source bytes into byte codes using either the embedded
+    /// codespaces or the legacy code shape.  The VM and PDF lowering share
+    /// this single splitter.
+    pub(crate) fn split_codes<'a>(&'a self, bytes: &'a [u8]) -> FontCodes<'a> {
+        FontCodes {
+            bytes,
+            pos: 0,
+            kind: self.code_bytes(),
+            codespaces: &self.codespaces,
+        }
     }
 }
 
-/// Iterator over big-endian source codes for the font's code shape.
+/// Iterator over big-endian source codes for the font's code shape or
+/// codespace ranges.
 pub(crate) struct FontCodes<'a> {
     bytes: &'a [u8],
     pos: usize,
     kind: u8,
+    codespaces: &'a [CodespaceRange],
 }
 
 impl Iterator for FontCodes<'_> {
-    type Item = u16;
+    type Item = u32;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.pos >= self.bytes.len() {
             return None;
         }
-        let byte = self.bytes[self.pos];
-        let length = match self.kind {
-            2 => 2,
-            3 => {
-                if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
-                    2
-                } else {
-                    1
+        let length = if self.codespaces.is_empty() {
+            let byte = self.bytes[self.pos];
+            match self.kind {
+                2 => 2,
+                3 => {
+                    if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                4 => {
+                    if (0x81..=0xfe).contains(&byte) {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                _ => 1,
+            }
+        } else {
+            let mut length = 1usize;
+            for range in self.codespaces {
+                let size = usize::from(range.bytes);
+                if self.pos + size <= self.bytes.len() && size > length {
+                    let value = self.bytes[self.pos..self.pos + size]
+                        .iter()
+                        .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                    if range.low <= value && value <= range.high {
+                        length = size;
+                    }
                 }
             }
-            4 => {
-                if (0x81..=0xfe).contains(&byte) {
-                    2
-                } else {
-                    1
-                }
-            }
-            _ => 1,
+            length
         };
         let end = (self.pos + length).min(self.bytes.len());
         let chunk = &self.bytes[self.pos..end];
         self.pos = end;
-        Some(match chunk {
-            [high, low] => u16::from_be_bytes([*high, *low]),
-            [high] if self.kind == 2 => u16::from(*high) << 8,
-            [high] => u16::from(*high),
-            _ => 0,
-        })
-    }
-}
-
-/// Splits a PostScript/PDF string into source codes using the code shape.
-pub(crate) fn font_codes(bytes: &[u8], code_bytes: u8) -> FontCodes<'_> {
-    FontCodes {
-        bytes,
-        pos: 0,
-        kind: code_bytes.clamp(1, 4),
+        Some(
+            if self.codespaces.is_empty() && self.kind == 2 && chunk.len() == 1 {
+                u32::from(chunk[0]) << 8
+            } else {
+                chunk
+                    .iter()
+                    .fold(0u32, |value, byte| (value << 8) | u32::from(*byte))
+            },
+        )
     }
 }
 
@@ -3967,7 +4139,24 @@ impl<G: Clone> Vm<G> {
                 let metrics = self.font_metrics(font_id).cloned();
                 let code_bytes = metrics.as_ref().map_or(1, FontMetrics::code_bytes);
                 let vertical = metrics.as_ref().is_some_and(FontMetrics::is_vertical);
-                for code in font_codes(&bytes, code_bytes) {
+                let codes: Vec<u32> = match &metrics {
+                    Some(metrics) => metrics.split_codes(&bytes).collect(),
+                    None => bytes.iter().map(|byte| u32::from(*byte)).collect(),
+                };
+                for code in codes {
+                    let (paint_e, paint_f) = if vertical {
+                        let (origin_x, origin_y) = metrics
+                            .as_ref()
+                            .map_or((0.0, 0.0), |metrics| metrics.vertical_origin(code));
+                        let dx = -origin_x * size * scale / 100.0;
+                        let dy = -origin_y * size;
+                        (
+                            text_e + dx * text_a + dy * text_c,
+                            text_f + dx * text_b + dy * text_d,
+                        )
+                    } else {
+                        (text_e, text_f)
+                    };
                     self.emit_host_command(
                         HostCommandOpcode::ShowText,
                         &[
@@ -3976,12 +4165,14 @@ impl<G: Clone> Vm<G> {
                             text_b,
                             text_c,
                             text_d,
-                            text_e,
-                            text_f,
-                            f32::from(code),
+                            paint_e,
+                            paint_f,
+                            code as f32,
                         ],
                     )?;
-                    let width = metrics.as_ref().map_or(0.0, |m| m.width(code));
+                    let width = metrics
+                        .as_ref()
+                        .map_or(0.0, |metrics| metrics.width_for_code(code));
                     let word = if code_bytes == 1 && code == 0x20 {
                         word_spacing
                     } else {
@@ -4799,6 +4990,110 @@ impl<'a> CpReader<'a> {
     }
 }
 
+/// Serializes the FontMetrics fields appended after the dense width table
+/// in PSVC v8, PSPS v5 and PSPC v8.
+fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
+    put_var_len(out, metrics.codespaces.len())?;
+    for range in &metrics.codespaces {
+        put_var_u32(out, range.low);
+        put_var_u32(out, range.high);
+        out.push(range.bytes);
+    }
+    put_var_len(out, metrics.width_overrides.len())?;
+    for (code, width) in &metrics.width_overrides {
+        put_var_u32(out, *code);
+        put_u32(out, width.to_bits());
+    }
+    put_var_len(out, metrics.vertical_origins.len())?;
+    for (code, x, y) in &metrics.vertical_origins {
+        put_var_u32(out, *code);
+        put_u32(out, x.to_bits());
+        put_u32(out, y.to_bits());
+    }
+    put_u32(out, metrics.default_vertical_origin_y.to_bits());
+    put_u32(out, metrics.default_horizontal_width.to_bits());
+    put_var_len(out, metrics.horizontal_width_overrides.len())?;
+    for (code, width) in &metrics.horizontal_width_overrides {
+        put_var_u32(out, *code);
+        put_u32(out, width.to_bits());
+    }
+    Ok(())
+}
+
+/// Decodes the extra FontMetrics metadata written by
+/// [`put_font_metrics_extra`].
+fn get_font_metrics_extra(
+    metrics: &mut FontMetrics,
+    reader: &mut CpReader<'_>,
+) -> Result<(), CheckpointError> {
+    let codespace_count = reader.var_len()?;
+    if codespace_count > reader.bytes.len() {
+        return Err(CheckpointError(
+            "font metric codespace table is invalid".to_string(),
+        ));
+    }
+    let mut codespaces = Vec::with_capacity(codespace_count);
+    for _ in 0..codespace_count {
+        let range = CodespaceRange::new(reader.var_u32()?, reader.var_u32()?, reader.u8()?);
+        if !range.is_supported() {
+            return Err(CheckpointError(
+                "font metric codespace range is unsupported".to_string(),
+            ));
+        }
+        codespaces.push(range);
+    }
+    let width_count = reader.var_len()?;
+    if width_count > reader.bytes.len() {
+        return Err(CheckpointError(
+            "font metric width override table is invalid".to_string(),
+        ));
+    }
+    let mut width_overrides = Vec::with_capacity(width_count);
+    for _ in 0..width_count {
+        let code = reader.var_u32()?;
+        width_overrides.push((code, f32::from_bits(reader.u32()?)));
+    }
+    width_overrides.sort_by_key(|(code, _)| *code);
+    width_overrides.dedup_by_key(|(code, _)| *code);
+    let origin_count = reader.var_len()?;
+    if origin_count > reader.bytes.len() {
+        return Err(CheckpointError(
+            "font metric origin table is invalid".to_string(),
+        ));
+    }
+    let mut vertical_origins = Vec::with_capacity(origin_count);
+    for _ in 0..origin_count {
+        let code = reader.var_u32()?;
+        let x = f32::from_bits(reader.u32()?);
+        let y = f32::from_bits(reader.u32()?);
+        vertical_origins.push((code, x, y));
+    }
+    vertical_origins.sort_by_key(|(code, _, _)| *code);
+    vertical_origins.dedup_by_key(|(code, _, _)| *code);
+    let default_vertical_origin_y = f32::from_bits(reader.u32()?);
+    let default_horizontal_width = f32::from_bits(reader.u32()?);
+    let horizontal_count = reader.var_len()?;
+    if horizontal_count > reader.bytes.len() {
+        return Err(CheckpointError(
+            "font metric horizontal width table is invalid".to_string(),
+        ));
+    }
+    let mut horizontal_width_overrides = Vec::with_capacity(horizontal_count);
+    for _ in 0..horizontal_count {
+        let code = reader.var_u32()?;
+        horizontal_width_overrides.push((code, f32::from_bits(reader.u32()?)));
+    }
+    horizontal_width_overrides.sort_by_key(|(code, _)| *code);
+    horizontal_width_overrides.dedup_by_key(|(code, _)| *code);
+    metrics.codespaces = codespaces;
+    metrics.width_overrides = width_overrides;
+    metrics.vertical_origins = vertical_origins;
+    metrics.default_vertical_origin_y = default_vertical_origin_y;
+    metrics.default_horizontal_width = default_horizontal_width;
+    metrics.horizontal_width_overrides = horizontal_width_overrides;
+    Ok(())
+}
+
 fn get_value(reader: &mut CpReader<'_>) -> Result<Value, CheckpointError> {
     Ok(match reader.u8()? {
         0 => Value::Number(f32::from_bits(reader.u32()?)),
@@ -4938,7 +5233,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PSVC");
-        put_u32(&mut out, 7);
+        put_u32(&mut out, 8);
         put_u8(&mut out, self.mode as u8);
         self.context.encode(&mut out);
         self.host_registers.encode(&mut out);
@@ -4963,6 +5258,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             for width in &metrics.widths {
                 put_u32(&mut out, width.to_bits());
             }
+            put_font_metrics_extra(metrics, &mut out)?;
         }
         put_bytes(&mut out, &self.program.encode()?)?;
         put_u32(&mut out, self.operands.len() as u32);
@@ -5023,7 +5319,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             return Err(CheckpointError("bad checkpoint magic".to_string()));
         }
         let version = reader.u32()?;
-        if version != 7 {
+        if version != 8 {
             return Err(CheckpointError(
                 "unsupported checkpoint version".to_string(),
             ));
@@ -5058,10 +5354,10 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             for _ in 0..width_count {
                 widths.push(f32::from_bits(reader.u32()?));
             }
-            fonts.push((
-                id,
-                FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes),
-            ));
+            let mut metrics =
+                FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes);
+            get_font_metrics_extra(&mut metrics, &mut reader)?;
+            fonts.push((id, metrics));
         }
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
@@ -6140,6 +6436,141 @@ mod tests {
         let metrics = content_vm.font_metrics(8).expect("variable font page");
         assert_eq!(metrics.code_bytes(), 3);
         assert!(metrics.is_vertical());
+    }
+
+    #[test]
+    fn pdf_text_lowering_shares_codespace_splitting_with_vm() {
+        let metrics = FontMetrics::new(Vec::new(), 0.25)
+            .with_codespaces(vec![
+                CodespaceRange::new(0x00, 0x7f, 1),
+                CodespaceRange::new(0x8000, 0xffff, 2),
+                CodespaceRange::new(0x810000, 0x81ffff, 3),
+            ])
+            .with_width_overrides(vec![(0x41, 0.5), (0x8001, 0.6), (0x810203, 0.8)]);
+        let content = b"BT /F1 10 Tf <418001810203> Tj <41> Tj ET";
+        let (program, fonts) =
+            compile_pdf_content_with_fonts(content, VmMode::PostScript, |name| {
+                (name == "F1").then(|| (1, metrics.clone()))
+            })
+            .expect("lower codespace text");
+        assert_eq!(fonts, vec![(1, metrics)]);
+        let mut vm = Vm::<()>::default();
+        for (id, metrics) in fonts {
+            vm.define_font(id, metrics);
+        }
+        vm.push_compiled(program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands[0].args[7] as u32, 0x41);
+        assert_eq!(commands[1].args[7] as u32, 0x8001);
+        assert_eq!(commands[2].args[7] as u32, 0x810203);
+        assert_eq!(commands[3].args[7] as u32, 0x41);
+        assert!((commands[0].args[5] - 0.0).abs() < 1e-4);
+        assert!((commands[3].args[5] - 19.0).abs() < 1e-4);
+        assert!((vm.read_host(HostRegister::TextMatrixE) - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unsupported_four_byte_codespaces_stay_on_legacy_shape_fallback() {
+        assert!(CodespaceRange::new(0, MAX_SHOW_TEXT_CODE, 4).is_supported());
+        assert!(!CodespaceRange::new(0, MAX_SHOW_TEXT_CODE + 1, 4).is_supported());
+        let unsupported = CodespaceRange::new(0, u32::MAX, 4);
+        assert!(!unsupported.is_supported());
+        let metrics = FontMetrics::new(vec![0.5; 256], 0.0).with_codespaces(vec![unsupported]);
+        assert!(metrics.codespaces.is_empty());
+        assert_eq!(metrics.code_bytes(), 1);
+        let mut vm = Vm::<()>::default();
+        vm.define_font(1, metrics);
+        vm.push_program(&parse_ps_program("1 setfontid 10 setfontsize (A) show").expect("parse"));
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        let commands = vm.host_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args[7], 65.0);
+        assert!((vm.read_host(HostRegister::TextMatrixE) - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn font_metrics_codespaces_and_origins_roundtrip_serialization() {
+        let metrics = FontMetrics::new_with_encoding(vec![0.1, 0.2], 0.3, 1, true)
+            .with_codespaces(vec![
+                CodespaceRange::new(0x00, 0x7f, 1),
+                CodespaceRange::new(0x810000, 0x81ffff, 3),
+            ])
+            .with_width_overrides(vec![(0x810203, 0.75)])
+            .with_vertical_origins(vec![(1, 0.25, 0.75)], 0.9, 1.0, vec![(2, 0.6)]);
+        let tokens = parse_ps_program("/x 1 def").expect("parse");
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+        vm.define_font(9, metrics.clone());
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+
+        let bytes = vm.checkpoint().encode().expect("encode checkpoint");
+        assert_eq!(&bytes[..4], b"PSVC");
+        assert_eq!(
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            8
+        );
+        let checkpoint = VmCheckpoint::<()>::decode(&bytes).expect("decode checkpoint");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(checkpoint);
+        assert_eq!(restored.font_metrics(9), Some(&metrics));
+
+        let snapshot = vm.page_snapshot().expect("snapshot");
+        assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
+        assert_eq!(snapshot.as_bytes()[4], 5);
+        let mut jumped = Vm::<()>::default();
+        jumped
+            .restore_page_snapshot(&snapshot, Arc::clone(&program))
+            .expect("restore snapshot");
+        assert_eq!(jumped.font_metrics(9), Some(&metrics));
+
+        let page = PageContent::from_vm_minimal(&vm);
+        let encoded = page.encode().expect("encode page content");
+        assert_eq!(&encoded[..4], b"PSPC");
+        assert_eq!(encoded[4], 8);
+        let decoded = PageContent::decode(&encoded).expect("decode page content");
+        assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
+        let mut content_vm = Vm::<()>::default();
+        decoded.restore_vm(&mut content_vm).expect("restore page");
+        assert_eq!(content_vm.font_metrics(9), Some(&metrics));
+    }
+
+    #[cfg(feature = "ps-jit")]
+    #[test]
+    fn jit_rejects_codespace_and_vertical_origin_fonts_to_vm_fallback() {
+        let source = "{1 setfontid 10 setfontsize (A) show}";
+        let codespace = FontMetrics::new(vec![0.5; 256], 0.0)
+            .with_codespaces(vec![CodespaceRange::new(0x00, 0x7f, 1)]);
+        let error = crate::ps_jit::compile_with_mode_and_fonts(
+            source,
+            1,
+            1,
+            crate::ps_jit::MemoryMode::Owned,
+            VmMode::PostScript,
+            &[(1, codespace)],
+        )
+        .expect_err("JIT must reject codespace fonts");
+        assert!(
+            matches!(error, crate::ps_jit::Error::Unsupported(_)),
+            "{error:?}"
+        );
+
+        let origins = FontMetrics::new_with_encoding(vec![0.0; 65536], 0.0, 2, true)
+            .with_vertical_origins(vec![(1, 0.25, 0.75)], 0.88, 1.0, vec![]);
+        let error = crate::ps_jit::compile_with_mode_and_fonts(
+            source,
+            1,
+            1,
+            crate::ps_jit::MemoryMode::Owned,
+            VmMode::PostScript,
+            &[(1, origins)],
+        )
+        .expect_err("JIT must reject vertical-origin fonts");
+        assert!(
+            matches!(error, crate::ps_jit::Error::Unsupported(_)),
+            "{error:?}"
+        );
     }
 
     #[cfg(feature = "ps-jit")]

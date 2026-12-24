@@ -21,17 +21,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    program_digest, put_bytes, put_u32, put_var_len, put_var_u32, put_var_u64, CheckpointError,
-    CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FontMetrics, HostCommand,
-    HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo,
-    Value, Vm, VmMode, HOST_COMMAND_ARGS,
+    get_font_metrics_extra, program_digest, put_bytes, put_font_metrics_extra, put_u32,
+    put_var_len, put_var_u32, put_var_u64, CheckpointError, CheckpointHostCodec, ContextRegisters,
+    CpReader, ExecFrame, FontMetrics, HostCommand, HostRegisters, ImageFilter, ImageSpec,
+    NumericGState, PsDict, PsProgram, SaveFrame, Undo, Value, Vm, VmMode, HOST_COMMAND_ARGS,
 };
 
 /// Content identity of the program a page snapshot belongs to.
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-const SNAPSHOT_VERSION: u8 = 4;
+const SNAPSHOT_VERSION: u8 = 5;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -849,6 +849,7 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
             for width in &metrics.widths {
                 put_u32(&mut body, width.to_bits());
             }
+            put_font_metrics_extra(metrics, &mut body)?;
         }
 
         let mut out = Vec::new();
@@ -1284,10 +1285,9 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         for _ in 0..width_count {
             widths.push(f32::from_bits(reader.u32()?));
         }
-        fonts.push((
-            id,
-            FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes),
-        ));
+        let mut metrics = FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes);
+        get_font_metrics_extra(&mut metrics, &mut reader)?;
+        fonts.push((id, metrics));
     }
     if reader.pos != bytes.len() {
         return Err(CheckpointError(
@@ -1379,7 +1379,7 @@ impl JitPageState {
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 7;
+const CONTENT_VERSION: u8 = 8;
 
 /// Serializable page content for either execution target.
 ///
@@ -1595,7 +1595,16 @@ impl PageContent {
         let fonts = 4 + self
             .fonts
             .iter()
-            .map(|(_, metrics)| 4 + 4 + 4 + metrics.widths.len() * 4)
+            .map(|(_, metrics)| {
+                4 + 4
+                    + 4
+                    + metrics.widths.len() * 4
+                    + metrics.codespaces.len() * 9
+                    + metrics.width_overrides.len() * 8
+                    + metrics.vertical_origins.len() * 12
+                    + 8
+                    + metrics.horizontal_width_overrides.len() * 8
+            })
             .sum::<usize>();
         let images = 4 + self
             .images
@@ -1671,7 +1680,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v7 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v8 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1692,6 +1701,7 @@ impl PageContent {
             for width in &metrics.widths {
                 put_u32(&mut out, width.to_bits());
             }
+            put_font_metrics_extra(metrics, &mut out)?;
         }
         put_var_len(&mut out, self.images.len())?;
         for (id, image) in &self.images {
@@ -1729,7 +1739,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v7 page content blob.
+    /// Decodes a `PSPC` v8 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {
@@ -1783,10 +1793,10 @@ impl PageContent {
             for _ in 0..width_count {
                 widths.push(f32::from_bits(reader.u32()?));
             }
-            fonts.push((
-                id,
-                FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes),
-            ));
+            let mut metrics =
+                FontMetrics::from_encoded_code_bytes(widths, default_width, code_bytes);
+            get_font_metrics_extra(&mut metrics, &mut reader)?;
+            fonts.push((id, metrics));
         }
         let image_count = reader.var_u32()? as usize;
         if image_count > bytes.len() {

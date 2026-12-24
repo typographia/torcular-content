@@ -184,8 +184,8 @@ impl TextState {
         };
         let code_bytes = metrics.code_bytes();
         let vertical = metrics.is_vertical();
-        for code in crate::ps_vm::font_codes(bytes, code_bytes) {
-            let width = metrics.width(code);
+        for code in metrics.split_codes(bytes) {
+            let width = metrics.width_for_code(code);
             let word = if code_bytes == 1 && code == 0x20 {
                 self.word_spacing
             } else {

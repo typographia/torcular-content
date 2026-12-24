@@ -422,6 +422,25 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                 metrics.code_bytes
             )));
         }
+        if !metrics.codespaces.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "font {id} uses embedded CMap codespace ranges; keep the VM fallback"
+            )));
+        }
+        if !metrics.width_overrides.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "font {id} has sparse width overrides; keep the VM fallback"
+            )));
+        }
+        if !metrics.vertical_origins.is_empty()
+            || !metrics.horizontal_width_overrides.is_empty()
+            || metrics.default_vertical_origin_y.to_bits() != 0
+            || metrics.default_horizontal_width.to_bits() != 0
+        {
+            return Err(Error::Unsupported(format!(
+                "font {id} uses per-glyph vertical origins; keep the VM fallback"
+            )));
+        }
         let default_bits = metrics.default_width.to_bits();
         let limit = metrics.widths.len().min(MAX_FONT_CODE_ENTRIES);
         let mut runs = Vec::new();

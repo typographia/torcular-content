@@ -14,7 +14,7 @@ use torcular_display::{Bpc, ImageRasterizer};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
-use super::{FontMetrics, ImageFilter, ImageSpec};
+use super::{CodespaceRange, FontMetrics, ImageFilter, ImageSpec};
 use crate::interp::{
     image_xobject_data, parse_default_color_spaces, DefaultColorSpaces, ShadingFunction,
 };
@@ -728,10 +728,11 @@ fn build_page_resources_inner(
 }
 
 fn font_metrics(font: &crate::Font) -> FontMetrics {
+    let vertical = font.vertical && font.composite;
     // Shift-JIS/GBK-style CMaps use mixed one/two-byte source codes; fixed
-    // Identity/other CID fonts use two-byte codes.  Embedded CMaps with
-    // arbitrary codespace ranges cannot be described by the VM's code-shape
-    // field, so they keep the one-byte table and stay on the legacy path.
+    // Identity/other CID fonts use two-byte codes.  Embedded CMap streams use
+    // their codespace ranges when every code fits the exact ShowText f32
+    // argument range; four-byte ranges keep the legacy one-byte fallback.
     let code_bytes = if font.composite {
         if font.shift_jis {
             3
@@ -745,8 +746,64 @@ fn font_metrics(font: &crate::Font) -> FontMetrics {
     } else {
         1
     };
+    let embedded_codespaces = if font.shift_jis || font.gbk {
+        None
+    } else {
+        font.embedded_cmap.as_ref().and_then(|cmap| {
+            let ranges = cmap.codespaces();
+            if ranges.is_empty() {
+                return None;
+            }
+            let ranges: Vec<CodespaceRange> = ranges
+                .iter()
+                .map(|&(low, high, bytes)| CodespaceRange::new(low, high, bytes))
+                .collect();
+            ranges
+                .iter()
+                .all(CodespaceRange::is_supported)
+                .then_some(ranges)
+        })
+    };
+
+    if let Some(codespaces) = embedded_codespaces {
+        if codespaces.iter().any(|range| range.high > 0xffff) {
+            return font_metrics_sparse_codespaces(font, codespaces, vertical, code_bytes);
+        }
+        let max_high = codespaces.iter().map(|range| range.high).max().unwrap_or(0);
+        let count = if max_high <= 0xff { 256 } else { 65536 };
+        let mut widths = Vec::with_capacity(count);
+        for code in 0..count {
+            let code = code as u32;
+            let advance = if vertical {
+                font.vertical_width(code)
+            } else {
+                font.width(code)
+            };
+            widths.push((advance * font.font_matrix_a) as f32);
+        }
+        let default_width = if vertical {
+            (font.default_vertical_width * font.font_matrix_a) as f32
+        } else {
+            (font.default_width * font.font_matrix_a) as f32
+        };
+        let mut metrics =
+            FontMetrics::new_with_encoding(widths, default_width, code_bytes, vertical)
+                .with_codespaces(codespaces);
+        if vertical {
+            populate_dense_vertical_metrics(
+                &mut metrics,
+                font,
+                count,
+                font.cid_widths
+                    .get(&0)
+                    .copied()
+                    .unwrap_or(font.default_width),
+            );
+        }
+        return metrics;
+    }
+
     let count = if code_bytes >= 2 { 65536 } else { 256 };
-    let vertical = font.vertical && font.composite;
     let mut widths = Vec::with_capacity(count);
     for code in 0..count {
         let code = code as u32;
@@ -764,7 +821,107 @@ fn font_metrics(font: &crate::Font) -> FontMetrics {
     } else {
         0.0
     };
-    FontMetrics::new_with_encoding(widths, default_width, code_bytes, vertical)
+    let mut metrics = FontMetrics::new_with_encoding(widths, default_width, code_bytes, vertical);
+    if vertical {
+        let mapped = font.embedded_cmap.is_some() || font.cid_from_code.is_some();
+        let fallback = if mapped {
+            font.cid_widths
+                .get(&0)
+                .copied()
+                .unwrap_or(font.default_width)
+        } else {
+            font.default_width
+        };
+        populate_dense_vertical_metrics(&mut metrics, font, count, fallback);
+    }
+    metrics
+}
+
+fn populate_dense_vertical_metrics(
+    metrics: &mut FontMetrics,
+    font: &crate::Font,
+    count: usize,
+    fallback_horizontal_width: f64,
+) {
+    let default_horizontal = (fallback_horizontal_width * font.font_matrix_a) as f32;
+    let default_y = (font.default_vertical_origin_y / 1000.0) as f32;
+    metrics.default_horizontal_width = default_horizontal;
+    metrics.default_vertical_origin_y = default_y;
+    let mut origins = Vec::new();
+    let mut horizontal_overrides = Vec::new();
+    for index in 0..count {
+        let code = index as u32;
+        let horizontal = (font.width(code) * font.font_matrix_a) as f32;
+        if horizontal.to_bits() != default_horizontal.to_bits() {
+            horizontal_overrides.push((code, horizontal));
+        }
+        let cid = font.cid(code);
+        if let Some(&(_, v1x, v1y)) = font.vertical_widths.get(&cid) {
+            origins.push((code, (v1x / 1000.0) as f32, (v1y / 1000.0) as f32));
+        }
+    }
+    metrics.vertical_origins = origins;
+    metrics.horizontal_width_overrides = horizontal_overrides;
+}
+
+fn font_metrics_sparse_codespaces(
+    font: &crate::Font,
+    codespaces: Vec<CodespaceRange>,
+    vertical: bool,
+    code_bytes: u8,
+) -> FontMetrics {
+    let default_horizontal_raw = font
+        .cid_widths
+        .get(&0)
+        .copied()
+        .unwrap_or(font.default_width);
+    let default_vertical_raw = font
+        .vertical_widths
+        .get(&0)
+        .map(|metrics| metrics.0)
+        .unwrap_or(font.default_vertical_width);
+    let default_width = if vertical {
+        (default_vertical_raw * font.font_matrix_a) as f32
+    } else {
+        (default_horizontal_raw * font.font_matrix_a) as f32
+    };
+    let mut metrics =
+        FontMetrics::new_with_encoding(Vec::new(), default_width, code_bytes, vertical)
+            .with_codespaces(codespaces);
+    if vertical {
+        metrics.default_horizontal_width = (default_horizontal_raw * font.font_matrix_a) as f32;
+        metrics.default_vertical_origin_y = (font.default_vertical_origin_y / 1000.0) as f32;
+    }
+    let mut width_overrides = Vec::new();
+    let mut origins = Vec::new();
+    let mut horizontal_overrides = Vec::new();
+    if let Some(cmap) = &font.embedded_cmap {
+        for code in cmap.mapped_codes() {
+            if vertical {
+                let width = (font.vertical_width(code) * font.font_matrix_a) as f32;
+                if width.to_bits() != default_width.to_bits() {
+                    width_overrides.push((code, width));
+                }
+                let horizontal = (font.width(code) * font.font_matrix_a) as f32;
+                if horizontal.to_bits() != metrics.default_horizontal_width.to_bits() {
+                    horizontal_overrides.push((code, horizontal));
+                }
+                let cid = font.cid(code);
+                if let Some(&(_, v1x, v1y)) = font.vertical_widths.get(&cid) {
+                    origins.push((code, (v1x / 1000.0) as f32, (v1y / 1000.0) as f32));
+                }
+            } else {
+                let width = (font.width(code) * font.font_matrix_a) as f32;
+                if width.to_bits() != default_width.to_bits() {
+                    width_overrides.push((code, width));
+                }
+            }
+        }
+    }
+    metrics.width_overrides = width_overrides;
+    metrics.vertical_origins = origins;
+    metrics.horizontal_width_overrides = horizontal_overrides;
+    metrics
 }
 
 fn page_resource_dicts(document: &Document, page_id: ObjectId) -> Vec<&Dictionary> {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::ps_vm::pdf_resources::resolve_color_space;
-use crate::ps_vm::{HostCommand, HostCommandOpcode, RunOutcome, Vm};
+use crate::ps_vm::{HostCommand, RunOutcome, Vm};
 use torcular_syntax::lopdf::{dictionary, Stream};
 
 fn run_source(source: &str) -> Vm<()> {
@@ -1216,8 +1216,9 @@ fn pdf_vertical_cid_font_uses_vertical_advance() {
     let commands = vm.host_commands();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].args[7], 1.0);
-    assert_eq!(commands[0].args[5], 0.0);
-    assert_eq!(commands[0].args[6], 0.0);
+    assert!((commands[0].args[5] - -2.5).abs() < 1e-4);
+    assert!((commands[0].args[6] - -7.5).abs() < 1e-4);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 0.0).abs() < 1e-4);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixF) - -10.0).abs() < 1e-4);
 }
 
@@ -1296,4 +1297,226 @@ fn pdf_shift_jis_font_lowers_mixed_one_and_two_byte_codes() {
     assert_eq!(commands[1].args[7], 0x0041 as f32);
     assert!((commands[1].args[5] - 10.0).abs() < 1e-4);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 20.0).abs() < 1e-4);
+}
+
+#[test]
+fn pdf_embedded_cmap_codespaces_split_mixed_three_byte_codes() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+3 begincodespacerange
+<00> <7F>
+<8000> <FFFF>
+<810000> <81FFFF>
+endcodespacerange
+3 begincidchar
+<41> 5
+<8001> 10
+<810203> 12
+endcidchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"
+    .to_vec();
+    let encoding_id = document.add_object(Stream::new(dictionary! {}, cmap));
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestMixedCMap",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Identity",
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+        "W" => vec![
+            Object::Integer(5),
+            Object::Array(vec![Object::Integer(500)]),
+            Object::Integer(10),
+            Object::Array(vec![Object::Integer(600)]),
+            Object::Integer(12),
+            Object::Array(vec![Object::Integer(800)]),
+        ],
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestMixedCMap",
+        "Encoding" => Object::Reference(encoding_id),
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <418001810203> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("embedded CMap page content");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("embedded CMap font metrics");
+    assert_eq!(
+        metrics.codespaces,
+        vec![
+            crate::ps_vm::CodespaceRange::new(0x00, 0x7f, 1),
+            crate::ps_vm::CodespaceRange::new(0x8000, 0xffff, 2),
+            crate::ps_vm::CodespaceRange::new(0x810000, 0x81ffff, 3),
+        ]
+    );
+    assert!(metrics.widths.is_empty());
+    assert!((metrics.width_for_code(0x41) - 0.5).abs() < 1e-6);
+    assert!((metrics.width_for_code(0x8001) - 0.6).abs() < 1e-6);
+    assert!((metrics.width_for_code(0x810203) - 0.8).abs() < 1e-6);
+    assert!((metrics.width_for_code(0x99) - 1.0).abs() < 1e-6);
+
+    let bytes = page.encode().expect("encode embedded CMap page");
+    let decoded = PageContent::decode(&bytes).expect("decode embedded CMap page");
+    assert_eq!(decoded.fonts(), page.fonts());
+    let mut vm = Vm::<()>::default();
+    decoded
+        .restore_vm(&mut vm)
+        .expect("restore embedded CMap page");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let commands = vm.host_commands();
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0].args[7] as u32, 0x41);
+    assert_eq!(commands[1].args[7] as u32, 0x8001);
+    assert_eq!(commands[2].args[7] as u32, 0x810203);
+    assert!((commands[0].args[5] - 0.0).abs() < 1e-4);
+    assert!((commands[1].args[5] - 5.0).abs() < 1e-4);
+    assert!((commands[2].args[5] - 11.0).abs() < 1e-4);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 19.0).abs() < 1e-4);
+}
+
+#[test]
+fn pdf_vertical_cid_font_uses_w2_origins_and_dw2_default() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestCIDVOrigins",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Identity",
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+        "DW2" => vec![Object::Integer(900), Object::Integer(-1000)],
+        "W" => vec![
+            Object::Integer(1),
+            Object::Array(vec![Object::Integer(500)]),
+            Object::Integer(2),
+            Object::Array(vec![Object::Integer(700)]),
+        ],
+        "W2" => vec![
+            Object::Integer(1),
+            Object::Array(vec![
+                Object::Integer(-1000),
+                Object::Integer(250),
+                Object::Integer(750),
+            ]),
+        ],
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestCIDVOrigins",
+        "Encoding" => "Identity-V",
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <00010002> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("vertical origin page content");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("vertical origin metrics");
+    assert_eq!(metrics.vertical_origin(1), (0.25, 0.75));
+    let (default_x, default_y) = metrics.vertical_origin(2);
+    assert!((default_x - 0.35).abs() < 1e-6);
+    assert!((default_y - 0.9).abs() < 1e-6);
+    assert!((metrics.width_for_code(1) - -1.0).abs() < 1e-6);
+    assert!((metrics.width_for_code(2) - -1.0).abs() < 1e-6);
+
+    let bytes = page.encode().expect("encode vertical origin page");
+    let decoded = PageContent::decode(&bytes).expect("decode vertical origin page");
+    assert_eq!(decoded.fonts(), page.fonts());
+    let mut vm = Vm::<()>::default();
+    decoded
+        .restore_vm(&mut vm)
+        .expect("restore vertical origin page");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let commands = vm.host_commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].args[7] as u32, 1);
+    assert_eq!(commands[1].args[7] as u32, 2);
+    assert!((commands[0].args[5] - -2.5).abs() < 1e-4);
+    assert!((commands[0].args[6] - -7.5).abs() < 1e-4);
+    assert!((commands[1].args[5] - -3.5).abs() < 1e-4);
+    assert!((commands[1].args[6] - -19.0).abs() < 1e-4);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 0.0).abs() < 1e-4);
+    assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixF) - -20.0).abs() < 1e-4);
 }
