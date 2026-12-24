@@ -23,7 +23,7 @@ mod snapshot;
 pub use pdf::{
     compile_pdf_content, compile_pdf_content_with_fonts, compile_pdf_content_with_resources,
     lower_pdf_content_to_ps, lower_pdf_content_with_fonts, lower_pdf_content_with_resources,
-    pdf_page_content,
+    pdf_page_content, pdf_page_content_with_rasterizer,
 };
 pub use snapshot::{JitPageState, PageContent, PageSnapshot, PageTarget, ProgramDigest};
 

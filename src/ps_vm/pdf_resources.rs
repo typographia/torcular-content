@@ -10,11 +10,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use torcular_display::{Bpc, ImageRasterizer};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
 use super::{FontMetrics, ImageFilter, ImageSpec};
-use crate::interp::ShadingFunction;
+use crate::interp::{
+    image_xobject_data, parse_default_color_spaces, DefaultColorSpaces, ShadingFunction,
+};
 
 fn deref<'a>(document: &'a Document, object: &'a Object) -> &'a Object {
     document
@@ -667,6 +670,27 @@ pub fn build_page_resources(
     document: &Document,
     page_id: ObjectId,
 ) -> (ResourceMaps, Vec<(u32, FontMetrics)>, Vec<(u32, ImageSpec)>) {
+    build_page_resources_inner(document, page_id, None)
+}
+
+/// Like [`build_page_resources`], but pre-decodes image XObjects through the
+/// supplied rasterizer so terminal codecs (CCITT/JBIG2/DCT/JPX) and host-
+/// managed colour spaces/masks become raw RGBA `ImageSpec`s.  When the
+/// rasterizer cannot decode an image, the existing compressed/raw spec is
+/// used as the fallback.
+pub fn build_page_resources_with_rasterizer(
+    document: &Document,
+    page_id: ObjectId,
+    rasterizer: &dyn ImageRasterizer,
+) -> (ResourceMaps, Vec<(u32, FontMetrics)>, Vec<(u32, ImageSpec)>) {
+    build_page_resources_inner(document, page_id, Some(rasterizer))
+}
+
+fn build_page_resources_inner(
+    document: &Document,
+    page_id: ObjectId,
+    rasterizer: Option<&dyn ImageRasterizer>,
+) -> (ResourceMaps, Vec<(u32, FontMetrics)>, Vec<(u32, ImageSpec)>) {
     let page_fonts = crate::interp::page_fonts(document, page_id);
     let mut maps = ResourceMaps::default();
     let mut fonts = Vec::new();
@@ -678,6 +702,7 @@ pub fn build_page_resources(
     }
     let mut builder = Builder {
         document,
+        rasterizer,
         next_font_id: fonts.len() as u32 + 1,
         next_image_id: 1,
         fonts,
@@ -718,8 +743,9 @@ fn page_resource_dicts(document: &Document, page_id: ObjectId) -> Vec<&Dictionar
     dicts
 }
 
-struct Builder<'a> {
+struct Builder<'a, 'r> {
     document: &'a Document,
+    rasterizer: Option<&'r dyn ImageRasterizer>,
     next_font_id: u32,
     next_image_id: u32,
     fonts: Vec<(u32, FontMetrics)>,
@@ -728,7 +754,7 @@ struct Builder<'a> {
     seen_images: Vec<(ObjectId, u32)>,
 }
 
-impl<'a> Builder<'a> {
+impl<'a, 'r> Builder<'a, 'r> {
     fn build_maps(&mut self, dicts: &[&Dictionary], depth: u8) -> ResourceMaps {
         let mut maps = ResourceMaps::default();
         if depth > 8 {
@@ -819,6 +845,8 @@ impl<'a> Builder<'a> {
         else {
             return;
         };
+        let mut defaults = DefaultColorSpaces::default();
+        parse_default_color_spaces(self.document, dict, &mut defaults);
         for (name, value) in xobjects.iter() {
             if out.contains_key(name.as_slice()) {
                 continue;
@@ -836,7 +864,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             }
-            if let Some(image) = image_spec(self.document, stream, color_spaces) {
+            if let Some(image) = self.xobject_image(dict, stream, &defaults, color_spaces) {
                 let id = self.next_image_id;
                 self.next_image_id = self.next_image_id.saturating_add(1);
                 if let Some(object_id) = object_id {
@@ -846,6 +874,36 @@ impl<'a> Builder<'a> {
                 self.images.push((id, image));
             }
         }
+    }
+
+    fn xobject_image(
+        &self,
+        resource: &Dictionary,
+        stream: &torcular_syntax::lopdf::Stream,
+        defaults: &DefaultColorSpaces,
+        color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
+    ) -> Option<ImageSpec> {
+        if let Some(rasterizer) = self.rasterizer {
+            if let Some((image, _note)) =
+                image_xobject_data(self.document, resource, stream, defaults)
+            {
+                if let Some((width, height, rgba)) = rasterizer.decode(&image, 0, Bpc::Off) {
+                    let expected = (width as usize)
+                        .checked_mul(height as usize)
+                        .and_then(|pixels| pixels.checked_mul(4));
+                    if width > 0 && height > 0 && expected == Some(rgba.len()) {
+                        return Some(ImageSpec {
+                            width,
+                            height,
+                            components: 4,
+                            filter: ImageFilter::Raw,
+                            data: rgba,
+                        });
+                    }
+                }
+            }
+        }
+        image_spec(self.document, stream, color_spaces)
     }
 
     fn collect_forms(
@@ -986,6 +1044,88 @@ fn image_space(
     }
 }
 
+fn convert_raw_samples(
+    width: i64,
+    height: i64,
+    space: &PdfColorSpace,
+    data: Vec<u8>,
+    context: &str,
+) -> Result<ImageSpec, String> {
+    let source_components = space.components();
+    let expected = width
+        .saturating_mul(height)
+        .saturating_mul(source_components as i64);
+    if width <= 0 || height <= 0 || expected <= 0 || data.len() < expected as usize {
+        return Err(format!(
+            "pdf {context} data is {} bytes, expected {expected}",
+            data.len()
+        ));
+    }
+    if let Some(components) = device_components(space) {
+        return Ok(ImageSpec {
+            width: width as u32,
+            height: height as u32,
+            components,
+            filter: ImageFilter::Raw,
+            data,
+        });
+    }
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let mut converted = Vec::with_capacity(pixels.saturating_mul(4));
+    let mut output_components: Option<usize> = None;
+    let indexed = matches!(
+        space,
+        PdfColorSpace::Indexed { .. } | PdfColorSpace::IndexedPalette { .. }
+    );
+    for pixel in 0..pixels {
+        let offset = pixel * source_components;
+        let raw = &data[offset..offset + source_components];
+        let values: Vec<f32> = if indexed {
+            vec![f32::from(raw[0])]
+        } else if matches!(space, PdfColorSpace::Lab) {
+            vec![
+                f32::from(raw[0]) / 255.0 * 100.0,
+                f32::from(raw[1]) - 128.0,
+                f32::from(raw[2]) - 128.0,
+            ]
+        } else {
+            raw.iter().map(|byte| f32::from(*byte) / 255.0).collect()
+        };
+        let (base, components) = space
+            .resolve(&values)
+            .map_err(|error| colour_conversion_error(context, error))?;
+        let Some(count) = device_components(&base) else {
+            return Err(format!(
+                "pdf {context} colour space does not reduce to a device space"
+            ));
+        };
+        if let Some(existing) = output_components {
+            if existing != count as usize {
+                return Err(format!(
+                    "pdf {context} colour conversion has inconsistent arity"
+                ));
+            }
+        } else {
+            output_components = Some(count as usize);
+        }
+        for value in components.iter().take(count as usize) {
+            converted.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+    Ok(ImageSpec {
+        width: width as u32,
+        height: height as u32,
+        components: output_components.unwrap_or(1) as u8,
+        filter: ImageFilter::Raw,
+        data: converted,
+    })
+}
+
+#[cold]
+fn colour_conversion_error(context: &str, error: String) -> String {
+    format!("pdf {context} colour conversion: {error}")
+}
+
 fn image_spec(
     document: &Document,
     stream: &torcular_syntax::lopdf::Stream,
@@ -993,38 +1133,37 @@ fn image_spec(
 ) -> Option<ImageSpec> {
     let width = stream.dict.get(b"Width").and_then(Object::as_i64).ok()?;
     let height = stream.dict.get(b"Height").and_then(Object::as_i64).ok()?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
     let bits = stream
         .dict
         .get(b"BitsPerComponent")
         .and_then(Object::as_i64)
         .unwrap_or(8);
-    let color_space = stream.dict.get(b"ColorSpace").ok()?;
-    let space = image_space(document, color_space, color_spaces)?;
-    let components = device_components(&space)?;
     if bits != 8 {
         return None;
     }
+    let color_space = stream
+        .dict
+        .get(b"ColorSpace")
+        .or_else(|_| stream.dict.get(b"CS"))
+        .ok()?;
+    let space = image_space(document, color_space, color_spaces)?;
     let filter = image_filter_from_names(&stream.filters().unwrap_or_default());
-    let data = if filter == ImageFilter::Raw {
-        stream.decompressed_content().ok()?
-    } else {
-        stream.decompressed_before_image_filter().ok()?
-    };
-    if filter == ImageFilter::Raw {
-        let expected = width
-            .saturating_mul(height)
-            .saturating_mul(i64::from(components));
-        if expected <= 0 || data.len() < expected as usize {
-            return None;
-        }
+    if filter != ImageFilter::Raw {
+        let components = device_components(&space)?;
+        let data = stream.decompressed_before_image_filter().ok()?;
+        return Some(ImageSpec {
+            width: width as u32,
+            height: height as u32,
+            components,
+            filter,
+            data,
+        });
     }
-    Some(ImageSpec {
-        width: width as u32,
-        height: height as u32,
-        components,
-        filter,
-        data,
-    })
+    let data = stream.decompressed_content().ok()?;
+    convert_raw_samples(width, height, &space, data, "image XObject").ok()
 }
 
 /// Decodes one inline image's stream (created by the reader from a `BI`/`ID`/
@@ -1086,73 +1225,5 @@ pub fn inline_image_spec(
     let data = stream
         .decompressed_content()
         .map_err(|error| format!("pdf inline image decode: {error}"))?;
-    let source_components = space.components();
-    let expected = width
-        .saturating_mul(height)
-        .saturating_mul(source_components as i64);
-    if expected <= 0 || data.len() < expected as usize {
-        return Err(format!(
-            "pdf inline image data is {} bytes, expected {expected}",
-            data.len()
-        ));
-    }
-    if let Some(components) = device_components(&space) {
-        return Ok(ImageSpec {
-            width: width as u32,
-            height: height as u32,
-            components,
-            filter,
-            data,
-        });
-    }
-    let pixels = (width as usize).saturating_mul(height as usize);
-    let mut converted = Vec::with_capacity(pixels.saturating_mul(4));
-    let mut output_components: Option<usize> = None;
-    let indexed = matches!(
-        space,
-        PdfColorSpace::Indexed { .. } | PdfColorSpace::IndexedPalette { .. }
-    );
-    for pixel in 0..pixels {
-        let offset = pixel * source_components;
-        let raw = &data[offset..offset + source_components];
-        let values: Vec<f32> = if indexed {
-            vec![f32::from(raw[0])]
-        } else if matches!(space, PdfColorSpace::Lab) {
-            vec![
-                f32::from(raw[0]) / 255.0 * 100.0,
-                f32::from(raw[1]) - 128.0,
-                f32::from(raw[2]) - 128.0,
-            ]
-        } else {
-            raw.iter().map(|byte| f32::from(*byte) / 255.0).collect()
-        };
-        let (base, components) = space.resolve(&values).map_err(inline_image_colour_error)?;
-        let Some(count) = device_components(&base) else {
-            return Err(
-                "pdf inline image colour space does not reduce to a device space".to_string(),
-            );
-        };
-        if let Some(existing) = output_components {
-            if existing != count as usize {
-                return Err("pdf inline image colour conversion has inconsistent arity".to_string());
-            }
-        } else {
-            output_components = Some(count as usize);
-        }
-        for value in components.iter().take(count as usize) {
-            converted.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
-        }
-    }
-    Ok(ImageSpec {
-        width: width as u32,
-        height: height as u32,
-        components: output_components.unwrap_or(1) as u8,
-        filter,
-        data: converted,
-    })
-}
-
-#[cold]
-fn inline_image_colour_error(error: String) -> String {
-    format!("pdf inline image colour conversion: {error}")
+    convert_raw_samples(width, height, &space, data, "inline image")
 }

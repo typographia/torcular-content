@@ -194,7 +194,6 @@ const SAMPLE: u32 = 7;
 const TMP_F32: u32 = 8;
 const AVAIL: u32 = 9;
 const START: u32 = 10;
-const IDX: u32 = 11;
 const TMP2_F32: u32 = 12;
 const SAMPLE_TMP: u32 = 13;
 const SAMPLE_SLOT: u32 = 14;
@@ -236,6 +235,7 @@ const TAG_ARRAY: u32 = 3;
 const TAG_DICT: u32 = 4;
 const TAG_SAVE: u32 = 5;
 const TAG_NULL: u32 = 6;
+const TAG_PROC: u32 = 7;
 
 const KIND_ARRAY: u32 = 1;
 const KIND_STRING: u32 = 2;
@@ -246,6 +246,7 @@ const TAG_STRING_BASE: u32 = TAG_BASE | (TAG_STRING << TAG_TYPE_SHIFT);
 const TAG_ARRAY_BASE: u32 = TAG_BASE | (TAG_ARRAY << TAG_TYPE_SHIFT);
 const TAG_DICT_BASE: u32 = TAG_BASE | (TAG_DICT << TAG_TYPE_SHIFT);
 const TAG_SAVE_BASE: u32 = TAG_BASE | (TAG_SAVE << TAG_TYPE_SHIFT);
+const TAG_PROC_BASE: u32 = TAG_BASE | (TAG_PROC << TAG_TYPE_SHIFT);
 const NULL_WORD: u32 = TAG_BASE | (TAG_NULL << TAG_TYPE_SHIFT);
 
 /// Heap region offset and size relative to the scratch pointer passed to
@@ -261,6 +262,8 @@ const HEAP_BYTES: u32 = HEAP_SIZE_BYTES;
 /// Mutable wasm global holding `scratch + HEAP_OFFSET`, set once at `eval`
 /// entry so helpers and literal stores address the caller's heap safely.
 const HEAP_GLOBAL: u32 = 0;
+const EXEC_DEPTH_GLOBAL: u32 = 1;
+const MAX_PROC_CALL_DEPTH: u32 = 64;
 const NAME_LEN_TABLE: u32 = 1024;
 const HEAP_OBJECT_BASE: u32 = 16 * 1024;
 const MAX_NAME_IDS: u32 = (HEAP_OBJECT_BASE - NAME_LEN_TABLE) / 4;
@@ -546,11 +549,6 @@ pub fn compile_ir_with_compile_options(
     compiler.emit_program();
     compiler.compile_proc(program.entry(), &mut state)?;
     compiler.emit_loop_tail();
-    if state.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
-        return Err(Error::Unsupported(
-            "a procedure remains on the operand stack".to_string(),
-        ));
-    }
     if state.iter().any(|slot| matches!(slot, Slot::Mark)) {
         return Err(Error::Unsupported(
             "a mark remains on the operand stack".to_string(),
@@ -607,9 +605,8 @@ pub fn compile_page_content(
 }
 
 /// Compiles JIT-target [`PageContent`] with an explicit host-command mode.
-/// The embedded wasm bytes keep the emitted protocol across serialization;
-/// lazy `PageContent` recompilation still defaults to Type 4 because the
-/// serialized `JitPageState` does not carry a mode field yet.
+/// The mode is stored in the `PSPC` header, so both embedded wasm bytes and
+/// lazy recompilation from the embedded IR preserve the page protocol.
 pub fn compile_page_content_with_mode(
     program: Arc<PsProgram>,
     inputs: usize,
@@ -626,7 +623,9 @@ pub fn compile_page_content_with_mode(
         Some(compiled.bytes),
     )
     .map_err(|error| Error::BadArity(error.0))?;
-    Ok(PageContent::from_jit(program, context, state))
+    Ok(PageContent::from_jit_with_mode(
+        program, context, state, mode,
+    ))
 }
 
 /// Restores a JIT-target [`PageContent`].  Uses the embedded compiled wasm
@@ -649,7 +648,13 @@ pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
             pc_map: Vec::new(),
         });
     }
-    compile_ir_with(content.program(), state.inputs(), state.outputs(), memory)
+    compile_ir_for_mode(
+        content.program(),
+        state.inputs(),
+        state.outputs(),
+        memory,
+        content.mode(),
+    )
 }
 
 fn op_uses_host_state(op: OpCode) -> bool {
@@ -832,6 +837,26 @@ enum CommandArg {
     Local(u32),
 }
 
+struct ProcHelper {
+    proc: u32,
+    locals: Vec<(u32, ValType)>,
+    body: Vec<Instruction<'static>>,
+}
+
+fn referenced_proc_ids(program: &PsProgram) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for proc in 0..program.proc_count() as u32 {
+        for inst in program.instructions(proc) {
+            if let InstKind::Proc(id) = inst.decode() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Slot {
     Number(Option<f32>),
@@ -891,6 +916,8 @@ struct Compiler<'a> {
     mode: VmMode,
     /// Statically emitted host-command sites; bounded by the queue capacity.
     command_sites: u32,
+    /// True when the compiled body can dispatch to a runtime procedure value.
+    dynamic_dispatch: bool,
     pc_map: Vec<PcMapEntry>,
 }
 
@@ -907,7 +934,7 @@ impl<'a> Compiler<'a> {
             ValType::F32, // TMP_F32
             ValType::I32, // AVAIL
             ValType::I32, // START
-            ValType::I32, // IDX
+            ValType::I32, // reserved (historical IDX slot)
             ValType::F32, // TMP2_F32
             ValType::I32, // SAMPLE_TMP
             ValType::I32, // SAMPLE_SLOT
@@ -935,6 +962,7 @@ impl<'a> Compiler<'a> {
             instrument: options.instrument,
             mode,
             command_sites: 0,
+            dynamic_dispatch: false,
             pc_map: Vec::new(),
         }
     }
@@ -947,6 +975,41 @@ impl<'a> Compiler<'a> {
         let index = 4 + self.locals.len() as u32;
         self.locals.push(ty);
         index
+    }
+
+    fn compile_proc_helper(&self, proc_id: u32) -> Option<ProcHelper> {
+        let mut child = Compiler::new(
+            self.program,
+            0,
+            0,
+            CompileOptions {
+                memory: self.memory,
+                instrument: false,
+                mode: self.mode,
+            },
+        );
+        child.dynamic_stack = true;
+        let mut state = Vec::new();
+        if child.compile_proc(proc_id, &mut state).is_err() {
+            return None;
+        }
+        // Runtime procedure calls are not included in the straight-line host
+        // command budget; leave such bodies for the interpreter fallback.
+        if child.command_sites > 0 {
+            return None;
+        }
+        let mut body = Vec::with_capacity(child.body.len() + 3);
+        body.push(Instruction::LocalGet(1));
+        body.push(Instruction::LocalSet(SP));
+        body.extend(child.body);
+        body.push(Instruction::LocalGet(SP));
+        body.push(Instruction::End);
+        let locals = child.locals.into_iter().map(|ty| (1u32, ty)).collect();
+        Some(ProcHelper {
+            proc: proc_id,
+            locals,
+            body,
+        })
     }
 
     fn finish(mut self) -> Result<Vec<u8>, Error> {
@@ -1027,11 +1090,29 @@ impl<'a> Compiler<'a> {
             );
         }
 
-        let helpers = build_helpers(self.program);
+        let mut proc_helpers = Vec::new();
+        let mut missing_procs = Vec::new();
+        for proc_id in referenced_proc_ids(self.program) {
+            if let Some(helper) = self.compile_proc_helper(proc_id) {
+                proc_helpers.push(helper);
+            } else {
+                missing_procs.push(proc_id);
+            }
+        }
+        if self.dynamic_dispatch && !missing_procs.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "runtime procedure dispatch needs helper(s) for procedure id(s) {missing_procs:?}"
+            )));
+        }
+        let proc_targets: Vec<u32> = proc_helpers.iter().map(|helper| helper.proc).collect();
+        let helpers = build_helpers(self.program, &proc_targets);
         let mut functions = FunctionSection::new();
         functions.function(0);
         for (helper, _) in &helpers {
             functions.function(helper.ty());
+        }
+        for _ in &proc_helpers {
+            functions.function(0);
         }
 
         let mut memories = MemorySection::new();
@@ -1046,14 +1127,16 @@ impl<'a> Compiler<'a> {
         }
 
         let mut globals = GlobalSection::new();
-        globals.global(
-            GlobalType {
-                val_type: ValType::I32,
-                mutable: true,
-                shared: false,
-            },
-            &ConstExpr::i32_const(0),
-        );
+        for _ in 0..2 {
+            globals.global(
+                GlobalType {
+                    val_type: ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &ConstExpr::i32_const(0),
+            );
+        }
 
         let mut exports = ExportSection::new();
         exports.export("memory", ExportKind::Memory, 0);
@@ -1075,6 +1158,13 @@ impl<'a> Compiler<'a> {
                 helper_fn.instruction(instruction);
             }
             code.function(&helper_fn);
+        }
+        for proc_helper in proc_helpers {
+            let mut proc_fn = Function::new(proc_helper.locals);
+            for instruction in &proc_helper.body {
+                proc_fn.instruction(instruction);
+            }
+            code.function(&proc_fn);
         }
 
         let pc_map = self.pc_map.clone();
@@ -1130,6 +1220,8 @@ impl<'a> Compiler<'a> {
         self.i32_const(HEAP_OFFSET as i32);
         self.body.push(Instruction::I32Add);
         self.body.push(Instruction::GlobalSet(HEAP_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
 
         if self.instrument {
             self.emit_state_addr(SAMPLE_COUNT_OFFSET);
@@ -1189,54 +1281,16 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::End);
         self.nesting -= 1;
 
-        // avail = sp / 4; start = max(0, avail - outputs)
+        self.local_get(SCRATCH);
         self.local_get(SP);
-        self.i32_const(2);
-        self.body.push(Instruction::I32ShrU);
-        self.local_set(AVAIL);
-        self.local_get(AVAIL);
+        self.local_get(OP);
         self.i32_const(self.outputs as i32);
-        self.body.push(Instruction::I32GtU);
         self.body
-            .push(Instruction::If(BlockType::Result(ValType::I32)));
-        self.local_get(AVAIL);
-        self.i32_const(self.outputs as i32);
-        self.body.push(Instruction::I32Sub);
-        self.body.push(Instruction::Else);
-        self.i32_const(0);
-        self.body.push(Instruction::End);
-        self.local_set(START);
-
-        for output in 0..self.outputs {
-            self.local_get(START);
-            self.i32_const(output as i32);
-            self.body.push(Instruction::I32Add);
-            self.local_set(IDX);
-            self.local_get(IDX);
-            self.local_get(AVAIL);
-            self.body.push(Instruction::I32LtU);
-            self.body
-                .push(Instruction::If(BlockType::Result(ValType::F32)));
-            self.local_get(SCRATCH);
-            self.local_get(IDX);
-            self.i32_const(4);
-            self.body.push(Instruction::I32Mul);
-            self.body.push(Instruction::I32Add);
-            self.body.push(Instruction::F32Load(MemArg {
-                offset: 0,
-                align: 2,
-                target: MemArgTarget::Memory(0),
-                ordering: None,
-            }));
-            self.body.push(Instruction::Else);
-            self.f32_const(0.0);
-            self.body.push(Instruction::End);
-            self.store_addr(OP, 0);
-            self.local_get(OP);
-            self.i32_const(4);
-            self.body.push(Instruction::I32Add);
-            self.local_set(OP);
-        }
+            .push(Instruction::Call(Helper::SelectOutputs.index()));
+        self.local_get(OP);
+        self.i32_const(self.outputs as i32 * 4);
+        self.body.push(Instruction::I32Add);
+        self.local_set(OP);
 
         self.local_get(SAMPLE);
         self.i32_const(1);
@@ -1267,12 +1321,15 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 InstKind::Proc(proc) => {
-                    if self.dynamic_stack {
+                    if proc > PAYLOAD_MASK {
                         return Err(Error::Unsupported(
-                            "procedure after a dynamic stack operation".to_string(),
+                            "procedure id exceeds the tagged payload".to_string(),
                         ));
                     }
-                    state.push(Slot::Proc(proc));
+                    self.push_word((TAG_PROC_BASE | (proc & PAYLOAD_MASK)) as i32);
+                    if !self.dynamic_stack {
+                        state.push(Slot::Proc(proc));
+                    }
                 }
                 InstKind::Op(op) => self.compile_op(op.name(), state)?,
                 InstKind::LiteralName(id) => {
@@ -1503,11 +1560,6 @@ impl<'a> Compiler<'a> {
                         let copied = state[start..].to_vec();
                         state.extend(copied);
                     } else {
-                        if state.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
-                            return Err(Error::Unsupported(
-                                "dynamic copy over a procedure".to_string(),
-                            ));
-                        }
                         self.emit_runtime_copy();
                         self.dynamic_stack = true;
                         state.clear();
@@ -1531,11 +1583,6 @@ impl<'a> Compiler<'a> {
                         let slot = state[state.len() - 1 - index].clone();
                         state.push(slot);
                     } else {
-                        if state.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
-                            return Err(Error::Unsupported(
-                                "dynamic index over a procedure".to_string(),
-                            ));
-                        }
                         self.emit_runtime_index();
                         self.dynamic_stack = true;
                         state.clear();
@@ -1557,12 +1604,6 @@ impl<'a> Compiler<'a> {
                             return Ok(());
                         }
                         let start = state.len() - count;
-                        if state[start..]
-                            .iter()
-                            .any(|slot| matches!(slot, Slot::Proc(_)))
-                        {
-                            return Err(Error::Unsupported("roll over a procedure".to_string()));
-                        }
                         let shift = shift.rem_euclid(count as i32) as usize;
                         let base = self.alloc_local(ValType::F32);
                         for _ in 1..count {
@@ -1618,106 +1659,120 @@ impl<'a> Compiler<'a> {
             }
             "if" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "if after a dynamic stack operation".to_string(),
-                    ));
-                }
-                let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
-                if !matches!(condition, Slot::Number(_)) {
-                    return Err(Error::Unsupported(
-                        "if condition is not numeric".to_string(),
-                    ));
-                }
-                let Slot::Proc(then_proc) = proc else {
-                    return Err(Error::Unsupported(
-                        "if without a literal procedure".to_string(),
-                    ));
-                };
-                self.emit_if_condition();
-                let base = state.clone();
-                let mut then_state = base.clone();
-                let saved_dynamic = self.dynamic_stack;
-                self.body.push(Instruction::If(BlockType::Empty));
-                self.nesting += 1;
-                self.compile_proc(then_proc, &mut then_state)?;
-                let then_dynamic = self.dynamic_stack;
-                self.dynamic_stack = saved_dynamic;
-                self.body.push(Instruction::Else);
-                self.body.push(Instruction::End);
-                self.nesting -= 1;
-                let combined = saved_dynamic || then_dynamic || !same_shape(&base, &then_state);
-                self.dynamic_stack = combined;
-                if combined {
+                    self.emit_dynamic_if();
                     state.clear();
                 } else {
-                    *state = merge_states(&then_state, &base)?;
+                    let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
+                    let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
+                    if let Slot::Proc(then_proc) = proc {
+                        if !matches!(condition, Slot::Number(_)) {
+                            return Err(Error::Unsupported(
+                                "if condition is not numeric".to_string(),
+                            ));
+                        }
+                        self.pop_runtime();
+                        self.emit_if_condition();
+                        let base = state.clone();
+                        let mut then_state = base.clone();
+                        let saved_dynamic = self.dynamic_stack;
+                        self.body.push(Instruction::If(BlockType::Empty));
+                        self.nesting += 1;
+                        self.compile_proc(then_proc, &mut then_state)?;
+                        let then_dynamic = self.dynamic_stack;
+                        self.dynamic_stack = saved_dynamic;
+                        self.body.push(Instruction::Else);
+                        self.body.push(Instruction::End);
+                        self.nesting -= 1;
+                        let combined =
+                            saved_dynamic || then_dynamic || !same_shape(&base, &then_state);
+                        self.dynamic_stack = combined;
+                        if combined {
+                            state.clear();
+                        } else {
+                            *state = merge_states(&then_state, &base)?;
+                        }
+                    } else {
+                        state.clear();
+                        self.dynamic_stack = true;
+                        self.emit_dynamic_if();
+                    }
                 }
             }
             "ifelse" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "ifelse after a dynamic stack operation".to_string(),
-                    ));
-                }
-                let alternate = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let consequent = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
-                if !matches!(condition, Slot::Number(_)) {
-                    return Err(Error::Unsupported(
-                        "ifelse condition is not numeric".to_string(),
-                    ));
-                }
-                let Slot::Proc(alternate_proc) = alternate else {
-                    return Err(Error::Unsupported(
-                        "ifelse without a literal alternate".to_string(),
-                    ));
-                };
-                let Slot::Proc(consequent_proc) = consequent else {
-                    return Err(Error::Unsupported(
-                        "ifelse without a literal consequent".to_string(),
-                    ));
-                };
-                self.emit_if_condition();
-                let base = state.clone();
-                let mut then_state = base.clone();
-                let mut else_state = base.clone();
-                let saved_dynamic = self.dynamic_stack;
-                self.body.push(Instruction::If(BlockType::Empty));
-                self.nesting += 1;
-                self.compile_proc(consequent_proc, &mut then_state)?;
-                let then_dynamic = self.dynamic_stack;
-                self.dynamic_stack = saved_dynamic;
-                self.body.push(Instruction::Else);
-                self.compile_proc(alternate_proc, &mut else_state)?;
-                let else_dynamic = self.dynamic_stack;
-                self.dynamic_stack = saved_dynamic;
-                self.body.push(Instruction::End);
-                self.nesting -= 1;
-                let combined = saved_dynamic
-                    || then_dynamic
-                    || else_dynamic
-                    || !same_shape(&then_state, &else_state);
-                self.dynamic_stack = combined;
-                if combined {
+                    self.emit_dynamic_ifelse();
                     state.clear();
                 } else {
-                    *state = merge_states(&then_state, &else_state)?;
+                    let alternate = state.pop().ok_or_else(|| self.underflow(operator))?;
+                    let consequent = state.pop().ok_or_else(|| self.underflow(operator))?;
+                    let condition = state.pop().ok_or_else(|| self.underflow(operator))?;
+                    match (alternate, consequent) {
+                        (Slot::Proc(alternate_proc), Slot::Proc(consequent_proc)) => {
+                            if !matches!(condition, Slot::Number(_)) {
+                                return Err(Error::Unsupported(
+                                    "ifelse condition is not numeric".to_string(),
+                                ));
+                            }
+                            self.pop_runtime();
+                            self.pop_runtime();
+                            self.emit_if_condition();
+                            let base = state.clone();
+                            let mut then_state = base.clone();
+                            let mut else_state = base.clone();
+                            let saved_dynamic = self.dynamic_stack;
+                            self.body.push(Instruction::If(BlockType::Empty));
+                            self.nesting += 1;
+                            self.compile_proc(consequent_proc, &mut then_state)?;
+                            let then_dynamic = self.dynamic_stack;
+                            self.dynamic_stack = saved_dynamic;
+                            self.body.push(Instruction::Else);
+                            self.compile_proc(alternate_proc, &mut else_state)?;
+                            let else_dynamic = self.dynamic_stack;
+                            self.dynamic_stack = saved_dynamic;
+                            self.body.push(Instruction::End);
+                            self.nesting -= 1;
+                            let combined = saved_dynamic
+                                || then_dynamic
+                                || else_dynamic
+                                || !same_shape(&then_state, &else_state);
+                            self.dynamic_stack = combined;
+                            if combined {
+                                state.clear();
+                            } else {
+                                *state = merge_states(&then_state, &else_state)?;
+                            }
+                        }
+                        _ => {
+                            state.clear();
+                            self.dynamic_stack = true;
+                            self.emit_dynamic_ifelse();
+                        }
+                    }
                 }
             }
             "exec" => {
                 if self.dynamic_stack {
-                    return Err(Error::Unsupported(
-                        "exec after a dynamic stack operation".to_string(),
-                    ));
+                    self.emit_runtime_exec();
+                    state.clear();
+                } else {
+                    let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
+                    match proc {
+                        Slot::Proc(body) => {
+                            self.pop_runtime();
+                            self.compile_proc(body, state)?;
+                        }
+                        Slot::Number(None) => {
+                            state.clear();
+                            self.dynamic_stack = true;
+                            self.emit_runtime_exec();
+                        }
+                        _ => {
+                            return Err(Error::Unsupported(
+                                "exec without a literal procedure".to_string(),
+                            ));
+                        }
+                    }
                 }
-                let proc = state.pop().ok_or_else(|| self.underflow(operator))?;
-                let Slot::Proc(body) = proc else {
-                    return Err(Error::Unsupported(
-                        "exec without a literal procedure".to_string(),
-                    ));
-                };
-                self.compile_proc(body, state)?;
             }
             "count" => {
                 let depth = state.len() as f32;
@@ -1739,11 +1794,16 @@ impl<'a> Compiler<'a> {
             }
             "bind" => {
                 if self.dynamic_stack {
-                    self.emit_runtime_pop();
+                    self.emit_runtime_bind();
                 } else {
                     match state.last() {
                         Some(Slot::Proc(_)) => {}
-                        Some(Slot::Number(_))
+                        Some(Slot::Number(None)) => {
+                            self.emit_runtime_bind();
+                            state.clear();
+                            self.dynamic_stack = true;
+                        }
+                        Some(Slot::Number(Some(_)))
                         | Some(Slot::Mark)
                         | Some(Slot::Name(_))
                         | Some(Slot::String(_))
@@ -1788,6 +1848,8 @@ impl<'a> Compiler<'a> {
                 self.locals.truncate(locals_len);
                 self.pc_map.truncate(pc_map_len);
                 self.command_sites = command_sites_before;
+                // Runtime stack is [count, procedure]; drop the procedure.
+                self.pop_runtime();
                 if !same {
                     // A constant count can be unrolled; a runtime count is
                     // compiled as a loop and leaves the stack shape dynamic
@@ -1913,6 +1975,7 @@ impl<'a> Compiler<'a> {
                     ));
                 };
                 let base = state.clone();
+                self.pop_runtime();
                 self.body.push(Instruction::Block(BlockType::Empty));
                 self.nesting += 1;
                 let target = self.nesting;
@@ -1956,6 +2019,7 @@ impl<'a> Compiler<'a> {
                     ));
                 };
                 let saved_dynamic = self.dynamic_stack;
+                self.pop_runtime();
                 let mut body_state = state.clone();
                 self.compile_proc(body, &mut body_state)?;
                 let body_dynamic = self.dynamic_stack;
@@ -1993,6 +2057,7 @@ impl<'a> Compiler<'a> {
                     ));
                 };
                 let base = state.clone();
+                self.pop_runtime();
                 let current = self.alloc_local(ValType::F32);
                 let step = self.alloc_local(ValType::F32);
                 let limit = self.alloc_local(ValType::F32);
@@ -2077,6 +2142,7 @@ impl<'a> Compiler<'a> {
                         "forall without a literal procedure".to_string(),
                     ));
                 };
+                self.pop_runtime();
                 // Type 4 numeric stacks only hold numbers; forall over a
                 // number is a no-op.  If a collection slot is present, pop it
                 // from the runtime stack as well.
@@ -3059,6 +3125,102 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::Call(helper.index()));
     }
 
+    fn emit_call_proc_word(&mut self, word: u32) {
+        self.dynamic_dispatch = true;
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_PROC as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(word);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.emit_call_helper(Helper::CallProc);
+        self.local_set(SP);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_exec(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.emit_call_proc_word(word);
+    }
+
+    fn emit_dynamic_if(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime();
+        self.load_at_sp(4);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Ne);
+        self.pop_runtime();
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.emit_call_proc_word(word);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_runtime_bind(&mut self) {
+        let word = self.alloc_local(ValType::I32);
+        self.local_get(SP);
+        self.i32_const(4);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_PROC as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::I32Eqz);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.pop_runtime();
+        self.body.push(Instruction::End);
+        self.body.push(Instruction::End);
+    }
+
+    fn emit_dynamic_ifelse(&mut self) {
+        let alternate = self.alloc_local(ValType::I32);
+        let consequent = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(4);
+        self.local_set(alternate);
+        self.pop_runtime();
+        self.load_bits_at_sp(4);
+        self.local_set(consequent);
+        self.pop_runtime();
+        self.load_at_sp(4);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Ne);
+        self.pop_runtime();
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.emit_call_proc_word(consequent);
+        self.body.push(Instruction::Else);
+        self.emit_call_proc_word(alternate);
+        self.body.push(Instruction::End);
+    }
+
     fn emit_store_context_local(&mut self, register: ContextRegister, local: u32) {
         let offset = STATE_CONTEXT_OFFSET + register.index() as u32 * 4;
         self.emit_state_addr(offset);
@@ -3995,17 +4157,6 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Load(mem_arg()));
     }
 
-    fn store_addr(&mut self, local: u32, offset: i32) {
-        self.local_set(TMP2_F32);
-        self.local_get(local);
-        if offset != 0 {
-            self.i32_const(offset);
-            self.body.push(Instruction::I32Add);
-        }
-        self.local_get(TMP2_F32);
-        self.body.push(Instruction::F32Store(mem_arg()));
-    }
-
     fn local_get(&mut self, local: u32) {
         self.body.push(Instruction::LocalGet(local));
     }
@@ -4265,6 +4416,8 @@ enum Helper {
     RightArray,
     RightDict,
     SetDash,
+    SelectOutputs,
+    CallProc,
 }
 
 impl Helper {
@@ -4291,12 +4444,12 @@ impl Helper {
             | Self::Def
             | Self::RightArray
             | Self::RightDict => 5,
-            Self::DictSet => 6,
+            Self::DictSet | Self::CallProc => 6,
             Self::UndoPush => 7,
             Self::UndoApply | Self::PushDict => 8,
             Self::DictUpsert | Self::Put => 9,
             Self::PopDict | Self::ClearDict | Self::Reset => 10,
-            Self::SetDash => 11,
+            Self::SetDash | Self::SelectOutputs => 11,
         }
     }
     fn returns_i32(self) -> bool {
@@ -4311,6 +4464,7 @@ impl Helper {
                 | Self::ClearDict
                 | Self::Reset
                 | Self::SetDash
+                | Self::SelectOutputs
         )
     }
 }
@@ -4496,6 +4650,24 @@ impl Hb {
         self.eq();
         self.and();
     }
+    fn is_numeric_word(&mut self, local: u32) {
+        self.get(local);
+        self.i32c(MARK_BITS as i32);
+        self.ne();
+        self.get(local);
+        self.i32c(TAG_MASK as i32);
+        self.and();
+        self.i32c(TAG_BASE as i32);
+        self.ne();
+        self.get(local);
+        self.i32c(TAG_TYPE_SHIFT as i32);
+        self.shr_u();
+        self.i32c(TAG_TYPE_MASK as i32);
+        self.and();
+        self.eqz();
+        self.or();
+        self.and();
+    }
     fn index_from_number(&mut self, word_local: u32, dst: u32) {
         self.get(word_local);
         self.body.push(Instruction::F32ReinterpretI32);
@@ -4516,7 +4688,7 @@ impl Hb {
     }
 }
 
-fn build_helpers(program: &PsProgram) -> Vec<(Helper, Hb)> {
+fn build_helpers(program: &PsProgram, proc_targets: &[u32]) -> Vec<(Helper, Hb)> {
     use Helper::*;
     let mut out: Vec<(Helper, Hb)> = Vec::new();
 
@@ -6104,11 +6276,7 @@ fn build_helpers(program: &PsProgram) -> Vec<(Helper, Hb)> {
         h.add();
         h.load(0);
         h.set(word);
-        h.get(word);
-        h.i32c(TAG_MASK as i32);
-        h.and();
-        h.i32c(TAG_BASE as i32);
-        h.ne();
+        h.is_numeric_word(word);
         h.if_empty();
         h.get(word);
         h.body.push(Instruction::F32ReinterpretI32);
@@ -6205,6 +6373,190 @@ fn build_helpers(program: &PsProgram) -> Vec<(Helper, Hb)> {
 
         out.push((SetDash, h));
     }
+    // SelectOutputs(scratch, sp, out_ptr, outputs): copy the last `outputs`
+    // numeric (non-tagged) stack words in order, zero-padding if fewer.
+    {
+        let mut h = Hb::new(4);
+        let entries = h.local(ValType::I32);
+        let total = h.local(ValType::I32);
+        let i = h.local(ValType::I32);
+        let word = h.local(ValType::I32);
+        let skip = h.local(ValType::I32);
+        let out_index = h.local(ValType::I32);
+
+        h.get(1);
+        h.i32c(2);
+        h.shr_u();
+        h.set(entries);
+
+        // Count numeric words (tagged words are not numeric).
+        h.i32c(0);
+        h.set(i);
+        h.i32c(0);
+        h.set(total);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(entries);
+        h.ge_s();
+        h.br_if(1);
+        h.get(0);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(word);
+        h.is_numeric_word(word);
+        h.if_empty();
+        h.get(total);
+        h.i32c(1);
+        h.add();
+        h.set(total);
+        h.end();
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+
+        // skip = total > outputs ? total - outputs : 0
+        h.get(total);
+        h.get(3);
+        h.gt_s();
+        h.body
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
+        h.get(total);
+        h.get(3);
+        h.sub();
+        h.else_();
+        h.i32c(0);
+        h.end();
+        h.set(skip);
+
+        h.i32c(0);
+        h.set(i);
+        h.i32c(0);
+        h.set(out_index);
+        h.block();
+        h.loop_();
+        h.get(i);
+        h.get(entries);
+        h.ge_s();
+        h.br_if(1);
+        h.get(0);
+        h.get(i);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.set(word);
+        h.is_numeric_word(word);
+        h.if_empty();
+        h.get(skip);
+        h.i32c(0);
+        h.gt_s();
+        h.if_empty();
+        h.get(skip);
+        h.i32c(1);
+        h.sub();
+        h.set(skip);
+        h.else_();
+        h.get(out_index);
+        h.get(3);
+        h.lt_s();
+        h.if_empty();
+        h.get(2);
+        h.get(out_index);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(word);
+        h.store(0);
+        h.get(out_index);
+        h.i32c(1);
+        h.add();
+        h.set(out_index);
+        h.end();
+        h.end();
+        h.end();
+        h.get(i);
+        h.i32c(1);
+        h.add();
+        h.set(i);
+        h.br(0);
+        h.end();
+        h.end();
+
+        // Zero-pad remaining output slots.
+        h.block();
+        h.loop_();
+        h.get(out_index);
+        h.get(3);
+        h.ge_s();
+        h.br_if(1);
+        h.get(2);
+        h.get(out_index);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.i32c(0);
+        h.store(0);
+        h.get(out_index);
+        h.i32c(1);
+        h.add();
+        h.set(out_index);
+        h.br(0);
+        h.end();
+        h.end();
+
+        out.push((SelectOutputs, h));
+    }
+    // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
+    // helper functions with a bounded recursion depth.
+    {
+        let mut h = Hb::new(3);
+        let result = h.local(ValType::I32);
+        h.body.push(Instruction::GlobalGet(EXEC_DEPTH_GLOBAL));
+        h.i32c(MAX_PROC_CALL_DEPTH as i32);
+        h.ge_s();
+        h.if_empty();
+        h.get(1);
+        h.return_();
+        h.end();
+        h.body.push(Instruction::GlobalGet(EXEC_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.add();
+        h.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
+        let first_proc = Helper::CallProc.index() + 1;
+        for (ordinal, proc_id) in proc_targets.iter().enumerate() {
+            h.get(2);
+            h.i32c(*proc_id as i32);
+            h.eq();
+            h.if_empty();
+            h.get(0);
+            h.get(1);
+            h.i32c(0);
+            h.i32c(0);
+            h.body.push(Instruction::Call(first_proc + ordinal as u32));
+            h.set(result);
+            h.body.push(Instruction::GlobalGet(EXEC_DEPTH_GLOBAL));
+            h.i32c(1);
+            h.sub();
+            h.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
+            h.get(result);
+            h.return_();
+            h.end();
+        }
+        h.body.push(Instruction::GlobalGet(EXEC_DEPTH_GLOBAL));
+        h.i32c(1);
+        h.sub();
+        h.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
+        h.get(1);
+        out.push((CallProc, h));
+    }
 
     out
 }
@@ -6248,6 +6600,7 @@ fn same_slot_kind(left: &Slot, right: &Slot) -> bool {
             | (Slot::Array, Slot::Array)
             | (Slot::Dict, Slot::Dict)
             | (Slot::Save, Slot::Save)
+            | (Slot::Proc(_), Slot::Proc(_))
     )
 }
 
@@ -6261,21 +6614,20 @@ fn merge_states(left: &[Slot], right: &[Slot]) -> Result<StackState, Error> {
             "branch leaves different stack shapes".to_string(),
         ));
     }
-    if left.iter().any(|slot| matches!(slot, Slot::Proc(_))) {
-        return Err(Error::Unsupported(
-            "branch leaves a procedure on the operand stack".to_string(),
-        ));
-    }
     Ok(left
         .iter()
-        .map(|slot| match slot {
-            Slot::Number(_) => Slot::Number(None),
-            Slot::Proc(_) | Slot::Mark => Slot::Mark,
-            Slot::Name(id) => Slot::Name(*id),
-            Slot::String(id) => Slot::String(*id),
-            Slot::Array => Slot::Array,
-            Slot::Dict => Slot::Dict,
-            Slot::Save => Slot::Save,
+        .zip(right)
+        .map(|(left, right)| match (left, right) {
+            (Slot::Number(_), Slot::Number(_)) => Slot::Number(None),
+            (Slot::Proc(a), Slot::Proc(b)) if a == b => Slot::Proc(*a),
+            (Slot::Proc(_), Slot::Proc(_)) => Slot::Number(None),
+            (Slot::Mark, Slot::Mark) => Slot::Mark,
+            (Slot::Name(id), _) => Slot::Name(*id),
+            (Slot::String(id), _) => Slot::String(*id),
+            (Slot::Array, _) => Slot::Array,
+            (Slot::Dict, _) => Slot::Dict,
+            (Slot::Save, _) => Slot::Save,
+            _ => Slot::Number(None),
         })
         .collect())
 }

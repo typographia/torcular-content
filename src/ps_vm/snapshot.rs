@@ -1523,9 +1523,21 @@ impl PageContent {
         context: ContextRegisters,
         state: JitPageState,
     ) -> Self {
+        Self::from_jit_with_mode(program, context, state, VmMode::Type4)
+    }
+
+    /// Builds JIT-target page content with an explicit emit/host-command mode.
+    /// The mode is part of the `PSPC` header, so serialized content and lazy
+    /// recompilation from the embedded IR preserve the page protocol.
+    pub fn from_jit_with_mode(
+        program: Arc<PsProgram>,
+        context: ContextRegisters,
+        state: JitPageState,
+        mode: VmMode,
+    ) -> Self {
         Self {
             target: PageTarget::Jit,
-            mode: VmMode::Type4,
+            mode,
             program,
             context,
             host_registers: HostRegisters::default(),

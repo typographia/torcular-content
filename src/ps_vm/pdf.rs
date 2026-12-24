@@ -17,14 +17,15 @@ use torcular_syntax::lopdf::Object;
 use torcular_syntax::{Document, ObjectId};
 
 use super::pdf_resources::{
-    build_page_resources, inline_image_spec, resolve_inline_color_space, ExtGState, PdfColorSpace,
-    PdfForm, PdfResourceProvider,
+    build_page_resources, build_page_resources_with_rasterizer, inline_image_spec,
+    resolve_inline_color_space, ExtGState, PdfColorSpace, PdfForm, PdfResourceProvider,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
     compile_program, parse_ps_program, ContextRegisters, FontMetrics, ImageSpec, PageContent,
     VmMode,
 };
+use torcular_display::ImageRasterizer;
 
 fn operand_number(operator: &str, operand: &Object) -> Result<f32, String> {
     match operand {
@@ -889,8 +890,36 @@ pub fn pdf_page_content(
     context: ContextRegisters,
     mode: VmMode,
 ) -> Result<PageContent, String> {
+    build_pdf_page_content(document, page_id, context, mode, None)
+}
+
+/// Like [`pdf_page_content`], but pre-decodes image XObjects through
+/// `rasterizer` so terminal codecs (CCITT/JBIG2/DCT/JPX) and host-managed
+/// colour spaces/masks become raw RGBA `ImageSpec`s (components = 4,
+/// filter = Raw) for the page renderer.  Images the rasterizer cannot decode
+/// keep the existing compressed/raw spec as the fallback.
+pub fn pdf_page_content_with_rasterizer(
+    document: &Document,
+    page_id: ObjectId,
+    context: ContextRegisters,
+    mode: VmMode,
+    rasterizer: &dyn ImageRasterizer,
+) -> Result<PageContent, String> {
+    build_pdf_page_content(document, page_id, context, mode, Some(rasterizer))
+}
+
+fn build_pdf_page_content(
+    document: &Document,
+    page_id: ObjectId,
+    context: ContextRegisters,
+    mode: VmMode,
+    rasterizer: Option<&dyn ImageRasterizer>,
+) -> Result<PageContent, String> {
     let content = document.get_page_content(page_id);
-    let (resources, fonts, mut images) = build_page_resources(document, page_id);
+    let (resources, fonts, mut images) = match rasterizer {
+        Some(rasterizer) => build_page_resources_with_rasterizer(document, page_id, rasterizer),
+        None => build_page_resources(document, page_id),
+    };
     let next_image_id = images
         .iter()
         .map(|(id, _)| *id)
@@ -1484,5 +1513,218 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].1.components, 3);
         assert_eq!(images[0].1.data, vec![10, 20, 30]);
+    }
+
+    struct FakeRasterizer {
+        result: Option<(u32, u32, Vec<u8>)>,
+    }
+
+    impl torcular_display::ImageRasterizer for FakeRasterizer {
+        fn decode(
+            &self,
+            image: &torcular_display::ImageData,
+            _intent: u8,
+            _bpc: torcular_display::Bpc,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            assert_eq!((image.width, image.height), (2, 2));
+            self.result.clone()
+        }
+    }
+
+    fn dct_page_document() -> (torcular_syntax::Document, ObjectId) {
+        let mut document = torcular_syntax::Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0xff, 0xd8, 0xff, 0xd9],
+        ));
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"/Im1 Do".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image_id } },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        (document, page_id)
+    }
+
+    #[test]
+    fn rasterizer_page_content_predecodes_xobject_images_to_raw_rgba() {
+        let (document, page_id) = dct_page_document();
+        let rgba: Vec<u8> = (1..=24).collect();
+        let rasterizer = FakeRasterizer {
+            result: Some((3, 2, rgba.clone())),
+        };
+        let content = pdf_page_content_with_rasterizer(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+            &rasterizer,
+        )
+        .expect("rasterized page content");
+        assert_eq!(content.images().len(), 1);
+        let spec = &content.images()[0].1;
+        assert_eq!((spec.width, spec.height, spec.components), (3, 2, 4));
+        assert_eq!(spec.filter, crate::ps_vm::ImageFilter::Raw);
+        assert_eq!(spec.data, rgba);
+    }
+
+    #[test]
+    fn rasterizer_page_content_falls_back_to_compressed_spec_on_decode_failure() {
+        let (document, page_id) = dct_page_document();
+        let rasterizer = FakeRasterizer { result: None };
+        let content = pdf_page_content_with_rasterizer(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+            &rasterizer,
+        )
+        .expect("fallback page content");
+        assert_eq!(content.images().len(), 1);
+        let spec = &content.images()[0].1;
+        assert_eq!((spec.width, spec.height, spec.components), (2, 2, 3));
+        assert_eq!(spec.filter, crate::ps_vm::ImageFilter::Dct);
+        assert_eq!(spec.data, vec![0xff, 0xd8, 0xff, 0xd9]);
+
+        let plain = pdf_page_content(
+            &document,
+            page_id,
+            ContextRegisters::default(),
+            VmMode::PostScript,
+        )
+        .expect("plain page content");
+        let plain_spec = &plain.images()[0].1;
+        assert_eq!(plain_spec.filter, crate::ps_vm::ImageFilter::Dct);
+        assert_eq!(plain_spec.data, vec![0xff, 0xd8, 0xff, 0xd9]);
+    }
+
+    #[test]
+    fn xobject_indexed_and_lab_images_convert_to_device_samples() {
+        let indexed = Object::Array(vec![
+            Object::Name("Indexed".into()),
+            Object::Name("DeviceRGB".into()),
+            Object::Integer(1),
+            Object::string_literal(vec![255, 0, 0, 0, 0, 255]),
+        ]);
+        let lab = Object::Array(vec![
+            Object::Name("Lab".into()),
+            Object::Dictionary(dictionary! {
+                "WhitePoint" => vec![0.9505.into(), 1.0.into(), 1.089.into()],
+                "Range" => vec![
+                    (-100).into(),
+                    100.into(),
+                    (-100).into(),
+                    100.into()
+                ],
+            }),
+        ]);
+        let mut document = torcular_syntax::Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let indexed_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 1,
+                "ColorSpace" => "CSIdx",
+                "BitsPerComponent" => 8,
+            },
+            vec![0, 1],
+        ));
+        let lab_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "CSLab",
+                "BitsPerComponent" => 8,
+            },
+            vec![255, 0, 0],
+        ));
+        let content_id =
+            document.add_object(Stream::new(dictionary! {}, b"/ImIdx Do /ImLab Do".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+            "Resources" => dictionary! {
+                "ColorSpace" => dictionary! { "CSIdx" => indexed, "CSLab" => lab },
+                "XObject" => dictionary! { "ImIdx" => indexed_id, "ImLab" => lab_id },
+            },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+
+        let (resources, _, images) = build_page_resources(&document, page_id);
+        let indexed_spec = &images
+            .iter()
+            .find(|(id, _)| Some(id) == resources.images.get(b"ImIdx".as_slice()))
+            .expect("indexed image")
+            .1;
+        assert_eq!(
+            (
+                indexed_spec.width,
+                indexed_spec.height,
+                indexed_spec.components
+            ),
+            (2, 1, 3)
+        );
+        assert_eq!(indexed_spec.filter, crate::ps_vm::ImageFilter::Raw);
+        assert_eq!(indexed_spec.data, vec![255, 0, 0, 0, 0, 255]);
+
+        let lab_spec = &images
+            .iter()
+            .find(|(id, _)| Some(id) == resources.images.get(b"ImLab".as_slice()))
+            .expect("lab image")
+            .1;
+        let expected_rgba = crate::interp::lab_to_rgba(&[100.0, -128.0, -128.0]);
+        let expected: Vec<u8> = expected_rgba
+            .iter()
+            .take(3)
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        assert_eq!(
+            (lab_spec.width, lab_spec.height, lab_spec.components),
+            (1, 1, 3)
+        );
+        assert_eq!(lab_spec.filter, crate::ps_vm::ImageFilter::Raw);
+        assert_eq!(lab_spec.data, expected);
     }
 }
