@@ -443,7 +443,7 @@ fn pdf_tiling_pattern_supports_fill_and_stroke_selection() {
 }
 
 #[test]
-fn pdf_tiling_pattern_rejects_nested_pattern_cell() {
+fn pdf_tiling_pattern_rejects_recursive_pattern_cell() {
     // A pattern cell that selects itself is a nested tiling pattern.
     let mut document = Document::with_version("1.7");
     let pages_id = document.new_object_id();
@@ -497,9 +497,9 @@ fn pdf_tiling_pattern_rejects_nested_pattern_cell() {
         ContextRegisters::default(),
         VmMode::PostScript,
     )
-    .expect_err("nested pattern must reject");
+    .expect_err("self-referential pattern must reject");
     assert!(
-        error.contains("nested tiling patterns") || error.contains("recursive"),
+        error.contains("recursive") || error.contains("nesting is too deep"),
         "{error}"
     );
 }
@@ -719,6 +719,49 @@ fn tiling_pattern_cells_lower_shadings_and_inline_images() {
         .find(|command| command.opcode == HostCommandOpcode::ShowShading as u16)
         .expect("show_shading command");
     assert!(shading_command.style.is_some());
+    assert!(vm
+        .host_commands()
+        .iter()
+        .any(|command| command.opcode_name() == Some("set_fill_pattern")));
+}
+
+#[test]
+fn tiling_pattern_cells_allow_nested_patterns() {
+    let inner = tiling_pattern_stream(1, b"1 0 0 rg 0 0 5 5 re f".to_vec(), None, None);
+    let outer = tiling_pattern_stream(
+        1,
+        b"/Pattern cs /PB scn 0 0 5 5 re f".to_vec(),
+        None,
+        Some(dictionary! {
+            "Pattern" => dictionary! { "PB" => inner },
+        }),
+    );
+    let resources = dictionary! {
+        "Pattern" => dictionary! { "PA" => outer },
+    };
+    let (document, page_id) =
+        pattern_page_document(b"/Pattern cs /PA scn 0 0 10 10 re f".to_vec(), resources);
+    let (content, vm) = run_page(&document, page_id);
+    assert_eq!(content.patterns().len(), 2);
+    let ids: Vec<u32> = content.patterns().iter().map(|(id, _)| *id).collect();
+    let (outer_id, outer_pattern) = content
+        .patterns()
+        .iter()
+        .find(|(_, pattern)| {
+            pattern
+                .commands
+                .iter()
+                .any(|command| command.opcode == HostCommandOpcode::SetFillPattern as u16)
+        })
+        .expect("outer pattern selects the nested pattern");
+    let select = outer_pattern
+        .commands
+        .iter()
+        .find(|command| command.opcode == HostCommandOpcode::SetFillPattern as u16)
+        .expect("set_fill_pattern command");
+    assert!(select.style.is_none());
+    assert!(ids.contains(&(select.args[0] as u32)));
+    assert_ne!(select.args[0] as u32, *outer_id);
     assert!(vm
         .host_commands()
         .iter()

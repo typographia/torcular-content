@@ -551,6 +551,7 @@ struct LowerState {
     next_soft_mask_id: u32,
     form_depth: u8,
     type3_depth: u8,
+    pattern_depth: u8,
     in_pattern_cell: bool,
     in_soft_mask_cell: bool,
 }
@@ -573,6 +574,7 @@ impl Default for LowerState {
             next_soft_mask_id: 1,
             form_depth: 0,
             type3_depth: 0,
+            pattern_depth: 0,
             in_pattern_cell: false,
             in_soft_mask_cell: false,
         }
@@ -1441,8 +1443,8 @@ fn lower_tiling_pattern(
     components: &[Object],
     pattern: &PdfTilingPattern,
 ) -> Result<(), String> {
-    if state.in_pattern_cell {
-        return Err("nested tiling patterns inside pattern cells are not supported".to_string());
+    if state.pattern_depth >= 8 {
+        return Err("tiling pattern nesting is too deep".to_string());
     }
     if pattern.colored {
         if !components.is_empty() {
@@ -1471,8 +1473,8 @@ fn lower_tiling_pattern(
         }
         write_color_operator(out, &resolved, &resolved_values, stroke);
     }
-    let (tile, fonts, images, shadings, next_image_id) =
-        capture_tiling_pattern(pattern, state.next_image_id)
+    let (tile, fonts, images, shadings, patterns, next_image_id) =
+        capture_tiling_pattern(pattern, state.next_image_id, state.pattern_depth + 1)
             .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
     for (id, metrics) in fonts {
         state.record_font(id, &metrics);
@@ -1490,6 +1492,16 @@ fn lower_tiling_pattern(
         }
     }
     if let Some(reason) = shading_error {
+        return Err(pattern_resource_error(name, reason));
+    }
+    let mut pattern_error = None;
+    for (id, nested) in patterns {
+        if let Err(reason) = state.record_pattern(id, &nested) {
+            pattern_error = Some(reason);
+            break;
+        }
+    }
+    if let Some(reason) = pattern_error {
         return Err(pattern_resource_error(name, reason));
     }
     state.next_image_id = state.next_image_id.max(next_image_id);
@@ -1526,18 +1538,21 @@ fn lower_tiling_pattern(
 fn capture_tiling_pattern(
     pattern: &PdfTilingPattern,
     next_image_id: u32,
+    pattern_depth: u8,
 ) -> Result<
     (
         VmPattern,
         Vec<(u32, FontMetrics)>,
         Vec<(u32, ImageSpec)>,
         BTreeMap<u32, VmShading>,
+        BTreeMap<u32, VmPattern>,
         u32,
     ),
     String,
 > {
     let mut cell_state = LowerState::default();
     cell_state.in_pattern_cell = true;
+    cell_state.pattern_depth = pattern_depth;
     cell_state.next_image_id = next_image_id;
     let mut source = String::new();
     source.push_str("gsave\n");
@@ -1586,7 +1601,9 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SaveState
                     | HostCommandOpcode::RestoreState
                     | HostCommandOpcode::SetFillShading
-                    | HostCommandOpcode::SetStrokeShading => Some(false),
+                    | HostCommandOpcode::SetStrokeShading
+                    | HostCommandOpcode::SetFillPattern
+                    | HostCommandOpcode::SetStrokePattern => Some(false),
                     HostCommandOpcode::Fill
                     | HostCommandOpcode::Eofill
                     | HostCommandOpcode::Stroke
@@ -1615,9 +1632,6 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SetFlat
                     | HostCommandOpcode::SetStrokeAdjust
                     | HostCommandOpcode::SetOverprint => None,
-                    HostCommandOpcode::SetFillPattern | HostCommandOpcode::SetStrokePattern => {
-                        return Err("nested tiling patterns are not supported".to_string());
-                    }
                     HostCommandOpcode::SetSoftMask | HostCommandOpcode::ClearSoftMask => {
                         return Err(
                             "soft masks inside a tiling pattern cell are not supported".to_string()
@@ -1675,6 +1689,7 @@ fn capture_tiling_pattern(
         cell_state.fonts,
         cell_state.images,
         cell_state.shadings,
+        cell_state.patterns,
         cell_state.next_image_id,
     ))
 }
