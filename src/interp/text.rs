@@ -1361,19 +1361,35 @@ impl Interpreter {
             self.core.text_state.h_scale,
             self.core.text_state.rise,
         );
+        let mut mode = self.core.text_state.render_mode;
+        // Type3 glyphs are always painted as fills (except invisible):
+        // pdfium cpdf_streamcontentparser.cpp:1500-1502; pdf.js
+        // canvas.js:2817-2822,3116-3117.
+        if font.type3 && mode != 3 {
+            mode = 0;
+        }
+        let outline_key = (!self.text_only && !font.type3).then(|| {
+            GlyphOutlineKey::new(
+                font,
+                code,
+                actual_len,
+                glyph_to_user,
+                self.core.text_state.font_size,
+                self.core.text_state.h_scale,
+                self.core.text_state.rise,
+            )
+        });
+        let cached_outline = outline_key.and_then(|key| self.cached_glyph_outline(key));
+        let mut has_outline = cached_outline.is_some();
         // Outline execution is only needed to paint or clip the glyph.
         // Layout metrics come from the font's /Widths and bbox, so text
         // extraction must not pay for Type2/CFF charstring interpretation.
-        let has_outline = !self.text_only
-            && font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+        if !has_outline && !self.text_only {
+            has_outline =
+                font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+        }
         let glyph_text = font.decode_text(code, actual_len);
         let glyphs_before = self.core.page.glyphs.len();
-        let encode = torcular_display::icc::encode_srgb_value;
-        let fill_rgb = [
-            (encode(self.fill[0]) * 255.0).round() as u8,
-            (encode(self.fill[1]) * 255.0).round() as u8,
-            (encode(self.fill[2]) * 255.0).round() as u8,
-        ];
         let (dx, dy) = self.core.record_glyph_prepared(
             GlyphInput {
                 text: glyph_text,
@@ -1383,7 +1399,7 @@ impl Interpreter {
                 style_id,
                 mcid: None,
                 font: None,
-                fill_rgb,
+                fill_rgb: [0, 0, 0],
                 font_id,
                 w_glyph,
                 font_matrix_a: font.font_matrix_a,
@@ -1412,6 +1428,17 @@ impl Interpreter {
         // painting path must not address a phantom entry.
         let glyph_index =
             (self.core.page.glyphs.len() > glyphs_before).then(|| self.core.page.glyphs.len() - 1);
+        let outline_origin = glyph_index.map(|index| self.core.page.glyph_origin(index));
+        if cached_outline.is_some()
+            && has_outline
+            && (mode != 0
+                || glyph_index.is_none()
+                || self.fill_pattern.is_some()
+                || self.fill_shading_pattern.is_some())
+        {
+            has_outline =
+                font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+        }
         // `ActualText` is positioned at the first glyph of the marked
         // span.  Capture that origin before the text matrix advances.
         if let Some(Some(span)) = self.marked_stack.last_mut() {
@@ -1425,13 +1452,6 @@ impl Interpreter {
             }
         }
 
-        let mut mode = self.core.text_state.render_mode;
-        // Type3 glyphs are always painted as fills (except invisible):
-        // pdfium cpdf_streamcontentparser.cpp:1500-1502; pdf.js
-        // canvas.js:2817-2822,3116-3117.
-        if font.type3 && mode != 3 {
-            mode = 0;
-        }
         // No outline means nothing is painted here.  For a *simple* font the
         // font layer has already painted the face's .notdef box for a code it
         // has no glyph for (ISO 32000-1 9.6.6), so this branch is the missing
@@ -1450,8 +1470,23 @@ impl Interpreter {
         if font.type3 && mode != 3 && !self.text_only && self.hidden_depth == 0 {
             let _ = self.run_type3_char(font, code, glyph_to_user);
         }
-        if mode != 3 && !font.type3 && has_outline && !pen.segments.is_empty() {
-            let bbox = path_bbox(&pen.segments);
+        if mode != 3
+            && !font.type3
+            && has_outline
+            && (cached_outline.is_some() || !pen.segments.is_empty())
+        {
+            let bbox = if !pen.segments.is_empty() {
+                path_bbox(&pen.segments)
+            } else if let (Some(cached), Some(origin)) = (&cached_outline, outline_origin) {
+                Rect {
+                    left: origin.x + cached.bbox.left,
+                    bottom: origin.y + cached.bbox.bottom,
+                    right: origin.x + cached.bbox.right,
+                    top: origin.y + cached.bbox.top,
+                }
+            } else {
+                Rect::ZERO
+            };
             if (4..=7).contains(&mode) && self.hidden_depth == 0 {
                 self.text_clip.extend_from_slice(&pen.segments);
             }
@@ -1572,21 +1607,13 @@ impl Interpreter {
                             let size = self.core.page.styles[glyph.style as usize].font_size as f32
                                 / 1_000_000.0;
                             let run = self.core.text_object;
-                            let key = GlyphOutlineKey {
-                                font: Arc::as_ptr(font) as *const () as usize,
-                                code,
-                                code_len: actual_len,
-                                linear: [
-                                    glyph_to_user.a.to_bits(),
-                                    glyph_to_user.b.to_bits(),
-                                    glyph_to_user.c.to_bits(),
-                                    glyph_to_user.d.to_bits(),
-                                ],
-                                font_size: self.core.text_state.font_size.to_bits(),
-                                h_scale: self.core.text_state.h_scale.to_bits(),
-                                rise: self.core.text_state.rise.to_bits(),
+                            let outline = match &cached_outline {
+                                Some(cached) => Arc::clone(&cached.outline),
+                                None => {
+                                    let key = outline_key.expect("outline key available");
+                                    self.intern_glyph_outline(key, &pen.segments, origin)
+                                }
                             };
-                            let outline = self.intern_glyph_outline(key, &pen.segments, origin);
                             (origin, advance, size, run, outline)
                         })
                     {

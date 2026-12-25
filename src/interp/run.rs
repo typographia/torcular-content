@@ -1086,6 +1086,13 @@ impl Interpreter {
     /// state.
     /// Returns the shared outline for `key`, normalising `segments`
     /// (page-space micro-points) to `origin` and compact f32 page points.
+    pub(crate) fn cached_glyph_outline(
+        &self,
+        key: GlyphOutlineKey,
+    ) -> Option<GlyphOutlineCacheEntry> {
+        self.glyph_outlines.get(&key).cloned()
+    }
+
     pub(crate) fn intern_glyph_outline(
         &mut self,
         key: GlyphOutlineKey,
@@ -1093,7 +1100,7 @@ impl Interpreter {
         origin: Point,
     ) -> Arc<GlyphOutline> {
         if let Some(existing) = self.glyph_outlines.get(&key) {
-            return Arc::clone(existing);
+            return Arc::clone(&existing.outline);
         }
         let mut normalized = Vec::with_capacity(segments.len());
         let point = |p: Point| ClipPoint {
@@ -1121,7 +1128,19 @@ impl Interpreter {
             shape: glyph_shape_hash(segments, origin),
         });
         if self.glyph_outlines.len() < 8192 {
-            self.glyph_outlines.insert(key, Arc::clone(&outline));
+            let bounds = path_bbox(segments);
+            self.glyph_outlines.insert(
+                key,
+                GlyphOutlineCacheEntry {
+                    outline: Arc::clone(&outline),
+                    bbox: Rect {
+                        left: bounds.left - origin.x,
+                        bottom: bounds.bottom - origin.y,
+                        right: bounds.right - origin.x,
+                        top: bounds.top - origin.y,
+                    },
+                },
+            );
         }
         outline
     }

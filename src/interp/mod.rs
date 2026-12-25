@@ -604,6 +604,39 @@ struct GlyphOutlineKey {
     rise: u64,
 }
 
+impl GlyphOutlineKey {
+    pub(crate) fn new(
+        font: &Font,
+        code: u32,
+        code_len: u8,
+        glyph_to_user: Matrix,
+        font_size: f64,
+        h_scale: f64,
+        rise: f64,
+    ) -> Self {
+        Self {
+            font: font as *const Font as usize,
+            code,
+            code_len,
+            linear: [
+                glyph_to_user.a.to_bits(),
+                glyph_to_user.b.to_bits(),
+                glyph_to_user.c.to_bits(),
+                glyph_to_user.d.to_bits(),
+            ],
+            font_size: font_size.to_bits(),
+            h_scale: h_scale.to_bits(),
+            rise: rise.to_bits(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GlyphOutlineCacheEntry {
+    pub(crate) outline: Arc<GlyphOutline>,
+    pub(crate) bbox: Rect,
+}
+
 pub(crate) struct Frame {
     pub(crate) clip: Option<Rect>,
     pub(crate) clip_segments: Option<Vec<PathSegment>>,
@@ -1043,7 +1076,7 @@ pub struct Interpreter {
     /// Shared normalised glyph outlines for this page, keyed by face/glyph/
     /// transform.  Repeated characters point at one Arc instead of copying a
     /// segment vector into every glyph op.
-    glyph_outlines: FxHashMap<GlyphOutlineKey, Arc<GlyphOutline>>,
+    glyph_outlines: FxHashMap<GlyphOutlineKey, GlyphOutlineCacheEntry>,
     /// TJ adjustment accumulated since the last string item.  pdfium turns a
     /// sufficiently large positive gap into a generated space.
     pub(crate) pending_tj: Option<f64>,
