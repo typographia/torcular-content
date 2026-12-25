@@ -376,8 +376,15 @@ struct GroupFrame {
     gray: bool,
 }
 
+struct ClipFrame {
+    bbox: Rect,
+    segments: torcular_display::ClipPath,
+    even_odd: bool,
+}
+
 struct OutputFrame {
     group: Option<GroupFrame>,
+    clip: Option<ClipFrame>,
     ops: Vec<DrawOp>,
 }
 
@@ -387,6 +394,44 @@ fn push_output_op(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, op: Dra
     } else {
         list.push(op);
     }
+}
+
+fn close_output_frame(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, frame: OutputFrame) {
+    let op = if let Some(group) = frame.group {
+        DrawOp::Group {
+            alpha: group.alpha,
+            blend: group.blend,
+            isolated: group.isolated,
+            knockout: false,
+            gray: group.gray,
+            ops: frame.ops,
+        }
+    } else if let Some(clip) = frame.clip {
+        DrawOp::Clip {
+            bbox: clip.bbox,
+            segments: clip.segments,
+            even_odd: clip.even_odd,
+            stroke: None,
+            ops: frame.ops,
+        }
+    } else {
+        return;
+    };
+    push_output_op(frames, list, op);
+}
+
+fn close_frames_to(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    depth: usize,
+) -> Result<(), String> {
+    while frames.len() > depth {
+        let frame = frames
+            .pop()
+            .ok_or_else(|| display_list_unsupported(HostCommandOpcode::RestoreState))?;
+        close_output_frame(frames, list, frame);
+    }
+    Ok(())
 }
 
 fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
@@ -402,13 +447,15 @@ fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
             isolated,
             gray: isolated && flags & 2 != 0,
         }),
+        clip: None,
         ops: Vec::new(),
     })
 }
 
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
-/// commands into a [`DisplayList`].  Text, images, shadings, patterns, clips
-/// and transparency groups are rejected with an error so callers keep the
+/// commands into a [`DisplayList`].  Path/paint ops, clip scopes and
+/// isolated/gray transparency groups are converted; text, images, shadings,
+/// patterns and soft masks are rejected with an error so callers keep the
 /// legacy path for those pages until the remaining output slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
@@ -417,6 +464,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
         .map_err(|error| format!("vm page content restore: {error}"))?;
     let mut list = DisplayList::default();
     let mut frames: Vec<OutputFrame> = Vec::new();
+    let mut save_depths: Vec<usize> = Vec::new();
     let mut raw: Vec<RawSegment> = Vec::new();
     let mut steps = 0u64;
     loop {
@@ -504,32 +552,44 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     };
                     push_output_op(&mut frames, &mut list, op);
                 }
+                HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => {
+                    if !raw.is_empty() {
+                        let ctm = context_matrix(&vm);
+                        let segments = transform_segments(&raw, ctm);
+                        raw.clear();
+                        let bbox = segment_bbox(&segments);
+                        frames.push(OutputFrame {
+                            group: None,
+                            clip: Some(ClipFrame {
+                                bbox,
+                                segments: segments.into(),
+                                even_odd: opcode == HostCommandOpcode::Eoclip,
+                            }),
+                            ops: Vec::new(),
+                        });
+                    }
+                }
+                HostCommandOpcode::SaveState => save_depths.push(frames.len()),
+                HostCommandOpcode::RestoreState => {
+                    if let Some(depth) = save_depths.pop() {
+                        close_frames_to(&mut frames, &mut list, depth)?;
+                    }
+                }
                 HostCommandOpcode::BeginGroup => {
                     frames.push(begin_group_frame(&vm, args[0].max(0.0).trunc() as u32)?);
                 }
                 HostCommandOpcode::EndGroup => {
+                    let group_index = frames
+                        .iter()
+                        .rposition(|frame| frame.group.is_some())
+                        .ok_or_else(|| display_list_unsupported(HostCommandOpcode::EndGroup))?;
+                    close_frames_to(&mut frames, &mut list, group_index + 1)?;
                     let frame = frames
                         .pop()
                         .ok_or_else(|| display_list_unsupported(HostCommandOpcode::EndGroup))?;
-                    let Some(group) = frame.group else {
-                        return Err(display_list_unsupported(HostCommandOpcode::EndGroup));
-                    };
-                    push_output_op(
-                        &mut frames,
-                        &mut list,
-                        DrawOp::Group {
-                            alpha: group.alpha,
-                            blend: group.blend,
-                            isolated: group.isolated,
-                            knockout: false,
-                            gray: group.gray,
-                            ops: frame.ops,
-                        },
-                    );
+                    close_output_frame(&mut frames, &mut list, frame);
                 }
-                HostCommandOpcode::Clip
-                | HostCommandOpcode::Eoclip
-                | HostCommandOpcode::ShowText
+                HostCommandOpcode::ShowText
                 | HostCommandOpcode::ShowTextWide
                 | HostCommandOpcode::ShowImage
                 | HostCommandOpcode::ShowShading
@@ -549,9 +609,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
             StepOutcome::Completed | StepOutcome::PageBoundary | StepOutcome::Breakpoint => break,
         }
     }
-    if !frames.is_empty() {
-        return Err(display_list_unsupported(HostCommandOpcode::BeginGroup));
-    }
+    close_frames_to(&mut frames, &mut list, 0)?;
     Ok(list)
 }
 
@@ -729,6 +787,31 @@ mod tests {
         assert!(isolated);
         assert!(!gray);
         assert_eq!(*blend, BlendMode::Normal);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], DrawOp::Path { .. }));
+    }
+
+    #[test]
+    fn display_list_from_vm_content_wraps_clip_frames() {
+        let mut vm = Vm::<()>::default();
+        let program = compile_program(
+            &parse_ps_program("0 0 5 5 rect clip newpath 0 0 2 2 rect fill").expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Clip {
+            bbox,
+            even_odd,
+            ops,
+            ..
+        } = &list.ops[0]
+        else {
+            panic!("expected a clip op");
+        };
+        assert_eq!(*bbox, Rect::new(0, 0, 5_000_000, 5_000_000));
+        assert!(!even_odd);
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], DrawOp::Path { .. }));
     }
