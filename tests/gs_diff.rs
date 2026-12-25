@@ -315,6 +315,14 @@ fn strings_arrays_and_dictionaries_match_ghostscript() {
         "/s (abc) def s 1 get",
         "/a [4 5] def a 1 get",
         "/y 2 def y y mul",
+        "(\\101\\102) 0 get",
+        "<4142> length",
+        "<4142> 0 get",
+        "<0a0b> 1 get",
+        "<< /a (x) >> /a get 0 get",
+        "[[1 2] [3 4]] 1 get 0 get",
+        "[1 2 3] dup 0 [9] put 0 get 0 get",
+        "1 dict dup /a [1 2] put /a get 1 get",
     ];
     compare_cases("strings-arrays-dicts", &cases);
 }
