@@ -21,12 +21,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    get_file_table, get_font_metrics_extra, get_shading, program_digest, put_bytes, put_file_table,
-    put_font_metrics_extra, put_shading, put_u32, put_var_len, put_var_u32, put_var_u64,
-    CheckpointError, CheckpointHostCodec, ContextRegisters, CpReader, ExecFrame, FileTable,
-    FontMetrics, HostCommand, HostRegisters, ImageFilter, ImageSpec, NumericGState, PsDict,
-    PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmPattern, VmShading, VmSoftMask,
-    HOST_COMMAND_ARGS,
+    get_file_table, get_font_metrics_extra, get_image_alpha, get_shading, program_digest,
+    put_bytes, put_file_table, put_font_metrics_extra, put_image_alpha_mask, put_shading, put_u32,
+    put_var_len, put_var_u32, put_var_u64, CheckpointError, CheckpointHostCodec, ContextRegisters,
+    CpReader, ExecFrame, FileTable, FontMetrics, HostCommand, HostRegisters, ImageFilter,
+    ImageSpec, NumericGState, PsDict, PsProgram, SaveFrame, Undo, Value, Vm, VmMode, VmPattern,
+    VmShading, VmSoftMask, HOST_COMMAND_ARGS,
 };
 
 mod jit;
@@ -46,7 +46,7 @@ pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
 /// PSPS v16 adds per-font embedded font programs and dictionary capacity.
-const SNAPSHOT_VERSION: u8 = 16;
+const SNAPSHOT_VERSION: u8 = 17;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -1316,7 +1316,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 18;
+const CONTENT_VERSION: u8 = 19;
 
 /// Serializable page content for either execution target.
 ///
@@ -1725,6 +1725,7 @@ impl PageContent {
             out.push(image.components);
             out.push(image.filter as u8);
             put_bytes(&mut out, &image.data)?;
+            put_image_alpha_mask(image.alpha.as_ref(), &mut out)?;
         }
         put_var_len(&mut out, self.shadings.len())?;
         for (id, shading) in &self.shadings {
@@ -1835,6 +1836,7 @@ impl PageContent {
             let filter = ImageFilter::from_u8(reader.u8()?)
                 .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
             let data = reader.bytes()?;
+            let alpha = get_image_alpha(&mut reader)?;
             images.push((
                 id,
                 ImageSpec {
@@ -1843,6 +1845,7 @@ impl PageContent {
                     components,
                     filter,
                     data,
+                    alpha,
                 },
             ));
         }

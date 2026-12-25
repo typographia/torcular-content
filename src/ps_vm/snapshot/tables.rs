@@ -1,8 +1,9 @@
 //! Compact snapshot table codecs shared by `PSPS` and `PSPC`.
 
 use crate::ps_vm::{
-    get_pattern, get_soft_mask, put_bytes, put_pattern, put_soft_mask, put_var_len, put_var_u32,
-    CheckpointError, CpReader, ImageFilter, ImageSpec, VmPattern, VmSoftMask,
+    get_image_alpha, get_pattern, get_soft_mask, put_bytes, put_image_alpha_mask, put_pattern,
+    put_soft_mask, put_var_len, put_var_u32, CheckpointError, CpReader, ImageFilter, ImageSpec,
+    VmPattern, VmSoftMask,
 };
 
 /// Writes one image registry entry in the compact `PSPS` varint layout.
@@ -14,7 +15,8 @@ pub(super) fn put_snapshot_image(
     put_var_u32(out, image.height);
     out.push(image.components);
     out.push(image.filter as u8);
-    put_bytes(out, &image.data)
+    put_bytes(out, &image.data)?;
+    put_image_alpha_mask(image.alpha.as_ref(), out)
 }
 
 /// Reads one image registry entry written by [`put_snapshot_image`].
@@ -25,12 +27,14 @@ pub(super) fn get_snapshot_image(reader: &mut CpReader<'_>) -> Result<ImageSpec,
     let filter = ImageFilter::from_u8(reader.u8()?)
         .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
     let data = reader.bytes()?;
+    let alpha = get_image_alpha(reader)?;
     Ok(ImageSpec {
         width,
         height,
         components,
         filter,
         data,
+        alpha,
     })
 }
 

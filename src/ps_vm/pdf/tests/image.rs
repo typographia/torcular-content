@@ -1,8 +1,8 @@
 use super::*;
 use crate::ps_vm::pdf_resources::{build_page_resources, inline_image_spec, ResourceMaps};
 use crate::ps_vm::{
-    compile_program, parse_ps_program, ContextRegisters, ImageFilter, ImageSpec, PageSnapshot,
-    RunOutcome, Vm, VmCheckpoint, VmError, VmMode,
+    compile_program, parse_ps_program, ContextRegisters, ImageAlphaKind, ImageFilter, ImageSpec,
+    PageSnapshot, RunOutcome, Vm, VmCheckpoint, VmError, VmMode,
 };
 use std::sync::Arc;
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, Stream};
@@ -542,6 +542,86 @@ fn raw_xobject_smask_combines_grayscale_alpha() {
 }
 
 #[test]
+fn codec_xobject_smask_and_mask_keep_alpha_metadata() {
+    let (document, page_id) = page_document(
+        |document| {
+            let smask = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                    "Matte" => vec![0.25.into(), 0.5.into(), 0.75.into()],
+                },
+                vec![0, 200],
+            ));
+            let masked = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                    "SMask" => smask,
+                },
+                vec![0xff, 0xd8, 0xff, 0xd9],
+            );
+            let colour_keyed = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                    "Mask" => vec![0.into(), 10.into(), 0.into(), 20.into(), 0.into(), 30.into()],
+                },
+                vec![0xff, 0xd8, 0xff, 0xd9],
+            );
+            dictionary! {
+                "XObject" => dictionary! {
+                    "Masked" => masked,
+                    "Keyed" => colour_keyed,
+                }
+            }
+        },
+        b"/Masked Do /Keyed Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let masked = image_spec_by_name(&resources, &images, b"Masked");
+    assert_eq!(masked.filter, ImageFilter::Dct);
+    assert_eq!(masked.data, vec![0xff, 0xd8, 0xff, 0xd9]);
+    let alpha = masked.alpha.clone().expect("codec SMask metadata");
+    assert_eq!(
+        alpha.kind,
+        ImageAlphaKind::Coverage {
+            width: 2,
+            height: 1,
+            data: vec![0, 200],
+        }
+    );
+    assert_eq!(alpha.matte, Some([63.75, 127.5, 191.25]));
+
+    let keyed = image_spec_by_name(&resources, &images, b"Keyed");
+    assert_eq!(keyed.filter, ImageFilter::Dct);
+    assert_eq!(
+        keyed.alpha.clone().expect("codec /Mask metadata").kind,
+        ImageAlphaKind::Ranges {
+            bits: 8,
+            components: 3,
+            ranges: vec![0, 10, 0, 20, 0, 30],
+        }
+    );
+}
+
+#[test]
 fn smask_on_cmyk_and_resolved_gray_images_converts_to_rgba() {
     let (document, page_id) = page_document(
         |document| {
@@ -619,6 +699,7 @@ fn mask_spec(data: Vec<u8>) -> ImageSpec {
         components: 1,
         filter: ImageFilter::Mask,
         data,
+        alpha: None,
     }
 }
 
@@ -636,6 +717,43 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
             components: 3,
             filter: ImageFilter::Raw,
             data: vec![1, 2, 3],
+            alpha: None,
+        },
+    );
+    vm.define_image(
+        5,
+        ImageSpec {
+            width: 2,
+            height: 1,
+            components: 3,
+            filter: ImageFilter::Dct,
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+            alpha: Some(crate::ps_vm::ImageAlphaMask {
+                kind: ImageAlphaKind::Coverage {
+                    width: 2,
+                    height: 1,
+                    data: vec![0, 200],
+                },
+                matte: Some([10.0, 20.0, 30.0]),
+            }),
+        },
+    );
+    vm.define_image(
+        6,
+        ImageSpec {
+            width: 2,
+            height: 1,
+            components: 3,
+            filter: ImageFilter::Jpx,
+            data: vec![1, 2, 3, 4],
+            alpha: Some(crate::ps_vm::ImageAlphaMask {
+                kind: ImageAlphaKind::Ranges {
+                    bits: 8,
+                    components: 3,
+                    ranges: vec![0, 10, 20, 30, 40, 50],
+                },
+                matte: None,
+            }),
         },
     );
 
@@ -648,34 +766,40 @@ fn image_specs_roundtrip_psvc_psps_and_pspc() {
             checkpoint_bytes[6],
             checkpoint_bytes[7]
         ]),
-        19
+        20
     );
     let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
     restored.restore_checkpoint(checkpoint);
     assert_eq!(restored.image_spec(3), vm.image_spec(3));
     assert_eq!(restored.image_spec(4), vm.image_spec(4));
+    assert_eq!(restored.image_spec(5), vm.image_spec(5));
+    assert_eq!(restored.image_spec(6), vm.image_spec(6));
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 16);
+    assert_eq!(snapshot.as_bytes()[4], 17);
     let mut restored = Vm::<()>::default();
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
         .expect("restore PSPS");
     assert_eq!(restored.image_spec(3), vm.image_spec(3));
     assert_eq!(restored.image_spec(4), vm.image_spec(4));
+    assert_eq!(restored.image_spec(5), vm.image_spec(5));
+    assert_eq!(restored.image_spec(6), vm.image_spec(6));
 
     let content = PageContent::from_vm(&vm).expect("PSPC full");
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 18);
+    assert_eq!(bytes[4], 19);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     assert_eq!(decoded.images(), content.images());
     let mut restored = Vm::<()>::default();
     decoded.restore_vm(&mut restored).expect("restore PSPC");
     assert_eq!(restored.image_spec(3), vm.image_spec(3));
     assert_eq!(restored.image_spec(4), vm.image_spec(4));
+    assert_eq!(restored.image_spec(5), vm.image_spec(5));
+    assert_eq!(restored.image_spec(6), vm.image_spec(6));
 
     let minimal = PageContent::from_vm_minimal(&vm);
     let bytes = minimal.encode().expect("encode minimal PSPC");
@@ -692,7 +816,7 @@ fn ps_formats_reject_old_versions_and_unknown_image_filters() {
 
     let checkpoint_bytes = vm.checkpoint().encode().expect("encode PSVC");
     let mut old_checkpoint = checkpoint_bytes.clone();
-    old_checkpoint[4..8].copy_from_slice(&18u32.to_le_bytes());
+    old_checkpoint[4..8].copy_from_slice(&19u32.to_le_bytes());
     assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
     let marker = [1u8, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
     let pos = checkpoint_bytes
@@ -705,7 +829,7 @@ fn ps_formats_reject_old_versions_and_unknown_image_filters() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     let mut old_snapshot = snapshot.as_bytes().to_vec();
-    old_snapshot[4] = 15;
+    old_snapshot[4] = 16;
     assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
     let snapshot_marker = [9u8, 2, 2, 1, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
     let pos = snapshot
@@ -728,7 +852,7 @@ fn ps_formats_reject_old_versions_and_unknown_image_filters() {
     .with_images(vec![(9, mask_spec(vec![0xDE, 0xAD, 0xBE, 0xEF]))]);
     let bytes = minimal.encode().expect("encode PSPC");
     let mut old_content = bytes.clone();
-    old_content[4] = 17;
+    old_content[4] = 18;
     assert!(PageContent::decode(&old_content).is_err());
     let content_marker = [9u8, 2, 2, 1, 5, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
     let pos = bytes
@@ -1060,19 +1184,33 @@ fn ps_image_dictionary_uses_rasterizer_for_codec_masked_non_device_images() {
 }
 
 #[test]
-fn ps_image_dictionary_mat_and_codec_limits_reject_clearly() {
+fn ps_image_dictionary_codec_masks_become_alpha_metadata() {
     let cmyk_matte = ps_image_spec(
         "<< /Width 1 /Height 1 /ColorSpace /DeviceCMYK /DataSource <00000000> \
             /SMask << /DataSource <80> /Matte [0.5 0.5 0.5 0.5] >> >> image",
     );
     assert_eq!(cmyk_matte.components, 4);
     assert_eq!(cmyk_matte.data[3], 128);
+    assert!(cmyk_matte.alpha.is_none());
 
-    let error = ps_image_error(
+    let masked_codec = ps_image_spec(
         "<< /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
-            /Filter /DCTDecode /SMask << /DataSource <80> >> /DataSource <FFD8FFD9> >> image",
+            /Filter /DCTDecode \
+            /SMask << /DataSource <80> /Matte [0.5 0.5 0.5] >> \
+            /DataSource <FFD8FFD9> >> image",
     );
-    assert!(error.to_string().contains("SMask"), "{error}");
+    assert_eq!(masked_codec.filter, ImageFilter::Dct);
+    assert_eq!(masked_codec.data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    let alpha = masked_codec.alpha.expect("codec SMask metadata");
+    assert_eq!(
+        alpha.kind,
+        ImageAlphaKind::Coverage {
+            width: 1,
+            height: 1,
+            data: vec![128],
+        }
+    );
+    assert_eq!(alpha.matte, Some([127.5, 127.5, 127.5]));
 
     let error = ps_image_error(
         "<< /Width 1 /Height 1 /ColorSpace [/Indexed /DeviceRGB 0 <000000>] \
@@ -1087,6 +1225,7 @@ fn ps_image_dictionary_mat_and_codec_limits_reject_clearly() {
     assert_eq!(dct.filter, ImageFilter::Dct);
     assert_eq!(dct.components, 3);
     assert_eq!(dct.data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    assert!(dct.alpha.is_none());
 
     let chained = ps_image_spec(
         "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
@@ -1095,11 +1234,18 @@ fn ps_image_dictionary_mat_and_codec_limits_reject_clearly() {
     assert_eq!(chained.filter, ImageFilter::Dct);
     assert_eq!(chained.data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
 
-    let masked_codec = ps_image_error(
+    let masked_codec = ps_image_spec(
         "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
             /Filter /DCTDecode /Mask [0 0 0 0 0 0] /DataSource <FFD8FFD9> >> image",
     );
-    assert!(masked_codec.to_string().contains("Mask"));
+    assert_eq!(
+        masked_codec.alpha.expect("codec /Mask metadata").kind,
+        ImageAlphaKind::Ranges {
+            bits: 8,
+            components: 3,
+            ranges: vec![0, 0, 0, 0, 0, 0],
+        }
+    );
 }
 
 #[test]
@@ -1231,7 +1377,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
     assert_eq!(vm.run().expect("run ps image"), RunOutcome::Completed);
     let snapshot = vm.page_snapshot().expect("psps");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 16);
+    assert_eq!(snapshot.as_bytes()[4], 17);
     let mut restored = Vm::<()>::default();
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -1243,7 +1389,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
     assert_eq!(&bytes[..4], b"PSVC");
     assert_eq!(
         u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        19
+        20
     );
     let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode psvc");
     let mut restored = Vm::<()>::default();
@@ -1252,7 +1398,7 @@ fn ps_image_results_roundtrip_all_snapshot_formats() {
 
     let content = PageContent::from_vm(&vm).expect("pspc");
     let bytes = content.encode().expect("encode pspc");
-    assert_eq!(bytes[4], 18);
+    assert_eq!(bytes[4], 19);
     let decoded = PageContent::decode(&bytes).expect("decode pspc");
     let mut restored = Vm::<()>::default();
     decoded.restore_vm(&mut restored).expect("restore pspc");

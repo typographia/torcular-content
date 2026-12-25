@@ -2541,19 +2541,50 @@ impl ImageFilter {
     }
 }
 
+/// Coverage mask carried beside a compressed image codec payload when the
+/// host decoder produces the base pixels.  `Coverage` data is row-major 8-bit
+/// opacity (0 transparent, 255 opaque) at the mask's own dimensions (scaled
+/// to the base image when composited); `Ranges` holds colour-key bounds
+/// compared against decoded raw samples of `components` components at `bits`
+/// bits per component.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageAlphaKind {
+    Coverage {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    Ranges {
+        bits: u8,
+        components: u8,
+        ranges: Vec<i64>,
+    },
+}
+
+/// Optional alpha mask and `/Matte` correction accompanying a codec image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageAlphaMask {
+    pub kind: ImageAlphaKind,
+    /// RGB matte colour in 0..255 channel units.
+    pub matte: Option<[f32; 3]>,
+}
+
 /// Host-supplied image samples for a numeric image id.  For [`ImageFilter::Raw`]
 /// `data` is row-major packed 8-bit samples (`components` bytes per pixel);
 /// for [`ImageFilter::Mask`] `components` is 1 and `data` is row-major 8-bit
 /// coverage (0 transparent, 255 paints the current fill colour); for
 /// DCT/JPX/CCITT/JBIG2 it is the codec payload after general-purpose filters,
-/// for the host rasteriser to decode.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// for the host rasteriser to decode.  Codec images can carry `alpha` (a raw
+/// `/SMask` or `/Mask` converted to coverage/ranges metadata) for hosts that
+/// decode the base payload themselves.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageSpec {
     pub width: u32,
     pub height: u32,
     pub components: u8,
     pub filter: ImageFilter,
     pub data: Vec<u8>,
+    pub alpha: Option<ImageAlphaMask>,
 }
 
 /// Upper bound on texels retained for a raster (sampled/mesh) shading.  The
@@ -4334,6 +4365,7 @@ impl<G: Clone> Vm<G> {
                     components,
                     filter: ImageFilter::Raw,
                     data,
+                    alpha: None,
                 })
             } else {
                 let space = match explicit_space {
@@ -6985,6 +7017,121 @@ fn put_value(out: &mut Vec<u8>, value: &Value) -> Result<(), CheckpointError> {
     Ok(())
 }
 
+fn put_image_alpha(
+    alpha: Option<&ImageAlphaMask>,
+    out: &mut Vec<u8>,
+) -> Result<(), CheckpointError> {
+    match alpha {
+        None => out.push(0),
+        Some(mask) => match &mask.kind {
+            ImageAlphaKind::Coverage {
+                width,
+                height,
+                data,
+            } => {
+                out.push(1);
+                put_u32(out, *width);
+                put_u32(out, *height);
+                put_bytes(out, data)?;
+            }
+            ImageAlphaKind::Ranges {
+                bits,
+                components,
+                ranges,
+            } => {
+                out.push(2);
+                out.push(*bits);
+                out.push(*components);
+                put_u32(
+                    out,
+                    u32::try_from(ranges.len())
+                        .map_err(|_| CheckpointError("image mask ranges too large".to_string()))?,
+                );
+                for value in ranges {
+                    let value = i32::try_from(*value).map_err(|_| {
+                        CheckpointError("image mask range overflows i32".to_string())
+                    })?;
+                    put_u32(out, value as u32);
+                }
+            }
+        },
+    }
+    if let Some(mask) = alpha {
+        match mask.matte {
+            Some(matte) => {
+                out.push(1);
+                for channel in matte {
+                    put_u32(out, channel.to_bits());
+                }
+            }
+            None => out.push(0),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn get_image_alpha(
+    reader: &mut CpReader<'_>,
+) -> Result<Option<ImageAlphaMask>, CheckpointError> {
+    let tag = reader.u8()?;
+    let Some(kind) = (match tag {
+        0 => None,
+        1 => {
+            let width = reader.u32()?;
+            let height = reader.u32()?;
+            let data = reader.bytes()?;
+            Some(ImageAlphaKind::Coverage {
+                width,
+                height,
+                data,
+            })
+        }
+        2 => {
+            let bits = reader.u8()?;
+            let components = reader.u8()?;
+            let count = reader.u32()? as usize;
+            if count > reader.bytes.len() {
+                return Err(CheckpointError(
+                    "image mask range table is invalid".to_string(),
+                ));
+            }
+            let mut ranges = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                ranges.push(i64::from(reader.u32()? as i32));
+            }
+            Some(ImageAlphaKind::Ranges {
+                bits,
+                components,
+                ranges,
+            })
+        }
+        other => {
+            return Err(CheckpointError(format!(
+                "unknown image alpha mask tag {other}"
+            )))
+        }
+    }) else {
+        return Ok(None);
+    };
+    let matte = match reader.u8()? {
+        0 => None,
+        1 => Some([
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+            f32::from_bits(reader.u32()?),
+        ]),
+        other => return Err(CheckpointError(format!("unknown image matte tag {other}"))),
+    };
+    Ok(Some(ImageAlphaMask { kind, matte }))
+}
+
+pub(crate) fn put_image_alpha_mask(
+    alpha: Option<&ImageAlphaMask>,
+    out: &mut Vec<u8>,
+) -> Result<(), CheckpointError> {
+    put_image_alpha(alpha, out)
+}
+
 fn put_dict(out: &mut Vec<u8>, dict: &PsDict) -> Result<(), CheckpointError> {
     let map = dict.0.borrow();
     put_u32(
@@ -7981,7 +8128,7 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
 
 /// PSVC v19 adds fill+stroke and transparency-group commands alongside the
 /// soft-mask tables, with per-font text maps/embedded programs and dict capacity.
-const CHECKPOINT_VERSION: u32 = 19;
+const CHECKPOINT_VERSION: u32 = 20;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -8026,6 +8173,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             put_u8(&mut out, image.components);
             put_u8(&mut out, image.filter as u8);
             put_bytes(&mut out, &image.data)?;
+            put_image_alpha(image.alpha.as_ref(), &mut out)?;
         }
         put_u32(&mut out, self.shadings.len() as u32);
         for (id, shading) in &self.shadings {
@@ -8153,6 +8301,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             let filter = ImageFilter::from_u8(reader.u8()?)
                 .ok_or_else(|| CheckpointError("unknown image filter".to_string()))?;
             let data = reader.bytes()?;
+            let alpha = get_image_alpha(&mut reader)?;
             images.push((
                 id,
                 ImageSpec {
@@ -8161,6 +8310,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
                     components,
                     filter,
                     data,
+                    alpha,
                 },
             ));
         }
@@ -9001,6 +9151,7 @@ mod tests {
                 components: 1,
                 filter: ImageFilter::Raw,
                 data: vec![0, 64, 128, 255],
+                alpha: None,
             },
         );
         vm.push_program(&parse_ps_program("7 showimageid").expect("parse"));
@@ -9030,6 +9181,7 @@ mod tests {
                 components: 1,
                 filter: ImageFilter::Raw,
                 data: vec![0, 64, 128, 255],
+                alpha: None,
             },
         );
         vm.push_compiled(program);
@@ -9432,7 +9584,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 16);
+        assert_eq!(snapshot.as_bytes()[4], 17);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -9442,7 +9594,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 18);
+        assert_eq!(encoded[4], 19);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -9601,7 +9753,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 16);
+        assert_eq!(snapshot.as_bytes()[4], 17);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -9613,7 +9765,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 18);
+        assert_eq!(encoded[4], 19);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();
@@ -9625,13 +9777,13 @@ mod tests {
         assert_eq!(content_vm.shading_spec(3), Some(&raster));
 
         let mut old_checkpoint = checkpoint_bytes.clone();
-        old_checkpoint[4..8].copy_from_slice(&17u32.to_le_bytes());
+        old_checkpoint[4..8].copy_from_slice(&19u32.to_le_bytes());
         assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
         let mut old_snapshot = snapshot.as_bytes().to_vec();
-        old_snapshot[4] = 14;
+        old_snapshot[4] = 16;
         assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
         let mut old_content = encoded.clone();
-        old_content[4] = 16;
+        old_content[4] = 18;
         assert!(PageContent::decode(&old_content).is_err());
     }
 
