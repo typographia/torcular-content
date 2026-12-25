@@ -678,8 +678,8 @@ struct GroupFrame {
     gray: bool,
     /// A soft mask applied to the whole group instead of each mark.
     mask: Option<u32>,
-    /// Mask-only inlined form groups restore the invocation mask afterwards.
-    restore_previous_mask: bool,
+    /// The mask selection in force at the invocation; restored on close.
+    previous_mask: Option<u32>,
 }
 
 struct ClipFrame {
@@ -731,9 +731,7 @@ fn close_output_frame(
 ) -> Result<Option<Option<u32>>, String> {
     let mut restore_mask = None;
     let op = if let Some(group) = frame.group {
-        if group.restore_previous_mask {
-            restore_mask = Some(group.mask);
-        }
+        restore_mask = Some(group.previous_mask);
         let mut op = DrawOp::Group {
             alpha: group.alpha,
             blend: group.blend,
@@ -783,7 +781,11 @@ fn close_frames_to(
     Ok(restore_mask)
 }
 
-fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
+fn begin_group_frame(
+    vm: &Vm<()>,
+    flags: u32,
+    previous_mask: Option<u32>,
+) -> Result<OutputFrame, String> {
     if flags & 4 != 0 {
         return Err(display_list_unsupported(HostCommandOpcode::BeginGroup));
     }
@@ -796,7 +798,7 @@ fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
             isolated,
             gray: isolated && flags & 2 != 0,
             mask: None,
-            restore_previous_mask: false,
+            previous_mask,
         }),
         clip: None,
         ops: Vec::new(),
@@ -1521,6 +1523,8 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 }
                 HostCommandOpcode::BeginGroup => {
                     let flags = args[0].max(0.0).trunc() as u32;
+                    let previous_mask = active_soft_mask;
+                    active_soft_mask = None;
                     if flags & 4 != 0 {
                         frames.push(OutputFrame {
                             group: Some(GroupFrame {
@@ -1528,15 +1532,14 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                                 blend: blend_mode(&vm),
                                 isolated: false,
                                 gray: false,
-                                mask: active_soft_mask,
-                                restore_previous_mask: true,
+                                mask: previous_mask,
+                                previous_mask,
                             }),
                             clip: None,
                             ops: Vec::new(),
                         });
-                        active_soft_mask = None;
                     } else {
-                        frames.push(begin_group_frame(&vm, flags)?);
+                        frames.push(begin_group_frame(&vm, flags, previous_mask)?);
                     }
                 }
                 HostCommandOpcode::EndGroup => {

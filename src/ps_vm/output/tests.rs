@@ -258,6 +258,32 @@ fn simple_mask_definition() -> VmSoftMask {
 }
 
 #[test]
+fn display_list_from_vm_content_restores_mask_after_regular_groups() {
+    let mut vm = Vm::<()>::default();
+    vm.define_soft_mask(1, simple_mask_definition());
+    let program = compile_program(
+        &parse_ps_program(
+            "1 setsoftmask 1 begingroup 0 0 5 5 rect fill endgroup 0 0 2 2 rect fill",
+        )
+        .expect("parse"),
+    );
+    vm.push_compiled(program);
+    let content = PageContent::from_vm_minimal(&vm);
+    let list = display_list_from_page_content(&content).expect("display list");
+    assert_eq!(list.ops.len(), 2);
+    let DrawOp::Group { ops, .. } = &list.ops[0] else {
+        panic!("expected the group to stay unwrapped");
+    };
+    assert_eq!(ops.len(), 1);
+    assert!(matches!(ops[0], DrawOp::Path { .. }));
+    let DrawOp::SoftMask { ops, .. } = &list.ops[1] else {
+        panic!("expected the invocation mask restored after the group");
+    };
+    assert_eq!(ops.len(), 1);
+    assert!(matches!(ops[0], DrawOp::Path { .. }));
+}
+
+#[test]
 fn display_list_from_vm_content_wraps_mask_only_form_groups_once() {
     let mut vm = Vm::<()>::default();
     vm.define_soft_mask(1, simple_mask_definition());
