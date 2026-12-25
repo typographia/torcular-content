@@ -19,6 +19,9 @@ use super::{
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
+mod text;
+use text::{TextOutput, TextPaintSelections, TextSink};
+
 fn context_matrix(vm: &Vm<()>) -> crate::Matrix {
     crate::Matrix::new(
         f64::from(vm.read_context(ContextRegister::MatrixA)),
@@ -274,8 +277,11 @@ fn paint_color(vm: &Vm<()>, fill: bool) -> [f32; 4] {
     } else {
         ContextRegister::StrokeAlpha
     };
-    let alpha = vm.read_context(alpha_register);
-    let alpha = if alpha > 0.0 { alpha.min(1.0) } else { 1.0 };
+    let alpha = if vm.context_registers().is_set(alpha_register) {
+        vm.read_context(alpha_register).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let space = vm.read_host(if fill {
         HostRegister::FillColorSpace
     } else {
@@ -1256,10 +1262,12 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
 /// clip scopes, isolated/gray groups, soft-masked path/image/shading marks
-/// (with path/image mask cells), and fill/stroke shading and tiling patterns
-/// are converted; text and unsupported nested cell commands are rejected with
-/// an error so callers keep the legacy path for those pages until the
-/// remaining output slices land.
+/// (with path/image mask cells), fill/stroke shading and tiling patterns,
+/// and ShowText/ShowTextWide glyphs (embedded font programs, substitute
+/// fallback for unembedded metrics, render modes, wide matrices and text
+/// clips) are converted; unregistered text fonts and unsupported nested cell
+/// commands are rejected with an error so callers keep the legacy path for
+/// those pages until the remaining output slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -1281,6 +1289,8 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
         Option<PatternSelection>,
         Option<PatternSelection>,
     )> = Vec::new();
+    let mut text = TextOutput::new();
+    let mut pending_text_matrix: Option<(f64, f64, f64, f64, f64, f64)> = None;
     let mut steps = 0u64;
     loop {
         let outcome = vm.step().map_err(page_output_error)?;
@@ -1294,6 +1304,15 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 continue;
             };
             let args = command.args;
+            text.refresh_render_mode(&vm);
+            if !matches!(
+                opcode,
+                HostCommandOpcode::ShowText
+                    | HostCommandOpcode::ShowTextWide
+                    | HostCommandOpcode::SetTextMatrix
+            ) {
+                text.flush_clip(&mut frames);
+            }
             match opcode {
                 HostCommandOpcode::MoveTo => {
                     raw.push(RawSegment::Move(f64::from(args[0]), f64::from(args[1])))
@@ -1593,8 +1612,85 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     stroke_shading = None;
                     stroke_pattern = None;
                 }
-                HostCommandOpcode::ShowText | HostCommandOpcode::ShowTextWide => {
-                    return Err(display_list_unsupported(opcode));
+                HostCommandOpcode::SetTextMatrix => {
+                    pending_text_matrix = Some((
+                        f64::from(args[0]),
+                        f64::from(args[1]),
+                        f64::from(args[2]),
+                        f64::from(args[3]),
+                        f64::from(args[4]),
+                        f64::from(args[5]),
+                    ));
+                }
+                HostCommandOpcode::ShowText => {
+                    let font_id = args[0].max(0.0).trunc() as u32;
+                    let code = args[7].max(0.0).trunc() as u32;
+                    let linear = (
+                        f64::from(args[1]),
+                        f64::from(args[2]),
+                        f64::from(args[3]),
+                        f64::from(args[4]),
+                    );
+                    let paint = (f64::from(args[5]), f64::from(args[6]));
+                    let selections = TextPaintSelections::new(
+                        fill_shading,
+                        stroke_shading,
+                        fill_pattern,
+                        stroke_pattern,
+                    );
+                    let mut sink = TextSink::new(
+                        &mut frames,
+                        &mut list,
+                        active_soft_mask,
+                        &mut soft_mask_cache,
+                    );
+                    text.emit_glyph(
+                        &vm,
+                        &mut sink,
+                        selections,
+                        font_id,
+                        code,
+                        linear,
+                        paint,
+                        context_matrix(&vm),
+                    )?;
+                }
+                HostCommandOpcode::ShowTextWide => {
+                    let font_id = args[0].max(0.0).trunc() as u32;
+                    let code =
+                        ((args[1].max(0.0).trunc() as u32) << 16) | args[2].max(0.0).trunc() as u32;
+                    let (a, b, c, d, e, f) = pending_text_matrix.take().unwrap_or_else(|| {
+                        (
+                            f64::from(vm.read_host(HostRegister::TextMatrixA)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixB)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixC)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixD)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixE)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixF)),
+                        )
+                    });
+                    let selections = TextPaintSelections::new(
+                        fill_shading,
+                        stroke_shading,
+                        fill_pattern,
+                        stroke_pattern,
+                    );
+                    let mut sink = TextSink::new(
+                        &mut frames,
+                        &mut list,
+                        active_soft_mask,
+                        &mut soft_mask_cache,
+                    );
+                    text.emit_glyph(
+                        &vm,
+                        &mut sink,
+                        selections,
+                        font_id,
+                        code,
+                        (a, b, c, d),
+                        (e, f),
+                        context_matrix(&vm),
+                    )?;
                 }
                 _ => {}
             }
@@ -1604,6 +1700,8 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
             StepOutcome::Completed | StepOutcome::PageBoundary | StepOutcome::Breakpoint => break,
         }
     }
+    text.refresh_render_mode(&vm);
+    text.flush_clip(&mut frames);
     close_frames_to(&mut frames, &mut list, 0, &vm, &mut soft_mask_cache)?;
     Ok(list)
 }

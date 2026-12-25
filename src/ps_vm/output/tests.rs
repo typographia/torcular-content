@@ -1,5 +1,6 @@
 use super::*;
 use crate::ps_vm::{compile_program, parse_ps_program};
+use torcular_display::ClipPoint;
 use torcular_syntax::lopdf::{dictionary, Stream};
 
 #[test]
@@ -545,10 +546,23 @@ fn display_list_from_vm_content_converts_stroke_shading_patterns() {
 }
 
 #[test]
-fn display_list_from_vm_content_reports_unsupported_ops() {
+fn display_list_from_vm_content_rejects_text_without_registered_font() {
     let mut vm = Vm::<()>::default();
-    let mut metrics = FontMetrics::new_with_code_bytes(vec![0.0; 128], 0.5, 1);
-    metrics.widths[0x41] = 0.6;
+    let program = compile_program(
+        &parse_ps_program("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix (A) show")
+            .expect("parse"),
+    );
+    vm.push_compiled(program);
+    let content = PageContent::from_vm_minimal(&vm);
+    let error = display_list_from_page_content(&content).expect_err("missing font");
+    assert!(error.contains("ShowText"), "{error}");
+    assert!(error.contains("not registered"), "{error}");
+}
+
+#[test]
+fn display_list_from_vm_content_rejects_unsupported_font_program_format() {
+    let mut vm = Vm::<()>::default();
+    let metrics = FontMetrics::new(vec![0.5; 128], 0.5).with_font_program(9, vec![1, 2, 3]);
     vm.define_font(1, metrics);
     let program = compile_program(
         &parse_ps_program("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix (A) show")
@@ -556,18 +570,25 @@ fn display_list_from_vm_content_reports_unsupported_ops() {
     );
     vm.push_compiled(program);
     let content = PageContent::from_vm_minimal(&vm);
-    let error = display_list_from_page_content(&content).expect_err("text unsupported");
-    assert!(error.contains("ShowText"), "{error}");
+    let error = display_list_from_page_content(&content).expect_err("bad font format");
+    assert!(error.contains("program format"), "{error}");
 }
 
 fn simple_pdf(content: &[u8]) -> (torcular_syntax::Document, torcular_syntax::ObjectId) {
+    simple_pdf_with_font(content, "Helvetica")
+}
+
+fn simple_pdf_with_font(
+    content: &[u8],
+    base_font: &str,
+) -> (torcular_syntax::Document, torcular_syntax::ObjectId) {
     let mut document = torcular_syntax::Document::with_version("1.7");
     let pages_id = document.new_object_id();
     let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
     let font_id = document.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
+        "BaseFont" => base_font,
     });
     let page_id = document.add_object(dictionary! {
         "Type" => "Page",
@@ -889,4 +910,400 @@ fn display_list_from_pdf_vm_matches_legacy_for_raw_image() {
     assert_eq!(vm_bbox, legacy_bbox);
     assert_eq!(vm_matrix, legacy_matrix);
     assert_eq!(format!("{vm_image:?}"), format!("{legacy_image:?}"));
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_text() {
+    let (document, page_id) = simple_pdf(b"BT /F1 12 Tf 1 0 0 1 10 20 Tm (Hi) Tj ET");
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_eq!(
+        format!("{vm_list:?}"),
+        format!("{legacy_list:?}"),
+        "text display list differs"
+    );
+}
+
+fn assert_text_lists_close(vm_list: &DisplayList, legacy_list: &DisplayList) {
+    assert_eq!(vm_list.ops.len(), legacy_list.ops.len());
+    for (vm_op, legacy_op) in vm_list.ops.iter().zip(&legacy_list.ops) {
+        let (
+            DrawOp::GlyphPath {
+                outline: vm_outline,
+                bbox: vm_bbox,
+                fill: vm_fill,
+                blend: vm_blend,
+                glyph: vm_glyph,
+            },
+            DrawOp::GlyphPath {
+                outline: legacy_outline,
+                bbox: legacy_bbox,
+                fill: legacy_fill,
+                blend: legacy_blend,
+                glyph: legacy_glyph,
+            },
+        ) = (vm_op, legacy_op)
+        else {
+            panic!("expected glyph paths, got {vm_op:?} vs {legacy_op:?}");
+        };
+        assert_eq!(vm_fill, legacy_fill);
+        assert_eq!(vm_blend, legacy_blend);
+        assert_eq!(vm_outline.segments.len(), legacy_outline.segments.len());
+        let close = |left: i64, right: i64| (left - right).abs() <= 2;
+        assert!(close(vm_bbox.left, legacy_bbox.left));
+        assert!(close(vm_bbox.bottom, legacy_bbox.bottom));
+        assert!(close(vm_bbox.right, legacy_bbox.right));
+        assert!(close(vm_bbox.top, legacy_bbox.top));
+        assert!(close(vm_glyph.origin.x, legacy_glyph.origin.x));
+        assert!(close(vm_glyph.origin.y, legacy_glyph.origin.y));
+        assert!(close(vm_glyph.advance.x, legacy_glyph.advance.x));
+        assert!(close(vm_glyph.advance.y, legacy_glyph.advance.y));
+        assert!((vm_glyph.size - legacy_glyph.size).abs() < 1e-6);
+        for (vm_segment, legacy_segment) in vm_outline.segments.iter().zip(&legacy_outline.segments)
+        {
+            let (vm_points, legacy_points): (Vec<ClipPoint>, Vec<ClipPoint>) =
+                match (vm_segment, legacy_segment) {
+                    (PathSegment::MoveTo(vm), PathSegment::MoveTo(legacy)) => {
+                        (vec![*vm], vec![*legacy])
+                    }
+                    (PathSegment::LineTo(vm), PathSegment::LineTo(legacy)) => {
+                        (vec![*vm], vec![*legacy])
+                    }
+                    (
+                        PathSegment::CubicTo {
+                            control1: vc1,
+                            control2: vc2,
+                            to: vt,
+                        },
+                        PathSegment::CubicTo {
+                            control1: lc1,
+                            control2: lc2,
+                            to: lt,
+                        },
+                    ) => (vec![*vc1, *vc2, *vt], vec![*lc1, *lc2, *lt]),
+                    (PathSegment::Close, PathSegment::Close) => (Vec::new(), Vec::new()),
+                    other => panic!("segment kind differs: {other:?}"),
+                };
+            for (vm_point, legacy_point) in vm_points.iter().zip(&legacy_points) {
+                assert!((vm_point.x - legacy_point.x).abs() < 0.01);
+                assert!((vm_point.y - legacy_point.y).abs() < 0.01);
+            }
+        }
+    }
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_rotated_scaled_text() {
+    let (document, page_id) = simple_pdf(b"BT /F1 14 Tf 0.8 0.6 -0.6 0.8 20 30 Tm (Hi) Tj ET");
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_text_lists_close(&vm_list, &legacy_list);
+}
+
+fn embedded_font_pdf(content: &[u8]) -> (torcular_syntax::Document, torcular_syntax::ObjectId) {
+    let face = include_bytes!("../../../data/fonts/test/droid-fallback-subset.ttf").to_vec();
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let font_file_id = document.add_object(Stream::new(dictionary! {}, face));
+    let descriptor_id = document.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "DroidSans",
+        "Flags" => 32,
+        "FontBBox" => vec![(-200).into(), (-300).into(), 1200.into(), 1000.into()],
+        "ItalicAngle" => 0,
+        "Ascent" => 800,
+        "Descent" => -200,
+        "CapHeight" => 700,
+        "StemV" => 80,
+        "FontFile2" => font_file_id,
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "TrueType",
+        "BaseFont" => "DroidSans",
+        "FirstChar" => 0,
+        "LastChar" => 255,
+        "Widths" => vec![torcular_syntax::Object::Integer(500); 256],
+        "Encoding" => "WinAnsiEncoding",
+        "FontDescriptor" => descriptor_id,
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        torcular_syntax::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_embedded_font_text() {
+    let (document, page_id) = embedded_font_pdf(b"BT /F1 12 Tf 1 0 0 1 10 20 Tm (A) Tj ET");
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_eq!(
+        format!("{vm_list:?}"),
+        format!("{legacy_list:?}"),
+        "embedded font text display list differs"
+    );
+}
+
+#[test]
+fn display_list_from_vm_content_keeps_per_glyph_matrix_for_wide_text() {
+    let mut vm = Vm::<()>::default();
+    let metrics = FontMetrics::new(Vec::new(), 0.0)
+        .with_codespaces(vec![crate::ps_vm::CodespaceRange::new(
+            0x0100_0000,
+            0x01ff_ffff,
+            4,
+        )])
+        .with_width_overrides(vec![(0x0102_0304, 0.5), (0x0102_0305, 0.5)])
+        .with_text_map(vec![
+            (0x0102_0304, "A".to_string()),
+            (0x0102_0305, "B".to_string()),
+        ]);
+    vm.define_font(1, metrics);
+    let program = compile_program(
+        &parse_ps_program(
+            "1 setfontid 10 setfontsize 1 0 0 1 10 20 settextmatrix <0102030401020305> show",
+        )
+        .expect("parse"),
+    );
+    vm.push_compiled(program);
+    let content = PageContent::from_vm_minimal(&vm);
+    let list = display_list_from_page_content(&content).expect("display list");
+    assert_eq!(list.ops.len(), 2);
+    let DrawOp::GlyphPath { glyph: first, .. } = &list.ops[0] else {
+        panic!("expected first glyph path");
+    };
+    let DrawOp::GlyphPath { glyph: second, .. } = &list.ops[1] else {
+        panic!("expected second glyph path");
+    };
+    assert_eq!(first.origin, Point::new(10_000_000, 20_000_000));
+    assert_eq!(second.origin, Point::new(15_000_000, 20_000_000));
+    assert_eq!(first.advance, Point::new(5_000_000, 0));
+}
+
+#[test]
+fn display_list_from_vm_content_converts_text_render_modes_and_clip() {
+    let run = |source: &str| {
+        let mut vm = Vm::<()>::default();
+        let mut metrics = FontMetrics::new_with_code_bytes(vec![0.0; 128], 0.5, 1);
+        metrics.widths[0x41] = 0.6;
+        vm.define_font(1, metrics);
+        let program = compile_program(&parse_ps_program(source).expect("parse"));
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        display_list_from_page_content(&content).expect("display list")
+    };
+    let fill =
+        run("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix 0 settextrendermode (A) show");
+    assert!(matches!(fill.ops.as_slice(), [DrawOp::GlyphPath { .. }]));
+
+    let stroke =
+        run("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix 1 settextrendermode (A) show");
+    let DrawOp::Path {
+        fill: None,
+        stroke: Some(stroke),
+        width,
+        stroke_style,
+        ..
+    } = &stroke.ops[0]
+    else {
+        panic!("expected stroke path");
+    };
+    assert!((width - 1.0).abs() < 1e-6);
+    assert!(stroke_style.is_none());
+    assert_eq!(stroke.as_ref(), &[0.0, 0.0, 0.0, 1.0]);
+
+    let both =
+        run("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix 2 settextrendermode (A) show");
+    assert_eq!(both.ops.len(), 2);
+    assert!(matches!(
+        both.ops[0],
+        DrawOp::Path {
+            fill: Some(_),
+            stroke: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        both.ops[1],
+        DrawOp::Path {
+            fill: None,
+            stroke: Some(_),
+            ..
+        }
+    ));
+
+    let invisible =
+        run("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix 3 settextrendermode (A) show");
+    assert!(invisible.ops.is_empty());
+
+    let clipped =
+        run("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix 4 settextrendermode (A) show");
+    assert_eq!(clipped.ops.len(), 2);
+    assert!(matches!(clipped.ops[0], DrawOp::Path { fill: Some(_), .. }));
+    assert!(matches!(clipped.ops[1], DrawOp::Clip { .. }));
+
+    let unclipped = run("1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix 4 settextrendermode (A) show 0 settextrendermode");
+    assert_eq!(unclipped.ops.len(), 1);
+    assert!(matches!(
+        unclipped.ops[0],
+        DrawOp::Path { fill: Some(_), .. }
+    ));
+}
+
+#[test]
+fn display_list_from_vm_content_text_keeps_alpha_blend_and_nesting() {
+    let mut vm = Vm::<()>::default();
+    let mut metrics = FontMetrics::new_with_code_bytes(vec![0.0; 128], 0.5, 1);
+    metrics.widths[0x41] = 0.6;
+    vm.define_font(1, metrics);
+    vm.define_soft_mask(1, simple_mask_definition());
+    let program = compile_program(
+        &parse_ps_program(
+            "0 0 100 100 rect clip newpath 1 begingroup 1 0 0 setrgbcolor 0.5 setfillalpha 2 setblendmode 1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix (A) show endgroup 1 setsoftmask 1 setfontid 12 setfontsize 1 0 0 1 10 20 settextmatrix (A) show clearsoftmask",
+        )
+        .expect("parse"),
+    );
+    vm.push_compiled(program);
+    let content = PageContent::from_vm_minimal(&vm);
+    let list = display_list_from_page_content(&content).expect("display list");
+    let DrawOp::Clip { ops: clip_ops, .. } = &list.ops[0] else {
+        panic!("expected clip");
+    };
+    let DrawOp::Group { ops, .. } = &clip_ops[0] else {
+        panic!("expected group");
+    };
+    let DrawOp::GlyphPath { fill, blend, .. } = &ops[0] else {
+        panic!("expected glyph path");
+    };
+    let fill = fill.expect("fill");
+    assert!((fill[0] - 1.0).abs() < 1e-6);
+    assert!((fill[3] - 0.5).abs() < 1e-6);
+    assert_eq!(*blend, BlendMode::Screen);
+    let DrawOp::SoftMask { ops, .. } = &clip_ops[1] else {
+        panic!("expected soft mask");
+    };
+    assert!(matches!(ops.as_slice(), [DrawOp::GlyphPath { .. }]));
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_times_text() {
+    let (document, page_id) =
+        simple_pdf_with_font(b"BT /F1 12 Tf 1 0 0 1 10 20 Tm (Hi) Tj ET", "Times-Roman");
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_text_lists_close(&vm_list, &legacy_list);
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_text_render_modes() {
+    let cases: [&[u8]; 4] = [
+        b"BT /F1 12 Tf 1 Tr 1 0 0 1 10 20 Tm (Hi) Tj ET",
+        b"BT /F1 12 Tf 2 Tr 1 0 0 1 10 20 Tm (Hi) Tj ET",
+        b"BT /F1 12 Tf 4 Tr 1 0 0 1 10 20 Tm (Hi) Tj ET",
+        b"BT /F1 12 Tf 4 Tr 1 0 0 1 10 20 Tm (Hi) Tj 0 Tr ET",
+    ];
+    for (index, source) in cases.iter().enumerate() {
+        let (document, page_id) = simple_pdf(*source);
+        let content = crate::ps_vm::pdf_page_content(
+            &document,
+            page_id,
+            crate::ps_vm::ContextRegisters::default(),
+            crate::ps_vm::VmMode::PostScript,
+        )
+        .expect("pdf page content");
+        let vm_list = display_list_from_page_content(&content).expect("vm display list");
+        let mut legacy = crate::Interpreter::for_page_with_search(
+            &document,
+            page_id,
+            1,
+            PageBox::default(),
+            &crate::FontSearch::default(),
+        );
+        legacy.run_page(&document, page_id).expect("legacy page");
+        let (_, legacy_list) = legacy.finish_page();
+        assert_eq!(
+            format!("{vm_list:?}"),
+            format!("{legacy_list:?}"),
+            "text render mode case {index} differs"
+        );
+    }
 }
