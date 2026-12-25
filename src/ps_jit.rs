@@ -795,16 +795,7 @@ pub fn compile_ir_with_compile_options_and_fonts(
     let uses_show = program_uses_show(program);
     let uses_setfont = program_uses_setfont(program);
     let baked = if uses_show || uses_setfont {
-        if fonts.is_empty() {
-            if uses_show {
-                return Err(Error::Unsupported(
-                    "operator \"show\" requires baked font metrics".to_string(),
-                ));
-            }
-            Vec::new()
-        } else {
-            bake_fonts(fonts)?
-        }
+        bake_fonts(fonts)?
     } else {
         Vec::new()
     };
@@ -4065,12 +4056,6 @@ impl<'a> Compiler<'a> {
         match operand {
             Slot::Number(Some(value)) => {
                 let id = value.max(0.0).trunc();
-                let font_id = id as u32;
-                if !self.fonts.iter().any(|font| font.id == font_id) {
-                    return Err(Error::Unsupported(format!(
-                        "setfont references unbaked font {font_id}"
-                    )));
-                }
                 self.pop_runtime();
                 self.emit_store_host_const(HostRegister::TextFont, id);
                 self.emit_mark_text_present(host_text_bit(HostRegister::TextFont));
@@ -4084,11 +4069,7 @@ impl<'a> Compiler<'a> {
                 Some(DictField::KnownNumber(font_value)) => {
                     let id = font_value.max(0.0).trunc();
                     let font_id = id as u32;
-                    let Some(index) = self.fonts.iter().position(|font| font.id == font_id) else {
-                        return Err(Error::Unsupported(format!(
-                            "setfont references unbaked font {font_id}"
-                        )));
-                    };
+                    let index = self.fonts.iter().position(|font| font.id == font_id);
                     let code_field = match (&spec.code_bytes, &spec.code_length) {
                         (Some(DictField::Dynamic), _) | (None, Some(DictField::Dynamic)) => {
                             Some(DictField::Dynamic)
@@ -4107,10 +4088,12 @@ impl<'a> Compiler<'a> {
                     match code_field {
                         Some(DictField::KnownNumber(raw)) => {
                             let code_bytes = raw.max(0.0).trunc() as u8;
-                            if matches!(code_bytes, 1 | 2) {
-                                let global = FONT_CODE_GLOBAL_BASE + index as u32;
-                                self.body.push(Instruction::I32Const(i32::from(code_bytes)));
-                                self.body.push(Instruction::GlobalSet(global));
+                            if let Some(index) = index {
+                                if matches!(code_bytes, 1 | 2) {
+                                    let global = FONT_CODE_GLOBAL_BASE + index as u32;
+                                    self.body.push(Instruction::I32Const(i32::from(code_bytes)));
+                                    self.body.push(Instruction::GlobalSet(global));
+                                }
                             }
                             Ok(())
                         }
