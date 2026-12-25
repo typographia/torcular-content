@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use torcular_display::{
-    BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter as DisplayImageFilter,
-    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
+    BlendMode, ClipStroke, DisplayList, DrawOp, ImageColorSpace, ImageData,
+    ImageFilter as DisplayImageFilter, PathSegment, ShadingData, ShadingKind, StrokeCap,
+    StrokeJoin, StrokeStyle, TilingPatternData,
 };
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
@@ -1014,12 +1015,10 @@ fn shading_selection(args: &[f32; 8]) -> ShadingSelection {
     }
 }
 
-fn selected_shading_op(
+fn selected_shading_mark(
     vm: &Vm<()>,
     selection: ShadingSelection,
     bbox: Rect,
-    even_odd: bool,
-    segments: Vec<PathSegment>,
     fill: bool,
 ) -> Result<DrawOp, String> {
     let shading = vm
@@ -1031,13 +1030,24 @@ fn selected_shading_op(
         _ => bbox,
     };
     let alpha = paint_color(vm, fill)[3];
-    let shading_op = DrawOp::Shading {
+    Ok(DrawOp::Shading {
         bbox: shading_bbox,
         shading: Arc::new(data),
         alpha,
         flip_y: selection.matrix.d < 0.0,
         blend: blend_mode(vm),
-    };
+    })
+}
+
+fn selected_shading_op(
+    vm: &Vm<()>,
+    selection: ShadingSelection,
+    bbox: Rect,
+    even_odd: bool,
+    segments: Vec<PathSegment>,
+    fill: bool,
+) -> Result<DrawOp, String> {
+    let shading_op = selected_shading_mark(vm, selection, bbox, fill)?;
     Ok(DrawOp::Clip {
         bbox,
         segments: segments.into(),
@@ -1067,12 +1077,11 @@ fn pattern_selection(args: &[f32; 8]) -> PatternSelection {
     }
 }
 
-fn tiling_pattern_op(
+fn tiling_pattern_mark(
     vm: &Vm<()>,
     selection: PatternSelection,
     bbox: Rect,
-    segments: Vec<PathSegment>,
-    even_odd: bool,
+    fill: bool,
 ) -> Result<DrawOp, String> {
     let pattern = vm
         .pattern_spec(selection.id)
@@ -1097,14 +1106,24 @@ fn tiling_pattern_op(
         y_step: pattern.y_step,
         colored: pattern.colored,
     });
-    let fill = paint_color(vm, true);
-    let op = DrawOp::TilingPattern {
+    let color = paint_color(vm, fill);
+    Ok(DrawOp::TilingPattern {
         bbox,
         pattern: pattern_data,
-        tint: (!pattern.colored).then(|| [fill[0], fill[1], fill[2], 1.0]),
-        alpha: fill[3].clamp(0.0, 1.0),
+        tint: (!pattern.colored).then(|| [color[0], color[1], color[2], 1.0]),
+        alpha: color[3].clamp(0.0, 1.0),
         blend: blend_mode(vm),
-    };
+    })
+}
+
+fn tiling_pattern_op(
+    vm: &Vm<()>,
+    selection: PatternSelection,
+    bbox: Rect,
+    segments: Vec<PathSegment>,
+    even_odd: bool,
+) -> Result<DrawOp, String> {
+    let op = tiling_pattern_mark(vm, selection, bbox, true)?;
     Ok(DrawOp::Clip {
         bbox,
         segments: segments.into(),
@@ -1112,6 +1131,34 @@ fn tiling_pattern_op(
         stroke: None,
         ops: vec![op],
     })
+}
+
+fn stroke_pattern_clip(
+    vm: &Vm<()>,
+    mark: DrawOp,
+    bbox: Rect,
+    segments: Vec<PathSegment>,
+    even_odd: bool,
+) -> DrawOp {
+    let style = stroke_style(vm);
+    let width = stroke_width(vm);
+    let miter_limit = style
+        .as_ref()
+        .map_or(10.0, |style| style.miter_limit.max(1.0));
+    let half = crate::to_micro(f64::from(width) * f64::from(miter_limit) * 0.5);
+    let extent = Rect::new(
+        bbox.left.saturating_sub(half),
+        bbox.bottom.saturating_sub(half),
+        bbox.right.saturating_add(half),
+        bbox.top.saturating_add(half),
+    );
+    DrawOp::Clip {
+        bbox: extent,
+        segments: segments.into(),
+        even_odd,
+        stroke: Some(Arc::new(ClipStroke { width, style })),
+        ops: vec![mark],
+    }
 }
 
 fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
@@ -1168,10 +1215,10 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
 /// clip scopes, isolated/gray groups, soft-masked path/image/shading marks
-/// (with path/image mask cells), fill-shading patterns and fill tiling
-/// patterns are converted; text, stroke patterns and unsupported nested cell
-/// commands are rejected with an error so callers keep the legacy path for
-/// those pages until the remaining output slices land.
+/// (with path/image mask cells), and fill/stroke shading and tiling patterns
+/// are converted; text and unsupported nested cell commands are rejected with
+/// an error so callers keep the legacy path for those pages until the
+/// remaining output slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -1265,19 +1312,11 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         HostCommandOpcode::Eofill | HostCommandOpcode::EofillStroke
                     );
                     let bbox = segment_bbox(&segments);
-                    if stroke && stroke_shading.is_some() {
-                        return Err(display_list_unsupported(
-                            HostCommandOpcode::SetStrokeShading,
-                        ));
-                    }
-                    if stroke && stroke_pattern.is_some() {
-                        return Err(display_list_unsupported(
-                            HostCommandOpcode::SetStrokePattern,
-                        ));
-                    }
-                    let (path_fill, path_stroke) = if let Some(selection) = fill_shading {
-                        if fill {
-                            let shading_op = selected_shading_op(
+                    let mut pattern_fill = false;
+                    let mut pattern_stroke = false;
+                    if fill {
+                        if let Some(selection) = fill_shading {
+                            let op = selected_shading_op(
                                 &vm,
                                 selection,
                                 bbox,
@@ -1285,24 +1324,65 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                                 segments.clone(),
                                 true,
                             )?;
-                            push_output_op(&mut frames, &mut list, shading_op);
-                        }
-                        (false, stroke)
-                    } else if let Some(selection) = fill_pattern {
-                        if fill {
-                            let pattern_op = tiling_pattern_op(
+                            push_mark_op(
+                                &mut frames,
+                                &mut list,
+                                op,
+                                &vm,
+                                active_soft_mask,
+                                &mut soft_mask_cache,
+                            )?;
+                            pattern_fill = true;
+                        } else if let Some(selection) = fill_pattern {
+                            let op = tiling_pattern_op(
                                 &vm,
                                 selection,
                                 bbox,
                                 segments.clone(),
                                 even_odd,
                             )?;
-                            push_output_op(&mut frames, &mut list, pattern_op);
+                            push_mark_op(
+                                &mut frames,
+                                &mut list,
+                                op,
+                                &vm,
+                                active_soft_mask,
+                                &mut soft_mask_cache,
+                            )?;
+                            pattern_fill = true;
                         }
-                        (false, stroke)
-                    } else {
-                        (fill, stroke)
-                    };
+                    }
+                    if stroke {
+                        if let Some(selection) = stroke_shading {
+                            let mark = selected_shading_mark(&vm, selection, bbox, false)?;
+                            let op =
+                                stroke_pattern_clip(&vm, mark, bbox, segments.clone(), even_odd);
+                            push_mark_op(
+                                &mut frames,
+                                &mut list,
+                                op,
+                                &vm,
+                                active_soft_mask,
+                                &mut soft_mask_cache,
+                            )?;
+                            pattern_stroke = true;
+                        } else if let Some(selection) = stroke_pattern {
+                            let mark = tiling_pattern_mark(&vm, selection, bbox, false)?;
+                            let op =
+                                stroke_pattern_clip(&vm, mark, bbox, segments.clone(), even_odd);
+                            push_mark_op(
+                                &mut frames,
+                                &mut list,
+                                op,
+                                &vm,
+                                active_soft_mask,
+                                &mut soft_mask_cache,
+                            )?;
+                            pattern_stroke = true;
+                        }
+                    }
+                    let path_fill = fill && !pattern_fill;
+                    let path_stroke = stroke && !pattern_stroke;
                     if path_fill || path_stroke {
                         let op = DrawOp::Path {
                             segments,
@@ -1931,6 +2011,42 @@ mod tests {
             *bbox,
             Rect::new(10_000_000, 20_000_000, 12_000_000, 22_000_000)
         );
+    }
+
+    #[test]
+    fn display_list_from_vm_content_converts_stroke_shading_patterns() {
+        let mut vm = Vm::<()>::default();
+        vm.define_shading(
+            3,
+            VmShading {
+                kind: VmShadingKind::Axial {
+                    start: [0.0, 0.0],
+                    end: [10.0, 0.0],
+                },
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+            },
+        );
+        let program = compile_program(
+            &parse_ps_program(
+                "2 setlinewidth 3 1 0 0 1 0 0 setstrokeshading 0 0 10 10 rect stroke",
+            )
+            .expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Clip { stroke, ops, .. } = &list.ops[0] else {
+            panic!("expected stroke pattern clip");
+        };
+        let stroke = stroke.as_ref().expect("stroke band clip");
+        assert!((stroke.width - 2.0).abs() < 1e-6);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], DrawOp::Shading { .. }));
     }
 
     #[test]
