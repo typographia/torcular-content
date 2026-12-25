@@ -352,6 +352,16 @@ impl Interpreter {
         result
     }
 
+    /// Finishes the page for a raster-only consumer: the display list is
+    /// built, but line/run grouping for the translation-facing `LayoutPage`
+    /// is skipped.  A page render does not read the grouped layout, so this
+    /// avoids walking every glyph twice on text-heavy pages.
+    pub fn finish_display_list(mut self) -> DisplayList {
+        let mut display_list = self.take_display_list();
+        self.wrap_page_group(&mut display_list);
+        display_list
+    }
+
     pub fn finish_page(mut self) -> (LayoutPage, DisplayList) {
         if self.build_line_text {
             if self.flag_duplicates {
