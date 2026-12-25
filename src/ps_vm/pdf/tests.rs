@@ -1232,6 +1232,72 @@ fn pdf_font_encoding_differences_export_text_map_and_roundtrip() {
 }
 
 #[test]
+fn composite_font_tounicode_entries_reach_the_text_map() {
+    let to_unicode = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<0001> <03A9>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let cmap_id = document.add_object(Stream::new(dictionary! {}, to_unicode.to_vec()));
+    let descendant_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "TestCID",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => "Adobe",
+            "Ordering" => "Identity",
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+    });
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "TestCID",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![Object::Reference(descendant_id)],
+        "ToUnicode" => cmap_id,
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf <0001> Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("composite font page");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("font metrics");
+    assert_eq!(metrics.text_for_code(1), Some("\u{3A9}"));
+}
+
+#[test]
 fn pdf_vertical_cid_font_uses_vertical_advance() {
     let mut document = torcular_syntax::Document::with_version("1.7");
     let pages_id = document.new_object_id();

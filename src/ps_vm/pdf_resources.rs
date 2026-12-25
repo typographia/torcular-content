@@ -1223,6 +1223,19 @@ fn font_text_map(font: &crate::Font) -> Vec<(u32, String)> {
             entries.push((code, decoded));
         }
     }
+    if let Some(map) = &font.to_unicode {
+        for (code, _code_len, units) in map.entries(1024) {
+            let text = String::from_utf16_lossy(&units);
+            let identity = char::from_u32(code)
+                .map(|ch| ch.to_string())
+                .unwrap_or_default();
+            if text != identity {
+                entries.push((code, text));
+            }
+        }
+    }
+    entries.sort_by_key(|(code, _)| *code);
+    entries.dedup_by_key(|(code, _)| *code);
     entries
 }
 
