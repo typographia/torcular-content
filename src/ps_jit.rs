@@ -395,7 +395,7 @@ const MAX_FONT_CODE_ENTRIES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug)]
 struct WidthRun {
-    start: u16,
+    start: u32,
     end: u32,
     width_bits: u32,
 }
@@ -434,11 +434,6 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                     "font {id} has an unsupported codespace range"
                 )));
             }
-            if range.high > MAX_SHOW_TEXT_CODE {
-                return Err(Error::Unsupported(format!(
-                    "font {id} codespace exceeds the exact ShowText range"
-                )));
-            }
         }
         let default_bits = metrics.default_width.to_bits();
         let limit = metrics.widths.len().min(MAX_FONT_CODE_ENTRIES);
@@ -456,7 +451,7 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                 code += 1;
             }
             runs.push(WidthRun {
-                start: start as u16,
+                start: start as u32,
                 end: code as u32,
                 width_bits: bits,
             });
@@ -465,17 +460,17 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
             if (code as usize) < metrics.widths.len() {
                 continue;
             }
-            let Ok(start) = u16::try_from(code) else {
+            if code > i32::MAX as u32 {
                 return Err(Error::Unsupported(format!(
-                    "font {id} width override code {code} exceeds the baked table range"
+                    "font {id} width override code {code} exceeds the JIT code range"
                 )));
-            };
+            }
             let bits = width.to_bits();
             if bits == default_bits {
                 continue;
             }
             runs.push(WidthRun {
-                start,
+                start: code,
                 end: code + 1,
                 width_bits: bits,
             });
@@ -9388,7 +9383,7 @@ fn build_font_width_helper(fonts: &[BakedFont]) -> Hb {
         h.if_empty();
         for run in &font.runs {
             h.get(1);
-            h.i32c(i32::from(run.start));
+            h.i32c(run.start as i32);
             h.ge_s();
             h.get(1);
             h.i32c(run.end as i32);
@@ -9529,6 +9524,7 @@ fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     let presence = h.local(ValType::I32);
     let command_count = h.local(ValType::I32);
     let command_base = h.local(ValType::I32);
+    let second_base = h.local(ValType::I32);
     let font_command = h.local(ValType::F32);
     let size = h.local(ValType::F32);
     let scale = h.local(ValType::F32);
@@ -10024,6 +10020,88 @@ fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     h.set(paint_f);
     h.end();
 
+    h.get(code);
+    h.i32c(MAX_SHOW_TEXT_CODE as i32);
+    h.gt_s();
+    h.if_empty();
+    h.get(state);
+    h.load(STATE_COMMAND_COUNT_OFFSET);
+    h.set(command_count);
+    h.get(command_count);
+    h.i32c(2);
+    h.add();
+    h.i32c(JIT_HOST_COMMAND_CAPACITY as i32);
+    h.le_u();
+    h.if_empty();
+    h.get(state);
+    h.i32c(STATE_COMMAND_BASE_OFFSET as i32);
+    h.add();
+    h.get(command_count);
+    h.i32c(HOST_COMMAND_BYTES as i32);
+    h.mul();
+    h.add();
+    h.set(command_base);
+    h.get(command_base);
+    h.i32c((u32::from(HostCommandOpcode::SetTextMatrix as u16) | (8u32 << 16)) as i32);
+    h.store(0);
+    for (offset, local) in [
+        (4, matrix_a),
+        (8, matrix_b),
+        (12, matrix_c),
+        (16, matrix_d),
+        (20, paint_e),
+        (24, paint_f),
+    ] {
+        h.get(command_base);
+        h.get(local);
+        h.f32_store(offset);
+    }
+    for offset in [28, 32] {
+        h.get(command_base);
+        h.f32c(0.0);
+        h.f32_store(offset);
+    }
+    h.get(command_base);
+    h.i32c(HOST_COMMAND_BYTES as i32);
+    h.add();
+    h.set(second_base);
+    h.get(second_base);
+    h.i32c((u32::from(HostCommandOpcode::ShowTextWide as u16) | (8u32 << 16)) as i32);
+    h.store(0);
+    h.get(second_base);
+    h.get(font_command);
+    h.f32_store(4);
+    h.get(second_base);
+    h.get(code);
+    h.i32c(16);
+    h.shr_u();
+    h.i32c(0xffff);
+    h.and();
+    h.f32_convert_i32_u();
+    h.f32_store(8);
+    h.get(second_base);
+    h.get(code);
+    h.i32c(0xffff);
+    h.and();
+    h.f32_convert_i32_u();
+    h.f32_store(12);
+    for offset in [16, 20, 24, 28, 32] {
+        h.get(second_base);
+        h.f32c(0.0);
+        h.f32_store(offset);
+    }
+    h.get(state);
+    h.get(command_count);
+    h.i32c(2);
+    h.add();
+    h.store(STATE_COMMAND_COUNT_OFFSET);
+    h.else_();
+    h.i32c(EVAL_ERROR_COMMAND_QUEUE);
+    h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+    h.get(1);
+    h.return_();
+    h.end();
+    h.else_();
     h.get(state);
     h.load(STATE_COMMAND_COUNT_OFFSET);
     h.set(command_count);
@@ -10077,6 +10155,8 @@ fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
     h.get(1);
     h.return_();
+    h.end();
+
     h.end();
 
     h.get(vertical);
