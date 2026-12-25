@@ -701,6 +701,44 @@ fn non_device_dct_image_decodes_and_converts_indexed_palette() {
 }
 
 #[test]
+fn non_device_jpx_image_decodes_and_converts_devicen_tints() {
+    let jpx = include_bytes!("../../../../tests/fixtures/cmyk_magenta.jp2");
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "BitsPerComponent" => 8,
+                    "ColorSpace" => vec![
+                        Object::Name("DeviceN".into()),
+                        Object::Array(vec![
+                            Object::Name("Cyan".into()),
+                            Object::Name("Magenta".into()),
+                            Object::Name("Yellow".into()),
+                            Object::Name("Black".into()),
+                        ]),
+                        Object::Name("DeviceCMYK".into()),
+                    ],
+                    "Filter" => "JPXDecode",
+                },
+                jpx.to_vec(),
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!((spec.width, spec.height, spec.components), (1, 1, 4));
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(spec.data, vec![0, 255, 0, 0]);
+}
+
+#[test]
 fn smask_on_cmyk_and_resolved_gray_images_converts_to_rgba() {
     let (document, page_id) = page_document(
         |document| {

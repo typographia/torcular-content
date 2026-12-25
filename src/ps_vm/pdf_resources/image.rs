@@ -678,6 +678,55 @@ fn decode_dct_raw_samples(
     Ok(pixels)
 }
 
+fn decode_jpx_raw_samples(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    space: &PdfColorSpace,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let jpx = hayro_jpeg2000::Image::new(data, &settings)
+        .map_err(|error| format!("{context} JPX decode: {error}"))?;
+    if jpx.width() != width || jpx.height() != height {
+        return Err(format!(
+            "{context} JPX dimensions {}x{} do not match {}x{}",
+            jpx.width(),
+            jpx.height(),
+            width,
+            height
+        ));
+    }
+    if jpx.has_alpha() {
+        return Err(format!(
+            "{context} JPX alpha is not supported for a non-device colour space"
+        ));
+    }
+    let channels = jpx.color_space().num_channels() as usize;
+    if channels != space.components() {
+        return Err(format!(
+            "{context} JPX has {channels} components but its colour space needs {}",
+            space.components()
+        ));
+    }
+    let mut decoder = hayro_jpeg2000::DecoderContext::default();
+    let decoded = jpx
+        .decode(&mut decoder)
+        .map_err(|error| format!("{context} JPX decode: {error}"))?;
+    let pixels = decoded.data_u8();
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .ok_or_else(|| format!("{context} JPX dimensions overflow"))?;
+    if pixels.len() < expected {
+        return Err(format!(
+            "{context} JPX decoded {} bytes, expected {expected}",
+            pixels.len()
+        ));
+    }
+    Ok(pixels[..expected].to_vec())
+}
+
 fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
     let mut offset = 2usize;
     while offset + 4 <= data.len() {
@@ -889,8 +938,16 @@ pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageS
         return convert_raw_mask(width, height, &data, decode.as_deref(), context);
     }
     if filter != ImageFilter::Raw {
-        if filter == ImageFilter::Dct && device_components(&space).is_none() {
-            let samples = decode_dct_raw_samples(&data, width, height, &space, context)?;
+        if device_components(&space).is_none() {
+            let samples = match filter {
+                ImageFilter::Dct => decode_dct_raw_samples(&data, width, height, &space, context)?,
+                ImageFilter::Jpx => decode_jpx_raw_samples(&data, width, height, &space, context)?,
+                _ => {
+                    return Err(format!(
+                        "{context} with {filter:?} codec needs a device colour space"
+                    ))
+                }
+            };
             return decode_image_request(ImageDecodeRequest {
                 width,
                 height,
@@ -1242,7 +1299,7 @@ fn image_spec_result(
                 alpha,
             });
         }
-        if filter != ImageFilter::Dct {
+        if !matches!(filter, ImageFilter::Dct | ImageFilter::Jpx) {
             return Err(format!(
                 "pdf image with {filter:?} codec needs a device colour space"
             ));
@@ -1361,7 +1418,7 @@ pub fn inline_image_spec(
             .decompressed_before_image_filter()
             .map_err(|error| format!("pdf inline image decode: {error}"))?;
         if device_components(&space).is_none() {
-            if filter != ImageFilter::Dct {
+            if !matches!(filter, ImageFilter::Dct | ImageFilter::Jpx) {
                 return Err(
                     "pdf inline image with an image filter needs a device colour space".to_string(),
                 );

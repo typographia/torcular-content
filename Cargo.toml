@@ -52,6 +52,7 @@ torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = 
 encoding_rs = "0.8"
 indexmap = "2"
 jpeg-decoder = { version = "0.3", default-features = false }
+hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
 qrcodegen = "1.8"
 pdf417 = { git = "https://github.com/typographia/pdf417.git", rev = "d412693ee314812c73aee99e522448952ae68e68" }
 datamatrix = { git = "https://github.com/typographia/datamatrix.git", rev = "8654f2a22aaf708100baaca99fcdb7346058e9bf" }
