@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use torcular_display::{
     BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter as DisplayImageFilter,
-    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
+    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle, TilingPatternData,
 };
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
 use super::{
     ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, ImageAlphaKind, ImageFilter,
-    ImageSpec, PageContent, StepOutcome, Vm, VmShading, VmShadingKind, VmSoftMask, VmTileCommand,
-    VmTileStyle,
+    ImageSpec, PageContent, StepOutcome, Vm, VmPattern, VmShading, VmShadingKind, VmSoftMask,
+    VmTileCommand, VmTileStyle,
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
@@ -499,7 +499,11 @@ fn nested_image_missing(image_id: u32) -> String {
     format!("vm nested output image {image_id} is not registered")
 }
 
-fn convert_cell_commands(commands: &[VmTileCommand], vm: &Vm<()>) -> Result<DisplayList, String> {
+fn convert_cell_commands(
+    commands: &[VmTileCommand],
+    vm: &Vm<()>,
+    base: Option<crate::Matrix>,
+) -> Result<DisplayList, String> {
     let mut list = DisplayList::default();
     let mut raw: Vec<RawSegment> = Vec::new();
     for command in commands {
@@ -548,7 +552,11 @@ fn convert_cell_commands(commands: &[VmTileCommand], vm: &Vm<()>) -> Result<Disp
                 if raw.is_empty() {
                     continue;
                 }
-                let segments = transform_segments(&raw, tile_matrix(style.ctm));
+                let ctm = match base {
+                    Some(base) => tile_matrix(style.ctm).then(base),
+                    None => tile_matrix(style.ctm),
+                };
+                let segments = transform_segments(&raw, ctm);
                 raw.clear();
                 let fill = matches!(
                     opcode,
@@ -594,7 +602,18 @@ fn convert_cell_commands(commands: &[VmTileCommand], vm: &Vm<()>) -> Result<Disp
                     .image_spec(image_id)
                     .ok_or_else(|| nested_image_missing(image_id))?;
                 let image = Arc::new(image_data_from_spec(spec)?);
-                let matrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
+                let mut matrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
+                if let Some(base) = base {
+                    let combined = tile_matrix(matrix).then(base);
+                    matrix = [
+                        combined.a as f32,
+                        combined.b as f32,
+                        combined.c as f32,
+                        combined.d as f32,
+                        combined.e as f32,
+                        combined.f as f32,
+                    ];
+                }
                 let bbox = image_bbox(matrix);
                 let fill = tile_paint_color(style, true);
                 let tint = image.image_mask.then_some(fill);
@@ -610,6 +629,7 @@ fn convert_cell_commands(commands: &[VmTileCommand], vm: &Vm<()>) -> Result<Disp
                     blend: tile_blend_mode(style.blend_mode),
                 });
             }
+            HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => raw.clear(),
             _ => return Err(nested_cell_op_unsupported(opcode)),
         }
     }
@@ -626,7 +646,7 @@ fn soft_mask_op(
     let mask_list = if let Some((_, existing)) = cache.iter().find(|(id, _)| *id == mask_id) {
         Arc::clone(existing)
     } else {
-        let converted = Arc::new(convert_cell_commands(&mask.commands, vm)?);
+        let converted = Arc::new(convert_cell_commands(&mask.commands, vm, None)?);
         cache.push((mask_id, Arc::clone(&converted)));
         converted
     };
@@ -1027,6 +1047,73 @@ fn selected_shading_op(
     })
 }
 
+#[derive(Clone, Copy)]
+struct PatternSelection {
+    id: u32,
+    matrix: crate::Matrix,
+}
+
+fn pattern_selection(args: &[f32; 8]) -> PatternSelection {
+    PatternSelection {
+        id: args[0].max(0.0).trunc() as u32,
+        matrix: crate::Matrix::new(
+            f64::from(args[1]),
+            f64::from(args[2]),
+            f64::from(args[3]),
+            f64::from(args[4]),
+            f64::from(args[5]),
+            f64::from(args[6]),
+        ),
+    }
+}
+
+fn tiling_pattern_op(
+    vm: &Vm<()>,
+    selection: PatternSelection,
+    bbox: Rect,
+    segments: Vec<PathSegment>,
+    even_odd: bool,
+) -> Result<DrawOp, String> {
+    let pattern = vm
+        .pattern_spec(selection.id)
+        .ok_or_else(|| format!("vm display list pattern {} is not registered", selection.id))?;
+    let cell = Arc::new(convert_cell_commands(
+        &pattern.commands,
+        vm,
+        Some(selection.matrix),
+    )?);
+    let pattern_data = Arc::new(TilingPatternData {
+        cell,
+        matrix: [
+            selection.matrix.a as f32,
+            selection.matrix.b as f32,
+            selection.matrix.c as f32,
+            selection.matrix.d as f32,
+            selection.matrix.e as f32,
+            selection.matrix.f as f32,
+        ],
+        bbox: pattern.bbox,
+        x_step: pattern.x_step,
+        y_step: pattern.y_step,
+        colored: pattern.colored,
+    });
+    let fill = paint_color(vm, true);
+    let op = DrawOp::TilingPattern {
+        bbox,
+        pattern: pattern_data,
+        tint: (!pattern.colored).then(|| [fill[0], fill[1], fill[2], 1.0]),
+        alpha: fill[3].clamp(0.0, 1.0),
+        blend: blend_mode(vm),
+    };
+    Ok(DrawOp::Clip {
+        bbox,
+        segments: segments.into(),
+        even_odd,
+        stroke: None,
+        ops: vec![op],
+    })
+}
+
 fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
     let id = args[0].max(0.0).trunc() as u32;
     let shading = vm
@@ -1081,10 +1168,10 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
 /// clip scopes, isolated/gray groups, soft-masked path/image/shading marks
-/// (with path/image mask cells) and fill-shading pattern fills are converted;
-/// text, tiling/stroke-shading patterns and unsupported nested cell commands
-/// are rejected with an error so callers keep the legacy path for those pages
-/// until the remaining output slices land.
+/// (with path/image mask cells), fill-shading patterns and fill tiling
+/// patterns are converted; text, stroke patterns and unsupported nested cell
+/// commands are rejected with an error so callers keep the legacy path for
+/// those pages until the remaining output slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -1098,7 +1185,14 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
     let mut soft_mask_cache: Vec<(u32, Arc<DisplayList>)> = Vec::new();
     let mut fill_shading: Option<ShadingSelection> = None;
     let mut stroke_shading: Option<ShadingSelection> = None;
-    let mut shading_saves: Vec<(Option<ShadingSelection>, Option<ShadingSelection>)> = Vec::new();
+    let mut fill_pattern: Option<PatternSelection> = None;
+    let mut stroke_pattern: Option<PatternSelection> = None;
+    let mut shading_saves: Vec<(
+        Option<ShadingSelection>,
+        Option<ShadingSelection>,
+        Option<PatternSelection>,
+        Option<PatternSelection>,
+    )> = Vec::new();
     let mut steps = 0u64;
     loop {
         let outcome = vm.step().map_err(page_output_error)?;
@@ -1176,6 +1270,11 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                             HostCommandOpcode::SetStrokeShading,
                         ));
                     }
+                    if stroke && stroke_pattern.is_some() {
+                        return Err(display_list_unsupported(
+                            HostCommandOpcode::SetStrokePattern,
+                        ));
+                    }
                     let (path_fill, path_stroke) = if let Some(selection) = fill_shading {
                         if fill {
                             let shading_op = selected_shading_op(
@@ -1187,6 +1286,18 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                                 true,
                             )?;
                             push_output_op(&mut frames, &mut list, shading_op);
+                        }
+                        (false, stroke)
+                    } else if let Some(selection) = fill_pattern {
+                        if fill {
+                            let pattern_op = tiling_pattern_op(
+                                &vm,
+                                selection,
+                                bbox,
+                                segments.clone(),
+                                even_odd,
+                            )?;
+                            push_output_op(&mut frames, &mut list, pattern_op);
                         }
                         (false, stroke)
                     } else {
@@ -1260,15 +1371,22 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 }
                 HostCommandOpcode::SaveState => {
                     save_depths.push(frames.len());
-                    shading_saves.push((fill_shading, stroke_shading));
+                    shading_saves.push((
+                        fill_shading,
+                        stroke_shading,
+                        fill_pattern,
+                        stroke_pattern,
+                    ));
                 }
                 HostCommandOpcode::RestoreState => {
                     if let Some(depth) = save_depths.pop() {
                         close_frames_to(&mut frames, &mut list, depth)?;
                     }
-                    if let Some((fill, stroke)) = shading_saves.pop() {
+                    if let Some((fill, stroke, fill_pat, stroke_pat)) = shading_saves.pop() {
                         fill_shading = fill;
                         stroke_shading = stroke;
+                        fill_pattern = fill_pat;
+                        stroke_pattern = stroke_pat;
                     }
                 }
                 HostCommandOpcode::BeginGroup => {
@@ -1287,16 +1405,29 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 }
                 HostCommandOpcode::SetFillShading => {
                     fill_shading = Some(shading_selection(&args));
+                    fill_pattern = None;
                 }
                 HostCommandOpcode::SetStrokeShading => {
                     stroke_shading = Some(shading_selection(&args));
+                    stroke_pattern = None;
                 }
-                HostCommandOpcode::SetFillColor => fill_shading = None,
-                HostCommandOpcode::SetStrokeColor => stroke_shading = None,
-                HostCommandOpcode::ShowText
-                | HostCommandOpcode::ShowTextWide
-                | HostCommandOpcode::SetFillPattern
-                | HostCommandOpcode::SetStrokePattern => {
+                HostCommandOpcode::SetFillPattern => {
+                    fill_pattern = Some(pattern_selection(&args));
+                    fill_shading = None;
+                }
+                HostCommandOpcode::SetStrokePattern => {
+                    stroke_pattern = Some(pattern_selection(&args));
+                    stroke_shading = None;
+                }
+                HostCommandOpcode::SetFillColor => {
+                    fill_shading = None;
+                    fill_pattern = None;
+                }
+                HostCommandOpcode::SetStrokeColor => {
+                    stroke_shading = None;
+                    stroke_pattern = None;
+                }
+                HostCommandOpcode::ShowText | HostCommandOpcode::ShowTextWide => {
                     return Err(display_list_unsupported(opcode));
                 }
                 _ => {}
@@ -1723,6 +1854,83 @@ mod tests {
             panic!("expected shading child");
         };
         assert!(matches!(shading.kind, ShadingKind::Axial { .. }));
+    }
+
+    #[test]
+    fn display_list_from_vm_content_converts_tiling_pattern_fills() {
+        let mut vm = Vm::<()>::default();
+        let style = VmTileStyle {
+            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            fill: [0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            stroke: [0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            line_width: 1.0,
+            miter_limit: 10.0,
+            line_cap: 0.0,
+            line_join: 0.0,
+            dash_phase: 0.0,
+            dash_count: 0,
+            dash: [0.0; 8],
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            blend_mode: 0.0,
+            text: [
+                0.0, 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            ],
+        };
+        vm.define_pattern(
+            4,
+            VmPattern {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                bbox: [0.0, 0.0, 2.0, 2.0],
+                x_step: 2.0,
+                y_step: 2.0,
+                colored: true,
+                commands: vec![
+                    VmTileCommand {
+                        opcode: HostCommandOpcode::Rect as u16,
+                        args: [0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+                        style: None,
+                    },
+                    VmTileCommand {
+                        opcode: HostCommandOpcode::Fill as u16,
+                        args: [0.0; 8],
+                        style: Some(style),
+                    },
+                ],
+            },
+        );
+        let program = compile_program(
+            &parse_ps_program("4 1 0 0 1 10 20 setfillpattern 0 0 5 5 rect fill").expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Clip { ops, bbox, .. } = &list.ops[0] else {
+            panic!("expected tiling pattern clip op");
+        };
+        assert_eq!(*bbox, Rect::new(0, 0, 5_000_000, 5_000_000));
+        assert_eq!(ops.len(), 1);
+        let DrawOp::TilingPattern {
+            pattern,
+            tint,
+            alpha,
+            ..
+        } = &ops[0]
+        else {
+            panic!("expected tiling pattern child");
+        };
+        assert!(pattern.colored);
+        assert!(tint.is_none());
+        assert!((alpha - 1.0).abs() < 1e-6);
+        assert_eq!(pattern.cell.ops.len(), 1);
+        let DrawOp::Path { bbox, .. } = &pattern.cell.ops[0] else {
+            panic!("expected cell path");
+        };
+        assert_eq!(
+            *bbox,
+            Rect::new(10_000_000, 20_000_000, 12_000_000, 22_000_000)
+        );
     }
 
     #[test]
