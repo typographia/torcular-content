@@ -22,16 +22,18 @@ use super::annotations::{
     page_rotation, transform_annotation_bbox,
 };
 use super::{
-    CodespaceRange, FontMetrics, ImageFilter, ImageSpec, VmShading, VmShadingKind,
+    CodespaceRange, FontMetrics, FontProgram, ImageFilter, ImageSpec, VmShading, VmShadingKind,
     SHADING_RASTER_MAX_PIXELS,
 };
 
 mod annotations;
+mod fonts;
 mod geometry;
 mod image;
 mod soft_mask;
 mod tiling;
 use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
+use fonts::attach_font_metadata;
 pub(crate) use geometry::{bbox_from_stream, matrix_from_stream, stream_for};
 use image::image_spec;
 pub(crate) use image::{
@@ -1188,57 +1190,6 @@ fn build_page_resources_core(
     Ok((maps, builder.fonts, builder.images, annotations))
 }
 
-/// Collects sparse source-code → decoded text overrides where the PDF font's
-/// ToUnicode/encoding differs from the renderer's default shape decoding.
-fn font_text_map(font: &crate::Font) -> Vec<(u32, String)> {
-    let mut codes = Vec::new();
-    if font.composite {
-        if let Some(cmap) = &font.embedded_cmap {
-            codes.extend(cmap.mapped_codes());
-        }
-        if let Some(map) = &font.cid_from_code {
-            codes.extend(map.keys().copied());
-        }
-        if font.identity_encoding {
-            codes.extend(font.cid_widths.keys().copied());
-            codes.extend(font.vertical_widths.keys().copied());
-        }
-    } else {
-        codes.extend(0u32..=255);
-    }
-    codes.sort_unstable();
-    codes.dedup();
-    let code_len = if font.composite {
-        font.code_len.max(1)
-    } else {
-        1
-    };
-    let mut entries = Vec::new();
-    for code in codes {
-        let decoded = font.decode(code, code_len);
-        let identity = char::from_u32(code)
-            .map(|ch| ch.to_string())
-            .unwrap_or_default();
-        if decoded != identity {
-            entries.push((code, decoded));
-        }
-    }
-    if let Some(map) = &font.to_unicode {
-        for (code, _code_len, units) in map.entries(1024) {
-            let text = String::from_utf16_lossy(&units);
-            let identity = char::from_u32(code)
-                .map(|ch| ch.to_string())
-                .unwrap_or_default();
-            if text != identity {
-                entries.push((code, text));
-            }
-        }
-    }
-    entries.sort_by_key(|(code, _)| *code);
-    entries.dedup_by_key(|(code, _)| *code);
-    entries
-}
-
 pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
     let vertical = font.vertical && font.composite;
     // Shift-JIS/GBK-style CMaps use mixed one/two-byte source codes; fixed
@@ -1281,7 +1232,7 @@ pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
         if codespaces.iter().any(|range| range.high > 0xffff) {
             let mut metrics =
                 font_metrics_sparse_codespaces(font, codespaces, vertical, code_bytes);
-            metrics.text_map = font_text_map(font);
+            let metrics = attach_font_metadata(font, metrics);
             return metrics;
         }
         let max_high = codespaces.iter().map(|range| range.high).max().unwrap_or(0);
@@ -1315,7 +1266,7 @@ pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
                     .unwrap_or(font.default_width),
             );
         }
-        return metrics.with_text_map(font_text_map(font));
+        return attach_font_metadata(font, metrics);
     }
 
     let count = if code_bytes >= 2 { 65536 } else { 256 };
@@ -1349,7 +1300,7 @@ pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
         };
         populate_dense_vertical_metrics(&mut metrics, font, count, fallback);
     }
-    metrics.with_text_map(font_text_map(font))
+    attach_font_metadata(font, metrics)
 }
 
 fn populate_dense_vertical_metrics(

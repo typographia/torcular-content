@@ -1968,6 +1968,10 @@ impl<G: Clone> VmCheckpoint<G> {
                             .iter()
                             .map(|(_, text)| 8 + text.len())
                             .sum::<usize>()
+                        + metrics
+                            .font_program
+                            .as_ref()
+                            .map_or(0, |program| 16 + program.data.len())
                 })
                 .sum::<usize>()
             + self
@@ -2163,6 +2167,13 @@ impl CodespaceRange {
 /// holds sparse codes outside it.  Vertical origins are explicit text-space
 /// `(x, y)` at font size 1 in `vertical_origins`; other codes fall back to
 /// `(horizontal_width(code) / 2, default_vertical_origin_y)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontProgram {
+    /// 1 TrueType, 2 OpenType, 3 Type 1, 4 CFF.
+    pub format: u8,
+    pub data: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FontMetrics {
     pub widths: Vec<f32>,
@@ -2178,6 +2189,7 @@ pub struct FontMetrics {
     /// Sparse per-code text overrides (source code → decoded text) collected
     /// from the PDF font's encoding/ToUnicode tables for host text painting.
     pub text_map: Vec<(u32, String)>,
+    pub font_program: Option<FontProgram>,
 }
 
 impl FontMetrics {
@@ -2264,6 +2276,12 @@ impl FontMetrics {
     }
 
     #[must_use]
+    pub fn with_font_program(mut self, format: u8, data: Vec<u8>) -> Self {
+        self.font_program = Some(FontProgram { format, data });
+        self
+    }
+
+    #[must_use]
     pub fn text_for_code(&self, code: u32) -> Option<&str> {
         self.text_map
             .binary_search_by_key(&code, |(candidate, _)| *candidate)
@@ -2290,7 +2308,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v17/v14/v16 layouts.
+    /// width table in the current v18/v15/v17 layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -7660,7 +7678,7 @@ pub(crate) fn get_soft_mask(reader: &mut CpReader<'_>) -> Result<VmSoftMask, Che
 }
 
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v17, PSPS v14 and PSPC v16.
+/// in PSVC v18, PSPS v15 and PSPC v17.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -7690,6 +7708,14 @@ fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<()
     for (code, text) in &metrics.text_map {
         put_var_u32(out, *code);
         put_bytes(out, text.as_bytes())?;
+    }
+    match &metrics.font_program {
+        Some(program) => {
+            out.push(1);
+            out.push(program.format);
+            put_bytes(out, &program.data)?;
+        }
+        None => out.push(0),
     }
     Ok(())
 }
@@ -7782,6 +7808,19 @@ fn get_font_metrics_extra(
     metrics.default_horizontal_width = default_horizontal_width;
     metrics.horizontal_width_overrides = horizontal_width_overrides;
     metrics.text_map = text_map;
+    metrics.font_program = match reader.u8()? {
+        0 => None,
+        1 => {
+            let format = reader.u8()?;
+            let data = reader.bytes()?;
+            Some(FontProgram { format, data })
+        }
+        _ => {
+            return Err(CheckpointError(
+                "font metric program tag is invalid".to_string(),
+            ))
+        }
+    };
     Ok(())
 }
 
@@ -7916,9 +7955,9 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v17 adds fill+stroke and transparency-group commands alongside the
-/// soft-mask tables, with per-font text maps.
-const CHECKPOINT_VERSION: u32 = 17;
+/// PSVC v18 adds fill+stroke and transparency-group commands alongside the
+/// soft-mask tables, with per-font text maps and embedded font programs.
+const CHECKPOINT_VERSION: u32 = 18;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -9369,7 +9408,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 14);
+        assert_eq!(snapshot.as_bytes()[4], 15);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -9379,7 +9418,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 16);
+        assert_eq!(encoded[4], 17);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -9538,7 +9577,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 14);
+        assert_eq!(snapshot.as_bytes()[4], 15);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -9550,7 +9589,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 16);
+        assert_eq!(encoded[4], 17);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();
@@ -9562,13 +9601,13 @@ mod tests {
         assert_eq!(content_vm.shading_spec(3), Some(&raster));
 
         let mut old_checkpoint = checkpoint_bytes.clone();
-        old_checkpoint[4..8].copy_from_slice(&16u32.to_le_bytes());
+        old_checkpoint[4..8].copy_from_slice(&17u32.to_le_bytes());
         assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
         let mut old_snapshot = snapshot.as_bytes().to_vec();
-        old_snapshot[4] = 13;
+        old_snapshot[4] = 14;
         assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
         let mut old_content = encoded.clone();
-        old_content[4] = 15;
+        old_content[4] = 16;
         assert!(PageContent::decode(&old_content).is_err());
     }
 
