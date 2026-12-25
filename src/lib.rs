@@ -63,7 +63,7 @@ pub mod xfa_pdf417;
 pub use actions::{document_actions, DocumentActions, PageActions};
 pub use annotations::{document_annotations, Annotation};
 pub use attachments::{document_attachments, Attachment};
-pub use font::{Font, TextPiece};
+pub use font::{clear_legacy_font_cache, Font, TextPiece};
 mod errors;
 pub mod ocsp;
 pub mod pubsec;

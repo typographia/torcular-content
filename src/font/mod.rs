@@ -178,6 +178,8 @@ pub struct Font {
     /// Parsed bare CFF or Type1 program, used when skrifa cannot load it.
     pub parsed_cff: Option<Arc<CffFont>>,
     pub parsed_type1: Option<Arc<Type1Font>>,
+    pub(crate) lazy_cff: OnceLock<Option<Arc<CffFont>>>,
+    pub(crate) lazy_type1: OnceLock<Option<Arc<Type1Font>>>,
     /// Type3 glyph programs and their code → glyph-name encoding.
     pub type3: bool,
     pub type3_encoding: Vec<String>,
@@ -271,6 +273,8 @@ impl Default for Font {
             type1_data: None,
             parsed_cff: None,
             parsed_type1: None,
+            lazy_cff: OnceLock::new(),
+            lazy_type1: OnceLock::new(),
             type3: false,
             type3_encoding: Vec::new(),
             type3_charprocs: BTreeMap::new(),

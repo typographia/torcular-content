@@ -10,7 +10,7 @@ impl Font {
     /// to the subset codes, and subset charsets spell glyphs uniXXXX often
     /// enough that the ToUnicode text is tried as well.
     pub(crate) fn cff_glyph_index(&self, code: u32, code_len: u8) -> Option<u32> {
-        let font = self.parsed_cff.as_ref()?;
+        let font = self.cff_program()?;
         let cid = self.cid(code) as usize;
         let gid = if font.is_cid {
             font.cid_to_gid.get(cid).copied()
@@ -58,7 +58,7 @@ impl Font {
             // An sfnt-wrapped CID-keyed CFF selects through its charset
             // position, not CID as GID (ISO 32000-2 9.7.4.2; pdfium
             // cpdf_cidfont.cpp:806-815).
-            if let Some(cff) = &self.parsed_cff {
+            if let Some(cff) = self.cff_program() {
                 if cff.is_cid {
                     if let Some(gid) = cff.cid_to_gid.get(cid as usize) {
                         return Some(u32::from(*gid));

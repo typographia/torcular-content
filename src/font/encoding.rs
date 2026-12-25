@@ -87,7 +87,7 @@ impl Font {
         if dict.get(b"Encoding").is_ok() {
             return;
         }
-        if let Some(font) = &self.parsed_type1 {
+        if let Some(font) = self.type1_program_arc() {
             for (code, name) in font.encoding.iter().enumerate() {
                 if name.is_empty() {
                     continue;
@@ -106,7 +106,7 @@ impl Font {
             }
             return;
         }
-        if let Some(font) = &self.parsed_cff {
+        if let Some(font) = self.cff_program_arc() {
             if font.is_cid {
                 return;
             }
@@ -138,7 +138,7 @@ impl Font {
     /// resolves apply — pdf.js skips unmappable names here — and the overlay
     /// overwrites the base-encoding text, matching `CharCodeMap.amend`.
     pub(crate) fn overlay_type1_builtin_encoding(&mut self, named_codes: &[bool; 256]) {
-        if let Some(font) = &self.parsed_type1 {
+        if let Some(font) = self.type1_program_arc() {
             for (code, name) in font.encoding.iter().enumerate() {
                 if named_codes[code] || name.is_empty() {
                     continue;
@@ -149,7 +149,7 @@ impl Font {
             }
             return;
         }
-        if let Some(font) = &self.parsed_cff {
+        if let Some(font) = self.cff_program_arc() {
             if font.is_cid {
                 return;
             }
@@ -259,7 +259,6 @@ impl Font {
         {
             self.read_descriptor(doc, descriptor);
         }
-        self.parse_legacy_program();
     }
 
     pub(crate) fn read_encoding(&mut self, doc: &Document, dict: &Dictionary) {

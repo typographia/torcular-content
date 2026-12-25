@@ -134,10 +134,6 @@ impl Font {
         {
             font.read_descriptor(doc, descriptor);
         }
-        // Parse the embedded Type1/CFF program before the encoding so
-        // read_encoding's built-in-encoding overlay (pdf.js
-        // adjustType1ToUnicode) can consult the parsed program.
-        font.parse_legacy_program();
         font.read_encoding(doc, dict);
         font.win_ansi = uses_win_ansi(doc, dict);
 

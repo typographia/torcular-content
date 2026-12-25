@@ -109,7 +109,7 @@ impl Font {
     }
 
     pub(crate) fn stet_outline_to(&self, code: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
-        if let Some(font) = &self.parsed_type1 {
+        if let Some(font) = self.type1_program() {
             let name = self
                 .simple_glyph_names
                 .get(code as usize)
@@ -138,7 +138,7 @@ impl Font {
             );
             return true;
         }
-        if let Some(font) = &self.parsed_cff {
+        if let Some(font) = self.cff_program() {
             let Some(gid) = self.cff_glyph_index(code, 1) else {
                 return false;
             };

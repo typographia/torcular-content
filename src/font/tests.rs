@@ -729,7 +729,7 @@ fn sfnt_cid_keyed_cff_maps_cid_through_charset() {
         .unwrap()
         .clone();
     let font = Font::from_dict(&doc, &dict);
-    let cff = font.parsed_cff.as_ref().expect("CID-keyed CFF table");
+    let cff = font.cff_program().expect("CID-keyed CFF table");
     assert!(cff.is_cid);
     assert_eq!(cff.cid_to_gid.get(1391), Some(&2));
     let font_ref = FontRef::new(data).unwrap();
@@ -1608,4 +1608,154 @@ fn missing_math_glyphs_follow_pdfium() {
         !font.outline_to(30, 1, 12.0, &mut pen),
         "lessequal does not exist in FoxitSans: no glyph, like pdfium"
     );
+}
+
+fn synthetic_type1_program(name: &str, padding: usize) -> Vec<u8> {
+    let mut program = Vec::new();
+    if padding > 0 {
+        program.extend_from_slice(b"% ");
+        program.resize(padding, b'x');
+        program.push(b'\n');
+    }
+    program.extend_from_slice(
+        format!(
+            "%!PS-AdobeFont-1.0: {name} 001.000\n/FontName /{name} def\n/FontMatrix [0.001 0 0 0.001 0 0] def\n/FontBBox {{0 0 1000 1000}} def\n/Encoding StandardEncoding def\ncurrentfile eexec\n"
+        )
+        .as_bytes(),
+    );
+    program
+}
+
+#[test]
+fn legacy_program_cache_is_lazy_shared_bounded_and_clearable() {
+    clear_legacy_font_cache();
+    let type1_data = synthetic_type1_program("LazyCacheType1", 0);
+    let type1 = Font {
+        type1_data: Some(Arc::new(type1_data.clone())),
+        ..Font::default()
+    };
+    assert!(type1.parsed_type1.is_none());
+    assert!(type1.lazy_type1.get().is_none());
+    let first = type1.type1_program_arc().expect("lazy Type1 parse");
+    assert_eq!(first.font_name, "LazyCacheType1");
+    assert!(type1.lazy_type1.get().is_some());
+    let second = Font {
+        type1_data: Some(Arc::new(type1_data.clone())),
+        ..Font::default()
+    };
+    let shared = second.type1_program_arc().expect("cached Type1 parse");
+    assert!(Arc::ptr_eq(&first, &shared));
+    clear_legacy_font_cache();
+    let third = Font {
+        type1_data: Some(Arc::new(type1_data)),
+        ..Font::default()
+    };
+    let reparsed = third.type1_program_arc().expect("reparsed Type1");
+    assert!(!Arc::ptr_eq(&first, &reparsed));
+
+    let cff_data = include_bytes!("../../data/fonts/NotoSansSC-CID.subset.otf").to_vec();
+    let cff_font = Font {
+        font_data: Some(Arc::new(cff_data.clone())),
+        ..Font::default()
+    };
+    assert!(cff_font.parsed_cff.is_none());
+    assert!(cff_font.lazy_cff.get().is_none());
+    let first_cff = cff_font.cff_program_arc().expect("lazy CFF parse");
+    assert!(first_cff.is_cid);
+    let second_cff_font = Font {
+        font_data: Some(Arc::new(cff_data)),
+        ..Font::default()
+    };
+    let shared_cff = second_cff_font.cff_program_arc().expect("cached CFF");
+    assert!(Arc::ptr_eq(&first_cff, &shared_cff));
+
+    for index in 0..(super::outline::LEGACY_CACHE_ENTRIES + 8) {
+        let data = synthetic_type1_program(&format!("BoundType1{index}"), 0);
+        let font = Font {
+            type1_data: Some(Arc::new(data)),
+            ..Font::default()
+        };
+        assert!(font.type1_program().is_some());
+    }
+    let (entries, bytes) = super::outline::legacy_cache_stats();
+    assert!(entries <= super::outline::LEGACY_CACHE_ENTRIES);
+    assert!(bytes <= super::outline::LEGACY_CACHE_BYTES);
+    for index in 0..12 {
+        let data = synthetic_type1_program(&format!("BigType1{index}"), 300_000);
+        let font = Font {
+            type1_data: Some(Arc::new(data)),
+            ..Font::default()
+        };
+        assert!(font.type1_program().is_some());
+    }
+    let (entries, bytes) = super::outline::legacy_cache_stats();
+    assert!(entries <= super::outline::LEGACY_CACHE_ENTRIES);
+    assert!(bytes <= super::outline::LEGACY_CACHE_BYTES);
+    assert!(entries > 0);
+    clear_legacy_font_cache();
+}
+
+#[test]
+fn from_dict_defers_type1_program_until_use() {
+    let mut doc = torcular_syntax::lopdf::Document::new();
+    let file_id = doc.add_object(Stream::new(
+        dictionary! {},
+        synthetic_type1_program("DeferredType1", 0),
+    ));
+    let descriptor_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "DeferredType1",
+        "Flags" => 4,
+        "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+        "FontFile" => file_id,
+    });
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "DeferredType1",
+        "Encoding" => "StandardEncoding",
+        "FontDescriptor" => descriptor_id,
+    });
+    let dict = doc
+        .get_object(font_id)
+        .and_then(Object::as_dict)
+        .unwrap()
+        .clone();
+    let font = Font::from_dict(&doc, &dict);
+    assert!(font.type1_data.is_some());
+    assert!(font.parsed_type1.is_none());
+    assert!(font.lazy_type1.get().is_none());
+    assert_eq!(
+        font.type1_program()
+            .map(|program| program.font_name.as_str()),
+        Some("DeferredType1")
+    );
+}
+
+fn assert_type1_matches(reference: &Type1Font, fast: &Type1Font) {
+    assert_eq!(fast.font_name, reference.font_name);
+    assert_eq!(fast.font_matrix, reference.font_matrix);
+    assert_eq!(fast.font_bbox, reference.font_bbox);
+    assert_eq!(fast.paint_type, reference.paint_type);
+    assert_eq!(fast.encoding, reference.encoding);
+    assert_eq!(fast.len_iv, reference.len_iv);
+    assert_eq!(fast.weight_vector, reference.weight_vector);
+    assert_eq!(fast.subrs.len(), reference.subrs.len());
+    assert_eq!(fast.subrs, reference.subrs);
+    assert_eq!(fast.charstrings.len(), reference.charstrings.len());
+    for (name, bytes) in &reference.charstrings {
+        assert_eq!(fast.charstrings.get(name), Some(bytes), "charstring {name}");
+    }
+}
+
+#[test]
+fn fast_type1_parser_matches_stet_on_bundled_fixtures() {
+    for data in [
+        &include_bytes!("../../data/fonts/FoxitSansMM.t1")[..],
+        &include_bytes!("../../data/fonts/FoxitSerifMM.t1")[..],
+    ] {
+        let reference = stet_fonts::type1_parser::parse_type1(data).expect("stet parse");
+        let fast = super::outline::parse_type1_fast(data).expect("fast parse");
+        assert_type1_matches(&reference, &fast);
+    }
 }
