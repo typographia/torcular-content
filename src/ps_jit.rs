@@ -428,11 +428,6 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                 "font {id} uses embedded CMap codespace ranges; keep the VM fallback"
             )));
         }
-        if !metrics.width_overrides.is_empty() {
-            return Err(Error::Unsupported(format!(
-                "font {id} has sparse width overrides; keep the VM fallback"
-            )));
-        }
         if !metrics.vertical_origins.is_empty()
             || !metrics.horizontal_width_overrides.is_empty()
             || metrics.default_vertical_origin_y.to_bits() != 0
@@ -463,6 +458,37 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                 width_bits: bits,
             });
         }
+        for &(code, width) in &metrics.width_overrides {
+            if (code as usize) < metrics.widths.len() {
+                continue;
+            }
+            let Ok(start) = u16::try_from(code) else {
+                return Err(Error::Unsupported(format!(
+                    "font {id} width override code {code} exceeds the baked table range"
+                )));
+            };
+            let bits = width.to_bits();
+            if bits == default_bits {
+                continue;
+            }
+            runs.push(WidthRun {
+                start,
+                end: code + 1,
+                width_bits: bits,
+            });
+        }
+        runs.sort_by_key(|run| run.start);
+        let mut merged: Vec<WidthRun> = Vec::with_capacity(runs.len());
+        for run in runs {
+            if let Some(last) = merged.last_mut() {
+                if last.width_bits == run.width_bits && last.end == u32::from(run.start) {
+                    last.end = run.end;
+                    continue;
+                }
+            }
+            merged.push(run);
+        }
+        let runs = merged;
         total_runs = total_runs.saturating_add(runs.len());
         if total_runs > MAX_BAKED_FONT_RUNS {
             return Err(Error::Unsupported(format!(
