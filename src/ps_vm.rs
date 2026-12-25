@@ -4672,7 +4672,13 @@ impl<G: Clone> Vm<G> {
                     OpCode::Log => value.max(f32::MIN_POSITIVE).log10(),
                     OpCode::Floor => value.floor(),
                     OpCode::Ceiling => value.ceil(),
-                    OpCode::Round => value.round(),
+                    OpCode::Round => {
+                        if value.abs() >= 8_388_608.0 {
+                            value
+                        } else {
+                            (value + 0.5).floor()
+                        }
+                    }
                     _ => value.trunc(),
                 };
                 self.operands.push(Value::Number(value));

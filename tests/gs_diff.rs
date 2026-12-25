@@ -517,10 +517,9 @@ fn known_gap_store_operand_order_matches_ghostscript() {
 }
 
 #[test]
-#[ignore = "VM f32::round rounds negative halves away from zero; Ghostscript 10.06 uses floor(x+0.5): -2.5 round is -3 vs -2"]
-fn known_gap_negative_half_round_matches_ghostscript() {
+fn negative_half_round_matches_ghostscript() {
     compare_cases(
-        "known-gap-round",
+        "round-half-up",
         &["-0.5 round", "-1.5 round", "-2.5 round", "-3.5 round"],
     );
 }

@@ -5915,9 +5915,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn unary_round(&mut self) {
-        // Rust `f32::round` is exact half-away-from-zero.  For |x| >= 2^23
-        // every f32 is already an integer, so adding 0.5 can round to the
-        // wrong neighbour; return x unchanged in that range.
+        // PostScript/Ghostscript round is floor(x + 0.5): half ties go toward
+        // positive infinity (-2.5 -> -2).  For |x| >= 2^23 every f32 is
+        // already an integer, so adding 0.5 can round to the wrong neighbour;
+        // return x unchanged in that range.
         self.load_at_sp(4);
         self.body.push(Instruction::F32Abs);
         self.f32_const(8_388_608.0);
@@ -5926,14 +5927,10 @@ impl<'a> Compiler<'a> {
             .push(Instruction::If(BlockType::Result(ValType::F32)));
         self.load_at_sp(4);
         self.body.push(Instruction::Else);
+        self.load_at_sp(4);
         self.f32_const(0.5);
-        self.load_at_sp(4);
-        self.body.push(Instruction::F32Copysign);
-        self.local_set(TMP2_F32);
-        self.load_at_sp(4);
-        self.local_get(TMP2_F32);
         self.body.push(Instruction::F32Add);
-        self.body.push(Instruction::F32Trunc);
+        self.body.push(Instruction::F32Floor);
         self.body.push(Instruction::End);
         self.store_at_sp(4);
     }

@@ -176,7 +176,13 @@ fn fold_unary(op: OpCode, x: f32) -> Option<f32> {
         OpCode::Sqrt => x.max(0.0).sqrt(),
         OpCode::Floor => x.floor(),
         OpCode::Ceiling => x.ceil(),
-        OpCode::Round => x.round(),
+        OpCode::Round => {
+            if x.abs() >= 8_388_608.0 {
+                x
+            } else {
+                (x + 0.5).floor()
+            }
+        }
         OpCode::Truncate => x.trunc(),
         _ => return None,
     })
