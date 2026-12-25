@@ -534,13 +534,12 @@ fn known_gap_dict_maxlength_matches_ghostscript() {
 }
 
 #[test]
-#[ignore = "VM exit only unwinds loop frames; Ghostscript exits for/forall loops too (ExitOutsideLoop vs 3 and 2)"]
-fn known_gap_exit_in_for_and_forall_matches_ghostscript() {
+fn exit_in_for_and_forall_matches_ghostscript() {
     compare_cases(
-        "known-gap-exit",
+        "exit-for",
         &[
-            "0 1 1 5 {dup 3 eq {exit} if add} for",
-            "0 [1 2 3] {dup 2 eq {exit} if add} forall",
+            "0 1 1 5 {dup 3 eq {pop exit} if add} for",
+            "0 [1 2 3] {dup 2 eq {pop exit} if add} forall",
         ],
     );
 }

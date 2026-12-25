@@ -4834,11 +4834,12 @@ impl<G: Clone> Vm<G> {
                 }
             }
             OpCode::Exit => {
-                let Some(position) = self
-                    .exec
-                    .iter()
-                    .rposition(|frame| matches!(frame, ExecFrame::Loop { .. }))
-                else {
+                let Some(position) = self.exec.iter().rposition(|frame| {
+                    matches!(
+                        frame,
+                        ExecFrame::Loop { .. } | ExecFrame::For { .. } | ExecFrame::Forall { .. }
+                    )
+                }) else {
                     if self.mode == VmMode::Type4 {
                         return Ok(false);
                     }

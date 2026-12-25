@@ -4209,6 +4209,66 @@ impl<'a> Compiler<'a> {
         self.dynamic_stack = true;
     }
 
+    fn emit_loop_depth_enter(&mut self) -> u32 {
+        let my_depth = self.alloc_local(ValType::I32);
+        self.body.push(Instruction::GlobalGet(LOOP_DEPTH_GLOBAL));
+        self.i32_const(1);
+        self.body.push(Instruction::I32Add);
+        self.local_set(my_depth);
+        self.local_get(my_depth);
+        self.body.push(Instruction::GlobalSet(LOOP_DEPTH_GLOBAL));
+        my_depth
+    }
+
+    fn emit_loop_depth_decrement(&mut self) {
+        self.body.push(Instruction::GlobalGet(LOOP_DEPTH_GLOBAL));
+        self.i32_const(1);
+        self.body.push(Instruction::I32Sub);
+        self.body.push(Instruction::GlobalSet(LOOP_DEPTH_GLOBAL));
+    }
+
+    fn emit_loop_call_proc(&mut self, word: u32, my_depth: u32, loop_target: usize) {
+        self.dynamic_dispatch = true;
+        self.local_get(SCRATCH);
+        self.local_get(SP);
+        self.local_get(word);
+        self.i32_const(PAYLOAD_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.emit_call_helper(Helper::CallProc);
+        self.local_set(SP);
+        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL] {
+            self.body.push(Instruction::GlobalGet(global));
+            self.i32_const(0);
+            self.body.push(Instruction::I32Ne);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.emit_loop_depth_decrement();
+            self.emit_abort_to_sample();
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
+        }
+        self.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+        self.i32_const(0);
+        self.body.push(Instruction::I32Ne);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+        self.local_get(my_depth);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(0);
+        self.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
+        let depth = self.nesting.saturating_sub(loop_target) as u32;
+        self.body.push(Instruction::Br(depth));
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.emit_loop_depth_decrement();
+        self.emit_abort_to_sample();
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
     fn emit_runtime_forall(&mut self) {
         let word = self.alloc_local(ValType::I32);
         let coll = self.alloc_local(ValType::I32);
@@ -4325,8 +4385,10 @@ impl<'a> Compiler<'a> {
         self.nesting -= 2;
         self.i32_const(0);
         self.local_set(idx);
+        let array_depth = self.emit_loop_depth_enter();
         self.body.push(Instruction::Block(BlockType::Empty));
         self.nesting += 1;
+        let array_target = self.nesting;
         self.body.push(Instruction::Loop(BlockType::Empty));
         self.nesting += 1;
         self.local_get(idx);
@@ -4350,11 +4412,12 @@ impl<'a> Compiler<'a> {
         self.i32_const(1);
         self.body.push(Instruction::I32Add);
         self.local_set(idx);
-        self.emit_call_proc_word(word);
+        self.emit_loop_call_proc(word, array_depth, array_target);
         self.body.push(Instruction::Br(0));
         self.body.push(Instruction::End);
         self.body.push(Instruction::End);
         self.nesting -= 2;
+        self.emit_loop_depth_decrement();
         self.body.push(Instruction::Else);
 
         // String: snapshot bytes, then emit numeric values from the snapshot.
@@ -4412,8 +4475,10 @@ impl<'a> Compiler<'a> {
         self.nesting -= 2;
         self.i32_const(0);
         self.local_set(idx);
+        let string_depth = self.emit_loop_depth_enter();
         self.body.push(Instruction::Block(BlockType::Empty));
         self.nesting += 1;
+        let string_target = self.nesting;
         self.body.push(Instruction::Loop(BlockType::Empty));
         self.nesting += 1;
         self.local_get(idx);
@@ -4438,11 +4503,12 @@ impl<'a> Compiler<'a> {
         self.i32_const(1);
         self.body.push(Instruction::I32Add);
         self.local_set(idx);
-        self.emit_call_proc_word(word);
+        self.emit_loop_call_proc(word, string_depth, string_target);
         self.body.push(Instruction::Br(0));
         self.body.push(Instruction::End);
         self.body.push(Instruction::End);
         self.nesting -= 2;
+        self.emit_loop_depth_decrement();
         self.body.push(Instruction::Else);
 
         // Dictionary: build a sorted key/value snapshot, then iterate it.
@@ -4569,8 +4635,10 @@ impl<'a> Compiler<'a> {
         self.nesting -= 2;
         self.i32_const(0);
         self.local_set(idx);
+        let dict_depth = self.emit_loop_depth_enter();
         self.body.push(Instruction::Block(BlockType::Empty));
         self.nesting += 1;
+        let dict_target = self.nesting;
         self.body.push(Instruction::Loop(BlockType::Empty));
         self.nesting += 1;
         self.local_get(idx);
@@ -4609,11 +4677,12 @@ impl<'a> Compiler<'a> {
         self.i32_const(1);
         self.body.push(Instruction::I32Add);
         self.local_set(idx);
-        self.emit_call_proc_word(word);
+        self.emit_loop_call_proc(word, dict_depth, dict_target);
         self.body.push(Instruction::Br(0));
         self.body.push(Instruction::End);
         self.body.push(Instruction::End);
         self.nesting -= 2;
+        self.emit_loop_depth_decrement();
         self.body.push(Instruction::Else);
         if self.page_protocol() {
             self.i32_const(EVAL_ERROR_TYPE);
@@ -4731,8 +4800,10 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::I32And);
         self.body.push(Instruction::If(BlockType::Empty));
         self.nesting += 1;
+        let for_depth = self.emit_loop_depth_enter();
         self.body.push(Instruction::Block(BlockType::Empty));
         self.nesting += 1;
+        let for_target = self.nesting;
         self.body.push(Instruction::Loop(BlockType::Empty));
         self.nesting += 1;
         self.local_get(step);
@@ -4764,11 +4835,12 @@ impl<'a> Compiler<'a> {
         self.local_get(step);
         self.body.push(Instruction::F32Add);
         self.local_set(current);
-        self.emit_call_proc_word(word);
+        self.emit_loop_call_proc(word, for_depth, for_target);
         self.body.push(Instruction::Br(0));
         self.body.push(Instruction::End);
         self.body.push(Instruction::End);
         self.nesting -= 2;
+        self.emit_loop_depth_decrement();
         self.body.push(Instruction::Else);
         if self.page_protocol() {
             self.i32_const(EVAL_ERROR_TYPE);
