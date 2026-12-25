@@ -369,6 +369,43 @@ fn display_list_unsupported(opcode: HostCommandOpcode) -> String {
     format!("vm display list output does not support {opcode:?} yet")
 }
 
+struct GroupFrame {
+    alpha: f32,
+    blend: BlendMode,
+    isolated: bool,
+    gray: bool,
+}
+
+struct OutputFrame {
+    group: Option<GroupFrame>,
+    ops: Vec<DrawOp>,
+}
+
+fn push_output_op(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, op: DrawOp) {
+    if let Some(frame) = frames.last_mut() {
+        frame.ops.push(op);
+    } else {
+        list.push(op);
+    }
+}
+
+fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
+    if flags & 4 != 0 {
+        return Err(display_list_unsupported(HostCommandOpcode::BeginGroup));
+    }
+    let isolated = flags & 1 != 0;
+    let alpha = paint_color(vm, true)[3];
+    Ok(OutputFrame {
+        group: Some(GroupFrame {
+            alpha,
+            blend: blend_mode(vm),
+            isolated,
+            gray: isolated && flags & 2 != 0,
+        }),
+        ops: Vec::new(),
+    })
+}
+
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Text, images, shadings, patterns, clips
 /// and transparency groups are rejected with an error so callers keep the
@@ -379,6 +416,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
         .restore_vm(&mut vm)
         .map_err(|error| format!("vm page content restore: {error}"))?;
     let mut list = DisplayList::default();
+    let mut frames: Vec<OutputFrame> = Vec::new();
     let mut raw: Vec<RawSegment> = Vec::new();
     let mut steps = 0u64;
     loop {
@@ -452,7 +490,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         HostCommandOpcode::Eofill | HostCommandOpcode::EofillStroke
                     );
                     let bbox = segment_bbox(&segments);
-                    list.push(DrawOp::Path {
+                    let op = DrawOp::Path {
                         segments,
                         bbox,
                         fill: fill.then(|| paint_color(&vm, true)),
@@ -463,7 +501,31 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         glyph: None,
                         rect_aa: false,
                         blend: blend_mode(&vm),
-                    });
+                    };
+                    push_output_op(&mut frames, &mut list, op);
+                }
+                HostCommandOpcode::BeginGroup => {
+                    frames.push(begin_group_frame(&vm, args[0].max(0.0).trunc() as u32)?);
+                }
+                HostCommandOpcode::EndGroup => {
+                    let frame = frames
+                        .pop()
+                        .ok_or_else(|| display_list_unsupported(HostCommandOpcode::EndGroup))?;
+                    let Some(group) = frame.group else {
+                        return Err(display_list_unsupported(HostCommandOpcode::EndGroup));
+                    };
+                    push_output_op(
+                        &mut frames,
+                        &mut list,
+                        DrawOp::Group {
+                            alpha: group.alpha,
+                            blend: group.blend,
+                            isolated: group.isolated,
+                            knockout: false,
+                            gray: group.gray,
+                            ops: frame.ops,
+                        },
+                    );
                 }
                 HostCommandOpcode::Clip
                 | HostCommandOpcode::Eoclip
@@ -476,9 +538,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 | HostCommandOpcode::SetFillShading
                 | HostCommandOpcode::SetStrokeShading
                 | HostCommandOpcode::SetSoftMask
-                | HostCommandOpcode::ClearSoftMask
-                | HostCommandOpcode::BeginGroup
-                | HostCommandOpcode::EndGroup => {
+                | HostCommandOpcode::ClearSoftMask => {
                     return Err(display_list_unsupported(opcode));
                 }
                 _ => {}
@@ -488,6 +548,9 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
             StepOutcome::Executed => {}
             StepOutcome::Completed | StepOutcome::PageBoundary | StepOutcome::Breakpoint => break,
         }
+    }
+    if !frames.is_empty() {
+        return Err(display_list_unsupported(HostCommandOpcode::BeginGroup));
     }
     Ok(list)
 }
@@ -640,6 +703,34 @@ mod tests {
         assert!((fill[3] - 1.0).abs() < 1e-6);
         assert!(stroke.is_none());
         assert!(!even_odd);
+    }
+
+    #[test]
+    fn display_list_from_vm_content_wraps_isolated_groups() {
+        let mut vm = Vm::<()>::default();
+        let program = compile_program(
+            &parse_ps_program("1 begingroup 0.25 0.5 0.75 setrgbcolor 0 0 1 1 rect fill endgroup")
+                .expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Group {
+            isolated,
+            gray,
+            ops,
+            blend,
+            ..
+        } = &list.ops[0]
+        else {
+            panic!("expected a group op");
+        };
+        assert!(isolated);
+        assert!(!gray);
+        assert_eq!(*blend, BlendMode::Normal);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], DrawOp::Path { .. }));
     }
 
     #[test]
