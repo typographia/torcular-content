@@ -5842,6 +5842,17 @@ impl<G: Clone> Vm<G> {
                     self.write_host(register, value);
                 }
             }
+            OpCode::FillStroke => return self.execute_fill_stroke(false),
+            OpCode::EofillStroke => return self.execute_fill_stroke(true),
+            OpCode::BeginGroup => return self.execute_begin_group(),
+            OpCode::EndGroup => return self.execute_end_group(),
+            OpCode::SetSoftMask => return self.execute_set_soft_mask(),
+            OpCode::ClearSoftMask => return self.execute_clear_soft_mask(),
+            OpCode::SetFillPattern => return self.execute_set_pattern(true),
+            OpCode::SetStrokePattern => return self.execute_set_pattern(false),
+            OpCode::SetFillShading => return self.execute_set_shading_pattern(true),
+            OpCode::SetStrokeShading => return self.execute_set_shading_pattern(false),
+            OpCode::ShowShading => return self.execute_show_shading(),
         }
         Ok(false)
     }

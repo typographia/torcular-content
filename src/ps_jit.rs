@@ -1004,6 +1004,17 @@ fn op_uses_host_state(op: OpCode) -> bool {
             | OpCode::CurrentStrokeAlpha
             | OpCode::CurrentBlendMode
             | OpCode::CurrentTextRenderMode
+            | OpCode::FillStroke
+            | OpCode::EofillStroke
+            | OpCode::BeginGroup
+            | OpCode::EndGroup
+            | OpCode::SetSoftMask
+            | OpCode::ClearSoftMask
+            | OpCode::SetFillPattern
+            | OpCode::SetStrokePattern
+            | OpCode::SetFillShading
+            | OpCode::SetStrokeShading
+            | OpCode::ShowShading
             | OpCode::Concat
             | OpCode::CurrentMatrix
     )
@@ -1146,7 +1157,18 @@ fn program_uses_page_state(program: &PsProgram) -> bool {
                     | OpCode::Fill
                     | OpCode::Eofill
                     | OpCode::Stroke
-                    | OpCode::Clip => return true,
+                    | OpCode::Clip
+                    | OpCode::FillStroke
+                    | OpCode::EofillStroke
+                    | OpCode::BeginGroup
+                    | OpCode::EndGroup
+                    | OpCode::SetSoftMask
+                    | OpCode::ClearSoftMask
+                    | OpCode::SetFillPattern
+                    | OpCode::SetStrokePattern
+                    | OpCode::SetFillShading
+                    | OpCode::SetStrokeShading
+                    | OpCode::ShowShading => return true,
                     _ => {}
                 }
             }
@@ -1170,6 +1192,17 @@ fn op_uses_page_state_op(op: OpCode) -> bool {
             | OpCode::Eofill
             | OpCode::Stroke
             | OpCode::Clip
+            | OpCode::FillStroke
+            | OpCode::EofillStroke
+            | OpCode::BeginGroup
+            | OpCode::EndGroup
+            | OpCode::SetSoftMask
+            | OpCode::ClearSoftMask
+            | OpCode::SetFillPattern
+            | OpCode::SetStrokePattern
+            | OpCode::SetFillShading
+            | OpCode::SetStrokeShading
+            | OpCode::ShowShading
     )
 }
 
@@ -3214,6 +3247,97 @@ impl<'a> Compiler<'a> {
                 self.local_set(SP);
                 self.emit_check_stop_and_error();
             }
+            "fillstroke" | "eofillstroke" => {
+                let opcode = if operator == "fillstroke" {
+                    HostCommandOpcode::FillStroke
+                } else {
+                    HostCommandOpcode::EofillStroke
+                };
+                self.emit_command_from_locals(opcode, &[]);
+            }
+            "begingroup" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Max);
+                self.body.push(Instruction::F32Trunc);
+                self.body.push(Instruction::I32TruncSatF32U);
+                self.i32_const(0xff);
+                self.body.push(Instruction::I32And);
+                self.body.push(Instruction::F32ConvertI32U);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                self.emit_command(HostCommandOpcode::BeginGroup, &[CommandArg::Local(TMP_F32)]);
+            }
+            "endgroup" => {
+                self.emit_command_from_locals(HostCommandOpcode::EndGroup, &[]);
+            }
+            "setsoftmask" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.emit_nonnegative_id_f32();
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                self.emit_command(
+                    HostCommandOpcode::SetSoftMask,
+                    &[CommandArg::Local(TMP_F32)],
+                );
+            }
+            "clearsoftmask" => {
+                self.emit_command_from_locals(HostCommandOpcode::ClearSoftMask, &[]);
+            }
+            "setfillpattern" | "setstrokepattern" | "setfillshading" | "setstrokeshading" => {
+                for _ in 0..7 {
+                    self.pop_number(state, operator)?;
+                }
+                let mut locals = Vec::new();
+                for index in 0..7 {
+                    let local = self.alloc_local(ValType::F32);
+                    self.load_at_sp(((7 - index) * 4) as u32);
+                    self.local_set(local);
+                    locals.push(local);
+                }
+                self.local_get(locals[0]);
+                self.emit_nonnegative_id_f32();
+                self.local_set_f32(locals[0]);
+                for _ in 0..7 {
+                    self.pop_runtime();
+                }
+                let opcode = match operator {
+                    "setfillpattern" => HostCommandOpcode::SetFillPattern,
+                    "setstrokepattern" => HostCommandOpcode::SetStrokePattern,
+                    "setfillshading" => HostCommandOpcode::SetFillShading,
+                    _ => HostCommandOpcode::SetStrokeShading,
+                };
+                let mut args: Vec<CommandArg> = locals.into_iter().map(CommandArg::Local).collect();
+                args.push(CommandArg::Const(1.0));
+                self.emit_command(opcode, &args);
+            }
+            "showshading" => {
+                self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.emit_nonnegative_id_f32();
+                let id = self.alloc_local(ValType::F32);
+                self.local_set(id);
+                self.pop_runtime();
+                let mut args = vec![CommandArg::Local(id)];
+                for register in [
+                    ContextRegister::MatrixA,
+                    ContextRegister::MatrixB,
+                    ContextRegister::MatrixC,
+                    ContextRegister::MatrixD,
+                    ContextRegister::MatrixE,
+                    ContextRegister::MatrixF,
+                ] {
+                    self.emit_state_addr(STATE_CONTEXT_OFFSET + register.index() as u32 * 4);
+                    self.body.push(Instruction::F32Load(mem_arg()));
+                    let local = self.alloc_local(ValType::F32);
+                    self.local_set(local);
+                    args.push(CommandArg::Local(local));
+                }
+                args.push(CommandArg::Const(0.0));
+                self.emit_command(HostCommandOpcode::ShowShading, &args);
+            }
             "setfillgray" => self.compile_gray_color(state, operator, true)?,
             "setstrokegray" => self.compile_gray_color(state, operator, false)?,
             "setfillrgbcolor" => self.compile_rgb_color(state, operator, true)?,
@@ -4950,6 +5074,14 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Max);
         self.f32_const(1.0);
         self.body.push(Instruction::F32Min);
+    }
+
+    fn emit_nonnegative_id_f32(&mut self) {
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Max);
+        self.body.push(Instruction::F32Trunc);
+        self.body.push(Instruction::I32TruncSatF32U);
+        self.body.push(Instruction::F32ConvertI32U);
     }
 
     fn emit_bool_from_number(&mut self) {

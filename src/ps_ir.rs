@@ -157,6 +157,18 @@ pub enum OpCode {
     CurrentStrokeAlpha,
     CurrentBlendMode,
     CurrentTextRenderMode,
+    // PDF lowering graphics group/pattern/shading operators.
+    FillStroke,
+    EofillStroke,
+    BeginGroup,
+    EndGroup,
+    SetSoftMask,
+    ClearSoftMask,
+    SetFillPattern,
+    SetStrokePattern,
+    SetFillShading,
+    SetStrokeShading,
+    ShowShading,
 }
 
 impl OpCode {
@@ -298,6 +310,17 @@ impl OpCode {
             "currentstrokealpha" => Self::CurrentStrokeAlpha,
             "currentblendmode" => Self::CurrentBlendMode,
             "currenttextrendermode" => Self::CurrentTextRenderMode,
+            "fillstroke" => Self::FillStroke,
+            "eofillstroke" => Self::EofillStroke,
+            "begingroup" => Self::BeginGroup,
+            "endgroup" => Self::EndGroup,
+            "setsoftmask" => Self::SetSoftMask,
+            "clearsoftmask" => Self::ClearSoftMask,
+            "setfillpattern" => Self::SetFillPattern,
+            "setstrokepattern" => Self::SetStrokePattern,
+            "setfillshading" => Self::SetFillShading,
+            "setstrokeshading" => Self::SetStrokeShading,
+            "showshading" => Self::ShowShading,
             _ => return None,
         })
     }
@@ -440,6 +463,17 @@ impl OpCode {
             Self::CurrentStrokeAlpha => "currentstrokealpha",
             Self::CurrentBlendMode => "currentblendmode",
             Self::CurrentTextRenderMode => "currenttextrendermode",
+            Self::FillStroke => "fillstroke",
+            Self::EofillStroke => "eofillstroke",
+            Self::BeginGroup => "begingroup",
+            Self::EndGroup => "endgroup",
+            Self::SetSoftMask => "setsoftmask",
+            Self::ClearSoftMask => "clearsoftmask",
+            Self::SetFillPattern => "setfillpattern",
+            Self::SetStrokePattern => "setstrokepattern",
+            Self::SetFillShading => "setfillshading",
+            Self::SetStrokeShading => "setstrokeshading",
+            Self::ShowShading => "showshading",
         }
     }
 
@@ -581,6 +615,17 @@ impl OpCode {
             133 => Self::CurrentStrokeAlpha,
             134 => Self::CurrentBlendMode,
             135 => Self::CurrentTextRenderMode,
+            136 => Self::FillStroke,
+            137 => Self::EofillStroke,
+            138 => Self::BeginGroup,
+            139 => Self::EndGroup,
+            140 => Self::SetSoftMask,
+            141 => Self::ClearSoftMask,
+            142 => Self::SetFillPattern,
+            143 => Self::SetStrokePattern,
+            144 => Self::SetFillShading,
+            145 => Self::SetStrokeShading,
+            146 => Self::ShowShading,
             _ => return None,
         })
     }
@@ -1398,7 +1443,9 @@ mod tests {
     fn fidelity_operators_roundtrip_with_appended_ids() {
         let tokens = crate::ps_vm::parse_ps_program(
             "0.5 setfillalpha 0.25 setstrokealpha 1 setblendmode 2 settextrendermode \
-             currentfillalpha currentstrokealpha currentblendmode currenttextrendermode",
+             currentfillalpha currentstrokealpha currentblendmode currenttextrendermode \
+             fillstroke eofillstroke begingroup endgroup setsoftmask clearsoftmask \
+             setfillpattern setstrokepattern setfillshading setstrokeshading showshading",
         )
         .expect("parse");
         let program = compile_tokens(&tokens);
@@ -1420,12 +1467,25 @@ mod tests {
                 "currentstrokealpha",
                 "currentblendmode",
                 "currenttextrendermode",
+                "fillstroke",
+                "eofillstroke",
+                "begingroup",
+                "endgroup",
+                "setsoftmask",
+                "clearsoftmask",
+                "setfillpattern",
+                "setstrokepattern",
+                "setfillshading",
+                "setstrokeshading",
+                "showshading",
             ]
         );
         assert_eq!(OpCode::from_u8(127), Some(OpCode::Show));
         assert_eq!(OpCode::from_u8(128), Some(OpCode::SetFillAlpha));
         assert_eq!(OpCode::from_u8(135), Some(OpCode::CurrentTextRenderMode));
-        assert_eq!(OpCode::from_u8(136), None);
+        assert_eq!(OpCode::from_u8(136), Some(OpCode::FillStroke));
+        assert_eq!(OpCode::from_u8(146), Some(OpCode::ShowShading));
+        assert_eq!(OpCode::from_u8(147), None);
         let encoded = program.encode().expect("encode");
         let decoded = PsProgram::decode(&encoded).expect("decode");
         assert_eq!(decoded, program);
