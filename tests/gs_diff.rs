@@ -519,9 +519,14 @@ fn randomized_expressions_match_ghostscript() {
 }
 
 #[test]
-#[ignore = "VM/JIT store pops the key from the top (value key store); Ghostscript --store-- takes key value and leaves the old binding for 7 /x store"]
-fn known_gap_store_operand_order_matches_ghostscript() {
-    compare_cases("known-gap-store-order", &["/x 5 def 7 /x store x"]);
+fn store_operand_order_matches_ghostscript() {
+    compare_cases(
+        "store-order",
+        &[
+            "/x 5 def /x 7 store x",
+            "/x 5 def 2 dict begin /x 3 store end x",
+        ],
+    );
 }
 
 #[test]

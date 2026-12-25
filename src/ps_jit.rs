@@ -3623,13 +3623,13 @@ impl<'a> Compiler<'a> {
                 state.clear();
             }
             "store" => {
-                // Match the interpreter's operand order: `value name store`
-                // pops the key from the top of the stack.
+                // `key value store` pops the value from the top and the key
+                // below it, matching Ghostscript and PostScript.
                 self.pop_any_op(state, operator)?;
                 self.pop_any_op(state, operator)?;
-                self.load_bits_at_sp(4);
-                self.mask_payload();
                 self.load_bits_at_sp(8);
+                self.mask_payload();
+                self.load_bits_at_sp(4);
                 self.emit_call_helper(Helper::Store);
                 self.body.push(Instruction::Drop);
                 self.pop_runtime();

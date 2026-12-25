@@ -5000,8 +5000,8 @@ impl<G: Clone> Vm<G> {
                 }
             }
             OpCode::Store => {
-                let name = self.pop_name(operator)?;
                 let value = self.operands.pop().unwrap_or(Value::Null);
+                let name = self.pop_name(operator)?;
                 if !self.has_dict_bindings() {
                     if self.mode == VmMode::Type4 {
                         return Ok(false);
