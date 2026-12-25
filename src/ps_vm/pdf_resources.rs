@@ -37,7 +37,7 @@ use fonts::attach_font_metadata;
 pub(crate) use geometry::{bbox_from_stream, matrix_from_stream, stream_for};
 use image::image_spec;
 pub(crate) use image::{
-    decode_image_request, rasterized_image_spec, ImageDecodeRequest, ImageMaskSpec,
+    decode_image_request, rasterized_image_spec, CcittParams, ImageDecodeRequest, ImageMaskSpec,
     MaskStencilSpec, SoftMaskSpec,
 };
 pub use image::{inline_image_spec, rasterizer_inline_image};

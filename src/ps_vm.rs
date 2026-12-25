@@ -27,8 +27,8 @@ mod annotations;
 mod pdf;
 pub mod pdf_resources;
 use pdf_resources::{
-    decode_image_request, resolve_inline_color_space, ImageDecodeRequest, ImageMaskSpec,
-    MaskStencilSpec, PdfColorSpace, SoftMaskSpec,
+    decode_image_request, resolve_inline_color_space, CcittParams, ImageDecodeRequest,
+    ImageMaskSpec, MaskStencilSpec, PdfColorSpace, SoftMaskSpec,
 };
 #[cfg(test)]
 mod file_tests;
@@ -4338,6 +4338,8 @@ impl<G: Clone> Vm<G> {
                 image_mask: true,
                 mask: None,
                 smask: None,
+                ccitt: None,
+                jbig2_globals: None,
                 context: "ps image mask",
             })
         } else {
@@ -4401,6 +4403,11 @@ impl<G: Clone> Vm<G> {
                 } else {
                     ps_image_mask(&value, width, height).map_err(VmError::Unsupported)?
                 };
+                let ccitt = if filter == ImageFilter::Ccitt {
+                    ps_image_ccitt_params(&value)
+                } else {
+                    None
+                };
                 decode_image_request(ImageDecodeRequest {
                     width,
                     height,
@@ -4412,6 +4419,8 @@ impl<G: Clone> Vm<G> {
                     image_mask: false,
                     mask,
                     smask,
+                    ccitt,
+                    jbig2_globals: None,
                     context: "ps image",
                 })
             }
@@ -6062,6 +6071,29 @@ fn ps_image_dimension(dict: &PsDict, keys: &[&str], default: u32) -> u32 {
                 1
             }
         })
+}
+
+fn ps_image_ccitt_params(dict: &PsDict) -> Option<CcittParams> {
+    let parms = match ps_dict_lookup(dict, &["DecodeParms", "DP"]) {
+        Some(Value::Dict(parms)) => parms,
+        _ => return None,
+    };
+    let number = |key: &str| {
+        parms
+            .get(key)
+            .and_then(|value| value.as_number())
+            .filter(|value| value.is_finite())
+    };
+    let black_is_1 = match parms.get("BlackIs1") {
+        Some(Value::Bool(flag)) => flag,
+        Some(Value::Number(value)) => value != 0.0,
+        _ => false,
+    };
+    Some(CcittParams {
+        k: number("K").unwrap_or(0.0).trunc().clamp(-32768.0, 32767.0) as i16,
+        columns: number("Columns").unwrap_or(0.0).trunc().clamp(0.0, 65535.0) as u16,
+        black_is_1,
+    })
 }
 
 fn ps_image_bool(dict: &PsDict, keys: &[&str]) -> Result<Option<bool>, String> {

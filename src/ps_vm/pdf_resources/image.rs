@@ -37,6 +37,14 @@ pub(crate) struct SoftMaskSpec {
     pub matte: Option<Vec<f32>>,
 }
 
+/// `CCITTFaxDecode` parameters (ISO 32000-1 7.4.6, Table 11).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CcittParams {
+    pub k: i16,
+    pub columns: u16,
+    pub black_is_1: bool,
+}
+
 /// Fully parsed image payload handed to the shared non-rasterizer decoder by
 /// the PDF and PostScript image paths.
 #[derive(Clone, Debug)]
@@ -51,6 +59,8 @@ pub(crate) struct ImageDecodeRequest {
     pub image_mask: bool,
     pub mask: Option<ImageMaskSpec>,
     pub smask: Option<SoftMaskSpec>,
+    pub ccitt: Option<CcittParams>,
+    pub jbig2_globals: Option<std::sync::Arc<[u8]>>,
     pub context: &'static str,
 }
 
@@ -727,6 +737,160 @@ fn decode_jpx_raw_samples(
     Ok(pixels[..expected].to_vec())
 }
 
+fn decode_ccitt_raw_samples(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    params: CcittParams,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    if params.k >= 0 {
+        return Err(format!("{context} CCITT Group 3 is not supported"));
+    }
+    let decoded_width = if params.columns != 0 {
+        u32::from(params.columns)
+    } else {
+        width
+    };
+    if decoded_width != width {
+        return Err(format!(
+            "{context} CCITT /Columns {decoded_width} does not match width {width}"
+        ));
+    }
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        return Err(format!("{context} CCITT dimensions are invalid"));
+    }
+    let row_bytes = (width as usize).div_ceil(8);
+    let total = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{context} CCITT dimensions overflow"))?;
+    let mut out = vec![0xffu8; total];
+    let mut row_index = 0usize;
+    let mut line = |transitions: &[u16]| {
+        if row_index >= height as usize {
+            return;
+        }
+        let row = &mut out[row_index * row_bytes..(row_index + 1) * row_bytes];
+        let mut black = false;
+        let mut start = 0usize;
+        for &position in transitions {
+            let position = usize::from(position).min(width as usize);
+            if black {
+                for bit in start..position {
+                    row[bit / 8] &= !(1 << (7 - bit % 8));
+                }
+            }
+            black = !black;
+            start = position;
+        }
+        if black {
+            for bit in start..width as usize {
+                row[bit / 8] &= !(1 << (7 - bit % 8));
+            }
+        }
+        row_index += 1;
+    };
+    fax::decoder::decode_g4(
+        data.iter().copied(),
+        width as u16,
+        Some(height as u16),
+        &mut line,
+    )
+    .ok_or_else(|| format!("{context} CCITT decode failed"))?;
+    if params.black_is_1 {
+        for byte in &mut out {
+            *byte = !*byte;
+        }
+    }
+    Ok(out)
+}
+
+fn decode_jbig2_raw_samples(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    globals_data: Option<&[u8]>,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    struct BitsDecoder {
+        data: Vec<u8>,
+        width: usize,
+        row_bytes: usize,
+        row: usize,
+        column: usize,
+    }
+
+    impl BitsDecoder {
+        fn push(&mut self, black: bool) {
+            if self.row < self.data.len() / self.row_bytes.max(1) && self.column < self.width {
+                if !black {
+                    let index = self.row * self.row_bytes + self.column / 8;
+                    if let Some(slot) = self.data.get_mut(index) {
+                        *slot |= 1 << (7 - self.column % 8);
+                    }
+                }
+            }
+            self.column += 1;
+            if self.column >= self.width {
+                self.column = 0;
+                self.row += 1;
+            }
+        }
+    }
+
+    impl hayro_jbig2::Decoder for BitsDecoder {
+        fn push_pixel(&mut self, black: bool) {
+            self.push(black);
+        }
+
+        fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+            for _ in 0..chunk_count.saturating_mul(8) {
+                self.push(black);
+            }
+        }
+
+        fn next_line(&mut self) {}
+    }
+
+    let settings = hayro_jbig2::DecodeSettings::default();
+    let globals = match globals_data {
+        Some(data) => Some(
+            hayro_jbig2::Globals::new(data, &settings)
+                .map_err(|error| format!("{context} JBIG2 globals: {error}"))?,
+        ),
+        None => None,
+    };
+    let page = hayro_jbig2::Page::new_embedded_with_size(
+        data,
+        globals.as_ref(),
+        &settings,
+        Some(width),
+        Some(height),
+    )
+    .map_err(|error| format!("{context} JBIG2 decode: {error}"))?;
+    if page.width() != width || page.height() != height {
+        return Err(format!(
+            "{context} JBIG2 dimensions {}x{} do not match {width}x{height}",
+            page.width(),
+            page.height()
+        ));
+    }
+    let row_bytes = (width as usize).div_ceil(8);
+    let total = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{context} JBIG2 dimensions overflow"))?;
+    let mut decoder = BitsDecoder {
+        data: vec![0u8; total],
+        width: width as usize,
+        row_bytes,
+        row: 0,
+        column: 0,
+    };
+    page.decode(&mut decoder)
+        .map_err(|error| format!("{context} JBIG2 decode: {error}"))?;
+    Ok(decoder.data)
+}
+
 fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
     let mut offset = 2usize;
     while offset + 4 <= data.len() {
@@ -921,6 +1085,8 @@ pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageS
         image_mask,
         mask,
         smask,
+        ccitt,
+        jbig2_globals,
         context,
     } = request;
     if image_mask {
@@ -939,6 +1105,40 @@ pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageS
     }
     if filter != ImageFilter::Raw {
         if device_components(&space).is_none() {
+            if matches!(filter, ImageFilter::Ccitt | ImageFilter::Jbig2) {
+                let bits_data = match filter {
+                    ImageFilter::Ccitt => decode_ccitt_raw_samples(
+                        &data,
+                        width,
+                        height,
+                        ccitt.unwrap_or_default(),
+                        context,
+                    )?,
+                    ImageFilter::Jbig2 => decode_jbig2_raw_samples(
+                        &data,
+                        width,
+                        height,
+                        jbig2_globals.as_deref(),
+                        context,
+                    )?,
+                    _ => unreachable!(),
+                };
+                return decode_image_request(ImageDecodeRequest {
+                    width,
+                    height,
+                    bits: 1,
+                    space,
+                    data: bits_data,
+                    decode,
+                    filter: ImageFilter::Raw,
+                    image_mask: false,
+                    mask,
+                    smask,
+                    ccitt: None,
+                    jbig2_globals: None,
+                    context,
+                });
+            }
             let samples = match filter {
                 ImageFilter::Dct => decode_dct_raw_samples(&data, width, height, &space, context)?,
                 ImageFilter::Jpx => decode_jpx_raw_samples(&data, width, height, &space, context)?,
@@ -959,6 +1159,8 @@ pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageS
                 image_mask: false,
                 mask,
                 smask,
+                ccitt: None,
+                jbig2_globals: None,
                 context,
             });
         }
@@ -1266,6 +1468,8 @@ fn image_spec_result(
             image_mask: true,
             mask: None,
             smask: None,
+            ccitt: None,
+            jbig2_globals: None,
             context: "pdf image mask",
         });
     }
@@ -1299,11 +1503,20 @@ fn image_spec_result(
                 alpha,
             });
         }
-        if !matches!(filter, ImageFilter::Dct | ImageFilter::Jpx) {
-            return Err(format!(
-                "pdf image with {filter:?} codec needs a device colour space"
-            ));
-        }
+        let ccitt = (filter == ImageFilter::Ccitt).then(|| {
+            let (k, columns, black_is_1) = crate::interp::ccitt_params(document, stream);
+            CcittParams {
+                k,
+                columns,
+                black_is_1,
+            }
+        });
+        let jbig2_globals = if filter == ImageFilter::Jbig2 {
+            crate::interp::jbig2_globals(document, stream)
+                .map(|globals| std::sync::Arc::from(globals.as_slice()))
+        } else {
+            None
+        };
         let decode = image_decode_array(Some(document), dict)?;
         let data = stream
             .decompressed_before_image_filter()
@@ -1319,6 +1532,8 @@ fn image_spec_result(
             image_mask: false,
             mask,
             smask,
+            ccitt,
+            jbig2_globals,
             context: "pdf image",
         });
     }
@@ -1347,6 +1562,8 @@ fn image_spec_result(
         image_mask: false,
         mask,
         smask,
+        ccitt: None,
+        jbig2_globals: None,
         context: "pdf image",
     })
 }
@@ -1363,9 +1580,28 @@ pub(super) fn image_spec(
 /// `EI` sequence) into an [`ImageSpec`].  Device colour spaces keep their raw
 /// samples; non-device spaces (Indexed/Lab/Separation/DeviceN) are converted
 /// to device components per pixel for raw/Flate payloads, including 1/2/4/8/
-/// 16-bit samples and `/Decode`.  DCT/JPX/CCITT/JBIG2 payloads are passed
-/// through untouched and require a device colour space.  `/ImageMask true`
-/// produces an [`ImageFilter::Mask`] stencil with 8-bit coverage.
+/// 16-bit samples and `/Decode`.  Device-space DCT/JPX/CCITT/JBIG2 payloads
+/// are passed through untouched, while non-device payloads decode content-side
+/// (`jpeg-decoder`/`hayro-jpeg2000`/`fax`/`hayro-jbig2`) into raw samples.
+/// `/ImageMask true` produces an [`ImageFilter::Mask`] stencil with 8-bit
+/// coverage.
+fn inline_ccitt_params(dict: &Dictionary) -> CcittParams {
+    let parms = [b"DecodeParms".as_slice(), b"DP".as_slice()]
+        .into_iter()
+        .find_map(|key| dict.get(key).ok().and_then(|object| object.as_dict().ok()));
+    let source = parms.unwrap_or(dict);
+    let number = |key: &[u8]| source.get(key).ok().and_then(|object| object.as_i64().ok());
+    CcittParams {
+        k: number(b"K").unwrap_or(0).clamp(-32768, 32767) as i16,
+        columns: number(b"Columns").unwrap_or(0).clamp(0, 65535) as u16,
+        black_is_1: source
+            .get(b"BlackIs1")
+            .ok()
+            .and_then(|object| object.as_bool().ok())
+            .unwrap_or(false),
+    }
+}
+
 pub fn inline_image_spec(
     stream: &torcular_syntax::lopdf::Stream,
     lookup: &dyn Fn(&[u8]) -> Option<PdfColorSpace>,
@@ -1396,6 +1632,8 @@ pub fn inline_image_spec(
             image_mask: true,
             mask: None,
             smask: None,
+            ccitt: None,
+            jbig2_globals: None,
             context: "pdf inline image mask",
         });
     }
@@ -1418,11 +1656,7 @@ pub fn inline_image_spec(
             .decompressed_before_image_filter()
             .map_err(|error| format!("pdf inline image decode: {error}"))?;
         if device_components(&space).is_none() {
-            if !matches!(filter, ImageFilter::Dct | ImageFilter::Jpx) {
-                return Err(
-                    "pdf inline image with an image filter needs a device colour space".to_string(),
-                );
-            }
+            let ccitt = (filter == ImageFilter::Ccitt).then(|| inline_ccitt_params(dict));
             return decode_image_request(ImageDecodeRequest {
                 width,
                 height,
@@ -1434,6 +1668,8 @@ pub fn inline_image_spec(
                 image_mask: false,
                 mask,
                 smask: None,
+                ccitt,
+                jbig2_globals: None,
                 context: "pdf inline image",
             });
         }
@@ -1473,6 +1709,8 @@ pub fn inline_image_spec(
         image_mask: false,
         mask,
         smask: None,
+        ccitt: None,
+        jbig2_globals: None,
         context: "pdf inline image",
     })
 }

@@ -739,6 +739,105 @@ fn non_device_jpx_image_decodes_and_converts_devicen_tints() {
 }
 
 #[test]
+fn non_device_ccitt_image_decodes_group4_bits_into_indexed_palette() {
+    let data = vec![
+        38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64,
+    ];
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 8,
+                    "Height" => 8,
+                    "BitsPerComponent" => 1,
+                    "ColorSpace" => vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        1.into(),
+                        Object::string_literal(vec![255, 0, 0, 0, 0, 255]),
+                    ],
+                    "Filter" => "CCITTFaxDecode",
+                    "DecodeParms" => dictionary! {
+                        "K" => -1,
+                        "Columns" => 8,
+                        "BlackIs1" => false,
+                    },
+                },
+                data,
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!((spec.width, spec.height, spec.components), (8, 8, 3));
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(
+        &spec.data[..24],
+        &[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,]
+    );
+}
+
+#[test]
+fn non_device_jbig2_image_decodes_bits_into_indexed_palette() {
+    let data = include_bytes!(
+        "../../../../../torcular-render/tests/fixtures/jbig2-generic-template0.jbig2"
+    );
+    let settings = hayro_jbig2::DecodeSettings::default();
+    let file = hayro_jbig2::File::new(data, &settings).expect("jbig2 fixture");
+    let page = file.page(0).expect("jbig2 page");
+    let (width, height) = (page.width(), page.height());
+    let embedded = data[13..].to_vec();
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => i64::from(width),
+                    "Height" => i64::from(height),
+                    "BitsPerComponent" => 1,
+                    "ColorSpace" => vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        1.into(),
+                        Object::string_literal(vec![255, 0, 0, 0, 0, 255]),
+                    ],
+                    "Filter" => "JBIG2Decode",
+                },
+                embedded,
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!(
+        (spec.width, spec.height, spec.components),
+        (width, height, 3)
+    );
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    let mut red = 0usize;
+    let mut blue = 0usize;
+    for pixel in spec.data.chunks_exact(3) {
+        if pixel == [255, 0, 0] {
+            red += 1;
+        } else if pixel == [0, 0, 255] {
+            blue += 1;
+        } else {
+            panic!("unexpected palette pixel {pixel:?}");
+        }
+    }
+    assert!(red > 0 && blue > 0, "fixture must decode both bit states");
+}
+
+#[test]
 fn smask_on_cmyk_and_resolved_gray_images_converts_to_rgba() {
     let (document, page_id) = page_document(
         |document| {
