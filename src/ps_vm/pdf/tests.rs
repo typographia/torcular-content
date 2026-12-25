@@ -933,11 +933,19 @@ fn rasterizer_decodes_inline_image_masks_and_low_bit_depth_samples() {
     )
     .expect("rasterized mask/low-bpc page");
     assert_eq!(page.images().len(), 2);
-    for (_, spec) in page.images() {
-        assert_eq!((spec.width, spec.height, spec.components), (2, 2, 4));
-        assert_eq!(spec.filter, crate::ps_vm::ImageFilter::Raw);
-        assert_eq!(spec.data, rgba);
-    }
+    let mask = &page.images()[0].1;
+    assert_eq!((mask.width, mask.height, mask.components), (2, 2, 1));
+    assert_eq!(mask.filter, crate::ps_vm::ImageFilter::Mask);
+    assert_eq!(
+        mask.data,
+        rgba.chunks_exact(4)
+            .map(|pixel| pixel[3])
+            .collect::<Vec<_>>()
+    );
+    let image = &page.images()[1].1;
+    assert_eq!((image.width, image.height, image.components), (2, 2, 4));
+    assert_eq!(image.filter, crate::ps_vm::ImageFilter::Raw);
+    assert_eq!(image.data, rgba);
     let seen = rasterizer.seen.borrow();
     assert_eq!(seen.len(), 2);
     assert!(seen[0].3, "first inline image is a mask: {:?}", seen[0]);

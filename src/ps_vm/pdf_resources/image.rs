@@ -1238,11 +1238,33 @@ pub fn rasterizer_inline_image(
     if rgba.len() != expected {
         return None;
     }
-    Some(ImageSpec {
+    Some(rasterized_image_spec(&image, width, height, rgba))
+}
+
+pub(crate) fn rasterized_image_spec(
+    image: &torcular_display::ImageData,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> ImageSpec {
+    if image.image_mask {
+        let mut data = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+        for pixel in rgba.chunks_exact(4) {
+            data.push(pixel[3]);
+        }
+        return ImageSpec {
+            width,
+            height,
+            components: 1,
+            filter: ImageFilter::Mask,
+            data,
+        };
+    }
+    ImageSpec {
         width,
         height,
         components: 4,
         filter: ImageFilter::Raw,
         data: rgba,
-    })
+    }
 }

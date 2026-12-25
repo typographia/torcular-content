@@ -35,7 +35,8 @@ use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColor
 pub(crate) use geometry::{bbox_from_stream, matrix_from_stream, stream_for};
 use image::image_spec;
 pub(crate) use image::{
-    decode_image_request, ImageDecodeRequest, ImageMaskSpec, MaskStencilSpec, SoftMaskSpec,
+    decode_image_request, rasterized_image_spec, ImageDecodeRequest, ImageMaskSpec,
+    MaskStencilSpec, SoftMaskSpec,
 };
 pub use image::{inline_image_spec, rasterizer_inline_image};
 
@@ -1826,13 +1827,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                         .checked_mul(height as usize)
                         .and_then(|pixels| pixels.checked_mul(4));
                     if width > 0 && height > 0 && expected == Some(rgba.len()) {
-                        return Some(ImageSpec {
-                            width,
-                            height,
-                            components: 4,
-                            filter: ImageFilter::Raw,
-                            data: rgba,
-                        });
+                        return Some(rasterized_image_spec(&image, width, height, rgba));
                     }
                 }
             }

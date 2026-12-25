@@ -6177,13 +6177,9 @@ pub fn decode_ps_image(dict: &PsDict, rasterizer: &dyn ImageRasterizer) -> Optio
     if rgba.len() != expected {
         return None;
     }
-    Some(ImageSpec {
-        width,
-        height,
-        components: 4,
-        filter: ImageFilter::Raw,
-        data: rgba,
-    })
+    Some(crate::ps_vm::pdf_resources::rasterized_image_spec(
+        &image, width, height, rgba,
+    ))
 }
 
 fn ps_image_filter_name(name: &str) -> ImageFilter {
