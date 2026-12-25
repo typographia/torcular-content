@@ -45,8 +45,8 @@ use validate::{validate_snap_exec, validate_snap_object, validate_snap_undo, val
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-/// PSPS v15 adds per-font embedded font programs alongside the soft-mask table.
-const SNAPSHOT_VERSION: u8 = 15;
+/// PSPS v16 adds per-font embedded font programs and dictionary capacity.
+const SNAPSHOT_VERSION: u8 = 16;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -123,7 +123,7 @@ impl PageSnapshot {
 enum SnapObject {
     String(Vec<u8>),
     Array(Vec<SnapValue>),
-    Dict(Vec<(String, SnapValue)>),
+    Dict(Vec<(String, SnapValue)>, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -239,7 +239,7 @@ impl Capture {
         if let Some(id) = self.ids.get(&key) {
             return Ok(*id);
         }
-        let id = self.reserve(key, SnapObject::Dict(Vec::new()))?;
+        let id = self.reserve(key, SnapObject::Dict(Vec::new(), 0))?;
         let mut entries = Vec::new();
         {
             let borrowed = dict.0.borrow();
@@ -247,7 +247,7 @@ impl Capture {
                 entries.push((name.clone(), self.capture_value(value)?));
             }
         }
-        self.objects[id as usize] = SnapObject::Dict(entries);
+        self.objects[id as usize] = SnapObject::Dict(entries, dict.capacity());
         Ok(id)
     }
 
@@ -812,9 +812,10 @@ impl<G: Clone + CheckpointHostCodec> Vm<G> {
                         put_value(&mut body, value, &mut strings)?;
                     }
                 }
-                SnapObject::Dict(entries) => {
+                SnapObject::Dict(entries, capacity) => {
                     body.push(2);
                     put_var_len(&mut body, entries.len())?;
+                    put_var_len(&mut body, *capacity)?;
                     for (key, value) in entries {
                         put_var_u32(&mut body, strings.intern(key)?);
                         put_value(&mut body, value, &mut strings)?;
@@ -1077,13 +1078,14 @@ fn decode_snapshot<G: CheckpointHostCodec>(
                 if len > bytes.len() {
                     return Err(CheckpointError("page snapshot dict is invalid".to_string()));
                 }
+                let capacity = reader.var_len()?;
                 let mut entries = Vec::with_capacity(len);
                 for _ in 0..len {
                     let key = read_string(&mut reader, &strings)?;
                     let value = read_value(&mut reader, &strings)?;
                     entries.push((key, value));
                 }
-                SnapObject::Dict(entries)
+                SnapObject::Dict(entries, capacity)
             }
             tag => {
                 return Err(CheckpointError(format!(
@@ -1102,7 +1104,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
         shells.push(match object {
             SnapObject::String(bytes) => Shell::String(Arc::new(RefCell::new(bytes.clone()))),
             SnapObject::Array(_) => Shell::Array(Arc::new(RefCell::new(Vec::new()))),
-            SnapObject::Dict(_) => Shell::Dict(PsDict::new()),
+            SnapObject::Dict(_, capacity) => Shell::Dict(PsDict::with_capacity(*capacity)),
         });
     }
     for (index, object) in raw_objects.iter().enumerate() {
@@ -1117,7 +1119,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
                 }
                 *shell.borrow_mut() = materialized;
             }
-            SnapObject::Dict(entries) => {
+            SnapObject::Dict(entries, _) => {
                 let Shell::Dict(shell) = &shells[index] else {
                     unreachable!()
                 };
@@ -1314,7 +1316,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 17;
+const CONTENT_VERSION: u8 = 18;
 
 /// Serializable page content for either execution target.
 ///

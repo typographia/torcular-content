@@ -533,11 +533,10 @@ fn negative_half_round_matches_ghostscript() {
 }
 
 #[test]
-#[ignore = "VM maxlength reports the current entry count; Ghostscript reports the dictionary capacity (3 dict maxlength is 0 vs 3)"]
-fn known_gap_dict_maxlength_matches_ghostscript() {
+fn dict_maxlength_matches_ghostscript() {
     compare_cases(
-        "known-gap-maxlength",
-        &["3 dict maxlength", "1 dict maxlength"],
+        "maxlength",
+        &["3 dict maxlength", "1 dict maxlength", "<< >> maxlength"],
     );
 }
 

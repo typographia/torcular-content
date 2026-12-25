@@ -3509,8 +3509,13 @@ impl<'a> Compiler<'a> {
             }
             "dict" => {
                 self.pop_number(state, operator)?;
+                self.load_at_sp(4);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Max);
+                self.body.push(Instruction::F32Trunc);
+                self.body.push(Instruction::I32TruncSatF32U);
                 self.pop_runtime();
-                self.emit_call_helper(Helper::NewDict);
+                self.emit_call_helper(Helper::NewDictCapacity);
                 self.emit_push_result_tagged(TAG_DICT_BASE);
                 if !self.dynamic_stack {
                     state.push(Slot::Dict(None));
@@ -3789,7 +3794,7 @@ impl<'a> Compiler<'a> {
                 self.pop_any_op(state, operator)?;
                 self.load_bits_at_sp(4);
                 self.mask_payload();
-                self.emit_call_helper(Helper::DictLen);
+                self.emit_call_helper(Helper::DictMaxlength);
                 self.body.push(Instruction::F32ConvertI32S);
                 self.pop_runtime();
                 self.store_at_sp(0);
@@ -6162,6 +6167,8 @@ enum Helper {
     DictRemove,
     DictGet,
     DictLen,
+    DictMaxlength,
+    NewDictCapacity,
     UndoPush,
     UndoApply,
     Get,
@@ -6206,6 +6213,8 @@ impl Helper {
             | Self::NewArray
             | Self::NewString
             | Self::DictLen
+            | Self::DictMaxlength
+            | Self::NewDictCapacity
             | Self::Length
             | Self::Where
             | Self::Load
@@ -6551,7 +6560,7 @@ fn build_helpers(
     {
         let mut h = Hb::new(0);
         let a = h.local(ValType::I32);
-        h.i32c(3);
+        h.i32c(4);
         h.call(Alloc);
         h.set(a);
         h.rel(a);
@@ -6563,6 +6572,9 @@ fn build_helpers(
         h.rel(a);
         h.i32c(0);
         h.store(8);
+        h.rel(a);
+        h.i32c(0);
+        h.store(12);
         h.get(a);
         out.push((NewDict, h));
     }
@@ -6871,6 +6883,35 @@ fn build_helpers(
         h.rel(0);
         h.load(4);
         out.push((DictLen, h));
+    }
+    // DictMaxlength(d) -> capacity
+    {
+        let mut h = Hb::new(1);
+        h.rel(0);
+        h.load(12);
+        out.push((DictMaxlength, h));
+    }
+    // NewDictCapacity(capacity) -> relative offset
+    {
+        let mut h = Hb::new(1);
+        let a = h.local(ValType::I32);
+        h.i32c(4);
+        h.call(Alloc);
+        h.set(a);
+        h.rel(a);
+        h.i32c(KIND_DICT as i32);
+        h.store(0);
+        h.rel(a);
+        h.i32c(0);
+        h.store(4);
+        h.rel(a);
+        h.i32c(0);
+        h.store(8);
+        h.rel(a);
+        h.get(0);
+        h.store(12);
+        h.get(a);
+        out.push((NewDictCapacity, h));
     }
     // UndoPush(kind, target, key, old, present)
     {
@@ -8603,7 +8644,11 @@ fn build_helpers(
         h.i32c(1);
         h.add();
         h.body.push(Instruction::GlobalSet(SNAPSHOT_DEPTH_GLOBAL));
-        h.call(NewDict);
+        h.heap_base();
+        h.payload_of(word);
+        h.add();
+        h.load(12);
+        h.call(NewDictCapacity);
         h.set(clone);
         h.heap_base();
         h.payload_of(word);

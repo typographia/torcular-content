@@ -468,7 +468,7 @@ fn checkpoint_roundtrip_preserves_file_table_and_handles() {
     assert_eq!(&bytes[..4], b"PSVC");
     assert_eq!(
         u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        18
+        19
     );
     let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
@@ -516,7 +516,7 @@ fn page_snapshot_and_page_content_preserve_file_state() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 15);
+    assert_eq!(snapshot.as_bytes()[4], 16);
     let mut restored = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -530,7 +530,7 @@ fn page_snapshot_and_page_content_preserve_file_state() {
     let content = PageContent::from_vm(&vm).expect("PSPC full");
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 17);
+    assert_eq!(bytes[4], 18);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     let mut restored = Vm::<()>::default();
     decoded.restore_vm(&mut restored).expect("restore PSPC");
@@ -557,6 +557,51 @@ fn handle_equality_and_type_checks() {
     assert_eq!(operands[0], operands[1]);
     assert_eq!(operands[1], operands[2]);
     assert!(matches!(operands[0], Value::Dict(_)));
+}
+
+#[test]
+fn dict_capacity_survives_checkpoint_snapshot_and_content() {
+    let tokens =
+        parse_ps_program("/outer 2 dict def outer /inner 5 dict put outer /inner get maxlength")
+            .expect("parse");
+    let program = compile_program(&tokens);
+    let mut vm = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    assert_eq!(vm.operands(), &[Value::Number(5.0)]);
+
+    let bytes = vm.checkpoint().encode().expect("checkpoint");
+    let checkpoint = VmCheckpoint::<()>::decode(&bytes).expect("decode checkpoint");
+    let mut restored = Vm::<()>::default();
+    restored.restore_checkpoint(checkpoint);
+    assert_eq!(
+        run_source(&mut restored, "outer /inner get maxlength")
+            .expect("checkpoint restore capacity"),
+        RunOutcome::Completed
+    );
+    assert_eq!(restored.operands().last(), Some(&Value::Number(5.0)));
+
+    let snapshot = vm.page_snapshot().expect("page snapshot");
+    let mut jumped = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+    jumped
+        .restore_page_snapshot(&snapshot, Arc::clone(&program))
+        .expect("restore page snapshot");
+    assert_eq!(
+        run_source(&mut jumped, "outer /inner get maxlength").expect("snapshot restore capacity"),
+        RunOutcome::Completed
+    );
+    assert_eq!(jumped.operands().last(), Some(&Value::Number(5.0)));
+
+    let content = PageContent::from_vm(&vm).expect("content");
+    let encoded = content.encode().expect("encode page content");
+    let decoded = PageContent::decode(&encoded).expect("decode page content");
+    let mut content_vm = Vm::<()>::default();
+    decoded.restore_vm(&mut content_vm).expect("restore page");
+    assert_eq!(
+        run_source(&mut content_vm, "outer /inner get maxlength")
+            .expect("content restore capacity"),
+        RunOutcome::Completed
+    );
+    assert_eq!(content_vm.operands().last(), Some(&Value::Number(5.0)));
 }
 
 #[test]

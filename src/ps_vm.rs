@@ -969,8 +969,14 @@ impl Default for DebugRegisters {
 /// A dictionary handle.  PostScript dictionaries are mutable reference objects,
 /// so cloning a `Value::Dict` shares the same map; checkpoints/save snapshots
 /// use [`PsDict::snapshot`] to detach the map.
-#[derive(Clone, Debug, Default)]
-pub struct PsDict(Arc<RefCell<BTreeMap<String, Value>>>);
+#[derive(Clone, Debug)]
+pub struct PsDict(Arc<RefCell<BTreeMap<String, Value>>>, usize);
+
+impl Default for PsDict {
+    fn default() -> Self {
+        Self(Arc::new(RefCell::new(BTreeMap::new())), 0)
+    }
+}
 
 impl PartialEq for PsDict {
     fn eq(&self, other: &Self) -> bool {
@@ -981,6 +987,16 @@ impl PartialEq for PsDict {
 impl PsDict {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Arc::new(RefCell::new(BTreeMap::new())), capacity)
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.1
     }
 
     pub fn len(&self) -> usize {
@@ -1012,7 +1028,7 @@ impl PsDict {
             .iter()
             .map(|(key, value)| (key.clone(), value.snapshot()))
             .collect();
-        Self(Arc::new(RefCell::new(copy)))
+        Self(Arc::new(RefCell::new(copy)), self.1)
     }
 
     /// Stable identity of the shared map, used by the graph page snapshot.
@@ -4935,8 +4951,14 @@ impl<G: Clone> Vm<G> {
                 }
             }
             OpCode::Dict => {
-                let _count = self.pop_number(operator)?;
-                self.operands.push(Value::Dict(PsDict::new()));
+                let count = self.pop_number(operator)?.max(0.0).trunc();
+                let capacity = if count.is_finite() {
+                    (count as usize).min(16_777_216)
+                } else {
+                    0
+                };
+                self.operands
+                    .push(Value::Dict(PsDict::with_capacity(capacity)));
             }
             OpCode::Begin => {
                 let dict = self.pop_dict(operator)?;
@@ -5127,7 +5149,7 @@ impl<G: Clone> Vm<G> {
             }
             OpCode::Maxlength => {
                 let dict = self.pop_dict(operator)?;
-                self.operands.push(Value::Number(dict.len() as f32));
+                self.operands.push(Value::Number(dict.capacity() as f32));
             }
             OpCode::Undef => {
                 let name = self.pop_name(operator)?;
@@ -6969,6 +6991,7 @@ fn put_dict(out: &mut Vec<u8>, dict: &PsDict) -> Result<(), CheckpointError> {
         out,
         u32::try_from(map.len()).map_err(|_| CheckpointError("dict too large".to_string()))?,
     );
+    put_var_len(out, dict.capacity())?;
     for (key, value) in map.iter() {
         put_bytes(out, key.as_bytes())?;
         put_value(out, value)?;
@@ -7858,7 +7881,8 @@ fn get_value(reader: &mut CpReader<'_>) -> Result<Value, CheckpointError> {
 
 fn get_dict(reader: &mut CpReader<'_>) -> Result<PsDict, CheckpointError> {
     let len = reader.u32()? as usize;
-    let mut dict = PsDict::new();
+    let capacity = reader.var_len()?;
+    let mut dict = PsDict::with_capacity(capacity);
     for _ in 0..len {
         let key = String::from_utf8(reader.bytes()?)
             .map_err(|_| CheckpointError("checkpoint dict key is not UTF-8".to_string()))?;
@@ -7955,9 +7979,9 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v18 adds fill+stroke and transparency-group commands alongside the
-/// soft-mask tables, with per-font text maps and embedded font programs.
-const CHECKPOINT_VERSION: u32 = 18;
+/// PSVC v19 adds fill+stroke and transparency-group commands alongside the
+/// soft-mask tables, with per-font text maps/embedded programs and dict capacity.
+const CHECKPOINT_VERSION: u32 = 19;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -9408,7 +9432,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 15);
+        assert_eq!(snapshot.as_bytes()[4], 16);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -9418,7 +9442,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 17);
+        assert_eq!(encoded[4], 18);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -9577,7 +9601,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 15);
+        assert_eq!(snapshot.as_bytes()[4], 16);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -9589,7 +9613,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 17);
+        assert_eq!(encoded[4], 18);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();

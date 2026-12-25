@@ -81,7 +81,7 @@ pub(super) fn validate_snap_object(
                 validate_snap_value(value, program)?;
             }
         }
-        SnapObject::Dict(entries) => {
+        SnapObject::Dict(entries, _) => {
             for (_, value) in entries {
                 validate_snap_value(value, program)?;
             }

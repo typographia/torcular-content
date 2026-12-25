@@ -108,7 +108,7 @@ fn run_page(document: &Document, page_id: ObjectId) -> (PageContent, Vm<()>) {
     .expect("lower soft mask page");
     let bytes = content.encode().expect("encode soft mask page");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 17);
+    assert_eq!(bytes[4], 18);
     let decoded = PageContent::decode(&bytes).expect("decode soft mask page");
     assert_eq!(decoded.soft_masks(), content.soft_masks());
     let mut vm = Vm::<()>::default();
@@ -429,38 +429,38 @@ fn soft_mask_roundtrips_psvc_psps_pspc_and_rejects_old_versions() {
 
     let psvc = vm.checkpoint().encode().expect("encode PSVC");
     assert_eq!(&psvc[..4], b"PSVC");
-    assert_eq!(u32::from_le_bytes([psvc[4], psvc[5], psvc[6], psvc[7]]), 18);
+    assert_eq!(u32::from_le_bytes([psvc[4], psvc[5], psvc[6], psvc[7]]), 19);
     let checkpoint = VmCheckpoint::<()>::decode(&psvc).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
     restored.restore_checkpoint(checkpoint);
     assert_eq!(restored.soft_mask_spec(3), Some(&mask));
     let mut old_checkpoint = psvc.clone();
-    old_checkpoint[4..8].copy_from_slice(&17u32.to_le_bytes());
+    old_checkpoint[4..8].copy_from_slice(&18u32.to_le_bytes());
     assert!(VmCheckpoint::<()>::decode(&old_checkpoint).is_err());
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 15);
+    assert_eq!(snapshot.as_bytes()[4], 16);
     let mut jumped = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
     jumped
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
         .expect("restore PSPS");
     assert_eq!(jumped.soft_mask_spec(3), Some(&mask));
     let mut old_snapshot = snapshot.as_bytes().to_vec();
-    old_snapshot[4] = 14;
+    old_snapshot[4] = 15;
     assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
 
     let content = PageContent::from_vm_minimal(&vm);
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 17);
+    assert_eq!(bytes[4], 18);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     assert_eq!(decoded.soft_masks(), &[(3, mask.clone())]);
     let mut content_vm = Vm::<()>::default();
     decoded.restore_vm(&mut content_vm).expect("restore PSPC");
     assert_eq!(content_vm.soft_mask_spec(3), Some(&mask));
     let mut old_content = bytes.clone();
-    old_content[4] = 16;
+    old_content[4] = 17;
     assert!(PageContent::decode(&old_content).is_err());
 }
 
