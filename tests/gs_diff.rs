@@ -328,6 +328,28 @@ fn strings_arrays_and_dictionaries_match_ghostscript() {
 }
 
 #[test]
+fn nested_structures_and_stack_mutation_match_ghostscript() {
+    if skip_gs_diff() {
+        return;
+    }
+    let cases = [
+        "2 dict begin /a 1 def /b 2 def a b add end",
+        "1 dict begin /d 1 dict def d /k 7 put d /k get end",
+        "[1 2 3 4] dup 1 9 put dup 0 get exch 3 get add",
+        "(abc) dup 0 65 put dup 1 get exch 2 get add",
+        "/d << /a [1 2 3] /b << /c 4 >> >> def d /a get 1 get d /b get /c get add",
+        "/d 2 dict def d /a [1 2] put d /a get dup 0 8 put 0 get",
+        "1 2 3 4 3 copy 6 1 roll add add add add add add",
+        "1 2 3 4 2 index exch pop exch sub sub sub",
+        "5 [1 2 3] { pop dup 2 mul } forall add add add",
+        "0 2 dict begin /a 3 def /b 4 def a b mul add end",
+        "3 array dup 0 5 put dup 0 get dup 2 mul add",
+        "1 dict dup /a << /b 2 >> put dup /a get /b get exch pop",
+    ];
+    compare_cases("nested-structures", &cases);
+}
+
+#[test]
 fn control_stack_loops_and_save_restore_match_ghostscript() {
     if skip_gs_diff() {
         return;
