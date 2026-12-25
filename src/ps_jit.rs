@@ -11,14 +11,14 @@
 //! and the wasm ABI.  The caller keeps the old interpreter as the ground
 //! truth for every rejected program.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use crate::ps_ir::{InstKind, OpCode, SourceSpan};
 use crate::ps_vm::{
     CodespaceRange, ContextRegister, ContextRegisters, FontMetrics, HostCommandOpcode,
-    HostRegister, JitPageState, PageContent, VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY,
+    HostRegister, ImageSpec, JitPageState, PageContent, VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY,
     COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT, HOST_REGISTER_COUNT, MAX_SHOW_TEXT_CODE,
 };
 
@@ -520,6 +520,10 @@ pub struct Compiled {
     /// spans when the IR was compiled from spanned source.  Also emitted as
     /// the `torcular.pcmap` custom wasm section.
     pub pc_map: Vec<PcMapEntry>,
+    /// Image table entries baked from statically known PostScript `image`
+    /// dictionaries.  Register these with the host before executing the
+    /// module; `ShowImage` commands reference these ids.
+    pub images: Vec<(u32, ImageSpec)>,
 }
 
 /// One entry of the JIT PC map.
@@ -782,11 +786,7 @@ pub fn compile_ir_with_compile_options_and_fonts(
             "outputs must be 1..=32, got {outputs}"
         )));
     }
-    if program_uses_image_operator(program) {
-        return Err(Error::Unsupported(
-            "operator \"image\" (image dictionaries are not baked)".to_string(),
-        ));
-    }
+    let baked_images = bake_image_sites(program)?;
     let uses_show = program_uses_show(program);
     let uses_setfont = program_uses_setfont(program);
     let baked = if uses_show || uses_setfont {
@@ -795,7 +795,7 @@ pub fn compile_ir_with_compile_options_and_fonts(
         Vec::new()
     };
 
-    let mut compiler = Compiler::new(program, inputs, outputs, options, &baked);
+    let mut compiler = Compiler::new(program, inputs, outputs, options, &baked, &baked_images);
     let mut state = vec![Slot::Number(None); inputs];
 
     compiler.emit_program();
@@ -838,6 +838,7 @@ pub fn compile_ir_with_compile_options_and_fonts(
         outputs,
         memory,
         pc_map,
+        images: baked_images.images,
     })
 }
 
@@ -903,15 +904,17 @@ pub fn compile_page_content_with_mode_and_fonts(
     mode: VmMode,
     fonts: &[(u32, FontMetrics)],
 ) -> Result<PageContent, Error> {
-    let compiled = compile_ir_for_mode_with_fonts(&program, inputs, outputs, memory, mode, fonts)?;
-    let state = JitPageState::new(
-        inputs,
-        outputs,
-        memory == MemoryMode::Imported,
-        Some(compiled.bytes),
-    )
-    .map_err(|error| Error::BadArity(error.0))?;
-    Ok(PageContent::from_jit_with_mode(program, context, state, mode).with_fonts(fonts.to_vec()))
+    let Compiled { bytes, images, .. } =
+        compile_ir_for_mode_with_fonts(&program, inputs, outputs, memory, mode, fonts)?;
+    let state = JitPageState::new(inputs, outputs, memory == MemoryMode::Imported, Some(bytes))
+        .map_err(|error| Error::BadArity(error.0))?;
+    let content =
+        PageContent::from_jit_with_mode(program, context, state, mode).with_fonts(fonts.to_vec());
+    Ok(if images.is_empty() {
+        content
+    } else {
+        content.with_images(images)
+    })
 }
 
 /// Compiles JIT-target page content from an existing [`PageContent`]'s
@@ -922,7 +925,7 @@ pub fn compile_page_content_from_content(
     outputs: usize,
     memory: MemoryMode,
 ) -> Result<PageContent, Error> {
-    compile_page_content_with_mode_and_fonts(
+    let mut compiled = compile_page_content_with_mode_and_fonts(
         Arc::clone(content.program()),
         inputs,
         outputs,
@@ -930,7 +933,11 @@ pub fn compile_page_content_from_content(
         content.context().clone(),
         content.mode(),
         content.fonts(),
-    )
+    )?;
+    if !content.images().is_empty() {
+        compiled = compiled.with_images(content.images().to_vec());
+    }
+    Ok(compiled)
 }
 
 /// Restores a JIT-target [`PageContent`].  Uses the embedded compiled wasm
@@ -952,16 +959,21 @@ pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
             outputs: state.outputs(),
             memory,
             pc_map: Vec::new(),
+            images: content.images().to_vec(),
         });
     }
-    compile_ir_for_mode_with_fonts(
+    let mut compiled = compile_ir_for_mode_with_fonts(
         content.program(),
         state.inputs(),
         state.outputs(),
         memory,
         content.mode(),
         content.fonts(),
-    )
+    )?;
+    if !content.images().is_empty() {
+        compiled.images = content.images().to_vec();
+    }
+    Ok(compiled)
 }
 
 fn op_uses_host_state(op: OpCode) -> bool {
@@ -1050,7 +1062,9 @@ fn program_uses_host_state(program: &PsProgram) -> bool {
             }
         }
     }
-    program_uses_showimageid(program) || program_names_any(program, op_uses_host_state)
+    program_uses_showimageid(program)
+        || program_uses_image_operator(program)
+        || program_names_any(program, op_uses_host_state)
 }
 
 fn op_uses_heap(op: OpCode) -> bool {
@@ -1145,6 +1159,500 @@ fn program_uses_image_operator(program: &PsProgram) -> bool {
     false
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum StaticImageValue {
+    Number(f32),
+    Bool(bool),
+    Name(u32),
+    String(Vec<u8>),
+    Array(Vec<StaticImageValue>),
+    Dict(Vec<(u32, StaticImageValue)>),
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+enum ImageAbsValue {
+    Static(StaticImageValue),
+    Mark,
+    Proc(u32),
+}
+
+#[derive(Clone, Debug)]
+enum ImageEnvValue {
+    Static(StaticImageValue),
+    Proc(u32),
+}
+
+#[derive(Clone, Debug)]
+struct BakedImageSite {
+    image_id: u32,
+    /// Static `/ImageMatrix` values, or `None` to read the live CTM registers.
+    matrix: Option<[f32; 6]>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BakedImages {
+    sites: BTreeMap<(u32, u32), BakedImageSite>,
+    images: Vec<(u32, ImageSpec)>,
+}
+
+fn static_image_value_known(value: &StaticImageValue) -> bool {
+    match value {
+        StaticImageValue::Number(_)
+        | StaticImageValue::Bool(_)
+        | StaticImageValue::Name(_)
+        | StaticImageValue::String(_) => true,
+        StaticImageValue::Array(items) => items.iter().all(static_image_value_known),
+        StaticImageValue::Dict(entries) => entries
+            .iter()
+            .all(|(_, value)| static_image_value_known(value)),
+        StaticImageValue::Unknown => false,
+    }
+}
+
+fn static_image_value_number(value: &StaticImageValue) -> Option<f32> {
+    match value {
+        StaticImageValue::Number(number) => Some(*number),
+        StaticImageValue::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn static_image_value_to_vm(
+    program: &PsProgram,
+    value: &StaticImageValue,
+) -> Option<crate::ps_vm::Value> {
+    Some(match value {
+        StaticImageValue::Number(number) => crate::ps_vm::Value::Number(*number),
+        StaticImageValue::Bool(flag) => crate::ps_vm::Value::Bool(*flag),
+        StaticImageValue::Name(id) => crate::ps_vm::Value::Name(Arc::from(program.name(*id)?)),
+        StaticImageValue::String(bytes) => crate::ps_vm::Value::string(bytes.clone()),
+        StaticImageValue::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(static_image_value_to_vm(program, item)?);
+            }
+            crate::ps_vm::Value::array(values)
+        }
+        StaticImageValue::Dict(entries) => {
+            let mut dict = crate::ps_vm::PsDict::new();
+            for (key_id, value) in entries {
+                let key = program.name(*key_id)?;
+                dict.insert(key.to_string(), static_image_value_to_vm(program, value)?);
+            }
+            crate::ps_vm::Value::Dict(dict)
+        }
+        StaticImageValue::Unknown => return None,
+    })
+}
+
+fn decode_static_image_dictionary(
+    program: &PsProgram,
+    entries: &[(u32, StaticImageValue)],
+) -> Result<(ImageSpec, Option<[f32; 6]>), String> {
+    if !entries
+        .iter()
+        .all(|(_, value)| static_image_value_known(value))
+    {
+        return Err("image dictionary contains non-static values".to_string());
+    }
+    let matrix = match entries
+        .iter()
+        .rev()
+        .find(|(key_id, _)| program.name(*key_id) == Some("ImageMatrix"))
+        .map(|(_, value)| value)
+    {
+        Some(StaticImageValue::Array(items)) => {
+            let numbers: Vec<f32> = items.iter().filter_map(static_image_value_number).collect();
+            if numbers.len() == 6 {
+                Some([
+                    numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5],
+                ])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let mut dict = crate::ps_vm::PsDict::new();
+    for (key_id, value) in entries {
+        let key = program
+            .name(*key_id)
+            .ok_or_else(|| "image dictionary key is not a static name".to_string())?;
+        let value = static_image_value_to_vm(program, value)
+            .ok_or_else(|| "image dictionary value is not a static value".to_string())?;
+        dict.insert(key.to_string(), value);
+    }
+    let tokens = vec![Token::Op("image".to_string())];
+    let image_program = crate::ps_ir::compile_arc(&tokens);
+    let mut vm = crate::ps_vm::Vm::<()>::default();
+    vm.push(crate::ps_vm::Value::Dict(dict));
+    vm.push_compiled(image_program);
+    match vm.run() {
+        Ok(crate::ps_vm::RunOutcome::Completed) => {}
+        Ok(outcome) => return Err(format!("image did not complete ({outcome:?})")),
+        Err(error) => return Err(error.to_string()),
+    }
+    let spec = vm
+        .image_spec(1)
+        .cloned()
+        .ok_or_else(|| "image dictionary produced no image spec".to_string())?;
+    Ok((spec, matrix))
+}
+
+fn as_static_image_value(value: ImageAbsValue) -> StaticImageValue {
+    match value {
+        ImageAbsValue::Static(value) => value,
+        ImageAbsValue::Mark | ImageAbsValue::Proc(_) => StaticImageValue::Unknown,
+    }
+}
+
+fn pop_image_abs_value(stack: &mut Vec<ImageAbsValue>) -> ImageAbsValue {
+    stack
+        .pop()
+        .unwrap_or(ImageAbsValue::Static(StaticImageValue::Unknown))
+}
+
+fn set_static_env_value(
+    env: &mut BTreeMap<u32, ImageEnvValue>,
+    key: ImageAbsValue,
+    value: ImageAbsValue,
+) {
+    let ImageAbsValue::Static(StaticImageValue::Name(name_id)) = key else {
+        env.clear();
+        return;
+    };
+    match value {
+        ImageAbsValue::Static(value) if static_image_value_known(&value) => {
+            env.insert(name_id, ImageEnvValue::Static(value));
+        }
+        ImageAbsValue::Proc(proc) => {
+            env.insert(name_id, ImageEnvValue::Proc(proc));
+        }
+        _ => {
+            env.remove(&name_id);
+        }
+    }
+}
+
+struct ImageScanState<'a> {
+    program: &'a PsProgram,
+    baked: BakedImages,
+    stack: Vec<ImageAbsValue>,
+    env: BTreeMap<u32, ImageEnvValue>,
+    ordered: bool,
+    next_image_id: u32,
+    executing: Vec<u32>,
+    image_procs: BTreeSet<u32>,
+    scanned_procs: BTreeSet<u32>,
+}
+
+impl<'a> ImageScanState<'a> {
+    fn new(program: &'a PsProgram) -> Self {
+        Self {
+            program,
+            baked: BakedImages::default(),
+            stack: Vec::new(),
+            env: BTreeMap::new(),
+            ordered: true,
+            next_image_id: 1,
+            executing: Vec::new(),
+            image_procs: BTreeSet::new(),
+            scanned_procs: BTreeSet::new(),
+        }
+    }
+
+    fn scan_image_op(&mut self, op: OpCode) -> Result<(), Error> {
+        match op {
+            OpCode::True => self
+                .stack
+                .push(ImageAbsValue::Static(StaticImageValue::Bool(true))),
+            OpCode::False => self
+                .stack
+                .push(ImageAbsValue::Static(StaticImageValue::Bool(false))),
+            OpCode::LeftDict | OpCode::LeftArray | OpCode::Mark => {
+                self.stack.push(ImageAbsValue::Mark);
+            }
+            OpCode::RightArray => {
+                let Some(position) = self
+                    .stack
+                    .iter()
+                    .rposition(|value| matches!(value, ImageAbsValue::Mark))
+                else {
+                    self.stack.clear();
+                    self.stack
+                        .push(ImageAbsValue::Static(StaticImageValue::Unknown));
+                    return Ok(());
+                };
+                let entries = self.stack.split_off(position + 1);
+                self.stack.pop();
+                let values = entries.into_iter().map(as_static_image_value).collect();
+                self.stack
+                    .push(ImageAbsValue::Static(StaticImageValue::Array(values)));
+            }
+            OpCode::RightDict => {
+                let Some(position) = self
+                    .stack
+                    .iter()
+                    .rposition(|value| matches!(value, ImageAbsValue::Mark))
+                else {
+                    self.stack.clear();
+                    self.stack
+                        .push(ImageAbsValue::Static(StaticImageValue::Unknown));
+                    return Ok(());
+                };
+                let entries = self.stack.split_off(position + 1);
+                self.stack.pop();
+                let mut dict = Vec::new();
+                let mut valid = true;
+                let mut iter = entries.into_iter();
+                while let Some(key) = iter.next() {
+                    let Some(value) = iter.next() else {
+                        valid = false;
+                        break;
+                    };
+                    let ImageAbsValue::Static(StaticImageValue::Name(name_id)) = key else {
+                        valid = false;
+                        break;
+                    };
+                    dict.push((name_id, as_static_image_value(value)));
+                }
+                self.stack.push(ImageAbsValue::Static(if valid {
+                    StaticImageValue::Dict(dict)
+                } else {
+                    StaticImageValue::Unknown
+                }));
+            }
+            OpCode::Def | OpCode::Store => {
+                let value = pop_image_abs_value(&mut self.stack);
+                let key = pop_image_abs_value(&mut self.stack);
+                set_static_env_value(&mut self.env, key, value);
+            }
+            OpCode::Load => {
+                let key = pop_image_abs_value(&mut self.stack);
+                let value = match key {
+                    ImageAbsValue::Static(StaticImageValue::Name(name_id)) => {
+                        match self.env.get(&name_id) {
+                            Some(ImageEnvValue::Static(value)) => {
+                                ImageAbsValue::Static(value.clone())
+                            }
+                            Some(ImageEnvValue::Proc(proc)) => ImageAbsValue::Proc(*proc),
+                            None => ImageAbsValue::Static(StaticImageValue::Unknown),
+                        }
+                    }
+                    _ => ImageAbsValue::Static(StaticImageValue::Unknown),
+                };
+                self.stack.push(value);
+            }
+            OpCode::Undef => {
+                let key = pop_image_abs_value(&mut self.stack);
+                match key {
+                    ImageAbsValue::Static(StaticImageValue::Name(name_id)) => {
+                        self.env.remove(&name_id);
+                    }
+                    _ => self.env.clear(),
+                }
+            }
+            OpCode::Exec => {
+                let value = pop_image_abs_value(&mut self.stack);
+                match value {
+                    ImageAbsValue::Proc(proc) if self.ordered => self.execute_proc(proc)?,
+                    _ => {
+                        self.env.clear();
+                        self.stack.clear();
+                        self.ordered = false;
+                    }
+                }
+            }
+            OpCode::Put | OpCode::Get => {
+                self.env.clear();
+                self.stack.clear();
+            }
+            OpCode::Begin
+            | OpCode::End
+            | OpCode::Cleardictstack
+            | OpCode::Save
+            | OpCode::Restore => {
+                self.env.clear();
+                self.stack.clear();
+            }
+            OpCode::If
+            | OpCode::Ifelse
+            | OpCode::Repeat
+            | OpCode::Loop
+            | OpCode::Exit
+            | OpCode::Stopped
+            | OpCode::For
+            | OpCode::Forall
+            | OpCode::Showpage => {
+                self.env.clear();
+                self.stack.clear();
+                self.ordered = false;
+            }
+            OpCode::Currentdict | OpCode::Array => {
+                self.stack.clear();
+                self.stack
+                    .push(ImageAbsValue::Static(StaticImageValue::Unknown));
+            }
+            _ => self.stack.clear(),
+        }
+        Ok(())
+    }
+
+    fn execute_proc(&mut self, proc: u32) -> Result<(), Error> {
+        if self.image_procs.contains(&proc) {
+            return Err(Error::Unsupported(
+                "operator \"image\": procedure containing an image executes more than once"
+                    .to_string(),
+            ));
+        }
+        self.scan_proc(proc)
+    }
+
+    fn scanned(&self, proc: u32) -> bool {
+        self.scanned_procs.contains(&proc)
+    }
+
+    fn scan_proc(&mut self, proc: u32) -> Result<(), Error> {
+        if self.executing.contains(&proc) {
+            return Err(Error::Unsupported(
+                "operator \"image\": recursive procedure execution is not statically baked"
+                    .to_string(),
+            ));
+        }
+        self.executing.push(proc);
+        self.scanned_procs.insert(proc);
+        let sites_before = self.baked.sites.len();
+        let result = self.scan_proc_body(proc);
+        self.executing.pop();
+        result?;
+        if self.baked.sites.len() > sites_before {
+            self.image_procs.insert(proc);
+        }
+        Ok(())
+    }
+
+    fn scan_proc_body(&mut self, proc: u32) -> Result<(), Error> {
+        let program = self.program;
+        for (pc, inst) in program.instructions(proc).enumerate() {
+            match inst.decode() {
+                InstKind::Number(id) => {
+                    let value = program
+                        .number(id)
+                        .map(StaticImageValue::Number)
+                        .unwrap_or(StaticImageValue::Unknown);
+                    self.stack.push(ImageAbsValue::Static(value));
+                }
+                InstKind::String(id) => {
+                    let value = program
+                        .string(id)
+                        .map(|bytes| StaticImageValue::String(bytes.to_vec()))
+                        .unwrap_or(StaticImageValue::Unknown);
+                    self.stack.push(ImageAbsValue::Static(value));
+                }
+                InstKind::LiteralName(id) => {
+                    self.stack
+                        .push(ImageAbsValue::Static(StaticImageValue::Name(id)));
+                }
+                InstKind::Proc(id) => {
+                    self.stack.push(ImageAbsValue::Proc(id));
+                }
+                InstKind::Op(op) => self.scan_image_op(op)?,
+                InstKind::Name(id) => {
+                    let Some(name) = program.name(id) else {
+                        self.env.clear();
+                        self.stack.clear();
+                        self.ordered = false;
+                        continue;
+                    };
+                    if name == "image" {
+                        if !self.ordered {
+                            return Err(Error::Unsupported(
+                                "operator \"image\" after dynamic control flow is not statically baked"
+                                    .to_string(),
+                            ));
+                        }
+                        let value = pop_image_abs_value(&mut self.stack);
+                        let ImageAbsValue::Static(StaticImageValue::Dict(entries)) = value else {
+                            return Err(Error::Unsupported(
+                                "operator \"image\" requires a statically known dictionary"
+                                    .to_string(),
+                            ));
+                        };
+                        let site = (proc, pc as u32);
+                        if self.baked.sites.contains_key(&site) {
+                            return Err(Error::Unsupported(
+                                "operator \"image\": image site executes more than once"
+                                    .to_string(),
+                            ));
+                        }
+                        let (spec, matrix) = decode_static_image_dictionary(program, &entries)
+                            .map_err(|detail| {
+                                Error::Unsupported(format!("operator \"image\": {detail}"))
+                            })?;
+                        let image_id = self.next_image_id;
+                        self.next_image_id =
+                            self.next_image_id.checked_add(1).ok_or_else(|| {
+                                Error::Unsupported("too many baked image dictionaries".to_string())
+                            })?;
+                        self.baked.images.push((image_id, spec));
+                        self.baked
+                            .sites
+                            .insert(site, BakedImageSite { image_id, matrix });
+                    } else if name == "showimageid" {
+                        let _ = pop_image_abs_value(&mut self.stack);
+                    } else if let Some(value) = self.env.get(&id).cloned() {
+                        match value {
+                            ImageEnvValue::Static(value) => {
+                                self.stack.push(ImageAbsValue::Static(value));
+                            }
+                            ImageEnvValue::Proc(proc) => {
+                                if self.ordered {
+                                    self.execute_proc(proc)?;
+                                } else {
+                                    self.env.clear();
+                                    self.stack.clear();
+                                }
+                            }
+                        }
+                    } else {
+                        self.env.clear();
+                        self.stack.clear();
+                        self.ordered = false;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn proc_directly_uses_image(program: &PsProgram, proc: u32) -> bool {
+    program.instructions(proc).any(|inst| {
+        matches!(
+            inst.decode(),
+            InstKind::Name(id) if program.name(id) == Some("image")
+        )
+    })
+}
+
+fn bake_image_sites(program: &PsProgram) -> Result<BakedImages, Error> {
+    if !program_uses_image_operator(program) {
+        return Ok(BakedImages::default());
+    }
+    let mut scanner = ImageScanState::new(program);
+    scanner.scan_proc(program.entry())?;
+    for proc in 0..program.proc_count() as u32 {
+        if !scanner.scanned(proc) && proc_directly_uses_image(program, proc) {
+            return Err(Error::Unsupported(
+                "operator \"image\" inside an unexecuted or indirectly called procedure is not statically baked"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(scanner.baked)
+}
+
 fn program_uses_showimageid(program: &PsProgram) -> bool {
     for proc in 0..program.proc_count() as u32 {
         for inst in program.instructions(proc) {
@@ -1194,7 +1702,9 @@ fn program_uses_page_state(program: &PsProgram) -> bool {
             }
         }
     }
-    program_uses_showimageid(program) || program_names_any(program, op_uses_page_state_op)
+    program_uses_showimageid(program)
+        || program_uses_image_operator(program)
+        || program_names_any(program, op_uses_page_state_op)
 }
 
 fn op_uses_page_state_op(op: OpCode) -> bool {
@@ -1373,6 +1883,7 @@ fn parse_static_dict(program: &PsProgram, entries: &[Slot]) -> Option<StaticDict
 struct Compiler<'a> {
     program: &'a PsProgram,
     fonts: &'a [BakedFont],
+    baked_images: &'a BakedImages,
     inputs: usize,
     outputs: usize,
     memory: MemoryMode,
@@ -1423,6 +1934,7 @@ impl<'a> Compiler<'a> {
         outputs: usize,
         options: CompileOptions,
         fonts: &'a [BakedFont],
+        baked_images: &'a BakedImages,
     ) -> Self {
         let memory = options.memory;
         let mode = options.mode;
@@ -1443,6 +1955,7 @@ impl<'a> Compiler<'a> {
         Self {
             program,
             fonts,
+            baked_images,
             inputs,
             outputs,
             memory,
@@ -1491,6 +2004,7 @@ impl<'a> Compiler<'a> {
                 mode: self.mode,
             },
             self.fonts,
+            self.baked_images,
         );
         child.dynamic_stack = true;
         child.is_proc_helper = true;
@@ -1524,6 +2038,7 @@ impl<'a> Compiler<'a> {
                 mode: self.mode,
             },
             self.fonts,
+            self.baked_images,
         );
         child.dynamic_stack = true;
         child.is_proc_helper = true;
@@ -1967,12 +2482,11 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                     if self.program.name(id) == Some("image") {
-                        return Err(Error::Unsupported(
-                            "operator \"image\" (image dictionaries are not baked)".to_string(),
-                        ));
+                        self.compile_baked_image(proc, pc as u32, state)?;
+                    } else {
+                        self.emit_dynamic_name_id(id);
+                        state.clear();
                     }
-                    self.emit_dynamic_name_id(id);
-                    state.clear();
                 }
             }
             if self.instrument {
@@ -4121,6 +4635,56 @@ impl<'a> Compiler<'a> {
         self.emit_call_helper(Helper::SetFont);
         self.local_set(SP);
         self.emit_check_stop_and_error();
+    }
+
+    fn compile_baked_image(
+        &mut self,
+        proc: u32,
+        pc: u32,
+        state: &mut StackState,
+    ) -> Result<(), Error> {
+        let site = self
+            .baked_images
+            .sites
+            .get(&(proc, pc))
+            .cloned()
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "operator \"image\" requires a statically known dictionary".to_string(),
+                )
+            })?;
+        self.pop_runtime();
+        if !self.dynamic_stack {
+            state.pop().ok_or_else(|| self.underflow("image"))?;
+        }
+        let mut args = Vec::with_capacity(8);
+        args.push(CommandArg::Const(site.image_id as f32));
+        match site.matrix {
+            Some(matrix) => {
+                for value in matrix {
+                    args.push(CommandArg::Const(value));
+                }
+            }
+            None => {
+                for register in [
+                    ContextRegister::MatrixA,
+                    ContextRegister::MatrixB,
+                    ContextRegister::MatrixC,
+                    ContextRegister::MatrixD,
+                    ContextRegister::MatrixE,
+                    ContextRegister::MatrixF,
+                ] {
+                    let local = self.alloc_local(ValType::F32);
+                    self.emit_state_addr(STATE_CONTEXT_OFFSET + register.index() as u32 * 4);
+                    self.body.push(Instruction::F32Load(mem_arg()));
+                    self.local_set(local);
+                    args.push(CommandArg::Local(local));
+                }
+            }
+        }
+        args.push(CommandArg::Const(0.0));
+        self.emit_command(HostCommandOpcode::ShowImage, &args);
+        Ok(())
     }
 
     fn emit_exec_word(&mut self, word: u32) {
