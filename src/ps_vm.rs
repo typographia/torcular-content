@@ -24,8 +24,10 @@ use torcular_syntax::lopdf::{
 };
 
 mod annotations;
+mod output;
 mod pdf;
 pub mod pdf_resources;
+pub use output::{display_list_from_page_content, layout_page_from_page_content};
 use pdf_resources::{
     decode_image_request, resolve_inline_color_space, CcittParams, ImageDecodeRequest,
     ImageMaskSpec, MaskStencilSpec, PdfColorSpace, SoftMaskSpec,
