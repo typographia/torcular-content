@@ -55,6 +55,8 @@ impl EnvelopedContent {
             .ok_or_else(|| "content encryption IV is missing".to_string())?;
         match self.algorithm.as_str() {
             "1.2.840.113549.3.7" => decrypt_cbc_3des(&self.key, iv, payload).map(Some),
+            "2.16.840.1.101.3.4.1.2" => decrypt_cbc_aes(&self.key, iv, payload, 16).map(Some),
+            "2.16.840.1.101.3.4.1.42" => decrypt_cbc_aes(&self.key, iv, payload, 32).map(Some),
             other => Err(format!("unsupported enveloped content algorithm {other}")),
         }
     }
@@ -90,6 +92,45 @@ fn decrypt_cbc_3des(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+fn decrypt_cbc_aes(key: &[u8], iv: &[u8], data: &[u8], key_len: usize) -> Result<Vec<u8>, String> {
+    use torcular_syntax::lopdf::encryption::crypt_filters::{
+        Aes128CryptFilter, Aes256CryptFilter, CryptFilter,
+    };
+    if iv.len() != 16 {
+        return Err(format!(
+            "AES-CBC content IV is {} bytes, expected 16",
+            iv.len()
+        ));
+    }
+    if key.len() != key_len {
+        return Err(format!(
+            "AES-{}-CBC content key is {} bytes, expected {}",
+            key_len * 8,
+            key.len(),
+            key_len
+        ));
+    }
+    if data.len() % 16 != 0 {
+        return Err("AES-CBC input is not block aligned".to_string());
+    }
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    // lopdf's AES crypt filters expect the IV prefixed to the CBC ciphertext
+    // and remove PKCS#7 padding, matching the CMS content-encryption layout.
+    let mut ciphertext = Vec::with_capacity(16 + data.len());
+    ciphertext.extend_from_slice(iv);
+    ciphertext.extend_from_slice(data);
+    let filter: &dyn CryptFilter = if key_len == 16 {
+        &Aes128CryptFilter
+    } else {
+        &Aes256CryptFilter
+    };
+    filter
+        .decrypt(key, &ciphertext)
+        .map_err(|error| format!("AES-CBC payload decryption failed: {error}"))
+}
+
 /// Unwrap the file key of a PDF from its /Recipients blobs using the PEM
 /// bundle supplied by the host.
 pub fn unlock_pubsec(file: &torcular_syntax::PdfFile, pem: &str) -> Result<Vec<u8>, String> {
@@ -97,14 +138,26 @@ pub fn unlock_pubsec(file: &torcular_syntax::PdfFile, pem: &str) -> Result<Vec<u
     let blobs = file
         .pubsec_recipients()
         .map_err(|error| error.to_string())?;
+    if blobs.is_empty() {
+        return Err("Adobe.PubSec document has no /Recipients entries".to_string());
+    }
+    let mut matched_errors = Vec::new();
     for blob in blobs {
-        let Ok(content) = recipient.unwrap(&blob) else {
-            continue;
+        let content = match recipient.unwrap(&blob) {
+            Ok(content) => content,
+            Err(error) if error.starts_with("no recipientInfo matches") => continue,
+            Err(error) => {
+                matched_errors.push(error);
+                continue;
+            }
         };
         return match content.decrypt_payload()? {
             Some(key) => Ok(key),
             None => Ok(content.key),
         };
+    }
+    if let Some(error) = matched_errors.into_iter().next() {
+        return Err(error);
     }
     Err("no /Recipients entry matches the supplied key".to_string())
 }
@@ -115,6 +168,12 @@ impl PubSecRecipient {
     pub fn from_pem(pem: &str) -> Result<Self, String> {
         use x509_cert::der::DecodePem;
 
+        if !pem.contains("-----BEGIN ") {
+            return Err(
+                "key bundle is not PEM; convert PKCS#12 to PEM with `openssl pkcs12 -legacy -nodes -in bundle.pfx -out bundle.pem`"
+                    .to_string(),
+            );
+        }
         let mut certificate = None;
         let mut key = None;
         let mut rest = pem;
@@ -160,7 +219,7 @@ impl PubSecRecipient {
         }
         Ok(Self {
             certificate: certificate.ok_or("PEM bundle has no certificate")?,
-            key: key.ok_or("PEM bundle has no RSA private key")?,
+            key: key.ok_or("PEM bundle has no RSA private key (PKCS#8 or PKCS#1)")?,
         })
     }
 
@@ -286,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_the_fixture_with_the_unwrapped_key() {
+    fn rejects_the_frc_fixture_key_length_mismatch_with_a_diagnostic() {
         let bytes = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/pubsec/pubsec_s5.pdf"
@@ -299,13 +358,15 @@ mod tests {
             .decrypt_payload()
             .expect("payload")
             .expect("present");
+        assert_eq!(key.len(), 24);
         let file = torcular_syntax::PdfFile::from_bytes(bytes);
-        let document = file.document_with_pubsec_key(key).expect("pubsec document");
-        // The handler accepts the key (no UnsupportedSecurityHandler).  The
-        // FRC file labels /CFM AESV2 but wraps a 24-byte DES-EDE3 key, so its
-        // object streams cannot be decoded; a compliant S4/S5 fixture is
-        // needed to assert page text end to end.
-        assert!(document.trailer.get(b"Root").is_ok());
+        let error = match file.document_with_pubsec_key(key) {
+            Ok(_) => panic!("24-byte key must not be accepted for /CFM /AESV2"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("24 bytes"), "{error}");
+        assert!(error.contains("AESV2"), "{error}");
+        assert!(error.contains("16 bytes"), "{error}");
     }
 
     #[test]
@@ -346,5 +407,143 @@ mod tests {
     fn reports_a_damaged_enveloped_key() {
         let recipient = PubSecRecipient::from_pem(PEM).expect("recipient");
         assert!(recipient.unwrap(&CMS[..CMS.len() - 10]).is_err());
+    }
+
+    #[test]
+    fn decrypts_an_aes128_cbc_enveloped_payload() {
+        // NIST SP 800-38A-style AES-128-CBC vector with PKCS#7 padding:
+        // plaintext is 15 bytes `0123456789abcde` + 0x01, encrypted with
+        // key 2b7e...f3c and IV 000102...0f.
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let iv = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let content = EnvelopedContent {
+            key: key.to_vec(),
+            algorithm: "2.16.840.1.101.3.4.1.2".to_string(),
+            iv: Some(iv.to_vec()),
+            encrypted_content: Some(hex_bytes("8d56fa9d71356d490c3da50615830130")),
+        };
+        let plain = content
+            .decrypt_payload()
+            .expect("decrypt")
+            .expect("present");
+        assert_eq!(plain, b"0123456789abcde");
+    }
+
+    #[test]
+    fn rejects_non_pem_and_pkcs12_bundles_with_conversion_hint() {
+        let error = PubSecRecipient::from_pem("not a pem bundle").unwrap_err();
+        assert!(error.contains("not PEM"), "{error}");
+        assert!(error.contains("pkcs12"), "{error}");
+        let error = PubSecRecipient::from_pem(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----",
+        )
+        .unwrap_err();
+        assert!(error.contains("no certificate"), "{error}");
+    }
+
+    #[test]
+    fn pubsec_documents_never_unlock_with_an_empty_password() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pubsec/pubsec_s5_compliant.pdf"
+        ))
+        .expect("fixture");
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        assert!(file.document_with_password(None).is_err());
+        assert!(file.document_with_password(Some("")).is_err());
+    }
+
+    #[test]
+    fn accepts_a_pkcs1_rsa_private_key_pem_bundle() {
+        use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+        use rsa::pkcs8::DecodePrivateKey;
+
+        let key_start = PEM.find("-----BEGIN PRIVATE KEY-----").unwrap();
+        let key_end =
+            PEM.find("-----END PRIVATE KEY-----").unwrap() + "-----END PRIVATE KEY-----".len();
+        let key = RsaPrivateKey::from_pkcs8_pem(&PEM[key_start..key_end]).expect("pkcs8 key");
+        let pkcs1 = key.to_pkcs1_pem(LineEnding::LF).expect("pkcs1 pem");
+        let cert_start = PEM.find("-----BEGIN CERTIFICATE-----").unwrap();
+        let cert_end =
+            PEM.find("-----END CERTIFICATE-----").unwrap() + "-----END CERTIFICATE-----".len();
+        let bundle = format!("{}\n{}\n", &PEM[cert_start..cert_end], pkcs1.as_str());
+        let recipient = PubSecRecipient::from_pem(&bundle).expect("PKCS#1 key accepted");
+        let content = recipient.unwrap(CMS).expect("unwrap with PKCS#1 key");
+        assert_eq!(content.key.len(), 24);
+    }
+
+    #[test]
+    fn pubsec_rejects_v2_key_length_mismatch_and_reads_filter_metadata() {
+        use torcular_syntax::lopdf::encryption::crypt_filters::CryptFilter;
+        use torcular_syntax::lopdf::{dictionary, Document, EncryptionState, Object};
+
+        let mut document = Document::new();
+        let encrypt_id = document.add_object(dictionary! {
+            "Filter" => "Adobe.PubSec",
+            "SubFilter" => "adbe.pkcs7.s5",
+            "V" => 4,
+            "R" => 131102,
+            "StmF" => "DefaultCryptFilter",
+            "StrF" => "DefaultCryptFilter",
+            "CF" => dictionary! {
+                "DefaultCryptFilter" => dictionary! {
+                    "CFM" => "V2",
+                    "Length" => 128,
+                    "EncryptMetadata" => false,
+                    "Recipients" => vec![Object::string_literal(Vec::new())],
+                }
+            },
+        });
+        document
+            .trailer
+            .set("Encrypt", Object::Reference(encrypt_id));
+        let error = EncryptionState::decode_pubsec(&document, vec![0; 24])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("24 bytes"), "{error}");
+        assert!(error.contains("/CFM /V2"), "{error}");
+        assert!(error.contains("16 bytes (/Length 128)"), "{error}");
+        let state = EncryptionState::decode_pubsec(&document, vec![0; 16]).unwrap();
+        assert!(!state.encrypt_metadata());
+        assert_eq!(state.get_stream_filter().method(), b"V2");
+
+        // V1/V2 carry no /CF: the default cipher is legacy RC4, not Identity.
+        let mut document = Document::new();
+        let encrypt_id = document.add_object(dictionary! {
+            "Filter" => "Adobe.PubSec",
+            "SubFilter" => "adbe.pkcs7.s4",
+            "V" => 2,
+            "R" => 131105,
+            "Length" => 128,
+        });
+        document
+            .trailer
+            .set("Encrypt", Object::Reference(encrypt_id));
+        let error = EncryptionState::decode_pubsec(&document, vec![0; 24])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("24 bytes"), "{error}");
+        assert!(error.contains("/CFM /V2"), "{error}");
+        assert!(error.contains("16 bytes (/Length 128)"), "{error}");
+        let state = EncryptionState::decode_pubsec(&document, vec![0; 16]).unwrap();
+        assert_eq!(state.get_stream_filter().method(), b"V2");
+        assert_eq!(state.get_string_filter().method(), b"V2");
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        (0..bytes.len())
+            .step_by(2)
+            .map(|index| {
+                u8::from_str_radix(std::str::from_utf8(&bytes[index..index + 2]).unwrap(), 16)
+                    .unwrap()
+            })
+            .collect()
     }
 }
