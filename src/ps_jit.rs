@@ -408,6 +408,10 @@ struct BakedFont {
     default_bits: u32,
     runs: Vec<WidthRun>,
     codespaces: Vec<CodespaceRange>,
+    vertical_origins: Vec<(u32, f32, f32)>,
+    default_vertical_origin_y: f32,
+    default_horizontal_width: f32,
+    horizontal_width_overrides: Vec<(u32, f32)>,
 }
 
 fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
@@ -435,15 +439,6 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                     "font {id} codespace exceeds the exact ShowText range"
                 )));
             }
-        }
-        if !metrics.vertical_origins.is_empty()
-            || !metrics.horizontal_width_overrides.is_empty()
-            || metrics.default_vertical_origin_y.to_bits() != 0
-            || metrics.default_horizontal_width.to_bits() != 0
-        {
-            return Err(Error::Unsupported(format!(
-                "font {id} uses per-glyph vertical origins; keep the VM fallback"
-            )));
         }
         let default_bits = metrics.default_width.to_bits();
         let limit = metrics.widths.len().min(MAX_FONT_CODE_ENTRIES);
@@ -510,6 +505,10 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
             default_bits,
             runs,
             codespaces: metrics.codespaces.clone(),
+            vertical_origins: metrics.vertical_origins.clone(),
+            default_vertical_origin_y: metrics.default_vertical_origin_y,
+            default_horizontal_width: metrics.default_horizontal_width,
+            horizontal_width_overrides: metrics.horizontal_width_overrides.clone(),
         });
     }
     Ok(baked)
@@ -6230,6 +6229,8 @@ enum Helper {
     DeepSnapshot,
     FontInfo,
     FontWidth,
+    FontOriginX,
+    FontOriginY,
     Show,
     ShowImage,
     SetFont,
@@ -6280,7 +6281,7 @@ impl Helper {
             Self::DictUpsert | Self::Put => 9,
             Self::PopDict | Self::ClearDict | Self::Reset => 10,
             Self::SetDash | Self::SelectOutputs => 11,
-            Self::FontWidth => 12,
+            Self::FontWidth | Self::FontOriginX | Self::FontOriginY => 12,
         }
     }
     fn returns_i32(self) -> bool {
@@ -6450,6 +6451,9 @@ impl Hb {
     }
     fn f32_add(&mut self) {
         self.body.push(Instruction::F32Add);
+    }
+    fn f32_sub(&mut self) {
+        self.body.push(Instruction::F32Sub);
     }
     fn f32_mul(&mut self) {
         self.body.push(Instruction::F32Mul);
@@ -8736,6 +8740,8 @@ fn build_helpers(
     }
     out.push((FontInfo, build_font_info_helper(fonts)));
     out.push((FontWidth, build_font_width_helper(fonts)));
+    out.push((FontOriginX, build_font_origin_x_helper(fonts)));
+    out.push((FontOriginY, build_font_origin_y_helper(fonts)));
     out.push((Show, build_show_helper(fonts)));
     out.push((ShowImage, build_show_image_helper()));
     out.push((SetFont, build_setfont_helper(program, fonts)));
@@ -9418,6 +9424,77 @@ fn build_font_width_helper(fonts: &[BakedFont]) -> Hb {
     h
 }
 
+fn emit_horizontal_width_fallback(h: &mut Hb, font: &BakedFont, code: u32) {
+    for &(entry_code, width) in &font.horizontal_width_overrides {
+        h.get(code);
+        h.i32c(entry_code as i32);
+        h.eq();
+        h.if_empty();
+        h.f32_bits(width.to_bits());
+        h.f32c(0.5);
+        h.body.push(Instruction::F32Mul);
+        h.return_();
+        h.end();
+    }
+    h.f32_bits(font.default_horizontal_width.to_bits());
+}
+
+fn build_font_origin_x_helper(fonts: &[BakedFont]) -> Hb {
+    let mut h = Hb::new(2);
+    let code = h.local(ValType::I32);
+    h.get(1);
+    h.set(code);
+    for (index, font) in fonts.iter().enumerate() {
+        h.get(0);
+        h.i32c((index + 1) as i32);
+        h.eq();
+        h.if_empty();
+        for &(entry_code, x, _) in &font.vertical_origins {
+            h.get(code);
+            h.i32c(entry_code as i32);
+            h.eq();
+            h.if_empty();
+            h.f32_bits(x.to_bits());
+            h.return_();
+            h.end();
+        }
+        emit_horizontal_width_fallback(&mut h, font, code);
+        h.f32c(0.5);
+        h.body.push(Instruction::F32Mul);
+        h.return_();
+        h.end();
+    }
+    h.f32c(0.0);
+    h
+}
+
+fn build_font_origin_y_helper(fonts: &[BakedFont]) -> Hb {
+    let mut h = Hb::new(2);
+    let code = h.local(ValType::I32);
+    h.get(1);
+    h.set(code);
+    for (index, font) in fonts.iter().enumerate() {
+        h.get(0);
+        h.i32c((index + 1) as i32);
+        h.eq();
+        h.if_empty();
+        for &(entry_code, _, y) in &font.vertical_origins {
+            h.get(code);
+            h.i32c(entry_code as i32);
+            h.eq();
+            h.if_empty();
+            h.f32_bits(y.to_bits());
+            h.return_();
+            h.end();
+        }
+        h.f32_bits(font.default_vertical_origin_y.to_bits());
+        h.return_();
+        h.end();
+    }
+    h.f32c(0.0);
+    h
+}
+
 fn emit_state_f32(h: &mut Hb, state: u32, destination: u32, offset: u32) {
     h.get(state);
     h.f32_load(offset);
@@ -9480,6 +9557,12 @@ fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     let matrix_d = h.local(ValType::F32);
     let matrix_e = h.local(ValType::F32);
     let matrix_f = h.local(ValType::F32);
+    let paint_e = h.local(ValType::F32);
+    let paint_f = h.local(ValType::F32);
+    let origin_x = h.local(ValType::F32);
+    let origin_y = h.local(ValType::F32);
+    let delta_x = h.local(ValType::F32);
+    let delta_y = h.local(ValType::F32);
     let width = h.local(ValType::F32);
     let advance = h.local(ValType::F32);
     let extra = h.local(ValType::F32);
@@ -9904,6 +9987,60 @@ fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     h.set(advance);
     h.end();
 
+    h.get(matrix_e);
+    h.set(paint_e);
+    h.get(matrix_f);
+    h.set(paint_f);
+    h.get(vertical);
+    h.i32c(0);
+    h.ne();
+    h.if_empty();
+    h.get(font_index);
+    h.get(code);
+    h.call(Helper::FontOriginX);
+    h.set(origin_x);
+    h.get(font_index);
+    h.get(code);
+    h.call(Helper::FontOriginY);
+    h.set(origin_y);
+    h.f32c(0.0);
+    h.get(origin_x);
+    h.f32_sub();
+    h.get(size);
+    h.f32_mul();
+    h.get(scale);
+    h.f32_mul();
+    h.f32c(100.0);
+    h.f32_div();
+    h.set(delta_x);
+    h.f32c(0.0);
+    h.get(origin_y);
+    h.f32_sub();
+    h.get(size);
+    h.f32_mul();
+    h.set(delta_y);
+    h.get(matrix_e);
+    h.get(delta_x);
+    h.get(matrix_a);
+    h.f32_mul();
+    h.f32_add();
+    h.get(delta_y);
+    h.get(matrix_c);
+    h.f32_mul();
+    h.f32_add();
+    h.set(paint_e);
+    h.get(matrix_f);
+    h.get(delta_x);
+    h.get(matrix_b);
+    h.f32_mul();
+    h.f32_add();
+    h.get(delta_y);
+    h.get(matrix_d);
+    h.f32_mul();
+    h.f32_add();
+    h.set(paint_f);
+    h.end();
+
     h.get(state);
     h.load(STATE_COMMAND_COUNT_OFFSET);
     h.set(command_count);
@@ -9938,10 +10075,10 @@ fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     h.get(matrix_d);
     h.f32_store(20);
     h.get(command_base);
-    h.get(matrix_e);
+    h.get(paint_e);
     h.f32_store(24);
     h.get(command_base);
-    h.get(matrix_f);
+    h.get(paint_f);
     h.f32_store(28);
     h.get(command_base);
     h.get(code);
