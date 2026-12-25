@@ -59,25 +59,46 @@ fn decode_vm_text(metrics: Option<&FontMetrics>, code: u32) -> DecodedText {
     match shape {
         1 => {
             let byte = (code & 0xff) as u8;
-            if (0x20..=0x7e).contains(&byte) || byte >= 0xa0 {
-                DecodedText::Char(char::from(byte))
-            } else {
+            if byte < 0x20 || byte == 0x7f {
+                return DecodedText::Unmapped;
+            }
+            let bytes = [byte];
+            let (text, _, _) = encoding_rs::WINDOWS_1252.decode(&bytes);
+            if text.is_empty() {
                 DecodedText::Unmapped
+            } else {
+                DecodedText::Owned(text.into_owned())
             }
         }
         2 => {
-            let value = code & 0xffff;
-            unsigned_to_text(value)
+            let units = [(code & 0xffff) as u16];
+            if units[0] == 0 {
+                DecodedText::Unmapped
+            } else {
+                DecodedText::from_utf16(&units)
+            }
+        }
+        3 | 4 => {
+            let bytes = if code > 0xff {
+                [(code >> 8) as u8, code as u8]
+            } else {
+                [code as u8, 0]
+            };
+            let length = if code > 0xff { 2 } else { 1 };
+            let encoding = if shape == 3 {
+                encoding_rs::SHIFT_JIS
+            } else {
+                encoding_rs::GBK
+            };
+            let (text, _, _) = encoding.decode(&bytes[..length]);
+            if text.is_empty() {
+                DecodedText::Unmapped
+            } else {
+                DecodedText::Owned(text.into_owned())
+            }
         }
         _ => DecodedText::Unmapped,
     }
-}
-
-fn unsigned_to_text(value: u32) -> DecodedText {
-    if value == 0 {
-        return DecodedText::Unmapped;
-    }
-    char::from_u32(value).map_or(DecodedText::Unmapped, DecodedText::Char)
 }
 
 fn text_state(vm: &Vm<()>) -> TextState {
