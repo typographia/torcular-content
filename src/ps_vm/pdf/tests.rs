@@ -1144,6 +1144,94 @@ fn pdf_cid_font_metrics_and_two_byte_show() {
 }
 
 #[test]
+fn pdf_font_encoding_differences_export_text_map_and_roundtrip() {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![Object::Integer(600)],
+        "Encoding" => dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![Object::Integer(65), Object::Name("B".into())],
+        },
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf (A) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let page = pdf_page_content(
+        &document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("page with differences");
+    let metrics = page
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("font metrics");
+    assert_eq!(metrics.text_for_code(65), Some("B"));
+    assert_eq!(metrics.text_for_code(66), None);
+
+    let encoded = page.encode().expect("encode page");
+    let decoded = PageContent::decode(&encoded).expect("decode page");
+    let restored = decoded
+        .fonts()
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, metrics)| metrics)
+        .expect("decoded font metrics");
+    assert_eq!(restored.text_for_code(65), Some("B"));
+
+    let mut checkpoint_vm = Vm::<()>::default();
+    decoded
+        .restore_vm(&mut checkpoint_vm)
+        .expect("restore page");
+    let mut restored_vm = Vm::<()>::default();
+    let checkpoint = crate::ps_vm::VmCheckpoint::<()>::decode(
+        &checkpoint_vm
+            .checkpoint()
+            .encode()
+            .expect("encode checkpoint"),
+    )
+    .expect("decode checkpoint");
+    restored_vm.restore_checkpoint(checkpoint);
+    assert_eq!(
+        restored_vm
+            .font_metrics(1)
+            .and_then(|metrics| metrics.text_for_code(65)),
+        Some("B")
+    );
+}
+
+#[test]
 fn pdf_vertical_cid_font_uses_vertical_advance() {
     let mut document = torcular_syntax::Document::with_version("1.7");
     let pages_id = document.new_object_id();

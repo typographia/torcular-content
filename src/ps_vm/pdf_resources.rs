@@ -1169,6 +1169,44 @@ fn build_page_resources_core(
     Ok((maps, builder.fonts, builder.images, annotations))
 }
 
+/// Collects sparse source-code → decoded text overrides where the PDF font's
+/// ToUnicode/encoding differs from the renderer's default shape decoding.
+fn font_text_map(font: &crate::Font) -> Vec<(u32, String)> {
+    let mut codes = Vec::new();
+    if font.composite {
+        if let Some(cmap) = &font.embedded_cmap {
+            codes.extend(cmap.mapped_codes());
+        }
+        if let Some(map) = &font.cid_from_code {
+            codes.extend(map.keys().copied());
+        }
+        if font.identity_encoding {
+            codes.extend(font.cid_widths.keys().copied());
+            codes.extend(font.vertical_widths.keys().copied());
+        }
+    } else {
+        codes.extend(0u32..=255);
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    let code_len = if font.composite {
+        font.code_len.max(1)
+    } else {
+        1
+    };
+    let mut entries = Vec::new();
+    for code in codes {
+        let decoded = font.decode(code, code_len);
+        let identity = char::from_u32(code)
+            .map(|ch| ch.to_string())
+            .unwrap_or_default();
+        if decoded != identity {
+            entries.push((code, decoded));
+        }
+    }
+    entries
+}
+
 pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
     let vertical = font.vertical && font.composite;
     // Shift-JIS/GBK-style CMaps use mixed one/two-byte source codes; fixed
@@ -1209,7 +1247,10 @@ pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
 
     if let Some(codespaces) = embedded_codespaces {
         if codespaces.iter().any(|range| range.high > 0xffff) {
-            return font_metrics_sparse_codespaces(font, codespaces, vertical, code_bytes);
+            let mut metrics =
+                font_metrics_sparse_codespaces(font, codespaces, vertical, code_bytes);
+            metrics.text_map = font_text_map(font);
+            return metrics;
         }
         let max_high = codespaces.iter().map(|range| range.high).max().unwrap_or(0);
         let count = if max_high <= 0xff { 256 } else { 65536 };
@@ -1242,7 +1283,7 @@ pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
                     .unwrap_or(font.default_width),
             );
         }
-        return metrics;
+        return metrics.with_text_map(font_text_map(font));
     }
 
     let count = if code_bytes >= 2 { 65536 } else { 256 };
@@ -1276,7 +1317,7 @@ pub(crate) fn font_metrics(font: &crate::Font) -> FontMetrics {
         };
         populate_dense_vertical_metrics(&mut metrics, font, count, fallback);
     }
-    metrics
+    metrics.with_text_map(font_text_map(font))
 }
 
 fn populate_dense_vertical_metrics(
