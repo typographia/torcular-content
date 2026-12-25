@@ -1793,15 +1793,17 @@ end"
         .expect("restore four-byte CMap page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 2);
-    assert_eq!(commands[0].opcode_name(), Some("show_text_wide"));
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0].opcode_name(), Some("set_text_matrix"));
+    assert_eq!(commands[0].args, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(commands[1].opcode_name(), Some("show_text_wide"));
     assert_eq!(
-        commands[0].args,
+        commands[1].args,
         [1.0, 0x0102 as f32, 0x0304 as f32, 0.0, 0.0, 0.0, 0.0, 0.0]
     );
-    assert_eq!(commands[1].opcode_name(), Some("show_text"));
-    assert_eq!(commands[1].args[7] as u32, 0x41);
-    assert!((commands[1].args[5] - 7.0).abs() < 1e-4);
+    assert_eq!(commands[2].opcode_name(), Some("show_text"));
+    assert_eq!(commands[2].args[7] as u32, 0x41);
+    assert!((commands[2].args[5] - 7.0).abs() < 1e-4);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 12.0).abs() < 1e-4);
 }
 

@@ -672,3 +672,38 @@ fn display_list_from_pdf_vm_matches_legacy_for_clipped_stroke_and_fill() {
         other => panic!("expected clip ops, got {other:?}"),
     }
 }
+
+#[test]
+fn layout_page_from_vm_content_keeps_per_glyph_matrix_for_wide_text() {
+    let mut vm = Vm::<()>::default();
+    let metrics = FontMetrics::new(Vec::new(), 0.0)
+        .with_codespaces(vec![crate::ps_vm::CodespaceRange::new(
+            0x0100_0000,
+            0x01ff_ffff,
+            4,
+        )])
+        .with_width_overrides(vec![(0x0102_0304, 0.5), (0x0102_0305, 0.5)])
+        .with_text_map(vec![
+            (0x0102_0304, "A".to_string()),
+            (0x0102_0305, "B".to_string()),
+        ]);
+    vm.define_font(1, metrics);
+    let program = compile_program(
+        &parse_ps_program(
+            "1 setfontid 10 setfontsize 1 0 0 1 10 20 settextmatrix <0102030401020305> show",
+        )
+        .expect("parse"),
+    );
+    vm.push_compiled(program);
+    let content = PageContent::from_vm_minimal(&vm);
+    let page = layout_page_from_page_content(&content).expect("layout page");
+    assert_eq!(page.glyphs.len(), 2);
+    assert_eq!(
+        page.glyph(0).expect("first glyph").origin,
+        Point::new(10_000_000, 20_000_000)
+    );
+    assert_eq!(
+        page.glyph(1).expect("second glyph").origin,
+        Point::new(15_000_000, 20_000_000)
+    );
+}

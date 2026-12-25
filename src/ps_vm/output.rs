@@ -1545,6 +1545,7 @@ pub fn layout_page_from_page_content(content: &PageContent) -> Result<LayoutPage
         .map_err(|error| format!("vm page content restore: {error}"))?;
     let mut interp = ContentInterpreter::new(LayoutPage::new(0, PageBox::default()));
     let mut recorder = GlyphRecorder::new();
+    let mut pending_text_matrix: Option<(f64, f64, f64, f64, f64, f64)> = None;
     let mut steps = 0u64;
     loop {
         let outcome = vm.step().map_err(page_output_error)?;
@@ -1572,35 +1573,32 @@ pub fn layout_page_from_page_content(content: &PageContent) -> Result<LayoutPage
                     let ctm = context_matrix(&vm);
                     recorder.record(&mut interp, &vm, font_id, code, linear, paint, &state, ctm);
                 }
+                HostCommandOpcode::SetTextMatrix => {
+                    pending_text_matrix = Some((
+                        f64::from(command.args[0]),
+                        f64::from(command.args[1]),
+                        f64::from(command.args[2]),
+                        f64::from(command.args[3]),
+                        f64::from(command.args[4]),
+                        f64::from(command.args[5]),
+                    ));
+                }
                 HostCommandOpcode::ShowTextWide => {
                     let font_id = command.args[0].max(0.0).trunc() as u32;
                     let code = ((command.args[1].max(0.0).trunc() as u32) << 16)
                         | command.args[2].max(0.0).trunc() as u32;
                     let state = text_state(&vm);
                     let ctm = context_matrix(&vm);
-                    let a = f64::from(vm.read_host(HostRegister::TextMatrixA));
-                    let b = f64::from(vm.read_host(HostRegister::TextMatrixB));
-                    let c = f64::from(vm.read_host(HostRegister::TextMatrixC));
-                    let d = f64::from(vm.read_host(HostRegister::TextMatrixD));
-                    let mut e = f64::from(vm.read_host(HostRegister::TextMatrixE));
-                    let mut f = f64::from(vm.read_host(HostRegister::TextMatrixF));
-                    let metrics = vm.font_metrics(font_id).cloned();
-                    let width = metrics
-                        .as_ref()
-                        .map_or(0.0, |metrics| f64::from(metrics.width_for_code(code)));
-                    let vertical = metrics.as_ref().is_some_and(FontMetrics::is_vertical);
-                    let advance = if vertical {
-                        width * state.font_size + state.char_spacing
-                    } else {
-                        (width * state.font_size + state.char_spacing) * state.h_scale
-                    };
-                    if vertical {
-                        e -= advance * c;
-                        f -= advance * d;
-                    } else {
-                        e -= advance * a;
-                        f -= advance * b;
-                    }
+                    let (a, b, c, d, e, f) = pending_text_matrix.take().unwrap_or_else(|| {
+                        (
+                            f64::from(vm.read_host(HostRegister::TextMatrixA)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixB)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixC)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixD)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixE)),
+                            f64::from(vm.read_host(HostRegister::TextMatrixF)),
+                        )
+                    });
                     recorder.record(
                         &mut interp,
                         &vm,

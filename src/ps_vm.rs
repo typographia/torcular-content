@@ -5897,6 +5897,10 @@ impl<G: Clone> Vm<G> {
                         )?;
                     } else {
                         self.emit_host_command(
+                            HostCommandOpcode::SetTextMatrix,
+                            &[text_a, text_b, text_c, text_d, paint_e, paint_f, 0.0, 0.0],
+                        )?;
+                        self.emit_host_command(
                             HostCommandOpcode::ShowTextWide,
                             &[
                                 font_id as f32,
@@ -9533,16 +9537,18 @@ mod tests {
         );
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         let commands = vm.host_commands();
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0].opcode, HostCommandOpcode::ShowTextWide as u16);
-        assert_eq!(commands[0].opcode_name(), Some("show_text_wide"));
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].opcode_name(), Some("set_text_matrix"));
+        assert_eq!(commands[0].args, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(commands[1].opcode, HostCommandOpcode::ShowTextWide as u16);
+        assert_eq!(commands[1].opcode_name(), Some("show_text_wide"));
         assert_eq!(
-            commands[0].args,
+            commands[1].args,
             [1.0, 0x0102 as f32, 0x0304 as f32, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
-        assert_eq!(commands[1].opcode_name(), Some("show_text"));
-        assert_eq!(commands[1].args[7], 0x41 as f32);
-        assert_eq!(commands[1].args[5], 7.5);
+        assert_eq!(commands[2].opcode_name(), Some("show_text"));
+        assert_eq!(commands[2].args[7], 0x41 as f32);
+        assert_eq!(commands[2].args[5], 7.5);
         assert!((vm.read_host(HostRegister::TextMatrixE) - 12.5).abs() < 1e-4);
     }
 
@@ -9561,12 +9567,14 @@ mod tests {
         );
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         let commands = vm.host_commands();
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 3);
         assert_eq!(commands[0].opcode_name(), Some("show_text"));
         assert_eq!(commands[0].args[7], MAX_SHOW_TEXT_CODE as f32);
-        assert_eq!(commands[1].opcode_name(), Some("show_text_wide"));
+        assert_eq!(commands[1].opcode_name(), Some("set_text_matrix"));
+        assert_eq!(commands[1].args, [1.0, 0.0, 0.0, 1.0, 4.0, 0.0, 0.0, 0.0]);
+        assert_eq!(commands[2].opcode_name(), Some("show_text_wide"));
         assert_eq!(
-            commands[1].args,
+            commands[2].args,
             [1.0, 0x0100 as f32, 0x0001 as f32, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
         assert!((vm.read_host(HostRegister::TextMatrixE) - 10.0).abs() < 1e-4);
