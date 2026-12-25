@@ -676,6 +676,10 @@ struct GroupFrame {
     blend: BlendMode,
     isolated: bool,
     gray: bool,
+    /// A soft mask applied to the whole group instead of each mark.
+    mask: Option<u32>,
+    /// Mask-only inlined form groups restore the invocation mask afterwards.
+    restore_previous_mask: bool,
 }
 
 struct ClipFrame {
@@ -718,16 +722,33 @@ fn push_mark_op(
     Ok(())
 }
 
-fn close_output_frame(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, frame: OutputFrame) {
+fn close_output_frame(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    frame: OutputFrame,
+    vm: &Vm<()>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+) -> Result<Option<Option<u32>>, String> {
+    let mut restore_mask = None;
     let op = if let Some(group) = frame.group {
-        DrawOp::Group {
+        if group.restore_previous_mask {
+            restore_mask = Some(group.mask);
+        }
+        let mut op = DrawOp::Group {
             alpha: group.alpha,
             blend: group.blend,
             isolated: group.isolated,
             knockout: false,
             gray: group.gray,
             ops: frame.ops,
+        };
+        if let Some(mask_id) = group.mask {
+            let mask = vm
+                .soft_mask_spec(mask_id)
+                .ok_or_else(|| format!("vm display list soft mask {mask_id} is not registered"))?;
+            op = soft_mask_op(vm, mask, cache, mask_id, vec![op])?;
         }
+        op
     } else if let Some(clip) = frame.clip {
         DrawOp::Clip {
             bbox: clip.bbox,
@@ -737,23 +758,29 @@ fn close_output_frame(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, fra
             ops: frame.ops,
         }
     } else {
-        return;
+        return Ok(None);
     };
     push_output_op(frames, list, op);
+    Ok(restore_mask)
 }
 
 fn close_frames_to(
     frames: &mut Vec<OutputFrame>,
     list: &mut DisplayList,
     depth: usize,
-) -> Result<(), String> {
+    vm: &Vm<()>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+) -> Result<Option<Option<u32>>, String> {
+    let mut restore_mask = None;
     while frames.len() > depth {
         let frame = frames
             .pop()
             .ok_or_else(|| display_list_unsupported(HostCommandOpcode::RestoreState))?;
-        close_output_frame(frames, list, frame);
+        if let Some(mask) = close_output_frame(frames, list, frame, vm, cache)? {
+            restore_mask = Some(mask);
+        }
     }
-    Ok(())
+    Ok(restore_mask)
 }
 
 fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
@@ -768,6 +795,8 @@ fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
             blend: blend_mode(vm),
             isolated,
             gray: isolated && flags & 2 != 0,
+            mask: None,
+            restore_previous_mask: false,
         }),
         clip: None,
         ops: Vec::new(),
@@ -1473,7 +1502,15 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 }
                 HostCommandOpcode::RestoreState => {
                     if let Some(depth) = save_depths.pop() {
-                        close_frames_to(&mut frames, &mut list, depth)?;
+                        if let Some(mask) = close_frames_to(
+                            &mut frames,
+                            &mut list,
+                            depth,
+                            &vm,
+                            &mut soft_mask_cache,
+                        )? {
+                            active_soft_mask = mask;
+                        }
                     }
                     if let Some((fill, stroke, fill_pat, stroke_pat)) = shading_saves.pop() {
                         fill_shading = fill;
@@ -1483,18 +1520,51 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     }
                 }
                 HostCommandOpcode::BeginGroup => {
-                    frames.push(begin_group_frame(&vm, args[0].max(0.0).trunc() as u32)?);
+                    let flags = args[0].max(0.0).trunc() as u32;
+                    if flags & 4 != 0 {
+                        frames.push(OutputFrame {
+                            group: Some(GroupFrame {
+                                alpha: 1.0,
+                                blend: blend_mode(&vm),
+                                isolated: false,
+                                gray: false,
+                                mask: active_soft_mask,
+                                restore_previous_mask: true,
+                            }),
+                            clip: None,
+                            ops: Vec::new(),
+                        });
+                        active_soft_mask = None;
+                    } else {
+                        frames.push(begin_group_frame(&vm, flags)?);
+                    }
                 }
                 HostCommandOpcode::EndGroup => {
                     let group_index = frames
                         .iter()
                         .rposition(|frame| frame.group.is_some())
                         .ok_or_else(|| display_list_unsupported(HostCommandOpcode::EndGroup))?;
-                    close_frames_to(&mut frames, &mut list, group_index + 1)?;
+                    if let Some(mask) = close_frames_to(
+                        &mut frames,
+                        &mut list,
+                        group_index + 1,
+                        &vm,
+                        &mut soft_mask_cache,
+                    )? {
+                        active_soft_mask = mask;
+                    }
                     let frame = frames
                         .pop()
                         .ok_or_else(|| display_list_unsupported(HostCommandOpcode::EndGroup))?;
-                    close_output_frame(&mut frames, &mut list, frame);
+                    if let Some(mask) = close_output_frame(
+                        &mut frames,
+                        &mut list,
+                        frame,
+                        &vm,
+                        &mut soft_mask_cache,
+                    )? {
+                        active_soft_mask = mask;
+                    }
                 }
                 HostCommandOpcode::SetFillShading => {
                     fill_shading = Some(shading_selection(&args));
@@ -1531,7 +1601,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
             StepOutcome::Completed | StepOutcome::PageBoundary | StepOutcome::Breakpoint => break,
         }
     }
-    close_frames_to(&mut frames, &mut list, 0)?;
+    close_frames_to(&mut frames, &mut list, 0, &vm, &mut soft_mask_cache)?;
     Ok(list)
 }
 

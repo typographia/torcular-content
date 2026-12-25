@@ -215,6 +215,78 @@ fn display_list_from_vm_content_converts_show_shading() {
     }
 }
 
+fn simple_mask_style() -> VmTileStyle {
+    VmTileStyle {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        fill: [1.0, 1.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+        stroke: [0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+        line_width: 1.0,
+        miter_limit: 10.0,
+        line_cap: 0.0,
+        line_join: 0.0,
+        dash_phase: 0.0,
+        dash_count: 0,
+        dash: [0.0; 8],
+        fill_alpha: 1.0,
+        stroke_alpha: 1.0,
+        blend_mode: 0.0,
+        text: [
+            0.0, 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        ],
+    }
+}
+
+fn simple_mask_definition() -> VmSoftMask {
+    VmSoftMask {
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        luminosity: false,
+        backdrop: Some([0.0, 0.0, 0.0, 1.0]),
+        transfer: None,
+        commands: vec![
+            VmTileCommand {
+                opcode: HostCommandOpcode::Rect as u16,
+                args: [0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0],
+                style: None,
+            },
+            VmTileCommand {
+                opcode: HostCommandOpcode::Fill as u16,
+                args: [0.0; 8],
+                style: Some(simple_mask_style()),
+            },
+        ],
+    }
+}
+
+#[test]
+fn display_list_from_vm_content_wraps_mask_only_form_groups_once() {
+    let mut vm = Vm::<()>::default();
+    vm.define_soft_mask(1, simple_mask_definition());
+    let program = compile_program(
+        &parse_ps_program(
+            "1 setsoftmask 4 begingroup 0 0 5 5 rect fill endgroup 0 0 2 2 rect fill",
+        )
+        .expect("parse"),
+    );
+    vm.push_compiled(program);
+    let content = PageContent::from_vm_minimal(&vm);
+    let list = display_list_from_page_content(&content).expect("display list");
+    assert_eq!(list.ops.len(), 2);
+    let DrawOp::SoftMask { ops, .. } = &list.ops[0] else {
+        panic!("expected mask-only group soft mask");
+    };
+    assert_eq!(ops.len(), 1);
+    let DrawOp::Group { ops: group_ops, .. } = &ops[0] else {
+        panic!("expected group inside soft mask");
+    };
+    assert_eq!(group_ops.len(), 1);
+    assert!(matches!(group_ops[0], DrawOp::Path { .. }));
+    let DrawOp::SoftMask { ops, .. } = &list.ops[1] else {
+        panic!("expected the restored mask on the later mark");
+    };
+    assert_eq!(ops.len(), 1);
+    assert!(matches!(ops[0], DrawOp::Path { .. }));
+}
+
 #[test]
 fn display_list_from_vm_content_wraps_soft_masked_marks() {
     let mut vm = Vm::<()>::default();
