@@ -805,3 +805,88 @@ fn layout_page_from_vm_content_keeps_per_glyph_matrix_for_wide_text() {
         Point::new(15_000_000, 20_000_000)
     );
 }
+
+fn simple_image_pdf() -> (torcular_syntax::Document, torcular_syntax::ObjectId) {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 1,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        vec![255, 0, 0, 0, 0, 255],
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        torcular_syntax::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_raw_image() {
+    let (document, page_id) = simple_image_pdf();
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_eq!(vm_list.ops.len(), 1);
+    assert_eq!(legacy_list.ops.len(), 1);
+    let (
+        DrawOp::Image {
+            image: vm_image,
+            matrix: vm_matrix,
+            bbox: vm_bbox,
+            ..
+        },
+        DrawOp::Image {
+            image: legacy_image,
+            matrix: legacy_matrix,
+            bbox: legacy_bbox,
+            ..
+        },
+    ) = (&vm_list.ops[0], &legacy_list.ops[0])
+    else {
+        panic!("expected image ops");
+    };
+    assert_eq!(vm_bbox, legacy_bbox);
+    assert_eq!(vm_matrix, legacy_matrix);
+    assert_eq!(format!("{vm_image:?}"), format!("{legacy_image:?}"));
+}
