@@ -385,12 +385,13 @@ impl<'a, 'r> Builder<'a, 'r> {
             let min_y = raw_bbox[1].min(raw_bbox[3]);
             let max_x = raw_bbox[0].max(raw_bbox[2]);
             let max_y = raw_bbox[1].max(raw_bbox[3]);
+            let group = form_group(document, &stream.dict, Some(&resources));
             let form = PdfForm {
                 content,
                 matrix: parsed_matrix,
                 resources,
                 bbox: Some([min_x, min_y, max_x, max_y]),
-                group: form_group(document, &stream.dict),
+                group,
                 raw_resources: Some(raw_resources),
             };
             out.push(PdfAnnotationAppearance {

@@ -899,7 +899,11 @@ pub struct PdfFormGroup {
     pub cmyk: bool,
 }
 
-pub(crate) fn form_group(document: &Document, dict: &Dictionary) -> Option<PdfFormGroup> {
+pub(crate) fn form_group(
+    document: &Document,
+    dict: &Dictionary,
+    resources: Option<&ResourceMaps>,
+) -> Option<PdfFormGroup> {
     let group = dict.get_deref(b"Group", document).ok()?;
     let group = group.as_dict().ok()?;
     let subtype = group.get_deref(b"S", document).ok()?;
@@ -916,11 +920,16 @@ pub(crate) fn form_group(document: &Document, dict: &Dictionary) -> Option<PdfFo
     let isolated = flag(b"I");
     let knockout = flag(b"K");
     let components = if isolated {
-        group
-            .get_deref(b"CS", document)
-            .ok()
-            .and_then(|space| resolve_color_space(document, &space, 0))
-            .map(|space| space.components())
+        group.get_deref(b"CS", document).ok().and_then(|space| {
+            if let Ok(name) = space.as_name() {
+                if let Some(space) = resources.and_then(|maps| maps.color_spaces.get(name)) {
+                    return Some(space.components());
+                }
+            }
+            let defaults = DefaultColorSpaces::default();
+            crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
+                .map(|space| space.components())
+        })
     } else {
         None
     };
@@ -946,8 +955,18 @@ pub(crate) fn page_transparency_group(
     let mut defaults = DefaultColorSpaces::default();
     parse_default_color_spaces(document, &resources, &mut defaults);
     let space = group.get_deref(b"CS", document).ok()?;
-    let components = crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
-        .map(|space| space.components())?;
+    let resolved = crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
+        .or_else(|| {
+            let name = space.as_name().ok()?;
+            let color_spaces = resources.get_deref(b"ColorSpace", document).ok()?;
+            let entry = color_spaces
+                .as_dict()
+                .ok()?
+                .get_deref(name, document)
+                .ok()?;
+            crate::interp::parse_color_space_with_defaults(document, &entry, &defaults)
+        });
+    let components = resolved?.components();
     if !matches!(components, 1 | 4) {
         return None;
     }
@@ -1927,6 +1946,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 self.visiting.push(id);
             }
             let resources = self.build_maps(&child_dicts, depth + 1);
+            let group = form_group(self.document, &stream.dict, Some(&resources));
             if object_id.is_some() {
                 self.visiting.pop();
             }
@@ -1937,7 +1957,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     matrix,
                     resources,
                     bbox,
-                    group: form_group(self.document, &stream.dict),
+                    group,
                     raw_resources: Some(raw_resources),
                 },
             );

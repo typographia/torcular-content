@@ -1170,6 +1170,9 @@ fn annotation_group_document(group: Dictionary) -> (Document, ObjectId) {
             "Type" => "XObject",
             "Subtype" => "Form",
             "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Resources" => dictionary! {
+                "ColorSpace" => dictionary! { "CS1" => "DeviceGray" },
+            },
             "Group" => group,
         },
         b"1 0 0 rg 0 0 10 10 re f".to_vec(),
@@ -1234,6 +1237,18 @@ fn annotation_appearance_group_emits_begin_and_end_group() {
     let names_after_begin: Vec<&str> = names[begin + 1..fill].to_vec();
     assert!(names_after_begin.contains(&"clear_soft_mask"), "{names:?}");
     assert!(names_after_begin.contains(&"set_fill_color"), "{names:?}");
+}
+
+#[test]
+fn annotation_group_resolves_named_color_space_from_appearance_resources() {
+    let (document, page_id) = annotation_group_document(dictionary! {
+        "S" => "Transparency",
+        "I" => true,
+        "CS" => "CS1",
+    });
+    let (_content, vm) = run_page(&document, page_id);
+    let begin = &commands_named(&vm, "begin_group")[0];
+    assert_eq!(begin.args[0], 3.0, "isolated gray group flags");
 }
 
 #[test]
