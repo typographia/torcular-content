@@ -243,6 +243,7 @@ const TAG_TYPE_SHIFT: u32 = 19;
 const TAG_TYPE_MASK: u32 = 7;
 const PAYLOAD_MASK: u32 = 0x0007_ffff;
 
+const TAG_BOOL: u32 = 0;
 const TAG_NAME: u32 = 1;
 const TAG_STRING: u32 = 2;
 const TAG_ARRAY: u32 = 3;
@@ -262,6 +263,10 @@ const TAG_DICT_BASE: u32 = TAG_BASE | (TAG_DICT << TAG_TYPE_SHIFT);
 const TAG_SAVE_BASE: u32 = TAG_BASE | (TAG_SAVE << TAG_TYPE_SHIFT);
 const TAG_PROC_BASE: u32 = TAG_BASE | (TAG_PROC << TAG_TYPE_SHIFT);
 const NULL_WORD: u32 = TAG_BASE | (TAG_NULL << TAG_TYPE_SHIFT);
+const BOOL_FALSE_PAYLOAD: u32 = 0x2a5a0;
+const BOOL_TRUE_PAYLOAD: u32 = BOOL_FALSE_PAYLOAD + 1;
+const BOOL_FALSE_WORD: u32 = TAG_BASE | (TAG_BOOL << TAG_TYPE_SHIFT) | BOOL_FALSE_PAYLOAD;
+const BOOL_TRUE_WORD: u32 = TAG_BASE | (TAG_BOOL << TAG_TYPE_SHIFT) | BOOL_TRUE_PAYLOAD;
 
 /// Heap region offset and size relative to the scratch pointer passed to
 /// `eval`.  The host must supply [`SCRATCH_BYTES`] bytes for any module that
@@ -1229,7 +1234,7 @@ fn program_uses_image_operator(program: &PsProgram) -> bool {
     false
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum StaticImageValue {
     Number(f32),
     Bool(bool),
@@ -1241,14 +1246,15 @@ enum StaticImageValue {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum ImageAbsValue {
     Static(StaticImageValue),
     Mark,
     Proc(u32),
+    Choice(Vec<ImageAbsValue>),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct ImageArena {
     strings: Vec<Vec<u8>>,
     arrays: Vec<Vec<ImageAbsValue>>,
@@ -1344,7 +1350,7 @@ fn static_image_value_known(arena: &ImageArena, value: &StaticImageValue, depth:
 fn image_abs_value_known(arena: &ImageArena, value: &ImageAbsValue, depth: usize) -> bool {
     match value {
         ImageAbsValue::Static(value) => static_image_value_known(arena, value, depth),
-        ImageAbsValue::Mark | ImageAbsValue::Proc(_) => false,
+        ImageAbsValue::Mark | ImageAbsValue::Proc(_) | ImageAbsValue::Choice(_) => false,
     }
 }
 
@@ -1495,10 +1501,14 @@ struct ImageScanState<'a> {
     next_image_id: u32,
     executing: Vec<u32>,
     steps: usize,
+    loop_scan_depth: u32,
+    exit_requested: bool,
 }
 
 const MAX_IMAGE_SCAN_STEPS: usize = 200_000;
 const MAX_IMAGE_SCAN_LOOP: usize = 10_000;
+const MAX_IMAGE_SCAN_RECURSION: usize = 64;
+const MAX_IMAGE_SCAN_SIMULATED_LOOPS: usize = 256;
 
 impl<'a> ImageScanState<'a> {
     fn new(program: &'a PsProgram, mode: VmMode, inputs: usize) -> Self {
@@ -1515,6 +1525,8 @@ impl<'a> ImageScanState<'a> {
             next_image_id: 1,
             executing: Vec::new(),
             steps: 0,
+            loop_scan_depth: 0,
+            exit_requested: false,
         }
     }
 
@@ -1535,6 +1547,7 @@ impl<'a> ImageScanState<'a> {
                 Some(if value { 1.0 } else { 0.0 })
             }
             ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+            ImageAbsValue::Choice(_) => None,
             _ if self.mode == VmMode::Type4 => Some(0.0),
             _ => None,
         }
@@ -1543,6 +1556,7 @@ impl<'a> ImageScanState<'a> {
     fn pop_name(&mut self) -> Option<u32> {
         match self.pop_value() {
             ImageAbsValue::Static(StaticImageValue::Name(id)) => Some(id),
+            ImageAbsValue::Choice(_) => None,
             _ => None,
         }
     }
@@ -1552,6 +1566,7 @@ impl<'a> ImageScanState<'a> {
             ImageAbsValue::Static(StaticImageValue::Bool(value)) => Some(value),
             ImageAbsValue::Static(StaticImageValue::Number(value)) => Some(value != 0.0),
             ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+            ImageAbsValue::Choice(_) => None,
             _ if self.mode == VmMode::Type4 => Some(false),
             _ => None,
         }
@@ -1561,6 +1576,7 @@ impl<'a> ImageScanState<'a> {
         match self.pop_value() {
             ImageAbsValue::Proc(proc) => Some(Some(proc)),
             ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+            ImageAbsValue::Choice(_) => None,
             _ if self.mode == VmMode::Type4 => Some(None),
             _ => None,
         }
@@ -1569,6 +1585,7 @@ impl<'a> ImageScanState<'a> {
     fn invalidate(&mut self) {
         self.ordered = false;
         self.stack.clear();
+        self.exit_requested = false;
     }
 
     fn lookup_dict(&self, key: u32) -> Option<ImageAbsValue> {
@@ -1582,6 +1599,207 @@ impl<'a> ImageScanState<'a> {
         if let Some(dict) = self.dict_stack.last().copied() {
             self.arena.dict_insert(dict, key, value);
         }
+    }
+
+    fn choice_of(values: Vec<ImageAbsValue>) -> Option<ImageAbsValue> {
+        let mut choices = Vec::with_capacity(values.len());
+        for value in values {
+            if matches!(
+                value,
+                ImageAbsValue::Proc(_)
+                    | ImageAbsValue::Static(StaticImageValue::Name(_))
+                    | ImageAbsValue::Static(StaticImageValue::Unknown)
+                    | ImageAbsValue::Choice(_)
+            ) {
+                choices.push(value);
+            }
+        }
+        match choices.len() {
+            0 => None,
+            1 => choices.pop(),
+            _ => Some(ImageAbsValue::Choice(choices)),
+        }
+    }
+
+    fn dict_choice_values(&self, dict: usize) -> Vec<ImageAbsValue> {
+        self.arena
+            .dicts
+            .get(dict)
+            .map(|entries| entries.iter().map(|(_, value)| value.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn all_proc_like(values: &[ImageAbsValue]) -> bool {
+        !values.is_empty()
+            && values.iter().all(|value| {
+                matches!(
+                    value,
+                    ImageAbsValue::Proc(_) | ImageAbsValue::Static(StaticImageValue::Name(_))
+                )
+            })
+    }
+
+    fn dict_stack_proc_choices(&self) -> Vec<ImageAbsValue> {
+        let mut values = Vec::new();
+        for dict in self.dict_stack.iter().rev() {
+            let Some(entries) = self.arena.dicts.get(*dict) else {
+                continue;
+            };
+            for (_, value) in entries.iter().rev() {
+                if matches!(
+                    value,
+                    ImageAbsValue::Proc(_) | ImageAbsValue::Static(StaticImageValue::Name(_))
+                ) && !values.contains(value)
+                {
+                    values.push(value.clone());
+                }
+            }
+        }
+        values
+    }
+
+    fn exec_alternatives(&mut self, alternatives: Vec<ImageAbsValue>) -> Result<(), Error> {
+        if !self.ordered {
+            self.invalidate();
+            return Ok(());
+        }
+        let base_next = self.next_image_id;
+        let base_images = self.baked.images.len();
+        let base = self.clone();
+        let mut branches = Vec::with_capacity(alternatives.len());
+        for alternative in alternatives {
+            let mut branch = base.clone();
+            match alternative {
+                ImageAbsValue::Proc(proc) => {
+                    branch.execute_proc(proc)?;
+                }
+                ImageAbsValue::Static(StaticImageValue::Name(name_id)) => {
+                    if let Some(value) = branch.lookup_dict(name_id) {
+                        match value {
+                            ImageAbsValue::Proc(proc) => branch.execute_proc(proc)?,
+                            other => branch.stack.push(other),
+                        }
+                    } else if branch.mode != VmMode::Type4 {
+                        branch.invalidate();
+                    }
+                }
+                _ if branch.mode == VmMode::Type4 => {}
+                _ => branch.invalidate(),
+            }
+            branches.push(branch);
+        }
+        if branches.is_empty() {
+            self.invalidate();
+            return Ok(());
+        }
+        self.merge_dynamic_branches(base_next, base_images, &branches)?;
+        self.invalidate();
+        Ok(())
+    }
+
+    fn merge_dynamic_branches(
+        &mut self,
+        base_next: u32,
+        base_images: usize,
+        branches: &[Self],
+    ) -> Result<(), Error> {
+        let mut count = 0usize;
+        for branch in branches {
+            let len = branch.baked.images.len().saturating_sub(base_images);
+            count = count.max(len);
+        }
+        if self.baked.images.len().saturating_add(count) > JIT_HOST_COMMAND_CAPACITY as usize {
+            return Err(Error::Unsupported(
+                "operator \"image\": dynamic procedure dispatch exceeds the JIT host-command queue capacity"
+                    .to_string(),
+            ));
+        }
+        let mut merged = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut spec: Option<ImageSpec> = None;
+            for branch in branches {
+                let Some((_, branch_spec)) = branch.baked.images.get(base_images + index) else {
+                    continue;
+                };
+                if let Some(existing) = &spec {
+                    if existing != branch_spec {
+                        return Err(Error::Unsupported(
+                            "operator \"image\": dynamic procedure dispatch requires different image specs at the same image id"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    spec = Some(branch_spec.clone());
+                }
+            }
+            let Some(spec) = spec else {
+                continue;
+            };
+            let id = base_next.checked_add(index as u32).ok_or_else(|| {
+                Error::Unsupported("too many baked image dictionaries".to_string())
+            })?;
+            merged.push((id, spec));
+        }
+        self.baked.images.truncate(base_images);
+        self.baked.images.extend(merged);
+        self.next_image_id = base_next
+            .checked_add(count as u32)
+            .ok_or_else(|| Error::Unsupported("too many baked image dictionaries".to_string()))?;
+        for branch in branches {
+            for (site, entry) in &branch.baked.sites {
+                if let Some(existing) = self.baked.sites.get(site) {
+                    if !baked_site_compatible(existing, entry) {
+                        return Err(Error::Unsupported(
+                            "operator \"image\": dynamic procedure dispatch branches disagree on one image site"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    self.baked.sites.insert(*site, entry.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn existing_arena_unchanged(&self, start: &Self) -> bool {
+        self.stack == start.stack
+            && self.dict_stack == start.dict_stack
+            && self.arena.strings.len() >= start.arena.strings.len()
+            && self.arena.arrays.len() >= start.arena.arrays.len()
+            && self.arena.dicts.len() >= start.arena.dicts.len()
+            && self.arena.strings[..start.arena.strings.len()] == start.arena.strings
+            && self.arena.arrays[..start.arena.arrays.len()] == start.arena.arrays
+            && self.arena.dicts[..start.arena.dicts.len()] == start.arena.dicts
+    }
+
+    fn bake_pattern_to_capacity(
+        &mut self,
+        base_next: u32,
+        base_images: usize,
+        pattern: &[(u32, ImageSpec)],
+    ) -> Result<(), Error> {
+        if pattern.is_empty() {
+            return Ok(());
+        }
+        if base_images >= JIT_HOST_COMMAND_CAPACITY as usize {
+            return Err(Error::Unsupported(
+                "operator \"image\": more than the JIT host-command queue capacity of image executions"
+                    .to_string(),
+            ));
+        }
+        let total = JIT_HOST_COMMAND_CAPACITY as usize;
+        let mut next = base_next;
+        self.baked.images.truncate(base_images);
+        for offset in 0..(total - base_images) {
+            let (_, spec) = &pattern[offset % pattern.len()];
+            self.baked.images.push((next, spec.clone()));
+            next = next.checked_add(1).ok_or_else(|| {
+                Error::Unsupported("too many baked image dictionaries".to_string())
+            })?;
+        }
+        self.next_image_id = next;
+        Ok(())
     }
 
     fn scan_image_op(&mut self, op: OpCode) -> Result<(), Error> {
@@ -1689,6 +1907,15 @@ impl<'a> ImageScanState<'a> {
                 let key = self.pop_name();
                 match key.and_then(|key| self.lookup_dict(key)) {
                     Some(value) => self.stack.push(value),
+                    None if key.is_none() => {
+                        if let Some(choice) = Self::choice_of(self.dict_stack_proc_choices()) {
+                            self.stack.push(choice);
+                        } else if self.mode == VmMode::Type4 {
+                            self.push_static(StaticImageValue::Number(0.0));
+                        } else {
+                            self.push_static(StaticImageValue::Unknown);
+                        }
+                    }
                     None if self.mode == VmMode::Type4 => {
                         self.push_static(StaticImageValue::Number(0.0));
                     }
@@ -1709,6 +1936,17 @@ impl<'a> ImageScanState<'a> {
             OpCode::Exec => {
                 let value = self.pop_value();
                 match value {
+                    ImageAbsValue::Choice(mut alternatives) => {
+                        let mut flattened = Vec::new();
+                        while let Some(alternative) = alternatives.pop() {
+                            match alternative {
+                                ImageAbsValue::Choice(inner) => alternatives.extend(inner),
+                                other => flattened.push(other),
+                            }
+                        }
+                        flattened.reverse();
+                        self.exec_alternatives(flattened)?;
+                    }
                     ImageAbsValue::Proc(proc) => {
                         if self.ordered {
                             self.execute_proc(proc)?;
@@ -1743,6 +1981,16 @@ impl<'a> ImageScanState<'a> {
                             }
                         } else {
                             self.invalidate();
+                        }
+                    }
+                    ImageAbsValue::Static(StaticImageValue::Unknown) if self.ordered => {
+                        let choices = self.dict_stack_proc_choices();
+                        if choices.is_empty() {
+                            if self.mode != VmMode::Type4 {
+                                self.invalidate();
+                            }
+                        } else {
+                            self.exec_alternatives(choices)?;
                         }
                     }
                     _ if self.mode == VmMode::Type4 => {}
@@ -1804,34 +2052,101 @@ impl<'a> ImageScanState<'a> {
             OpCode::Get => {
                 let key = self.pop_value();
                 let container = self.pop_value();
+                let unknown_key = matches!(
+                    &key,
+                    ImageAbsValue::Static(StaticImageValue::Unknown)
+                        | ImageAbsValue::Choice(_)
+                        | ImageAbsValue::Mark
+                );
                 match (container, key) {
                     (
                         ImageAbsValue::Static(StaticImageValue::Dict(dict)),
                         ImageAbsValue::Static(StaticImageValue::Name(name)),
-                    ) => match self.arena.dict_get(dict, name).cloned() {
-                        Some(value) => self.stack.push(value),
-                        None if self.mode == VmMode::Type4 => {
-                            self.push_static(StaticImageValue::Number(0.0));
+                    ) => {
+                        let selected = self.arena.dict_get(dict, name).cloned();
+                        let values = self.dict_choice_values(dict);
+                        if selected
+                            .as_ref()
+                            .is_some_and(|value| matches!(value, ImageAbsValue::Proc(_)))
+                            && values.len() > 1
+                            && Self::all_proc_like(&values)
+                        {
+                            self.stack.push(ImageAbsValue::Choice(values));
+                        } else {
+                            match selected {
+                                Some(value) => self.stack.push(value),
+                                None if self.mode == VmMode::Type4 => {
+                                    self.push_static(StaticImageValue::Number(0.0));
+                                }
+                                None => self.push_static(StaticImageValue::Unknown),
+                            }
                         }
-                        None => self.push_static(StaticImageValue::Unknown),
-                    },
+                    }
+                    (ImageAbsValue::Static(StaticImageValue::Dict(dict)), _) if unknown_key => {
+                        let values = self.dict_choice_values(dict);
+                        if Self::all_proc_like(&values) {
+                            self.stack.push(ImageAbsValue::Choice(values));
+                        } else if let Some(choice) = Self::choice_of(
+                            values
+                                .into_iter()
+                                .filter(|value| {
+                                    matches!(
+                                        value,
+                                        ImageAbsValue::Proc(_)
+                                            | ImageAbsValue::Static(StaticImageValue::Name(_))
+                                    )
+                                })
+                                .collect(),
+                        ) {
+                            self.stack.push(choice);
+                        } else if self.mode == VmMode::Type4 {
+                            self.push_static(StaticImageValue::Number(0.0));
+                        } else {
+                            self.push_static(StaticImageValue::Unknown);
+                        }
+                    }
                     (
                         ImageAbsValue::Static(StaticImageValue::Array(array)),
                         ImageAbsValue::Static(StaticImageValue::Number(index)),
                     ) => {
                         let index = index.max(0.0).trunc() as usize;
-                        match self
-                            .arena
-                            .arrays
-                            .get(array)
-                            .and_then(|a| a.get(index))
-                            .cloned()
+                        let elements = self.arena.arrays.get(array).cloned().unwrap_or_default();
+                        let selected = elements.get(index).cloned();
+                        if selected
+                            .as_ref()
+                            .is_some_and(|value| matches!(value, ImageAbsValue::Proc(_)))
+                            && elements.len() > 1
+                            && Self::all_proc_like(&elements)
                         {
-                            Some(value) => self.stack.push(value),
-                            None if self.mode == VmMode::Type4 => {
-                                self.push_static(StaticImageValue::Number(0.0));
+                            self.stack.push(ImageAbsValue::Choice(elements));
+                        } else {
+                            match selected {
+                                Some(value) => self.stack.push(value),
+                                None if self.mode == VmMode::Type4 => {
+                                    self.push_static(StaticImageValue::Number(0.0));
+                                }
+                                None => self.push_static(StaticImageValue::Unknown),
                             }
-                            None => self.push_static(StaticImageValue::Unknown),
+                        }
+                    }
+                    (ImageAbsValue::Static(StaticImageValue::Array(array)), _) if unknown_key => {
+                        let elements = self.arena.arrays.get(array).cloned().unwrap_or_default();
+                        let proc_values: Vec<ImageAbsValue> = elements
+                            .into_iter()
+                            .filter(|value| {
+                                matches!(
+                                    value,
+                                    ImageAbsValue::Proc(_)
+                                        | ImageAbsValue::Static(StaticImageValue::Name(_))
+                                )
+                            })
+                            .collect();
+                        if let Some(choice) = Self::choice_of(proc_values) {
+                            self.stack.push(choice);
+                        } else if self.mode == VmMode::Type4 {
+                            self.push_static(StaticImageValue::Number(0.0));
+                        } else {
+                            self.push_static(StaticImageValue::Unknown);
                         }
                     }
                     (
@@ -2287,16 +2602,56 @@ impl<'a> ImageScanState<'a> {
                 let proc = self.pop_proc();
                 let count = self.pop_number();
                 match (proc, count) {
-                    (Some(proc), Some(count)) => {
+                    (Some(proc_opt), Some(count)) => {
                         let count = (count.max(0.0) as usize).min(MAX_IMAGE_SCAN_LOOP);
-                        if let Some(proc) = proc {
+                        if let Some(proc) = proc_opt {
                             for _ in 0..count {
-                                if self.ordered {
-                                    self.execute_proc(proc)?;
-                                } else {
+                                if !self.ordered || self.exit_requested {
                                     break;
                                 }
+                                self.execute_proc(proc)?;
                             }
+                        }
+                    }
+                    (Some(Some(proc)), None) if self.ordered => {
+                        let start = self.clone();
+                        let base_next = self.next_image_id;
+                        let base_images = self.baked.images.len();
+                        self.execute_proc(proc)?;
+                        let ordered = self.ordered;
+                        let exited = self.exit_requested;
+                        let delta: Vec<(u32, ImageSpec)> =
+                            self.baked.images[base_images..].to_vec();
+                        let unchanged = self.existing_arena_unchanged(&start);
+                        if exited {
+                            if !ordered {
+                                if !delta.is_empty() {
+                                    return Err(Error::Unsupported(
+                                        "operator \"image\": repeat body image control flow is not statically baked"
+                                            .to_string(),
+                                    ));
+                                }
+                                self.invalidate();
+                            }
+                        } else if !ordered {
+                            if !delta.is_empty() {
+                                return Err(Error::Unsupported(
+                                    "operator \"image\": repeat body image control flow is not statically baked"
+                                        .to_string(),
+                                ));
+                            }
+                            self.invalidate();
+                        } else if !delta.is_empty() {
+                            if !unchanged {
+                                return Err(Error::Unsupported(
+                                    "operator \"image\": runtime repeat body changes state"
+                                        .to_string(),
+                                ));
+                            }
+                            self.bake_pattern_to_capacity(base_next, base_images, &delta)?;
+                            self.invalidate();
+                        } else if !unchanged {
+                            self.invalidate();
                         }
                     }
                     _ => self.invalidate(),
@@ -2308,8 +2663,9 @@ impl<'a> ImageScanState<'a> {
                 let step = self.pop_number();
                 let current = self.pop_number();
                 match (proc, current, step, limit) {
-                    (Some(proc), Some(mut current), Some(step), Some(limit)) => {
+                    (Some(proc_opt), Some(mut current), Some(step), Some(limit)) => {
                         let mut iterations = 0usize;
+                        self.loop_scan_depth += 1;
                         while step != 0.0 {
                             let active = if step >= 0.0 {
                                 current <= limit
@@ -2320,6 +2676,7 @@ impl<'a> ImageScanState<'a> {
                                 break;
                             }
                             if iterations >= MAX_IMAGE_SCAN_LOOP {
+                                self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
                                 return Err(Error::Unsupported(
                                     "operator \"image\": for loop exceeds the static scan budget"
                                         .to_string(),
@@ -2327,10 +2684,14 @@ impl<'a> ImageScanState<'a> {
                             }
                             self.push_static(StaticImageValue::Number(current));
                             current += step;
-                            if let Some(proc) = proc {
+                            if let Some(proc) = proc_opt {
                                 if self.ordered {
                                     self.execute_proc(proc)?;
                                 } else {
+                                    break;
+                                }
+                                if self.exit_requested {
+                                    self.exit_requested = false;
                                     break;
                                 }
                             } else {
@@ -2338,6 +2699,7 @@ impl<'a> ImageScanState<'a> {
                             }
                             iterations += 1;
                         }
+                        self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
                     }
                     _ => self.invalidate(),
                 }
@@ -2389,13 +2751,18 @@ impl<'a> ImageScanState<'a> {
                         match items {
                             Some(items) => {
                                 if let Some(proc) = proc {
+                                    self.loop_scan_depth += 1;
                                     for item in items {
-                                        if !self.ordered {
+                                        if !self.ordered || self.exit_requested {
                                             break;
                                         }
                                         self.stack.push(item);
                                         self.execute_proc(proc)?;
                                     }
+                                    if self.exit_requested {
+                                        self.exit_requested = false;
+                                    }
+                                    self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
                                 }
                             }
                             None => self.invalidate(),
@@ -2405,10 +2772,70 @@ impl<'a> ImageScanState<'a> {
                 }
             }
             OpCode::Loop => {
-                let _ = self.pop_proc();
-                self.invalidate();
+                let proc = self.pop_proc();
+                match proc {
+                    Some(Some(proc)) if self.ordered => {
+                        let mut iterations = 0usize;
+                        loop {
+                            let start = self.clone();
+                            let base_next = self.next_image_id;
+                            let base_images = self.baked.images.len();
+                            self.loop_scan_depth += 1;
+                            self.exit_requested = false;
+                            let result = self.execute_proc(proc);
+                            self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
+                            result?;
+                            let exited = self.exit_requested;
+                            self.exit_requested = false;
+                            let delta: Vec<(u32, ImageSpec)> =
+                                self.baked.images[base_images..].to_vec();
+                            if !self.ordered {
+                                if !delta.is_empty() {
+                                    return Err(Error::Unsupported(
+                                        "operator \"image\": loop body image control flow is not statically baked"
+                                            .to_string(),
+                                    ));
+                                }
+                                self.invalidate();
+                                return Ok(());
+                            }
+                            if exited {
+                                return Ok(());
+                            }
+                            if self.existing_arena_unchanged(&start) {
+                                if delta.is_empty() {
+                                    self.invalidate();
+                                    return Ok(());
+                                }
+                                self.bake_pattern_to_capacity(base_next, base_images, &delta)?;
+                                self.invalidate();
+                                return Ok(());
+                            }
+                            iterations += 1;
+                            if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
+                                if delta.is_empty() {
+                                    self.invalidate();
+                                    return Ok(());
+                                }
+                                return Err(Error::Unsupported(
+                                    "operator \"image\": loop exceeds the static scan budget"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.invalidate();
+                    }
+                }
             }
-            OpCode::Exit => self.invalidate(),
+            OpCode::Exit => {
+                if self.loop_scan_depth > 0 {
+                    self.exit_requested = true;
+                } else {
+                    self.invalidate();
+                }
+            }
             OpCode::Stopped => {
                 let proc = self.pop_proc();
                 match proc {
@@ -2463,7 +2890,7 @@ impl<'a> ImageScanState<'a> {
         let value = self.pop_value();
         let dict_id = match value {
             ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => dict_id,
-            ImageAbsValue::Static(StaticImageValue::Unknown) => {
+            ImageAbsValue::Static(StaticImageValue::Unknown) | ImageAbsValue::Choice(_) => {
                 return Err(Error::Unsupported(
                     "operator \"image\" requires a statically known dictionary".to_string(),
                 ));
@@ -2583,9 +3010,9 @@ impl<'a> ImageScanState<'a> {
     }
 
     fn execute_proc(&mut self, proc: u32) -> Result<(), Error> {
-        if self.executing.contains(&proc) {
+        if self.executing.len() >= MAX_IMAGE_SCAN_RECURSION {
             return Err(Error::Unsupported(
-                "operator \"image\": recursive procedure execution is not statically baked"
+                "operator \"image\": recursive procedure execution exceeds the static scan depth"
                     .to_string(),
             ));
         }
@@ -2593,9 +3020,9 @@ impl<'a> ImageScanState<'a> {
     }
 
     fn scan_proc(&mut self, proc: u32) -> Result<(), Error> {
-        if self.executing.contains(&proc) {
+        if self.executing.len() >= MAX_IMAGE_SCAN_RECURSION {
             return Err(Error::Unsupported(
-                "operator \"image\": recursive procedure execution is not statically baked"
+                "operator \"image\": recursive procedure execution exceeds the static scan depth"
                     .to_string(),
             ));
         }
@@ -2608,6 +3035,9 @@ impl<'a> ImageScanState<'a> {
     fn scan_proc_body(&mut self, proc: u32) -> Result<(), Error> {
         let program = self.program;
         for (pc, inst) in program.instructions(proc).enumerate() {
+            if self.exit_requested {
+                break;
+            }
             self.steps += 1;
             if self.steps > MAX_IMAGE_SCAN_STEPS {
                 return Err(Error::Unsupported(
@@ -2658,6 +3088,9 @@ impl<'a> ImageScanState<'a> {
                             }
                             ImageAbsValue::Mark => {
                                 self.stack.push(ImageAbsValue::Mark);
+                            }
+                            ImageAbsValue::Choice(_) => {
+                                self.invalidate();
                             }
                         }
                     } else if name == "image" {
@@ -3006,11 +3439,6 @@ struct Compiler<'a> {
     dynamic_dispatch: bool,
     /// True while emitting an internal procedure helper function.
     is_proc_helper: bool,
-    /// True when the immediately preceding compiled operation pushes a
-    /// boolean result (needed to keep static setfont operand typing in
-    /// dynamically dispatched procedure helpers, where booleans and numbers
-    /// share the f32 stack encoding).
-    pending_bool_result: bool,
     pc_map: Vec<PcMapEntry>,
 }
 
@@ -3066,7 +3494,6 @@ impl<'a> Compiler<'a> {
             command_sites: 0,
             dynamic_dispatch: false,
             is_proc_helper: false,
-            pending_bool_result: false,
             pc_map: Vec::new(),
         }
     }
@@ -3548,7 +3975,6 @@ impl<'a> Compiler<'a> {
             });
             match inst.decode() {
                 InstKind::Number(id) => {
-                    self.pending_bool_result = false;
                     let value = program.number(id).ok_or_else(|| {
                         Error::Unsupported(format!("number constant {id} out of range"))
                     })?;
@@ -3558,7 +3984,6 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 InstKind::Proc(proc) => {
-                    self.pending_bool_result = false;
                     if proc > PAYLOAD_MASK {
                         return Err(Error::Unsupported(
                             "procedure id exceeds the tagged payload".to_string(),
@@ -3571,7 +3996,6 @@ impl<'a> Compiler<'a> {
                 }
                 InstKind::Op(op) => self.compile_op(op.name(), state)?,
                 InstKind::LiteralName(id) => {
-                    self.pending_bool_result = false;
                     if id > PAYLOAD_MASK {
                         return Err(Error::Unsupported(
                             "literal name id exceeds the tagged payload".to_string(),
@@ -3583,7 +4007,6 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 InstKind::String(id) => {
-                    self.pending_bool_result = false;
                     let bytes = program
                         .string(id)
                         .ok_or_else(|| {
@@ -3601,7 +4024,6 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 InstKind::Name(id) => {
-                    self.pending_bool_result = false;
                     if id > PAYLOAD_MASK {
                         return Err(Error::Unsupported(
                             "executable name id exceeds the tagged payload".to_string(),
@@ -3629,13 +4051,30 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_op(&mut self, operator: &str, state: &mut StackState) -> Result<(), Error> {
-        let pending_bool = self.pending_bool_result;
-        self.pending_bool_result = false;
         match operator {
-            "cvr" => {}
+            "cvr" => {
+                if !self.dynamic_stack {
+                    if let Some(slot) = state.last_mut() {
+                        match slot {
+                            Slot::Bool(Some(value)) => {
+                                *slot = Slot::Number(Some(if *value { 1.0 } else { 0.0 }));
+                            }
+                            Slot::Bool(None) => *slot = Slot::Number(None),
+                            _ => {}
+                        }
+                    }
+                }
+                self.local_get(SP);
+                self.i32_const(4);
+                self.body.push(Instruction::I32GeU);
+                self.body.push(Instruction::If(BlockType::Empty));
+                self.load_number_at_sp(4);
+                self.store_at_sp(4);
+                self.body.push(Instruction::End);
+            }
             "cvi" => {
                 let value = self.pop_number_slot(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.body.push(Instruction::I32TruncSatF32S);
                 self.body.push(Instruction::F32ConvertI32S);
                 self.store_at_sp(4);
@@ -3676,26 +4115,26 @@ impl<'a> Compiler<'a> {
                 let a = self.pop_number_slot(state, operator)?;
                 // Match the VM/legacy Type 4 `rem_euclid`: first the truncated
                 // remainder a - b * trunc(a / b), then add |b| when negative.
-                self.load_at_sp(8);
-                self.load_at_sp(4);
+                self.load_number_at_sp(8);
+                self.load_number_at_sp(4);
                 self.body.push(Instruction::F32Div);
                 self.body.push(Instruction::F32Trunc);
                 self.local_set(TMP_F32);
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_get(TMP_F32);
                 self.body.push(Instruction::F32Mul);
                 self.local_set(TMP2_F32);
-                self.load_at_sp(8);
+                self.load_number_at_sp(8);
                 self.local_get(TMP2_F32);
                 self.body.push(Instruction::F32Sub);
                 self.store_at_sp(8);
                 if self.mode == VmMode::Type4 {
-                    self.load_at_sp(8);
+                    self.load_number_at_sp(8);
                     self.f32_const(0.0);
                     self.body.push(Instruction::F32Lt);
                     self.body.push(Instruction::If(BlockType::Empty));
-                    self.load_at_sp(8);
-                    self.load_at_sp(4);
+                    self.load_number_at_sp(8);
+                    self.load_number_at_sp(4);
                     self.body.push(Instruction::F32Abs);
                     self.body.push(Instruction::F32Add);
                     self.store_at_sp(8);
@@ -3927,14 +4366,12 @@ impl<'a> Compiler<'a> {
                 }
             }
             "true" => {
-                self.push_number(1.0);
+                self.push_bool_word(true);
                 state.push(Slot::Bool(Some(true)));
-                self.pending_bool_result = true;
             }
             "false" => {
-                self.push_number(0.0);
+                self.push_bool_word(false);
                 state.push(Slot::Bool(Some(false)));
-                self.pending_bool_result = true;
             }
             "eq" | "ne" | "gt" | "ge" | "lt" | "le" => {
                 let b = self.pop_number_slot(state, operator)?;
@@ -3951,7 +4388,6 @@ impl<'a> Compiler<'a> {
                     }),
                     _ => None,
                 }));
-                self.pending_bool_result = true;
             }
             "and" | "or" | "bitshift" => {
                 let b = self.pop_number_slot(state, operator)?;
@@ -3978,7 +4414,6 @@ impl<'a> Compiler<'a> {
                 };
                 if self.mode == VmMode::Type4 {
                     state.push(Slot::Bool(known.map(|result| result != 0)));
-                    self.pending_bool_result = true;
                 } else {
                     state.push(Slot::Number(known.map(|result| result as f32)));
                 }
@@ -3990,7 +4425,6 @@ impl<'a> Compiler<'a> {
                 let known = value.map(|value| value as i32);
                 if self.mode == VmMode::Type4 {
                     state.push(Slot::Bool(known.map(|value| value == 0)));
-                    self.pending_bool_result = true;
                 } else {
                     state.push(Slot::Number(known.map(|value| (!value) as f32)));
                 }
@@ -4248,7 +4682,7 @@ impl<'a> Compiler<'a> {
                     }
                     let counter = self.alloc_local(ValType::I32);
                     self.pop_runtime();
-                    self.load_at_sp(0);
+                    self.load_number_at_sp(0);
                     self.body.push(Instruction::I32TruncSatF32S);
                     self.local_set(counter);
                     self.local_get(counter);
@@ -4296,7 +4730,7 @@ impl<'a> Compiler<'a> {
                 let counter = self.alloc_local(ValType::I32);
                 // Pop the count, then load it from the slot SP now points at.
                 self.pop_runtime();
-                self.load_at_sp(0);
+                self.load_number_at_sp(0);
                 self.body.push(Instruction::I32TruncSatF32S);
                 self.local_set(counter);
                 // Match the VM: negative/NaN counts clamp to 0, huge counts
@@ -4327,13 +4761,14 @@ impl<'a> Compiler<'a> {
                 self.compile_proc(body, &mut loop_state)?;
                 let body_commands = self.command_sites.saturating_sub(command_sites_before);
                 if body_commands > 0 {
-                    let iterations = count_value
-                        .map(|value| (value.max(0.0) as usize).min(10_000))
-                        .unwrap_or(10_000);
-                    // The body was emitted once; account for its worst-case
-                    // remaining iterations in the static queue budget.
-                    let extra = body_commands.saturating_mul(iterations.saturating_sub(1) as u32);
-                    self.command_sites = self.command_sites.saturating_add(extra);
+                    if let Some(value) = count_value {
+                        let iterations = (value.max(0.0) as usize).min(10_000);
+                        // The body was emitted once; account for its worst-case
+                        // remaining iterations in the static queue budget.
+                        let extra =
+                            body_commands.saturating_mul(iterations.saturating_sub(1) as u32);
+                        self.command_sites = self.command_sites.saturating_add(extra);
+                    }
                 }
                 self.local_get(counter);
                 self.i32_const(1);
@@ -4365,15 +4800,8 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::Loop(BlockType::Empty));
                 self.nesting += 1;
                 self.loop_targets.push(target);
-                let command_sites_before = self.command_sites;
                 let mut loop_state = base.clone();
                 self.compile_proc(body, &mut loop_state)?;
-                if self.command_sites > command_sites_before {
-                    return Err(Error::Unsupported(
-                        "host commands inside loop cannot be bounded for the JIT command queue"
-                            .to_string(),
-                    ));
-                }
                 self.body.push(Instruction::Br(0));
                 self.body.push(Instruction::End);
                 self.body.push(Instruction::End);
@@ -4430,12 +4858,12 @@ impl<'a> Compiler<'a> {
                 let body_dynamic = self.dynamic_stack;
                 let combined = saved_dynamic || body_dynamic || !same_shape(state, &body_state);
                 self.dynamic_stack = saved_dynamic;
-                self.push_number(0.0);
+                self.push_bool_word(false);
                 self.dynamic_stack = combined;
                 if combined {
                     state.clear();
                 } else {
-                    state.push(Slot::Number(Some(0.0)));
+                    state.push(Slot::Bool(Some(false)));
                 }
             }
             "for" => {
@@ -4466,11 +4894,11 @@ impl<'a> Compiler<'a> {
                 let current = self.alloc_local(ValType::F32);
                 let step = self.alloc_local(ValType::F32);
                 let limit = self.alloc_local(ValType::F32);
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set(limit);
-                self.load_at_sp(8);
+                self.load_number_at_sp(8);
                 self.local_set(step);
-                self.load_at_sp(12);
+                self.load_number_at_sp(12);
                 self.local_set(current);
                 self.pop_runtime();
                 self.pop_runtime();
@@ -4582,7 +5010,7 @@ impl<'a> Compiler<'a> {
             "setlinewidth" | "setmiterlimit" | "setlinecap" | "setlinejoin" | "setflat"
             | "setoverprint" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
                 let offset = match operator {
@@ -4617,7 +5045,7 @@ impl<'a> Compiler<'a> {
             }
             "setstrokeadjust" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
                 self.emit_bool_from_number();
@@ -4634,7 +5062,7 @@ impl<'a> Compiler<'a> {
             }
             "setgray" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.clamp_unit_f32();
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
@@ -4660,17 +5088,17 @@ impl<'a> Compiler<'a> {
                 self.pop_number(state, operator)?;
                 self.pop_number(state, operator)?;
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.clamp_unit_f32();
                 let blue = self.alloc_local(ValType::F32);
                 self.local_set(blue);
                 self.pop_runtime();
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.clamp_unit_f32();
                 let green = self.alloc_local(ValType::F32);
                 self.local_set(green);
                 self.pop_runtime();
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.clamp_unit_f32();
                 let red = self.alloc_local(ValType::F32);
                 self.local_set(red);
@@ -4710,9 +5138,9 @@ impl<'a> Compiler<'a> {
                 self.pop_number(state, operator)?;
                 let y = self.alloc_local(ValType::F32);
                 let x = self.alloc_local(ValType::F32);
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set(y);
-                self.load_at_sp(8);
+                self.load_number_at_sp(8);
                 self.local_set(x);
                 self.emit_store_host_local(HostRegister::PathX, x);
                 self.emit_store_host_local(HostRegister::PathY, y);
@@ -4734,9 +5162,9 @@ impl<'a> Compiler<'a> {
                 self.pop_number(state, operator)?;
                 let y = self.alloc_local(ValType::F32);
                 let x = self.alloc_local(ValType::F32);
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set(y);
-                self.load_at_sp(8);
+                self.load_number_at_sp(8);
                 self.local_set(x);
                 self.emit_store_host_local(HostRegister::PathX, x);
                 self.emit_store_host_local(HostRegister::PathY, y);
@@ -4751,7 +5179,7 @@ impl<'a> Compiler<'a> {
                 let mut locals = Vec::new();
                 for index in 0..6 {
                     let local = self.alloc_local(ValType::F32);
-                    self.load_at_sp(((6 - index) * 4) as u32);
+                    self.load_number_at_sp(((6 - index) * 4) as u32);
                     self.local_set(local);
                     locals.push(local);
                 }
@@ -4774,7 +5202,7 @@ impl<'a> Compiler<'a> {
                 let mut locals = Vec::new();
                 for index in 0..4 {
                     let local = self.alloc_local(ValType::F32);
-                    self.load_at_sp(((4 - index) * 4) as u32);
+                    self.load_number_at_sp(((4 - index) * 4) as u32);
                     self.local_set(local);
                     locals.push(local);
                 }
@@ -4808,7 +5236,7 @@ impl<'a> Compiler<'a> {
             }
             "setfontid" | "setfontsize" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
                 let register = if operator == "setfontid" {
@@ -4825,7 +5253,7 @@ impl<'a> Compiler<'a> {
                 }
                 let mut locals = Vec::new();
                 for index in 0..4 {
-                    self.load_at_sp(((4 - index) * 4) as u32);
+                    self.load_number_at_sp(((4 - index) * 4) as u32);
                     self.clamp_unit_f32();
                     let local = self.alloc_local(ValType::F32);
                     self.local_set(local);
@@ -4880,7 +5308,7 @@ impl<'a> Compiler<'a> {
             }
             "setcharspacing" | "setwordspacing" | "sethorizontalscale" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
                 let register = match operator {
@@ -4906,7 +5334,7 @@ impl<'a> Compiler<'a> {
                 let mut locals = Vec::new();
                 for index in 0..6 {
                     let local = self.alloc_local(ValType::F32);
-                    self.load_at_sp(((6 - index) * 4) as u32);
+                    self.load_number_at_sp(((6 - index) * 4) as u32);
                     self.local_set(local);
                     locals.push(local);
                 }
@@ -4933,7 +5361,7 @@ impl<'a> Compiler<'a> {
                 self.emit_command_from_locals(HostCommandOpcode::EndText, &[]);
             }
             "setfont" => {
-                self.compile_setfont(state, pending_bool)?;
+                self.compile_setfont(state)?;
             }
             "currentlinewidth"
             | "currentmiterlimit"
@@ -5031,7 +5459,7 @@ impl<'a> Compiler<'a> {
             }
             "setfillalpha" | "setstrokealpha" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.clamp_unit_f32();
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
@@ -5044,7 +5472,7 @@ impl<'a> Compiler<'a> {
             }
             "settextrendermode" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.f32_const(0.0);
                 self.body.push(Instruction::F32Max);
                 self.body.push(Instruction::F32Trunc);
@@ -5073,7 +5501,7 @@ impl<'a> Compiler<'a> {
             }
             "begingroup" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.f32_const(0.0);
                 self.body.push(Instruction::F32Max);
                 self.body.push(Instruction::F32Trunc);
@@ -5090,7 +5518,7 @@ impl<'a> Compiler<'a> {
             }
             "setsoftmask" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.emit_nonnegative_id_f32();
                 self.local_set_f32(TMP_F32);
                 self.pop_runtime();
@@ -5109,7 +5537,7 @@ impl<'a> Compiler<'a> {
                 let mut locals = Vec::new();
                 for index in 0..7 {
                     let local = self.alloc_local(ValType::F32);
-                    self.load_at_sp(((7 - index) * 4) as u32);
+                    self.load_number_at_sp(((7 - index) * 4) as u32);
                     self.local_set(local);
                     locals.push(local);
                 }
@@ -5131,7 +5559,7 @@ impl<'a> Compiler<'a> {
             }
             "showshading" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.emit_nonnegative_id_f32();
                 let id = self.alloc_local(ValType::F32);
                 self.local_set(id);
@@ -5167,7 +5595,7 @@ impl<'a> Compiler<'a> {
                 let mut args = Vec::new();
                 for index in 0..6 {
                     let local = self.alloc_local(ValType::F32);
-                    self.load_at_sp(((6 - index) * 4) as u32);
+                    self.load_number_at_sp(((6 - index) * 4) as u32);
                     self.local_set(local);
                     args.push(local);
                 }
@@ -5300,7 +5728,7 @@ impl<'a> Compiler<'a> {
             "array" => {
                 self.pop_number(state, operator)?;
                 if self.dynamic_stack {
-                    self.load_at_sp(4);
+                    self.load_number_at_sp(4);
                     self.body.push(Instruction::I32TruncSatF32S);
                     let len = self.alloc_local(ValType::I32);
                     self.local_set(len);
@@ -5308,7 +5736,7 @@ impl<'a> Compiler<'a> {
                     self.pop_runtime();
                     self.local_get(len);
                 } else {
-                    self.load_at_sp(4);
+                    self.load_number_at_sp(4);
                     self.body.push(Instruction::I32TruncSatF32S);
                     let len = self.alloc_local(ValType::I32);
                     self.local_set(len);
@@ -5325,7 +5753,7 @@ impl<'a> Compiler<'a> {
             }
             "dict" => {
                 self.pop_number(state, operator)?;
-                self.load_at_sp(4);
+                self.load_number_at_sp(4);
                 self.f32_const(0.0);
                 self.body.push(Instruction::F32Max);
                 self.body.push(Instruction::F32Trunc);
@@ -5465,13 +5893,13 @@ impl<'a> Compiler<'a> {
                 self.local_get(found);
                 self.body.push(Instruction::I32Eqz);
                 self.body.push(Instruction::If(BlockType::Empty));
-                self.push_number(0.0);
+                self.push_bool_word(false);
                 self.body.push(Instruction::Else);
                 self.local_get(found);
                 self.i32_const(TAG_DICT_BASE as i32);
                 self.body.push(Instruction::I32Or);
                 self.emit_push_i32_word();
-                self.push_number(1.0);
+                self.push_bool_word(true);
                 self.body.push(Instruction::End);
                 self.dynamic_stack = true;
                 state.clear();
@@ -5486,15 +5914,15 @@ impl<'a> Compiler<'a> {
                 self.emit_call_helper(Helper::DictFind);
                 self.i32_const(0);
                 self.body.push(Instruction::I32Ne);
-                self.body.push(Instruction::F32ConvertI32U);
+                self.i32_condition_to_bool_word();
                 self.pop_runtime();
                 self.pop_runtime();
-                self.store_at_sp(0);
+                self.store_i32_word_at_sp(0);
                 self.add_sp(4);
                 if self.dynamic_stack {
                     state.clear();
                 } else {
-                    state.push(Slot::Number(None));
+                    state.push(Slot::Bool(None));
                 }
             }
             "get" => {
@@ -5835,21 +6263,8 @@ impl<'a> Compiler<'a> {
         self.dynamic_stack = true;
     }
 
-    fn compile_setfont(
-        &mut self,
-        state: &mut StackState,
-        pending_bool_operand: bool,
-    ) -> Result<(), Error> {
+    fn compile_setfont(&mut self, state: &mut StackState) -> Result<(), Error> {
         if self.dynamic_stack {
-            if pending_bool_operand {
-                self.pop_runtime();
-                if self.page_protocol() {
-                    self.i32_const(EVAL_ERROR_TYPE);
-                    self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
-                    self.emit_abort_to_sample();
-                }
-                return Ok(());
-            }
             self.emit_runtime_setfont();
             state.clear();
             return Ok(());
@@ -6658,14 +7073,14 @@ impl<'a> Compiler<'a> {
         self.i32_const(0);
         self.body.push(Instruction::I32Ne);
         self.body
-            .push(Instruction::If(BlockType::Result(ValType::F32)));
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
         self.i32_const(0);
         self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
-        self.f32_const(1.0);
+        self.i32_const(BOOL_TRUE_WORD as i32);
         self.body.push(Instruction::Else);
-        self.f32_const(0.0);
+        self.i32_const(BOOL_FALSE_WORD as i32);
         self.body.push(Instruction::End);
-        self.store_at_sp(0);
+        self.store_i32_word_at_sp(0);
         self.add_sp(4);
         self.body.push(Instruction::Else);
         if self.page_protocol() {
@@ -6673,7 +7088,7 @@ impl<'a> Compiler<'a> {
             self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
             self.emit_abort_to_sample();
         } else {
-            self.push_number(0.0);
+            self.push_bool_word(false);
         }
         self.body.push(Instruction::End);
         self.nesting -= 1;
@@ -6688,13 +7103,13 @@ impl<'a> Compiler<'a> {
         self.load_bits_at_sp(4);
         self.local_set(word);
         self.pop_runtime();
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.local_set(limit);
         self.pop_runtime();
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.local_set(step);
         self.pop_runtime();
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.local_set(current);
         self.pop_runtime();
         self.local_get(word);
@@ -6770,7 +7185,7 @@ impl<'a> Compiler<'a> {
         self.load_bits_at_sp(4);
         self.local_set(word);
         self.pop_runtime();
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(counter);
         self.pop_runtime();
@@ -6821,7 +7236,7 @@ impl<'a> Compiler<'a> {
         self.load_bits_at_sp(4);
         self.local_set(word);
         self.pop_runtime();
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.f32_const(0.0);
         self.body.push(Instruction::F32Ne);
         self.pop_runtime();
@@ -6869,7 +7284,7 @@ impl<'a> Compiler<'a> {
         self.load_bits_at_sp(4);
         self.local_set(consequent);
         self.pop_runtime();
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.f32_const(0.0);
         self.body.push(Instruction::F32Ne);
         self.pop_runtime();
@@ -6896,7 +7311,7 @@ impl<'a> Compiler<'a> {
         fill: bool,
     ) -> Result<(), Error> {
         self.pop_number(state, operator)?;
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.clamp_unit_f32();
         self.local_set_f32(TMP_F32);
         self.pop_runtime();
@@ -6939,7 +7354,7 @@ impl<'a> Compiler<'a> {
         }
         let mut locals = Vec::new();
         for index in 0..3 {
-            self.load_at_sp(((3 - index) * 4) as u32);
+            self.load_number_at_sp(((3 - index) * 4) as u32);
             self.clamp_unit_f32();
             let local = self.alloc_local(ValType::F32);
             self.local_set(local);
@@ -6987,7 +7402,7 @@ impl<'a> Compiler<'a> {
         }
         let mut locals = Vec::new();
         for index in 0..4 {
-            self.load_at_sp(((4 - index) * 4) as u32);
+            self.load_number_at_sp(((4 - index) * 4) as u32);
             self.clamp_unit_f32();
             let local = self.alloc_local(ValType::F32);
             self.local_set(local);
@@ -7499,7 +7914,7 @@ impl<'a> Compiler<'a> {
         let count = self.alloc_local(ValType::I32);
         let avail = self.alloc_local(ValType::I32);
         let index = self.alloc_local(ValType::I32);
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(count);
         self.pop_runtime();
@@ -7572,7 +7987,7 @@ impl<'a> Compiler<'a> {
     fn emit_runtime_index(&mut self) {
         let index = self.alloc_local(ValType::I32);
         let avail = self.alloc_local(ValType::I32);
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(index);
         self.pop_runtime();
@@ -7618,10 +8033,10 @@ impl<'a> Compiler<'a> {
         let count_local = self.alloc_local(ValType::I32);
         let shift_local = self.alloc_local(ValType::I32);
         let avail_local = self.alloc_local(ValType::I32);
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(shift_local);
-        self.load_at_sp(8);
+        self.load_number_at_sp(8);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(count_local);
         self.pop_runtime();
@@ -7739,7 +8154,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_if_condition(&mut self) {
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.f32_const(0.0);
         self.body.push(Instruction::F32Ne);
         self.pop_runtime();
@@ -7801,6 +8216,34 @@ impl<'a> Compiler<'a> {
         self.f32_const(value);
         self.body.push(Instruction::F32Store(mem_arg()));
         self.add_sp(4);
+    }
+
+    fn push_bool_word(&mut self, value: bool) {
+        let word = if value {
+            BOOL_TRUE_WORD
+        } else {
+            BOOL_FALSE_WORD
+        };
+        self.push_word(word as i32);
+    }
+
+    fn i32_condition_to_bool_word(&mut self) {
+        self.local_set(AVAIL);
+        self.i32_const(BOOL_TRUE_WORD as i32);
+        self.i32_const(BOOL_FALSE_WORD as i32);
+        self.local_get(AVAIL);
+        self.body.push(Instruction::Select);
+    }
+
+    fn store_i32_word_at_sp(&mut self, offset_from_sp: u32) {
+        self.body.push(Instruction::F32ReinterpretI32);
+        self.store_at_sp(offset_from_sp);
+    }
+
+    fn load_number_at_sp(&mut self, offset_from_sp: u32) {
+        self.load_bits_at_sp(offset_from_sp);
+        self.emit_call_helper(Helper::UnboxNumber);
+        self.body.push(Instruction::F32ReinterpretI32);
     }
 
     fn add_sp(&mut self, bytes: u32) {
@@ -7877,8 +8320,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn binary_f32(&mut self, op: Binary) {
-        self.load_at_sp(8);
-        self.load_at_sp(4);
+        self.load_number_at_sp(8);
+        self.load_number_at_sp(4);
         match op {
             Binary::Add => self.body.push(Instruction::F32Add),
             Binary::Sub => self.body.push(Instruction::F32Sub),
@@ -7890,7 +8333,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn unary_f32(&mut self, op: Unary) {
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         match op {
             Unary::Neg => self.body.push(Instruction::F32Neg),
             Unary::Abs => self.body.push(Instruction::F32Abs),
@@ -7921,15 +8364,15 @@ impl<'a> Compiler<'a> {
         // positive infinity (-2.5 -> -2).  For |x| >= 2^23 every f32 is
         // already an integer, so adding 0.5 can round to the wrong neighbour;
         // return x unchanged in that range.
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::F32Abs);
         self.f32_const(8_388_608.0);
         self.body.push(Instruction::F32Ge);
         self.body
             .push(Instruction::If(BlockType::Result(ValType::F32)));
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::Else);
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.f32_const(0.5);
         self.body.push(Instruction::F32Add);
         self.body.push(Instruction::F32Floor);
@@ -7938,7 +8381,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn unary_math(&mut self, operator: &str) {
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         match operator {
             "sin" | "cos" => {
                 self.f32_const(std::f32::consts::PI / 180.0);
@@ -7971,8 +8414,8 @@ impl<'a> Compiler<'a> {
 
     fn atan(&mut self) {
         // Stack is [y, x]; the interpreter computes y.atan2(x) in degrees.
-        self.load_at_sp(8);
-        self.load_at_sp(4);
+        self.load_number_at_sp(8);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::Call(MATH_ATAN2));
         self.f32_const(180.0 / std::f32::consts::PI);
         self.body.push(Instruction::F32Mul);
@@ -7992,8 +8435,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn compare(&mut self, operator: &str) {
-        self.load_at_sp(8);
-        self.load_at_sp(4);
+        self.load_number_at_sp(8);
+        self.load_number_at_sp(4);
         match operator {
             "eq" => self.body.push(Instruction::F32Eq),
             "ne" => self.body.push(Instruction::F32Ne),
@@ -8003,16 +8446,16 @@ impl<'a> Compiler<'a> {
             "le" => self.body.push(Instruction::F32Le),
             _ => unreachable!(),
         }
-        self.body.push(Instruction::F32ConvertI32U);
-        self.store_at_sp(8);
+        self.i32_condition_to_bool_word();
+        self.store_i32_word_at_sp(8);
         self.pop_runtime();
     }
 
     fn bitwise(&mut self, operator: &str) {
-        self.load_at_sp(8);
+        self.load_number_at_sp(8);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(AVAIL);
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(START);
         match operator {
@@ -8051,18 +8494,28 @@ impl<'a> Compiler<'a> {
             }
             _ => unreachable!(),
         }
-        self.body.push(Instruction::F32ConvertI32U);
-        self.store_at_sp(8);
+        if self.mode == VmMode::Type4 {
+            self.i32_condition_to_bool_word();
+            self.store_i32_word_at_sp(8);
+        } else {
+            self.body.push(Instruction::F32ConvertI32U);
+            self.store_at_sp(8);
+        }
         self.pop_runtime();
     }
 
     fn i32_not(&mut self) {
         // not: (value as i32) == 0 ? 1 : 0
-        self.load_at_sp(4);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::I32TruncSatF32S);
         self.body.push(Instruction::I32Eqz);
-        self.body.push(Instruction::F32ConvertI32U);
-        self.store_at_sp(4);
+        if self.mode == VmMode::Type4 {
+            self.i32_condition_to_bool_word();
+            self.store_i32_word_at_sp(4);
+        } else {
+            self.body.push(Instruction::F32ConvertI32U);
+            self.store_at_sp(4);
+        }
     }
 
     fn call_unary_import(&mut self, function: u32) {
@@ -8070,8 +8523,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn call_binary_import(&mut self, function: u32) {
-        self.load_at_sp(8);
-        self.load_at_sp(4);
+        self.load_number_at_sp(8);
+        self.load_number_at_sp(4);
         self.body.push(Instruction::Call(function));
         self.store_at_sp(8);
         self.pop_runtime();
@@ -8127,6 +8580,7 @@ enum Helper {
     SetFont,
     ExecDynamicName,
     BlendMode,
+    UnboxNumber,
     CallProc,
 }
 
@@ -8147,7 +8601,8 @@ impl Helper {
             | Self::Load
             | Self::Restore
             | Self::DeepSnapshot
-            | Self::FontInfo => 3,
+            | Self::FontInfo
+            | Self::UnboxNumber => 3,
             Self::NewDict | Self::CountDict | Self::CurrentDict | Self::Save => 4,
             Self::DictFind
             | Self::DictDelete
@@ -8421,6 +8876,25 @@ impl Hb {
         self.eq();
         self.and();
     }
+    fn is_bool_word(&mut self, local: u32) {
+        self.is_tagged(local);
+        self.get(local);
+        self.i32c(TAG_TYPE_SHIFT as i32);
+        self.shr_u();
+        self.i32c(TAG_TYPE_MASK as i32);
+        self.and();
+        self.i32c(TAG_BOOL as i32);
+        self.eq();
+        self.and();
+        self.get(local);
+        self.i32c(PAYLOAD_MASK as i32);
+        self.and();
+        self.i32c(BOOL_FALSE_PAYLOAD as i32);
+        self.sub();
+        self.i32c(1);
+        self.le_u();
+        self.and();
+    }
     fn is_numeric_word(&mut self, local: u32) {
         self.get(local);
         self.i32c(MARK_BITS as i32);
@@ -8438,6 +8912,33 @@ impl Hb {
         self.eqz();
         self.or();
         self.and();
+        self.is_bool_word(local);
+        self.eqz();
+        self.and();
+    }
+    fn is_scalar_word(&mut self, local: u32) {
+        self.is_numeric_word(local);
+        self.is_bool_word(local);
+        self.or();
+    }
+    fn word_to_number_bits(&mut self, local: u32) {
+        self.is_bool_word(local);
+        self.body
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
+        self.get(local);
+        self.i32c(PAYLOAD_MASK as i32);
+        self.and();
+        self.i32c(BOOL_TRUE_PAYLOAD as i32);
+        self.eq();
+        self.body
+            .push(Instruction::If(BlockType::Result(ValType::I32)));
+        self.i32c(0x3f80_0000);
+        self.else_();
+        self.i32c(0);
+        self.end();
+        self.else_();
+        self.get(local);
+        self.end();
     }
     fn index_from_number(&mut self, word_local: u32, dst: u32) {
         self.get(word_local);
@@ -9020,6 +9521,12 @@ fn build_helpers(
         h.eq();
         h.or();
         h.if_empty();
+        h.is_numeric_word(1);
+        h.eqz();
+        h.if_empty();
+        h.i32c(0);
+        h.return_();
+        h.end();
         h.index_from_number(1, idx);
         h.payload_of(0);
         h.set(word);
@@ -9095,6 +9602,11 @@ fn build_helpers(
         h.i32c(TAG_ARRAY as i32);
         h.eq();
         h.if_empty();
+        h.is_numeric_word(1);
+        h.eqz();
+        h.if_empty();
+        h.return_();
+        h.end();
         h.index_from_number(1, idx);
         h.payload_of(0);
         h.set(word);
@@ -9133,9 +9645,18 @@ fn build_helpers(
         h.i32c(TAG_STRING as i32);
         h.eq();
         h.if_empty();
+        h.is_numeric_word(1);
+        h.eqz();
+        h.if_empty();
+        h.return_();
+        h.end();
+        h.is_bool_word(2);
+        h.if_empty();
+        h.else_();
         h.is_tagged(2);
         h.if_empty();
         h.return_();
+        h.end();
         h.end();
         h.index_from_number(1, idx);
         h.payload_of(0);
@@ -9161,6 +9682,7 @@ fn build_helpers(
         h.i32c(1);
         h.call(UndoPush);
         h.get(2);
+        h.call(Helper::UnboxNumber);
         h.f32_reinterpret_i32();
         h.i32_trunc_sat_f32_s();
         h.set(byte);
@@ -9957,7 +10479,10 @@ fn build_helpers(
         let word = h.local(ValType::I32);
         let value = h.local(ValType::F32);
         let clamped = h.local(ValType::F32);
+        let phase = h.local(ValType::I32);
 
+        h.get(2);
+        h.set(phase);
         // Dash phase context register (raw f32 bits).
         h.get(0);
         h.i32c(
@@ -9966,7 +10491,7 @@ fn build_helpers(
                 + ContextRegister::DashPhase.index() as u32 * 4) as i32,
         );
         h.add();
-        h.get(2);
+        h.word_to_number_bits(phase);
         h.store(0);
 
         // Clear the eight dash length registers.
@@ -10052,7 +10577,7 @@ fn build_helpers(
         h.i32c((HostCommandOpcode::SetDash as u32 | 8u32 << 16) as i32);
         h.store(0);
         h.get(base);
-        h.get(2);
+        h.word_to_number_bits(phase);
         h.store(4);
         for offset in 1..8u32 {
             h.get(base);
@@ -10095,9 +10620,10 @@ fn build_helpers(
         h.add();
         h.load(0);
         h.set(word);
-        h.is_numeric_word(word);
+        h.is_scalar_word(word);
         h.if_empty();
         h.get(word);
+        h.call(Helper::UnboxNumber);
         h.body.push(Instruction::F32ReinterpretI32);
         h.set(value);
         h.get(value);
@@ -10226,7 +10752,7 @@ fn build_helpers(
         h.add();
         h.load(0);
         h.set(word);
-        h.is_numeric_word(word);
+        h.is_scalar_word(word);
         h.if_empty();
         h.get(total);
         h.i32c(1);
@@ -10272,7 +10798,7 @@ fn build_helpers(
         h.add();
         h.load(0);
         h.set(word);
-        h.is_numeric_word(word);
+        h.is_scalar_word(word);
         h.if_empty();
         h.get(skip);
         h.i32c(0);
@@ -10293,6 +10819,7 @@ fn build_helpers(
         h.mul();
         h.add();
         h.get(word);
+        h.call(Helper::UnboxNumber);
         h.store(0);
         h.get(out_index);
         h.i32c(1);
@@ -10650,8 +11177,14 @@ fn build_helpers(
         build_exec_name_helper(program, op_targets, page_protocol, true),
     ));
     out.push((BlendMode, build_blend_mode_helper(program)));
+    // UnboxNumber(word) -> f32 bits with tagged booleans mapped to 1.0/0.0.
+    {
+        let mut h = Hb::new(1);
+        h.word_to_number_bits(0);
+        out.push((UnboxNumber, h));
+    }
 
-    // CallProc(scratch, sp, proc_id) -> sp. Dispatches to compiled procedure
+    // CallProc(scratch, sp, proc_id) -> sp.  Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.
     {
         let mut h = Hb::new(3);
@@ -10976,9 +11509,10 @@ fn build_show_image_helper() -> Hb {
     h.add();
     h.load(0);
     h.set(word);
-    h.is_numeric_word(word);
+    h.is_scalar_word(word);
     h.if_empty();
     h.get(word);
+    h.call(Helper::UnboxNumber);
     h.f32_reinterpret_i32();
     h.set(id_f32);
     h.else_();
@@ -11191,9 +11725,10 @@ fn build_setfont_helper(program: &PsProgram, fonts: &BakedFonts) -> Hb {
         h.add();
         h.load(8);
         h.set(word);
-        h.is_numeric_word(word);
+        h.is_scalar_word(word);
         h.if_empty();
         h.get(word);
+        h.call(Helper::UnboxNumber);
         h.f32_reinterpret_i32();
         h.set(id_f32);
         emit_helper_positive_trunc_f32(&mut h, id_f32, id_f32);
@@ -11229,9 +11764,10 @@ fn build_setfont_helper(program: &PsProgram, fonts: &BakedFonts) -> Hb {
         h.add();
         h.load(8);
         h.set(word);
-        h.is_numeric_word(word);
+        h.is_scalar_word(word);
         h.if_empty();
         h.get(word);
+        h.call(Helper::UnboxNumber);
         h.f32_reinterpret_i32();
         h.set(code_f32);
         emit_helper_positive_trunc_f32(&mut h, code_f32, code_f32);

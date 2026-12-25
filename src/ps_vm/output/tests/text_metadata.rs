@@ -555,7 +555,7 @@ fn display_list_from_vm_content_rejects_unsupported_cell_commands() {
             y_step: 2.0,
             colored: true,
             commands: vec![VmTileCommand {
-                opcode: HostCommandOpcode::BeginGroup as u16,
+                opcode: HostCommandOpcode::ShowPage as u16,
                 args: [0.0; 8],
                 style: None,
             }],
@@ -567,7 +567,7 @@ fn display_list_from_vm_content_rejects_unsupported_cell_commands() {
     vm.push_compiled(program);
     let content = PageContent::from_vm_minimal(&vm);
     let error = display_list_from_page_content(&content).expect_err("unsupported cell command");
-    assert!(error.contains("does not support BeginGroup"), "{error}");
+    assert!(error.contains("does not support ShowPage"), "{error}");
 }
 
 #[test]

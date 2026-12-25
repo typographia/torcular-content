@@ -1252,15 +1252,15 @@ fn annotation_group_resolves_named_color_space_from_appearance_resources() {
 }
 
 #[test]
-fn annotation_appearance_knockout_and_cmyk_groups_reject_page() {
-    for (group, expected) in [
+fn annotation_appearance_knockout_and_cmyk_groups_emit_group_flags() {
+    for (group, flags) in [
         (
             dictionary! {
                 "S" => "Transparency",
                 "I" => true,
                 "K" => true,
             },
-            "knockout",
+            9.0,
         ),
         (
             dictionary! {
@@ -1268,17 +1268,12 @@ fn annotation_appearance_knockout_and_cmyk_groups_reject_page() {
                 "I" => true,
                 "CS" => "DeviceCMYK",
             },
-            "DeviceCMYK",
+            17.0,
         ),
     ] {
         let (document, page_id) = annotation_group_document(group);
-        let error = pdf_page_content(
-            &document,
-            page_id,
-            ContextRegisters::default(),
-            VmMode::PostScript,
-        )
-        .expect_err("unsupported transparency group must reject the page");
-        assert!(error.contains(expected), "{error}");
+        let (_content, vm) = run_page(&document, page_id);
+        let begin = &commands_named(&vm, "begin_group")[0];
+        assert_eq!(begin.args[0], flags);
     }
 }

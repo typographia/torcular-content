@@ -30,11 +30,11 @@ use torcular_syntax::{Document, ObjectId};
 #[cfg(test)]
 use super::pdf_resources::build_page_resources;
 use super::pdf_resources::{
-    build_page_resources_with_annotations, inline_image_spec, merged_page_resources,
-    page_transparency_group, rasterizer_inline_image, resolve_inline_color_space, ExtGState,
-    PdfAnnotationAppearance, PdfColorSpace, PdfForm, PdfFormGroup, PdfPatternResource,
-    PdfResourceProvider, PdfShadingResource, PdfSoftMaskSource, PdfTilingPattern, PdfType3Font,
-    ResourceMaps,
+    build_page_resources_with_annotations, cell_command_style, inline_image_spec,
+    merged_page_resources, page_transparency_group, rasterizer_inline_image,
+    resolve_inline_color_space, CellCommandStyle, ExtGState, PdfAnnotationAppearance,
+    PdfColorSpace, PdfForm, PdfFormGroup, PdfPatternResource, PdfResourceProvider,
+    PdfShadingResource, PdfSoftMaskSource, PdfTilingPattern, PdfType3Font, ResourceMaps,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
@@ -1390,17 +1390,8 @@ fn lower_form(
         return Err("pdf Form XObject nesting is too deep".to_string());
     }
     if let Some(group) = &form.group {
-        if state.soft_mask_depth > 0 || state.pattern_depth > 0 {
-            return Err(
-                "transparency groups inside pattern or soft mask cells are not supported"
-                    .to_string(),
-            );
-        }
-        if group.knockout {
-            return Err("knockout transparency groups are not supported".to_string());
-        }
-        if group.cmyk {
-            return Err("DeviceCMYK transparency groups are not supported".to_string());
+        if group.cmyk_icc {
+            return Err("ICCBased DeviceCMYK transparency groups are not supported".to_string());
         }
     }
     let mask_group = form.group.is_none()
@@ -1410,16 +1401,6 @@ fn lower_form(
     let has_group = form.group.is_some() || mask_group;
     state.form_depth += 1;
     state.push_gstate(out, true);
-    if let Some(group) = &form.group {
-        let flags = u32::from(group.isolated) | (u32::from(group.isolated && group.gray) << 1);
-        write_numbers(out, &[flags as f32]);
-        out.push_str("begingroup\n");
-        out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
-        state.active_soft_mask = None;
-    } else if mask_group {
-        out.push_str("4 begingroup\n");
-        state.active_soft_mask = None;
-    }
     if let Some(matrix) = form.matrix {
         write_numbers(out, &matrix);
         out.push_str("concat\n");
@@ -1437,6 +1418,15 @@ fn lower_form(
     if let Some([x0, y0, x1, y1]) = form.bbox {
         write_numbers(out, &[x0, y0, x1 - x0, y1 - y0]);
         out.push_str("rect clip newpath\n");
+    }
+    if let Some(group) = &form.group {
+        write_numbers(out, &[group.form_begin_flags() as f32]);
+        out.push_str("begingroup\n");
+        out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
+        state.active_soft_mask = None;
+    } else if mask_group {
+        out.push_str("4 begingroup\n");
+        state.active_soft_mask = None;
     }
     let child_inline;
     let inline = if let (Some(parent), Some(resources)) = (inline, &form.raw_resources) {
@@ -1659,56 +1649,11 @@ fn capture_tiling_pattern(
                 let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
                     return Err(tile_opcode_error(command.opcode));
                 };
-                let needs_style = match opcode {
-                    HostCommandOpcode::MoveTo
-                    | HostCommandOpcode::LineTo
-                    | HostCommandOpcode::CurveTo
-                    | HostCommandOpcode::ClosePath
-                    | HostCommandOpcode::Rect
-                    | HostCommandOpcode::NewPath
-                    | HostCommandOpcode::SaveState
-                    | HostCommandOpcode::RestoreState
-                    | HostCommandOpcode::SetFillShading
-                    | HostCommandOpcode::SetStrokeShading
-                    | HostCommandOpcode::SetFillPattern
-                    | HostCommandOpcode::SetStrokePattern
-                    | HostCommandOpcode::SetSoftMask
-                    | HostCommandOpcode::ClearSoftMask
-                    | HostCommandOpcode::SetTextMatrix => Some(false),
-                    HostCommandOpcode::Fill
-                    | HostCommandOpcode::Eofill
-                    | HostCommandOpcode::Stroke
-                    | HostCommandOpcode::FillStroke
-                    | HostCommandOpcode::EofillStroke
-                    | HostCommandOpcode::Clip
-                    | HostCommandOpcode::Eoclip
-                    | HostCommandOpcode::ShowText
-                    | HostCommandOpcode::ShowTextWide
-                    | HostCommandOpcode::EndText
-                    | HostCommandOpcode::ShowImage
-                    | HostCommandOpcode::ShowShading => Some(true),
-                    HostCommandOpcode::BeginText
-                    | HostCommandOpcode::SetFont
-                    | HostCommandOpcode::Concat
-                    | HostCommandOpcode::SetFillColorSpace
-                    | HostCommandOpcode::SetStrokeColorSpace
-                    | HostCommandOpcode::SetFillColor
-                    | HostCommandOpcode::SetStrokeColor
-                    | HostCommandOpcode::SetLineWidth
-                    | HostCommandOpcode::SetLineCap
-                    | HostCommandOpcode::SetLineJoin
-                    | HostCommandOpcode::SetMiterLimit
-                    | HostCommandOpcode::SetDash
-                    | HostCommandOpcode::SetFlat
-                    | HostCommandOpcode::SetStrokeAdjust
-                    | HostCommandOpcode::SetOverprint => None,
-                    HostCommandOpcode::BeginGroup | HostCommandOpcode::EndGroup => {
-                        return Err(
-                            "transparency groups inside a tiling pattern cell are not supported"
-                                .to_string(),
-                        );
-                    }
-                    HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
+                let needs_style = match cell_command_style(opcode) {
+                    CellCommandStyle::Skip => continue,
+                    CellCommandStyle::Unstyled => Some(false),
+                    CellCommandStyle::Styled => Some(true),
+                    CellCommandStyle::PageDevice => {
                         return Err(
                             "page-device commands inside a tiling pattern cell are not supported"
                                 .to_string(),
@@ -1834,6 +1779,13 @@ impl LowerState {
         let [left, bottom, right, top] = bbox;
         write_numbers(&mut source, &[left, bottom, right - left, top - bottom]);
         source.push_str("rect clip newpath\n");
+        if let Some(group) = &mask.form.group {
+            if group.cmyk_icc {
+                return Err("ICCBased DeviceCMYK transparency groups are not supported".to_string());
+            }
+            write_numbers(&mut source, &[group.form_begin_flags() as f32]);
+            source.push_str("begingroup\n");
+        }
         let child_inline;
         let inline_scope = if let (Some(parent), Some(raw)) = (inline, &mask.form.raw_resources) {
             child_inline = InlineRaster {
@@ -1853,6 +1805,9 @@ impl LowerState {
             &mut source,
             inline_scope,
         )?;
+        if mask.form.group.is_some() {
+            source.push_str("endgroup\n");
+        }
         let tokens =
             parse_ps_program(&source).map_err(|error| format!("soft mask group PS: {error}"))?;
         let program = compile_program(&tokens);
@@ -1876,56 +1831,11 @@ impl LowerState {
                     let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
                         return Err(tile_opcode_error(command.opcode));
                     };
-                    let needs_style = match opcode {
-                        HostCommandOpcode::MoveTo
-                        | HostCommandOpcode::LineTo
-                        | HostCommandOpcode::CurveTo
-                        | HostCommandOpcode::ClosePath
-                        | HostCommandOpcode::Rect
-                        | HostCommandOpcode::NewPath
-                        | HostCommandOpcode::SaveState
-                        | HostCommandOpcode::RestoreState
-                        | HostCommandOpcode::SetFillShading
-                        | HostCommandOpcode::SetStrokeShading
-                        | HostCommandOpcode::SetFillPattern
-                        | HostCommandOpcode::SetStrokePattern
-                        | HostCommandOpcode::SetSoftMask
-                        | HostCommandOpcode::ClearSoftMask
-                        | HostCommandOpcode::SetTextMatrix => Some(false),
-                        HostCommandOpcode::Fill
-                        | HostCommandOpcode::Eofill
-                        | HostCommandOpcode::Stroke
-                        | HostCommandOpcode::FillStroke
-                        | HostCommandOpcode::EofillStroke
-                        | HostCommandOpcode::Clip
-                        | HostCommandOpcode::Eoclip
-                        | HostCommandOpcode::ShowText
-                        | HostCommandOpcode::ShowTextWide
-                        | HostCommandOpcode::EndText
-                        | HostCommandOpcode::ShowImage
-                        | HostCommandOpcode::ShowShading => Some(true),
-                        HostCommandOpcode::BeginText
-                        | HostCommandOpcode::SetFont
-                        | HostCommandOpcode::Concat
-                        | HostCommandOpcode::SetFillColorSpace
-                        | HostCommandOpcode::SetStrokeColorSpace
-                        | HostCommandOpcode::SetFillColor
-                        | HostCommandOpcode::SetStrokeColor
-                        | HostCommandOpcode::SetLineWidth
-                        | HostCommandOpcode::SetLineCap
-                        | HostCommandOpcode::SetLineJoin
-                        | HostCommandOpcode::SetMiterLimit
-                        | HostCommandOpcode::SetDash
-                        | HostCommandOpcode::SetFlat
-                        | HostCommandOpcode::SetStrokeAdjust
-                        | HostCommandOpcode::SetOverprint => None,
-                        HostCommandOpcode::BeginGroup | HostCommandOpcode::EndGroup => {
-                            return Err(
-                                "transparency groups inside a soft mask group are not supported"
-                                    .to_string(),
-                            );
-                        }
-                        HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
+                    let needs_style = match cell_command_style(opcode) {
+                        CellCommandStyle::Skip => continue,
+                        CellCommandStyle::Unstyled => Some(false),
+                        CellCommandStyle::Styled => Some(true),
+                        CellCommandStyle::PageDevice => {
                             return Err(
                                 "page-device commands inside a soft mask group are not supported"
                                     .to_string(),

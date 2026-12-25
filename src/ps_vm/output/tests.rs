@@ -1372,4 +1372,6 @@ fn display_lists_for_pdf(
     (vm_list, legacy_list)
 }
 
+mod cells;
+mod groups;
 mod text_metadata;

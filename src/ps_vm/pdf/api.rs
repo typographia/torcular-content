@@ -1,7 +1,5 @@
 //! Public PDF content lowering and page-content assembly.
 
-use std::fmt::Write;
-
 use torcular_syntax::{Document, ObjectId};
 
 use super::*;
@@ -104,20 +102,19 @@ pub(crate) fn lower_full_with_ctm_and_annotations<P>(
 where
     P: PdfResourceProvider + ?Sized,
 {
-    let gray_group = match page_group {
-        Some(group) if group.knockout => {
-            return Err("knockout page transparency groups are not supported".to_string())
+    let page_flags = match page_group {
+        Some(group) if group.cmyk_icc => {
+            return Err(
+                "ICCBased DeviceCMYK page transparency groups are not supported".to_string(),
+            )
         }
-        Some(group) if group.cmyk => {
-            return Err("DeviceCMYK page transparency groups are not supported".to_string())
-        }
-        Some(group) if group.gray => true,
-        _ => false,
+        Some(group) => Some(group.page_begin_flags()),
+        None => None,
     };
     let mut state = LowerState::new_for_page(ctm, next_image_id);
     let mut out = String::new();
-    if gray_group {
-        write_numbers(&mut out, &[3.0]);
+    if let Some(flags) = page_flags {
+        write_numbers(&mut out, &[flags as f32]);
         out.push_str("begingroup\n");
         out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
     }
@@ -129,7 +126,7 @@ where
     if wrap_page {
         state.end_isolated_gstate(&mut out);
     }
-    if gray_group {
+    if page_flags.is_some() {
         out.push_str("endgroup\n");
     }
     result?;

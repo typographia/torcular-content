@@ -2,18 +2,19 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use torcular_display::{
-    BlendMode, ClipPoint, DisplayList, DrawOp, GlyphOutline, GlyphSnap, PathSegment, StrokeCap,
+    BlendMode, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, InkPass, PathSegment, StrokeCap,
     StrokeJoin, StrokeStyle, TilingPatternData,
 };
 use torcular_layout::{Point, Rect};
 
 use super::{
-    blend_mode, decode_vm_text, image_bbox, image_data_from_spec, nested_cell_op_unsupported,
-    nested_image_missing, paint_color, push_output_op, segment_bbox, selected_shading_mark,
-    selected_shading_op, stroke_pattern_clip, text_state, tile_blend_mode, tile_matrix,
-    tile_paint_color, tile_stroke_style, transform_segments, ClipFrame, ContextRegister,
-    FontMetrics, HostRegister, OutputFrame, PatternSelection, RawSegment, ShadingSelection, Vm,
-    VmTileStyle,
+    blend_mode, cell_ctm, cell_paint_color, decode_vm_text, find_group_end, glyph_outline,
+    image_bbox, image_data_from_spec, nested_cell_op_unsupported, nested_image_missing,
+    paint_color, pattern_selection, push_output_op, segment_bbox, shading_clip_op, shading_mark_op,
+    shading_selection, show_shading_op_at, stroke_pattern_clip_with, text_state, tile_blend_mode,
+    tile_matrix, tile_paint_color, tile_stroke_style, transform_segments, CellStateSave, ClipFrame,
+    ContextRegister, FontMetrics, GroupFrame, HostRegister, OutputFrame, PatternSelection,
+    RawSegment, ShadingSelection, TextPaintSelections, Vm, VmTileStyle,
 };
 use crate::cmap::EmbeddedCmap;
 use crate::ps_vm::{HostCommandOpcode, VmSoftMask, VmTileCommand};
@@ -203,6 +204,21 @@ impl TextOutput {
             && std::env::var("TORCULAR_FT_TEXT")
                 .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
+        Self::with_ft_text(ft_text)
+    }
+
+    pub(super) fn new_cell(force_outline_text: bool) -> Self {
+        Self::with_ft_text(!force_outline_text && Self::default_ft_text())
+    }
+
+    fn default_ft_text() -> bool {
+        cfg!(feature = "freetype-text")
+            && std::env::var("TORCULAR_FT_TEXT")
+                .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+                .unwrap_or(true)
+    }
+
+    fn with_ft_text(ft_text: bool) -> Self {
         Self {
             font_indices: FxHashMap::default(),
             fonts: Vec::new(),
@@ -229,10 +245,6 @@ impl TextOutput {
 
     pub(super) fn render_mode(&self) -> u8 {
         self.render_mode
-    }
-
-    pub(super) fn set_ft_text(&mut self, enabled: bool) {
-        self.ft_text = enabled;
     }
 
     fn ft_text(&self) -> bool {
@@ -312,7 +324,7 @@ impl TextOutput {
     pub(super) fn emit_glyph(
         &mut self,
         vm: &Vm<()>,
-        sink: &mut TextSink<'_>,
+        sink: &mut dyn TextPaintSink,
         context: TextGlyphContext,
         font_id: u32,
         code: u32,
@@ -336,6 +348,7 @@ impl TextOutput {
             stroke_width,
             stroke_style,
             selections,
+            ink,
         } = context;
         let text_matrix =
             crate::Matrix::new(linear.0, linear.1, linear.2, linear.3, paint.0, paint.1);
@@ -378,6 +391,7 @@ impl TextOutput {
         let stroke_shading = selections.stroke_shading();
         let fill_pattern = selections.fill_pattern();
         let stroke_pattern = selections.stroke_pattern();
+        let selection_ink = ink;
         let (segments, glyph_face) = {
             let font = &self.fonts[font_index];
             let mut pen = crate::interp::GlyphPen::new(text_to_user, state.h_scale, state.rise);
@@ -417,11 +431,23 @@ impl TextOutput {
         let stroke_requested = matches!(mode, 1 | 2 | 5 | 6);
         if fill_requested {
             if let Some(selection) = fill_shading {
-                let op = selected_shading_op(vm, selection, bbox, false, segments.clone(), true)?;
-                sink.push_mark(op, vm)?;
+                if selection_ink.is_some() {
+                    return Err(
+                        "vm display list CMYK transparency group shadings are not supported"
+                            .to_string(),
+                    );
+                }
+                sink.fill_shading(vm, selection, bbox, segments.clone(), fill_color[3], blend)?;
             } else if let Some(selection) = fill_pattern {
-                let op = tiling_pattern_op(vm, selection, bbox, segments.clone(), false)?;
-                sink.push_mark(op, vm)?;
+                sink.fill_pattern(
+                    vm,
+                    selection,
+                    bbox,
+                    segments.clone(),
+                    fill_color,
+                    blend,
+                    selection_ink,
+                )?;
             } else {
                 let mut glyph_drawn = false;
                 if let Some((face, face_index, gid, hinted, mm_weight, mm_width)) = glyph_face {
@@ -480,13 +506,34 @@ impl TextOutput {
         }
         if stroke_requested {
             if let Some(selection) = stroke_shading {
-                let mark = selected_shading_mark(vm, selection, bbox, false)?;
-                let op = stroke_pattern_clip(vm, mark, bbox, segments, false);
-                sink.push_mark(op, vm)?;
+                if selection_ink.is_some() {
+                    return Err(
+                        "vm display list CMYK transparency group shadings are not supported"
+                            .to_string(),
+                    );
+                }
+                sink.stroke_shading(
+                    vm,
+                    selection,
+                    bbox,
+                    stroke_color[3],
+                    blend,
+                    stroke_width,
+                    stroke_style.clone(),
+                    segments,
+                )?;
             } else if let Some(selection) = stroke_pattern {
-                let mark = tiling_pattern_mark(vm, selection, bbox, false)?;
-                let op = stroke_pattern_clip(vm, mark, bbox, segments, false);
-                sink.push_mark(op, vm)?;
+                sink.stroke_pattern(
+                    vm,
+                    selection,
+                    bbox,
+                    stroke_color,
+                    blend,
+                    selection_ink,
+                    stroke_width,
+                    stroke_style.clone(),
+                    segments,
+                )?;
             } else {
                 let op = DrawOp::Path {
                     segments,
@@ -507,34 +554,6 @@ impl TextOutput {
     }
 }
 
-fn glyph_outline(segments: &[PathSegment], origin: Point) -> Arc<GlyphOutline> {
-    let to_clip = |point: Point| ClipPoint {
-        x: (point.x.wrapping_sub(origin.x)) as f32 / 1_000_000.0,
-        y: (point.y.wrapping_sub(origin.y)) as f32 / 1_000_000.0,
-    };
-    let mut normalized: Vec<PathSegment<ClipPoint>> = Vec::with_capacity(segments.len());
-    for segment in segments {
-        normalized.push(match segment {
-            PathSegment::MoveTo(point) => PathSegment::MoveTo(to_clip(*point)),
-            PathSegment::LineTo(point) => PathSegment::LineTo(to_clip(*point)),
-            PathSegment::CubicTo {
-                control1,
-                control2,
-                to,
-            } => PathSegment::CubicTo {
-                control1: to_clip(*control1),
-                control2: to_clip(*control2),
-                to: to_clip(*to),
-            },
-            PathSegment::Close => PathSegment::Close,
-        });
-    }
-    Arc::new(GlyphOutline {
-        segments: normalized,
-        shape: crate::interp::glyph_shape_hash(segments, origin),
-    })
-}
-
 pub(super) struct TextGlyphContext {
     state: TextState,
     ctm: crate::Matrix,
@@ -544,6 +563,7 @@ pub(super) struct TextGlyphContext {
     stroke_width: f32,
     stroke_style: Option<Arc<StrokeStyle>>,
     selections: TextPaintSelections,
+    ink: Option<InkPass>,
 }
 
 impl TextGlyphContext {
@@ -564,10 +584,16 @@ impl TextGlyphContext {
             stroke_width: text_stroke_width(vm, ctm),
             stroke_style: text_stroke_style(vm, ctm),
             selections,
+            ink: None,
         }
     }
 
-    pub(super) fn from_cell(style: &VmTileStyle, ctm: crate::Matrix, render_mode: u8) -> Self {
+    pub(super) fn from_cell(
+        style: &VmTileStyle,
+        ctm: crate::Matrix,
+        render_mode: u8,
+        ink: Option<InkPass>,
+    ) -> Result<Self, String> {
         let font_size = if style.text[1] > 0.0 {
             f64::from(style.text[1])
         } else {
@@ -608,11 +634,23 @@ impl TextGlyphContext {
             .iter()
             .map(|value| value.max(0.0))
             .collect();
-        Self {
+        let draws_fill = matches!(render_mode, 0 | 2 | 4 | 6);
+        let draws_stroke = matches!(render_mode, 1 | 2 | 5 | 6);
+        let fill_color = if draws_fill {
+            cell_paint_color(style, true, ink)?
+        } else {
+            tile_paint_color(style, true)
+        };
+        let stroke_color = if draws_stroke {
+            cell_paint_color(style, false, ink)?
+        } else {
+            tile_paint_color(style, false)
+        };
+        Ok(Self {
             state,
             ctm,
-            fill_color: tile_paint_color(style, true),
-            stroke_color: tile_paint_color(style, false),
+            fill_color,
+            stroke_color,
             blend: tile_blend_mode(style.blend_mode),
             stroke_width,
             stroke_style: text_stroke_style_values(
@@ -624,55 +662,157 @@ impl TextGlyphContext {
                 ctm,
             ),
             selections: TextPaintSelections::default(),
-        }
+            ink,
+        })
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct TextPaintSelections {
-    fill_shading: Option<ShadingSelection>,
-    stroke_shading: Option<ShadingSelection>,
-    fill_pattern: Option<PatternSelection>,
-    stroke_pattern: Option<PatternSelection>,
-}
-
-impl TextPaintSelections {
-    pub(super) fn new(
-        fill_shading: Option<ShadingSelection>,
-        stroke_shading: Option<ShadingSelection>,
-        fill_pattern: Option<PatternSelection>,
-        stroke_pattern: Option<PatternSelection>,
-    ) -> Self {
-        Self {
-            fill_shading,
-            stroke_shading,
-            fill_pattern,
-            stroke_pattern,
-        }
-    }
-
-    fn fill_shading(&self) -> Option<ShadingSelection> {
-        self.fill_shading
-    }
-
-    fn stroke_shading(&self) -> Option<ShadingSelection> {
-        self.stroke_shading
-    }
-
-    fn fill_pattern(&self) -> Option<PatternSelection> {
-        self.fill_pattern
-    }
-
-    fn stroke_pattern(&self) -> Option<PatternSelection> {
-        self.stroke_pattern
-    }
-}
+type CellConverter = fn(
+    &[VmTileCommand],
+    &Vm<()>,
+    Option<crate::Matrix>,
+    bool,
+    Option<InkPass>,
+) -> Result<DisplayList, String>;
 
 pub(super) struct TextSink<'a> {
     frames: &'a mut Vec<OutputFrame>,
     list: &'a mut DisplayList,
     active_soft_mask: Option<u32>,
     soft_mask_cache: &'a mut Vec<(u32, Arc<DisplayList>)>,
+    base: Option<crate::Matrix>,
+    ink: Option<InkPass>,
+    convert: CellConverter,
+}
+
+pub(super) trait TextPaintSink {
+    fn push_mark(&mut self, op: DrawOp, vm: &Vm<()>) -> Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_shading(
+        &mut self,
+        vm: &Vm<()>,
+        selection: ShadingSelection,
+        bbox: Rect,
+        segments: Vec<PathSegment>,
+        alpha: f32,
+        blend: BlendMode,
+    ) -> Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_pattern(
+        &mut self,
+        vm: &Vm<()>,
+        selection: PatternSelection,
+        bbox: Rect,
+        segments: Vec<PathSegment>,
+        color: [f32; 4],
+        blend: BlendMode,
+        ink: Option<InkPass>,
+    ) -> Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_shading(
+        &mut self,
+        vm: &Vm<()>,
+        selection: ShadingSelection,
+        bbox: Rect,
+        alpha: f32,
+        blend: BlendMode,
+        stroke_width: f32,
+        stroke_style: Option<Arc<StrokeStyle>>,
+        segments: Vec<PathSegment>,
+    ) -> Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_pattern(
+        &mut self,
+        vm: &Vm<()>,
+        selection: PatternSelection,
+        bbox: Rect,
+        color: [f32; 4],
+        blend: BlendMode,
+        ink: Option<InkPass>,
+        stroke_width: f32,
+        stroke_style: Option<Arc<StrokeStyle>>,
+        segments: Vec<PathSegment>,
+    ) -> Result<(), String>;
+}
+
+impl TextPaintSink for TextSink<'_> {
+    fn push_mark(&mut self, op: DrawOp, vm: &Vm<()>) -> Result<(), String> {
+        self.push_mark_inner(op, vm)
+    }
+
+    fn fill_shading(
+        &mut self,
+        vm: &Vm<()>,
+        selection: ShadingSelection,
+        bbox: Rect,
+        segments: Vec<PathSegment>,
+        alpha: f32,
+        blend: BlendMode,
+    ) -> Result<(), String> {
+        let op = shading_clip_op(vm, selection, bbox, false, segments, alpha, blend)?;
+        self.push_mark_inner(op, vm)
+    }
+
+    fn fill_pattern(
+        &mut self,
+        vm: &Vm<()>,
+        selection: PatternSelection,
+        bbox: Rect,
+        segments: Vec<PathSegment>,
+        color: [f32; 4],
+        blend: BlendMode,
+        ink: Option<InkPass>,
+    ) -> Result<(), String> {
+        let op = tiling_pattern_op_with(
+            vm,
+            selection,
+            bbox,
+            segments,
+            false,
+            color,
+            blend,
+            ink,
+            self.convert,
+        )?;
+        self.push_mark_inner(op, vm)
+    }
+
+    fn stroke_shading(
+        &mut self,
+        vm: &Vm<()>,
+        selection: ShadingSelection,
+        bbox: Rect,
+        alpha: f32,
+        blend: BlendMode,
+        stroke_width: f32,
+        stroke_style: Option<Arc<StrokeStyle>>,
+        segments: Vec<PathSegment>,
+    ) -> Result<(), String> {
+        let mark = shading_mark_op(vm, selection, bbox, alpha, blend)?;
+        let op = stroke_pattern_clip_with(stroke_width, stroke_style, mark, bbox, segments, false);
+        self.push_mark_inner(op, vm)
+    }
+
+    fn stroke_pattern(
+        &mut self,
+        vm: &Vm<()>,
+        selection: PatternSelection,
+        bbox: Rect,
+        color: [f32; 4],
+        blend: BlendMode,
+        ink: Option<InkPass>,
+        stroke_width: f32,
+        stroke_style: Option<Arc<StrokeStyle>>,
+        segments: Vec<PathSegment>,
+    ) -> Result<(), String> {
+        let mark = tiling_pattern_mark_with(vm, selection, bbox, color, blend, ink, self.convert)?;
+        let op = stroke_pattern_clip_with(stroke_width, stroke_style, mark, bbox, segments, false);
+        self.push_mark_inner(op, vm)
+    }
 }
 
 impl<'a> TextSink<'a> {
@@ -687,94 +827,211 @@ impl<'a> TextSink<'a> {
             list,
             active_soft_mask,
             soft_mask_cache,
+            base: None,
+            ink: None,
+            convert: convert_cell_commands,
         }
     }
 
-    fn push_mark(&mut self, op: DrawOp, vm: &Vm<()>) -> Result<(), String> {
-        push_mark_op(
+    pub(super) fn new_in(
+        frames: &'a mut Vec<OutputFrame>,
+        list: &'a mut DisplayList,
+        active_soft_mask: Option<u32>,
+        soft_mask_cache: &'a mut Vec<(u32, Arc<DisplayList>)>,
+        base: Option<crate::Matrix>,
+        ink: Option<InkPass>,
+    ) -> Self {
+        Self {
+            frames,
+            list,
+            active_soft_mask,
+            soft_mask_cache,
+            base,
+            ink,
+            convert: convert_cell_commands,
+        }
+    }
+
+    fn push_mark_inner(&mut self, op: DrawOp, vm: &Vm<()>) -> Result<(), String> {
+        push_mark_op_with(
             self.frames,
             self.list,
             op,
             vm,
             self.active_soft_mask,
             self.soft_mask_cache,
+            self.base,
+            self.ink,
+            self.convert,
         )
     }
 }
 
-fn close_cell_frames_to(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, depth: usize) {
-    while frames.len() > depth {
-        let Some(frame) = frames.pop() else {
-            break;
+fn close_cell_output_frame(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    frame: OutputFrame,
+    vm: &Vm<()>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    base: Option<crate::Matrix>,
+    convert: CellConverter,
+) -> Result<Option<Option<u32>>, String> {
+    if frame.group.as_ref().is_some_and(|group| group.passthrough) {
+        let group = frame.group.expect("checked above");
+        for op in frame.ops {
+            push_output_op(frames, list, op);
+        }
+        return Ok(Some(group.previous_mask));
+    }
+    let mut restore_mask = None;
+    let op = if let Some(group) = frame.group {
+        restore_mask = Some(group.previous_mask);
+        let mut op = DrawOp::Group {
+            alpha: group.alpha,
+            blend: group.blend,
+            isolated: group.isolated,
+            knockout: group.knockout,
+            gray: group.gray,
+            ops: frame.ops,
         };
-        if let Some(clip) = frame.clip {
-            push_output_op(
-                frames,
-                list,
-                DrawOp::Clip {
-                    bbox: clip.bbox,
-                    segments: clip.segments,
-                    even_odd: clip.even_odd,
-                    stroke: None,
-                    ops: frame.ops,
-                },
-            );
-        } else if let Some(group) = frame.group {
-            push_output_op(
-                frames,
-                list,
-                DrawOp::Group {
-                    alpha: group.alpha,
-                    blend: group.blend,
-                    isolated: group.isolated,
-                    knockout: false,
-                    gray: group.gray,
-                    ops: frame.ops,
-                },
-            );
-        } else {
-            push_output_op(
-                frames,
-                list,
-                DrawOp::Group {
-                    alpha: 1.0,
-                    blend: torcular_display::BlendMode::Normal,
-                    isolated: false,
-                    knockout: false,
-                    gray: false,
-                    ops: frame.ops,
-                },
-            );
+        if let Some(mask_id) = group.mask {
+            let mask = vm
+                .soft_mask_spec(mask_id)
+                .ok_or_else(|| format!("vm display list soft mask {mask_id} is not registered"))?;
+            op = soft_mask_op_with_base(vm, mask, cache, mask_id, base, vec![op], convert)?;
+        }
+        op
+    } else if let Some(clip) = frame.clip {
+        let mut ops = frame.ops;
+        if clip.segments.is_empty() && ops.len() == 1 {
+            if let DrawOp::Clip {
+                bbox: inner,
+                stroke: None,
+                ..
+            } = &ops[0]
+            {
+                if clip.bbox.left <= inner.left
+                    && clip.bbox.bottom <= inner.bottom
+                    && clip.bbox.right >= inner.right
+                    && clip.bbox.top >= inner.top
+                {
+                    let op = ops.pop().expect("checked one op");
+                    push_output_op(frames, list, op);
+                    return Ok(None);
+                }
+            }
+        }
+        DrawOp::Clip {
+            bbox: clip.bbox,
+            segments: clip.segments,
+            even_odd: clip.even_odd,
+            stroke: None,
+            ops,
+        }
+    } else {
+        DrawOp::Group {
+            alpha: 1.0,
+            blend: BlendMode::Normal,
+            isolated: false,
+            knockout: false,
+            gray: false,
+            ops: frame.ops,
+        }
+    };
+    push_output_op(frames, list, op);
+    Ok(restore_mask)
+}
+
+fn close_cell_frames_to(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    depth: usize,
+    vm: &Vm<()>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    base: Option<crate::Matrix>,
+    convert: CellConverter,
+) -> Result<Option<Option<u32>>, String> {
+    let mut restore_mask = None;
+    while frames.len() > depth {
+        let frame = frames
+            .pop()
+            .ok_or_else(|| nested_cell_op_unsupported(HostCommandOpcode::RestoreState))?;
+        if let Some(mask) = close_cell_output_frame(frames, list, frame, vm, cache, base, convert)?
+        {
+            restore_mask = Some(mask);
         }
     }
+    Ok(restore_mask)
 }
 
-fn cell_ctm(ctm: [f32; 6], base: Option<crate::Matrix>) -> crate::Matrix {
-    let matrix = tile_matrix(ctm);
-    match base {
-        Some(base) => matrix.then(base),
-        None => matrix,
+fn cell_group_frame(
+    style: Option<&VmTileStyle>,
+    flags: u32,
+    previous_mask: Option<u32>,
+) -> OutputFrame {
+    let blend = style.map_or(BlendMode::Normal, |style| tile_blend_mode(style.blend_mode));
+    if flags & 4 != 0 {
+        return OutputFrame {
+            group: Some(GroupFrame {
+                alpha: 1.0,
+                blend,
+                isolated: false,
+                knockout: false,
+                gray: false,
+                passthrough: false,
+                mask: previous_mask,
+                previous_mask,
+            }),
+            clip: None,
+            ops: Vec::new(),
+        };
+    }
+    let isolated = flags & 1 != 0;
+    let knockout = flags & 8 != 0;
+    let alpha = style.map_or(1.0, |style| tile_paint_color(style, true)[3]);
+    let passthrough = alpha >= 0.999 && blend == BlendMode::Normal && !isolated && !knockout;
+    OutputFrame {
+        group: Some(GroupFrame {
+            alpha,
+            blend,
+            isolated,
+            knockout,
+            gray: isolated && flags & 2 != 0,
+            passthrough,
+            mask: None,
+            previous_mask,
+        }),
+        clip: None,
+        ops: Vec::new(),
     }
 }
 
-fn convert_cell_commands(
+pub(super) fn convert_cell_commands(
     commands: &[VmTileCommand],
     vm: &Vm<()>,
     base: Option<crate::Matrix>,
     force_outline_text: bool,
+    ink: Option<InkPass>,
 ) -> Result<DisplayList, String> {
+    let convert: CellConverter = convert_cell_commands;
     let mut list = DisplayList::default();
     let mut frames: Vec<OutputFrame> = Vec::new();
     let mut save_depths: Vec<usize> = Vec::new();
+    let mut state_saves: Vec<CellStateSave> = Vec::new();
     let mut soft_mask_cache: Vec<(u32, Arc<DisplayList>)> = Vec::new();
     let mut raw: Vec<RawSegment> = Vec::new();
-    let mut text = TextOutput::new();
-    if force_outline_text {
-        text.set_ft_text(false);
-    }
+    let mut text = TextOutput::new_cell(force_outline_text);
     let mut pending_text_matrix: Option<(f64, f64, f64, f64, f64, f64)> = None;
-    for command in commands {
+    let mut fill_shading: Option<ShadingSelection> = None;
+    let mut stroke_shading: Option<ShadingSelection> = None;
+    let mut fill_pattern: Option<PatternSelection> = None;
+    let mut stroke_pattern: Option<PatternSelection> = None;
+    let mut active_soft_mask: Option<u32> = None;
+    let mut index = 0usize;
+    while index < commands.len() {
+        let command = &commands[index];
         let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
+            index += 1;
             continue;
         };
         let args = &command.args;
@@ -828,6 +1085,7 @@ fn convert_cell_commands(
                     return Err(format!("vm nested output {opcode:?} has no style snapshot"));
                 };
                 if raw.is_empty() {
+                    index += 1;
                     continue;
                 }
                 let ctm = cell_ctm(style.ctm, base);
@@ -851,26 +1109,176 @@ fn convert_cell_commands(
                     HostCommandOpcode::Eofill | HostCommandOpcode::EofillStroke
                 );
                 let bbox = segment_bbox(&segments);
-                push_output_op(
-                    &mut frames,
-                    &mut list,
-                    DrawOp::Path {
+                let blend = tile_blend_mode(style.blend_mode);
+                let mut pattern_fill = false;
+                let mut pattern_stroke = false;
+                if fill {
+                    if let Some(selection) = fill_shading {
+                        if ink.is_some() {
+                            return Err(
+                                "vm display list CMYK transparency group shadings are not supported"
+                                    .to_string(),
+                            );
+                        }
+                        let alpha = tile_paint_color(style, true)[3];
+                        let op = shading_clip_op(
+                            vm,
+                            selection,
+                            bbox,
+                            even_odd,
+                            segments.clone(),
+                            alpha,
+                            blend,
+                        )?;
+                        push_cell_op(
+                            &mut frames,
+                            &mut list,
+                            op,
+                            vm,
+                            &mut soft_mask_cache,
+                            base,
+                            active_soft_mask,
+                            ink,
+                            convert,
+                        )?;
+                        pattern_fill = true;
+                    } else if let Some(selection) = fill_pattern {
+                        let color = cell_paint_color(style, true, ink)?;
+                        let op = tiling_pattern_op_with(
+                            vm,
+                            selection,
+                            bbox,
+                            segments.clone(),
+                            even_odd,
+                            color,
+                            blend,
+                            ink,
+                            convert,
+                        )?;
+                        push_cell_op(
+                            &mut frames,
+                            &mut list,
+                            op,
+                            vm,
+                            &mut soft_mask_cache,
+                            base,
+                            active_soft_mask,
+                            ink,
+                            convert,
+                        )?;
+                        pattern_fill = true;
+                    }
+                }
+                if stroke {
+                    if let Some(selection) = stroke_shading {
+                        if ink.is_some() {
+                            return Err(
+                                "vm display list CMYK transparency group shadings are not supported"
+                                    .to_string(),
+                            );
+                        }
+                        let alpha = tile_paint_color(style, false)[3];
+                        let mark = shading_mark_op(vm, selection, bbox, alpha, blend)?;
+                        let width = if style.line_width > 0.0 {
+                            style.line_width
+                        } else {
+                            1.0
+                        };
+                        let op = stroke_pattern_clip_with(
+                            width,
+                            tile_stroke_style(style),
+                            mark,
+                            bbox,
+                            segments.clone(),
+                            even_odd,
+                        );
+                        push_cell_op(
+                            &mut frames,
+                            &mut list,
+                            op,
+                            vm,
+                            &mut soft_mask_cache,
+                            base,
+                            active_soft_mask,
+                            ink,
+                            convert,
+                        )?;
+                        pattern_stroke = true;
+                    } else if let Some(selection) = stroke_pattern {
+                        let color = cell_paint_color(style, false, ink)?;
+                        let mark = tiling_pattern_mark_with(
+                            vm, selection, bbox, color, blend, ink, convert,
+                        )?;
+                        let width = if style.line_width > 0.0 {
+                            style.line_width
+                        } else {
+                            1.0
+                        };
+                        let op = stroke_pattern_clip_with(
+                            width,
+                            tile_stroke_style(style),
+                            mark,
+                            bbox,
+                            segments.clone(),
+                            even_odd,
+                        );
+                        push_cell_op(
+                            &mut frames,
+                            &mut list,
+                            op,
+                            vm,
+                            &mut soft_mask_cache,
+                            base,
+                            active_soft_mask,
+                            ink,
+                            convert,
+                        )?;
+                        pattern_stroke = true;
+                    }
+                }
+                let path_fill = fill && !pattern_fill;
+                let path_stroke = stroke && !pattern_stroke;
+                if path_fill || path_stroke {
+                    let op = DrawOp::Path {
                         segments,
                         bbox,
-                        fill: fill.then(|| tile_paint_color(style, true)),
-                        stroke: stroke.then(|| Box::new(tile_paint_color(style, false))),
+                        fill: if path_fill {
+                            Some(cell_paint_color(style, true, ink)?)
+                        } else {
+                            None
+                        },
+                        stroke: if path_stroke {
+                            Some(Box::new(cell_paint_color(style, false, ink)?))
+                        } else {
+                            None
+                        },
                         width: if style.line_width > 0.0 {
                             style.line_width
                         } else {
                             1.0
                         },
-                        stroke_style: stroke.then(|| tile_stroke_style(style)).flatten(),
+                        stroke_style: if path_stroke {
+                            tile_stroke_style(style)
+                        } else {
+                            None
+                        },
                         even_odd,
                         glyph: None,
                         rect_aa: false,
-                        blend: tile_blend_mode(style.blend_mode),
-                    },
-                );
+                        blend,
+                    };
+                    push_cell_op(
+                        &mut frames,
+                        &mut list,
+                        op,
+                        vm,
+                        &mut soft_mask_cache,
+                        base,
+                        active_soft_mask,
+                        ink,
+                        convert,
+                    )?;
+                }
             }
             HostCommandOpcode::ShowImage => {
                 let Some(style) = &command.style else {
@@ -895,22 +1303,74 @@ fn convert_cell_commands(
                 }
                 let bbox = image_bbox(matrix);
                 let fill = tile_paint_color(style, true);
+                if ink.is_some()
+                    && (image.image_mask
+                        || image.color_space != ImageColorSpace::Cmyk
+                        || image.palette.is_some())
+                {
+                    return Err(
+                        "vm display list CMYK transparency group image is not DeviceCMYK"
+                            .to_string(),
+                    );
+                }
                 let tint = image.image_mask.then_some(fill);
-                push_output_op(
+                let op = DrawOp::Image {
+                    bbox,
+                    image,
+                    matrix,
+                    tint,
+                    ink,
+                    intent: 0,
+                    bpc: None,
+                    alpha: fill[3],
+                    blend: tile_blend_mode(style.blend_mode),
+                };
+                push_cell_op(
                     &mut frames,
                     &mut list,
-                    DrawOp::Image {
-                        bbox,
-                        image,
-                        matrix,
-                        tint,
-                        ink: None,
-                        intent: 0,
-                        bpc: None,
-                        alpha: fill[3],
-                        blend: tile_blend_mode(style.blend_mode),
-                    },
-                );
+                    op,
+                    vm,
+                    &mut soft_mask_cache,
+                    base,
+                    active_soft_mask,
+                    ink,
+                    convert,
+                )?;
+            }
+            HostCommandOpcode::ShowShading => {
+                let Some(style) = &command.style else {
+                    return Err("vm nested output ShowShading has no style snapshot".to_string());
+                };
+                if ink.is_some() {
+                    return Err(
+                        "vm display list CMYK transparency group shadings are not supported"
+                            .to_string(),
+                    );
+                }
+                let id = args[0].max(0.0).trunc() as u32;
+                let mut command_matrix =
+                    tile_matrix([args[1], args[2], args[3], args[4], args[5], args[6]]);
+                if let Some(base) = base {
+                    command_matrix = command_matrix.then(base);
+                }
+                let op = show_shading_op_at(
+                    vm,
+                    id,
+                    command_matrix,
+                    tile_paint_color(style, true)[3],
+                    tile_blend_mode(style.blend_mode),
+                )?;
+                push_cell_op(
+                    &mut frames,
+                    &mut list,
+                    op,
+                    vm,
+                    &mut soft_mask_cache,
+                    base,
+                    active_soft_mask,
+                    ink,
+                    convert,
+                )?;
             }
             HostCommandOpcode::ShowText => {
                 let Some(style) = &command.style else {
@@ -926,8 +1386,16 @@ fn convert_cell_commands(
                 );
                 let paint = (f64::from(args[5]), f64::from(args[6]));
                 let ctm = cell_ctm(style.ctm, base);
-                let context = TextGlyphContext::from_cell(style, ctm, text.render_mode());
-                let mut sink = TextSink::new(&mut frames, &mut list, None, &mut soft_mask_cache);
+                let render_mode = text.render_mode();
+                let context = TextGlyphContext::from_cell(style, ctm, render_mode, ink)?;
+                let mut sink = TextSink::new_in(
+                    &mut frames,
+                    &mut list,
+                    active_soft_mask,
+                    &mut soft_mask_cache,
+                    base,
+                    ink,
+                );
                 text.emit_glyph(vm, &mut sink, context, font_id, code, linear, paint)?;
             }
             HostCommandOpcode::ShowTextWide => {
@@ -948,8 +1416,16 @@ fn convert_cell_commands(
                     )
                 });
                 let ctm = cell_ctm(style.ctm, base);
-                let context = TextGlyphContext::from_cell(style, ctm, text.render_mode());
-                let mut sink = TextSink::new(&mut frames, &mut list, None, &mut soft_mask_cache);
+                let render_mode = text.render_mode();
+                let context = TextGlyphContext::from_cell(style, ctm, render_mode, ink)?;
+                let mut sink = TextSink::new_in(
+                    &mut frames,
+                    &mut list,
+                    active_soft_mask,
+                    &mut soft_mask_cache,
+                    base,
+                    ink,
+                );
                 text.emit_glyph(vm, &mut sink, context, font_id, code, (a, b, c, d), (e, f))?;
             }
             HostCommandOpcode::SetTextMatrix => {
@@ -968,6 +1444,7 @@ fn convert_cell_commands(
                     return Err(format!("vm nested output {opcode:?} has no style snapshot"));
                 };
                 if raw.is_empty() {
+                    index += 1;
                     continue;
                 }
                 let ctm = cell_ctm(style.ctm, base);
@@ -988,31 +1465,244 @@ fn convert_cell_commands(
             }
             HostCommandOpcode::SaveState => {
                 save_depths.push(frames.len());
+                state_saves.push(CellStateSave {
+                    fill_shading,
+                    stroke_shading,
+                    fill_pattern,
+                    stroke_pattern,
+                    active_soft_mask,
+                });
             }
             HostCommandOpcode::RestoreState => {
                 if let Some(depth) = save_depths.pop() {
-                    close_cell_frames_to(&mut frames, &mut list, depth);
+                    if let Some(mask) = close_cell_frames_to(
+                        &mut frames,
+                        &mut list,
+                        depth,
+                        vm,
+                        &mut soft_mask_cache,
+                        base,
+                        convert,
+                    )? {
+                        active_soft_mask = mask;
+                    }
+                }
+                if let Some(saved) = state_saves.pop() {
+                    fill_shading = saved.fill_shading;
+                    stroke_shading = saved.stroke_shading;
+                    fill_pattern = saved.fill_pattern;
+                    stroke_pattern = saved.stroke_pattern;
+                    active_soft_mask = saved.active_soft_mask;
                 }
             }
-            _ => return Err(nested_cell_op_unsupported(opcode)),
+            HostCommandOpcode::SetFillShading => {
+                fill_shading = Some(shading_selection(args).translated(base));
+                fill_pattern = None;
+            }
+            HostCommandOpcode::SetStrokeShading => {
+                stroke_shading = Some(shading_selection(args).translated(base));
+                stroke_pattern = None;
+            }
+            HostCommandOpcode::SetFillPattern => {
+                fill_pattern = Some(pattern_selection(args).translated(base));
+                fill_shading = None;
+            }
+            HostCommandOpcode::SetStrokePattern => {
+                stroke_pattern = Some(pattern_selection(args).translated(base));
+                stroke_shading = None;
+            }
+            HostCommandOpcode::SetFillColor => {
+                fill_shading = None;
+                fill_pattern = None;
+            }
+            HostCommandOpcode::SetStrokeColor => {
+                stroke_shading = None;
+                stroke_pattern = None;
+            }
+            HostCommandOpcode::SetSoftMask => {
+                active_soft_mask = Some(args[0].max(0.0).trunc() as u32);
+            }
+            HostCommandOpcode::ClearSoftMask => active_soft_mask = None,
+            HostCommandOpcode::BeginGroup => {
+                let flags = args[0].max(0.0).trunc() as u32;
+                if flags & 16 != 0 {
+                    if ink.is_some() {
+                        return Err("nested CMYK transparency groups are not supported".to_string());
+                    }
+                    let Some(style) = &command.style else {
+                        return Err(
+                            "vm nested output CMYK BeginGroup has no style snapshot".to_string()
+                        );
+                    };
+                    let Some(end) = find_group_end(commands, index) else {
+                        return Err("vm nested output CMYK BeginGroup has no EndGroup".to_string());
+                    };
+                    let inner = &commands[index + 1..end];
+                    let cmy = convert_cell_commands(
+                        inner,
+                        vm,
+                        base,
+                        force_outline_text,
+                        Some(InkPass::Cmy),
+                    )?;
+                    let k = convert_cell_commands(
+                        inner,
+                        vm,
+                        base,
+                        force_outline_text,
+                        Some(InkPass::K),
+                    )?;
+                    let alpha = tile_paint_color(style, true)[3];
+                    let blend = tile_blend_mode(style.blend_mode);
+                    let previous_mask = active_soft_mask;
+                    let op = DrawOp::CmykGroup {
+                        alpha,
+                        blend,
+                        cmy: cmy.ops,
+                        k: k.ops,
+                        icc: None,
+                        intent: 0,
+                        bpc: None,
+                    };
+                    push_cell_op(
+                        &mut frames,
+                        &mut list,
+                        op,
+                        vm,
+                        &mut soft_mask_cache,
+                        base,
+                        previous_mask,
+                        ink,
+                        convert,
+                    )?;
+                    active_soft_mask = previous_mask;
+                    index = end + 1;
+                    continue;
+                }
+                let previous_mask = active_soft_mask;
+                active_soft_mask = None;
+                frames.push(cell_group_frame(
+                    command.style.as_ref(),
+                    flags,
+                    previous_mask,
+                ));
+            }
+            HostCommandOpcode::EndGroup => {
+                let group_index = frames
+                    .iter()
+                    .rposition(|frame| frame.group.is_some())
+                    .ok_or_else(|| nested_cell_op_unsupported(opcode))?;
+                if let Some(mask) = close_cell_frames_to(
+                    &mut frames,
+                    &mut list,
+                    group_index + 1,
+                    vm,
+                    &mut soft_mask_cache,
+                    base,
+                    convert,
+                )? {
+                    active_soft_mask = mask;
+                }
+                let frame = frames
+                    .pop()
+                    .ok_or_else(|| nested_cell_op_unsupported(opcode))?;
+                if let Some(mask) = close_cell_output_frame(
+                    &mut frames,
+                    &mut list,
+                    frame,
+                    vm,
+                    &mut soft_mask_cache,
+                    base,
+                    convert,
+                )? {
+                    active_soft_mask = mask;
+                }
+            }
+            HostCommandOpcode::BeginText
+            | HostCommandOpcode::SetFont
+            | HostCommandOpcode::Concat
+            | HostCommandOpcode::SetFillColorSpace
+            | HostCommandOpcode::SetStrokeColorSpace
+            | HostCommandOpcode::SetLineWidth
+            | HostCommandOpcode::SetLineCap
+            | HostCommandOpcode::SetLineJoin
+            | HostCommandOpcode::SetMiterLimit
+            | HostCommandOpcode::SetDash
+            | HostCommandOpcode::SetFlat
+            | HostCommandOpcode::SetStrokeAdjust
+            | HostCommandOpcode::SetOverprint => {}
+            HostCommandOpcode::SetPageDevice | HostCommandOpcode::ShowPage => {
+                return Err(nested_cell_op_unsupported(opcode))
+            }
         }
+        index += 1;
     }
     text.flush_clip(&mut frames);
-    close_cell_frames_to(&mut frames, &mut list, 0);
+    close_cell_frames_to(
+        &mut frames,
+        &mut list,
+        0,
+        vm,
+        &mut soft_mask_cache,
+        base,
+        convert,
+    )?;
     Ok(list)
 }
 
-pub(super) fn soft_mask_op(
+fn wrap_mark_op_with(
+    vm: &Vm<()>,
+    op: DrawOp,
+    active_soft_mask: Option<u32>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    base: Option<crate::Matrix>,
+    ink: Option<InkPass>,
+    convert: CellConverter,
+) -> Result<DrawOp, String> {
+    if let Some(mask_id) = active_soft_mask {
+        if ink.is_some() {
+            return Err(
+                "soft masks inside a CMYK transparency group are not supported".to_string(),
+            );
+        }
+        let mask = vm
+            .soft_mask_spec(mask_id)
+            .ok_or_else(|| format!("vm display list soft mask {mask_id} is not registered"))?;
+        soft_mask_op_with_base(vm, mask, cache, mask_id, base, vec![op], convert)
+    } else {
+        Ok(op)
+    }
+}
+
+fn push_cell_op(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    op: DrawOp,
+    vm: &Vm<()>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    base: Option<crate::Matrix>,
+    active_soft_mask: Option<u32>,
+    ink: Option<InkPass>,
+    convert: CellConverter,
+) -> Result<(), String> {
+    let op = wrap_mark_op_with(vm, op, active_soft_mask, cache, base, ink, convert)?;
+    push_output_op(frames, list, op);
+    Ok(())
+}
+
+fn soft_mask_op_with_base(
     vm: &Vm<()>,
     mask: &VmSoftMask,
     cache: &mut Vec<(u32, Arc<DisplayList>)>,
     mask_id: u32,
+    base: Option<crate::Matrix>,
     ops: Vec<DrawOp>,
+    convert: CellConverter,
 ) -> Result<DrawOp, String> {
     let mask_list = if let Some((_, existing)) = cache.iter().find(|(id, _)| *id == mask_id) {
         Arc::clone(existing)
     } else {
-        let converted = Arc::new(convert_cell_commands(&mask.commands, vm, None, false)?);
+        let converted = Arc::new(convert(&mask.commands, vm, base, false, None)?);
         cache.push((mask_id, Arc::clone(&converted)));
         converted
     };
@@ -1026,6 +1716,16 @@ pub(super) fn soft_mask_op(
     })
 }
 
+pub(super) fn soft_mask_op(
+    vm: &Vm<()>,
+    mask: &VmSoftMask,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    mask_id: u32,
+    ops: Vec<DrawOp>,
+) -> Result<DrawOp, String> {
+    soft_mask_op_with_base(vm, mask, cache, mask_id, None, ops, convert_cell_commands)
+}
+
 pub(super) fn push_mark_op(
     frames: &mut Vec<OutputFrame>,
     list: &mut DisplayList,
@@ -1034,32 +1734,54 @@ pub(super) fn push_mark_op(
     active_soft_mask: Option<u32>,
     cache: &mut Vec<(u32, Arc<DisplayList>)>,
 ) -> Result<(), String> {
-    let op = if let Some(mask_id) = active_soft_mask {
-        let mask = vm
-            .soft_mask_spec(mask_id)
-            .ok_or_else(|| format!("vm display list soft mask {mask_id} is not registered"))?;
-        soft_mask_op(vm, mask, cache, mask_id, vec![op])?
-    } else {
-        op
-    };
+    push_mark_op_with(
+        frames,
+        list,
+        op,
+        vm,
+        active_soft_mask,
+        cache,
+        None,
+        None,
+        convert_cell_commands,
+    )
+}
+
+fn push_mark_op_with(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    op: DrawOp,
+    vm: &Vm<()>,
+    active_soft_mask: Option<u32>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    base: Option<crate::Matrix>,
+    ink: Option<InkPass>,
+    convert: CellConverter,
+) -> Result<(), String> {
+    let op = wrap_mark_op_with(vm, op, active_soft_mask, cache, base, ink, convert)?;
     push_output_op(frames, list, op);
     Ok(())
 }
 
-pub(super) fn tiling_pattern_mark(
+fn tiling_pattern_mark_with(
     vm: &Vm<()>,
     selection: PatternSelection,
     bbox: Rect,
-    fill: bool,
+    color: [f32; 4],
+    blend: BlendMode,
+    ink: Option<InkPass>,
+    convert: CellConverter,
 ) -> Result<DrawOp, String> {
     let pattern = vm
         .pattern_spec(selection.id)
         .ok_or_else(|| format!("vm display list pattern {} is not registered", selection.id))?;
-    let cell = Arc::new(convert_cell_commands(
+    let cell_ink = if pattern.colored { ink } else { None };
+    let cell = Arc::new(convert(
         &pattern.commands,
         vm,
         Some(selection.matrix),
         !pattern.colored,
+        cell_ink,
     )?);
     let pattern_data = Arc::new(TilingPatternData {
         cell,
@@ -1076,13 +1798,52 @@ pub(super) fn tiling_pattern_mark(
         y_step: pattern.y_step,
         colored: pattern.colored,
     });
-    let color = paint_color(vm, fill);
     Ok(DrawOp::TilingPattern {
         bbox,
         pattern: pattern_data,
         tint: (!pattern.colored).then(|| [color[0], color[1], color[2], 1.0]),
         alpha: color[3].clamp(0.0, 1.0),
-        blend: blend_mode(vm),
+        blend,
+    })
+}
+
+pub(super) fn tiling_pattern_mark(
+    vm: &Vm<()>,
+    selection: PatternSelection,
+    bbox: Rect,
+    fill: bool,
+) -> Result<DrawOp, String> {
+    let color = paint_color(vm, fill);
+    tiling_pattern_mark_with(
+        vm,
+        selection,
+        bbox,
+        color,
+        blend_mode(vm),
+        None,
+        convert_cell_commands,
+    )
+}
+
+fn tiling_pattern_op_with(
+    vm: &Vm<()>,
+    selection: PatternSelection,
+    bbox: Rect,
+    segments: Vec<PathSegment>,
+    even_odd: bool,
+    color: [f32; 4],
+    blend: BlendMode,
+    ink: Option<InkPass>,
+    convert: CellConverter,
+) -> Result<DrawOp, String> {
+    let op = tiling_pattern_mark_with(vm, selection, bbox, color, blend, ink, convert)?;
+    let segments = crate::interp::simplify_clip_segments(segments, bbox, even_odd);
+    Ok(DrawOp::Clip {
+        bbox,
+        segments: segments.into(),
+        even_odd,
+        stroke: None,
+        ops: vec![op],
     })
 }
 
@@ -1093,15 +1854,18 @@ pub(super) fn tiling_pattern_op(
     segments: Vec<PathSegment>,
     even_odd: bool,
 ) -> Result<DrawOp, String> {
-    let op = tiling_pattern_mark(vm, selection, bbox, true)?;
-    let segments = crate::interp::simplify_clip_segments(segments, bbox, even_odd);
-    Ok(DrawOp::Clip {
+    let color = paint_color(vm, true);
+    tiling_pattern_op_with(
+        vm,
+        selection,
         bbox,
-        segments: segments.into(),
+        segments,
         even_odd,
-        stroke: None,
-        ops: vec![op],
-    })
+        color,
+        blend_mode(vm),
+        None,
+        convert_cell_commands,
+    )
 }
 
 fn text_stroke_scale(ctm: crate::Matrix) -> f64 {

@@ -8,7 +8,7 @@
 //! are recorded as `Unsupported` and make lowering reject the page, leaving
 //! it to the legacy interpreter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use torcular_display::{Bpc, ImageRasterizer, ShadingData, ShadingKind};
@@ -27,14 +27,19 @@ use super::{
 };
 
 mod annotations;
+mod commands;
 mod fonts;
 mod geometry;
+mod group;
 mod image;
 mod soft_mask;
 mod tiling;
 use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
+pub(crate) use commands::{cell_command_style, CellCommandStyle};
 use fonts::attach_font_metadata;
 pub(crate) use geometry::{bbox_from_stream, matrix_from_stream, stream_for};
+pub use group::PdfFormGroup;
+pub(crate) use group::{form_group, is_cmyk_icc_space, page_transparency_group};
 use image::image_spec;
 pub(crate) use image::{
     decode_image_request, rasterized_image_spec, CcittParams, ImageDecodeRequest, ImageMaskSpec,
@@ -889,100 +894,8 @@ pub struct ResourceMaps {
     pub patterns: BTreeMap<Vec<u8>, PdfPatternResource>,
     pub forms: BTreeMap<Vec<u8>, PdfForm>,
     pub type3_fonts: BTreeMap<u32, PdfType3Font>,
-}
-
-/// Parsed `/Group << /S /Transparency ... >>` properties for a form or
-/// annotation appearance.
-#[derive(Clone, Debug, Default)]
-pub struct PdfFormGroup {
-    pub isolated: bool,
-    pub knockout: bool,
-    pub gray: bool,
-    pub cmyk: bool,
-}
-
-pub(crate) fn form_group(
-    document: &Document,
-    dict: &Dictionary,
-    resources: Option<&ResourceMaps>,
-) -> Option<PdfFormGroup> {
-    let group = dict.get_deref(b"Group", document).ok()?;
-    let group = group.as_dict().ok()?;
-    let subtype = group.get_deref(b"S", document).ok()?;
-    if subtype.as_name().ok() != Some(b"Transparency".as_slice()) {
-        return None;
-    }
-    let flag = |key: &[u8]| {
-        group
-            .get_deref(key, document)
-            .ok()
-            .and_then(|object| object.as_bool().ok())
-            .unwrap_or(false)
-    };
-    let isolated = flag(b"I");
-    let knockout = flag(b"K");
-    let components = if isolated {
-        group.get_deref(b"CS", document).ok().and_then(|space| {
-            if let Ok(name) = space.as_name() {
-                if let Some(space) = resources.and_then(|maps| maps.color_spaces.get(name)) {
-                    return Some(space.components());
-                }
-            }
-            let defaults = DefaultColorSpaces::default();
-            crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
-                .map(|space| space.components())
-        })
-    } else {
-        None
-    };
-    Some(PdfFormGroup {
-        isolated,
-        knockout,
-        gray: components == Some(1),
-        cmyk: components == Some(4),
-    })
-}
-
-pub(crate) fn page_transparency_group(
-    document: &Document,
-    page_id: ObjectId,
-) -> Option<PdfFormGroup> {
-    let page = document.get_dictionary(page_id).ok()?;
-    let group = page.get_deref(b"Group", document).ok()?;
-    let group = group.as_dict().ok()?;
-    if group.get_deref(b"S", document).ok()?.as_name().ok()? != b"Transparency" {
-        return None;
-    }
-    let resources = merged_page_resources(document, page_id);
-    let mut defaults = DefaultColorSpaces::default();
-    parse_default_color_spaces(document, &resources, &mut defaults);
-    let space = group.get_deref(b"CS", document).ok()?;
-    let resolved = crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
-        .or_else(|| {
-            let name = space.as_name().ok()?;
-            let color_spaces = resources.get_deref(b"ColorSpace", document).ok()?;
-            let entry = color_spaces
-                .as_dict()
-                .ok()?
-                .get_deref(name, document)
-                .ok()?;
-            crate::interp::parse_color_space_with_defaults(document, &entry, &defaults)
-        });
-    let components = resolved?.components();
-    if !matches!(components, 1 | 4) {
-        return None;
-    }
-    let knockout = group
-        .get_deref(b"K", document)
-        .ok()
-        .and_then(|value| value.as_bool().ok())
-        .unwrap_or(false);
-    Some(PdfFormGroup {
-        isolated: true,
-        knockout,
-        gray: components == 1,
-        cmyk: components == 4,
-    })
+    /// Named colour spaces that resolve to an ICCBased four-component profile.
+    pub cmyk_icc: BTreeSet<Vec<u8>>,
 }
 
 /// A PDF Form XObject ready for inlining by the lowering.
@@ -1498,7 +1411,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             if depth > 0 {
                 self.collect_fonts(dict, &mut maps.fonts, &mut maps.type3_fonts, depth);
             }
-            self.collect_color_spaces(dict, &mut maps.color_spaces);
+            self.collect_color_spaces(dict, &mut maps.color_spaces, &mut maps.cmyk_icc);
             self.collect_ext_gstates(dict, &mut maps.ext_gstates, depth);
             self.collect_shadings(dict, &mut maps.shadings);
         }
@@ -1601,7 +1514,12 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
     }
 
-    fn collect_color_spaces(&self, dict: &Dictionary, out: &mut BTreeMap<Vec<u8>, PdfColorSpace>) {
+    fn collect_color_spaces(
+        &self,
+        dict: &Dictionary,
+        out: &mut BTreeMap<Vec<u8>, PdfColorSpace>,
+        cmyk_icc: &mut BTreeSet<Vec<u8>>,
+    ) {
         let Ok(spaces) = dict
             .get_deref(b"ColorSpace", self.document)
             .and_then(Object::as_dict)
@@ -1613,6 +1531,9 @@ impl<'a, 'r> Builder<'a, 'r> {
                 continue;
             }
             if let Some(space) = resolve_color_space(self.document, value, 0) {
+                if space.components() == 4 && is_cmyk_icc_space(self.document, value) {
+                    cmyk_icc.insert(name.to_vec());
+                }
                 out.insert(name.to_vec(), space);
             }
         }

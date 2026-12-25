@@ -223,6 +223,7 @@ fn appearance_from_generated(
                 knockout: group.knockout,
                 gray: group.gray,
                 cmyk: group.cmyk,
+                cmyk_icc: group.icc.is_some(),
             }),
             raw_resources: None,
         },

@@ -101,6 +101,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
                 table
             });
+        let group = super::form_group(doc, &stream.dict, Some(&resources));
         Ok(PdfSoftMaskSource {
             luminosity,
             form: PdfForm {
@@ -108,7 +109,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 matrix,
                 resources,
                 bbox: Some(bbox),
-                group: None,
+                group,
                 raw_resources,
             },
             page_fallback,

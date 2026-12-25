@@ -6,23 +6,28 @@
 use std::sync::Arc;
 
 use torcular_display::{
-    BlendMode, ClipStroke, DisplayList, DrawOp, ImageColorSpace, ImageData,
-    ImageFilter as DisplayImageFilter, PathSegment, ShadingData, ShadingKind, StrokeCap,
-    StrokeJoin, StrokeStyle, TilingPatternData,
+    BlendMode, ClipPoint, ClipStroke, DisplayList, DrawOp, GlyphOutline, ImageColorSpace,
+    ImageData, ImageFilter as DisplayImageFilter, InkPass, PathSegment, ShadingData, ShadingKind,
+    StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
+#[cfg(test)]
+use super::{VmPattern, VmSoftMask};
+#[cfg(test)]
+use torcular_display::TilingPatternData;
+
+use super::pdf_resources::{cell_command_style, CellCommandStyle};
 use super::{
     ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, ImageAlphaKind, ImageFilter,
-    ImageSpec, PageContent, StepOutcome, Vm, VmPattern, VmShading, VmShadingKind, VmSoftMask,
-    VmTileCommand, VmTileStyle,
+    ImageSpec, PageContent, StepOutcome, Vm, VmShading, VmShadingKind, VmTileCommand, VmTileStyle,
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
 mod text;
 use text::{
-    push_mark_op, soft_mask_op, tiling_pattern_mark, tiling_pattern_op, TextGlyphContext,
-    TextOutput, TextPaintSelections, TextSink,
+    convert_cell_commands, push_mark_op, soft_mask_op, tiling_pattern_mark, tiling_pattern_op,
+    TextGlyphContext, TextOutput, TextSink,
 };
 
 fn context_matrix(vm: &Vm<()>) -> crate::Matrix {
@@ -534,11 +539,18 @@ fn nested_image_missing(image_id: u32) -> String {
     format!("vm nested output image {image_id} is not registered")
 }
 
+#[cold]
+fn soft_mask_missing(mask_id: u32) -> String {
+    format!("vm display list soft mask {mask_id} is not registered")
+}
+
 struct GroupFrame {
     alpha: f32,
     blend: BlendMode,
     isolated: bool,
+    knockout: bool,
     gray: bool,
+    passthrough: bool,
     /// A soft mask applied to the whole group instead of each mark.
     mask: Option<u32>,
     /// The mask selection in force at the invocation; restored on close.
@@ -572,6 +584,13 @@ fn close_output_frame(
     vm: &Vm<()>,
     cache: &mut Vec<(u32, Arc<DisplayList>)>,
 ) -> Result<Option<Option<u32>>, String> {
+    if frame.group.as_ref().is_some_and(|group| group.passthrough) {
+        let group = frame.group.expect("checked above");
+        for op in frame.ops {
+            push_output_op(frames, list, op);
+        }
+        return Ok(Some(group.previous_mask));
+    }
     let mut restore_mask = None;
     let op = if let Some(group) = frame.group {
         restore_mask = Some(group.previous_mask);
@@ -579,7 +598,7 @@ fn close_output_frame(
             alpha: group.alpha,
             blend: group.blend,
             isolated: group.isolated,
-            knockout: false,
+            knockout: group.knockout,
             gray: group.gray,
             ops: frame.ops,
         };
@@ -591,12 +610,31 @@ fn close_output_frame(
         }
         op
     } else if let Some(clip) = frame.clip {
+        let mut ops = frame.ops;
+        if clip.segments.is_empty() && ops.len() == 1 {
+            if let DrawOp::Clip {
+                bbox: inner,
+                stroke: None,
+                ..
+            } = &ops[0]
+            {
+                if clip.bbox.left <= inner.left
+                    && clip.bbox.bottom <= inner.bottom
+                    && clip.bbox.right >= inner.right
+                    && clip.bbox.top >= inner.top
+                {
+                    let op = ops.pop().expect("checked one op");
+                    push_output_op(frames, list, op);
+                    return Ok(None);
+                }
+            }
+        }
         DrawOp::Clip {
             bbox: clip.bbox,
             segments: clip.segments,
             even_odd: clip.even_odd,
             stroke: None,
-            ops: frame.ops,
+            ops,
         }
     } else {
         return Ok(None);
@@ -629,17 +667,22 @@ fn begin_group_frame(
     flags: u32,
     previous_mask: Option<u32>,
 ) -> Result<OutputFrame, String> {
-    if flags & 4 != 0 {
+    if flags & (4 | 16) != 0 {
         return Err(display_list_unsupported(HostCommandOpcode::BeginGroup));
     }
     let isolated = flags & 1 != 0;
+    let knockout = flags & 8 != 0;
     let alpha = paint_color(vm, true)[3];
+    let blend = blend_mode(vm);
+    let passthrough = alpha >= 0.999 && blend == BlendMode::Normal && !isolated && !knockout;
     Ok(OutputFrame {
         group: Some(GroupFrame {
             alpha,
-            blend: blend_mode(vm),
+            blend,
             isolated,
+            knockout,
             gray: isolated && flags & 2 != 0,
+            passthrough,
             mask: None,
             previous_mask,
         }),
@@ -885,7 +928,7 @@ struct ShadingSelection {
     matrix: crate::Matrix,
 }
 
-fn shading_selection(args: &[f32; 8]) -> ShadingSelection {
+pub(super) fn shading_selection(args: &[f32; 8]) -> ShadingSelection {
     ShadingSelection {
         id: args[0].max(0.0).trunc() as u32,
         matrix: crate::Matrix::new(
@@ -899,11 +942,24 @@ fn shading_selection(args: &[f32; 8]) -> ShadingSelection {
     }
 }
 
-fn selected_shading_mark(
+impl ShadingSelection {
+    pub(super) fn translated(self, base: Option<crate::Matrix>) -> Self {
+        match base {
+            Some(base) => Self {
+                id: self.id,
+                matrix: self.matrix.then(base),
+            },
+            None => self,
+        }
+    }
+}
+
+pub(super) fn shading_mark_op(
     vm: &Vm<()>,
     selection: ShadingSelection,
     bbox: Rect,
-    fill: bool,
+    alpha: f32,
+    blend: BlendMode,
 ) -> Result<DrawOp, String> {
     let shading = vm
         .shading_spec(selection.id)
@@ -913,25 +969,25 @@ fn selected_shading_mark(
         ShadingKind::Sampled { bounds, .. } => *bounds,
         _ => bbox,
     };
-    let alpha = paint_color(vm, fill)[3];
     Ok(DrawOp::Shading {
         bbox: shading_bbox,
         shading: Arc::new(data),
         alpha,
         flip_y: selection.matrix.d < 0.0,
-        blend: blend_mode(vm),
+        blend,
     })
 }
 
-fn selected_shading_op(
+pub(super) fn shading_clip_op(
     vm: &Vm<()>,
     selection: ShadingSelection,
     bbox: Rect,
     even_odd: bool,
     segments: Vec<PathSegment>,
-    fill: bool,
+    alpha: f32,
+    blend: BlendMode,
 ) -> Result<DrawOp, String> {
-    let shading_op = selected_shading_mark(vm, selection, bbox, fill)?;
+    let shading_op = shading_mark_op(vm, selection, bbox, alpha, blend)?;
     let segments = crate::interp::simplify_clip_segments(segments, bbox, even_odd);
     Ok(DrawOp::Clip {
         bbox,
@@ -942,13 +998,43 @@ fn selected_shading_op(
     })
 }
 
+fn selected_shading_mark(
+    vm: &Vm<()>,
+    selection: ShadingSelection,
+    bbox: Rect,
+    fill: bool,
+) -> Result<DrawOp, String> {
+    let alpha = paint_color(vm, fill)[3];
+    shading_mark_op(vm, selection, bbox, alpha, blend_mode(vm))
+}
+
+fn selected_shading_op(
+    vm: &Vm<()>,
+    selection: ShadingSelection,
+    bbox: Rect,
+    even_odd: bool,
+    segments: Vec<PathSegment>,
+    fill: bool,
+) -> Result<DrawOp, String> {
+    let alpha = paint_color(vm, fill)[3];
+    shading_clip_op(
+        vm,
+        selection,
+        bbox,
+        even_odd,
+        segments,
+        alpha,
+        blend_mode(vm),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct PatternSelection {
     id: u32,
     matrix: crate::Matrix,
 }
 
-fn pattern_selection(args: &[f32; 8]) -> PatternSelection {
+pub(super) fn pattern_selection(args: &[f32; 8]) -> PatternSelection {
     PatternSelection {
         id: args[0].max(0.0).trunc() as u32,
         matrix: crate::Matrix::new(
@@ -962,15 +1048,26 @@ fn pattern_selection(args: &[f32; 8]) -> PatternSelection {
     }
 }
 
-fn stroke_pattern_clip(
-    vm: &Vm<()>,
+impl PatternSelection {
+    pub(super) fn translated(self, base: Option<crate::Matrix>) -> Self {
+        match base {
+            Some(base) => Self {
+                id: self.id,
+                matrix: self.matrix.then(base),
+            },
+            None => self,
+        }
+    }
+}
+
+pub(super) fn stroke_pattern_clip_with(
+    width: f32,
+    style: Option<Arc<StrokeStyle>>,
     mark: DrawOp,
     bbox: Rect,
     segments: Vec<PathSegment>,
     even_odd: bool,
 ) -> DrawOp {
-    let style = stroke_style(vm);
-    let width = stroke_width(vm);
     let miter_limit = style
         .as_ref()
         .map_or(10.0, |style| style.miter_limit.max(1.0));
@@ -990,11 +1087,59 @@ fn stroke_pattern_clip(
     }
 }
 
-fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
-    let id = args[0].max(0.0).trunc() as u32;
+fn stroke_pattern_clip(
+    vm: &Vm<()>,
+    mark: DrawOp,
+    bbox: Rect,
+    segments: Vec<PathSegment>,
+    even_odd: bool,
+) -> DrawOp {
+    stroke_pattern_clip_with(
+        stroke_width(vm),
+        stroke_style(vm),
+        mark,
+        bbox,
+        segments,
+        even_odd,
+    )
+}
+
+fn show_shading_mark(
+    vm: &Vm<()>,
+    id: u32,
+    command: crate::Matrix,
+    alpha: f32,
+    blend: BlendMode,
+) -> Result<DrawOp, String> {
     let shading = vm
         .shading_spec(id)
         .ok_or_else(|| format!("vm display list shading {id} is not registered"))?;
+    let data = shading_from_vm(shading, command)?;
+    let bbox = match &data.kind {
+        ShadingKind::Sampled { bounds, .. } => *bounds,
+        _ => PageBox::default().crop,
+    };
+    Ok(DrawOp::Shading {
+        bbox,
+        shading: Arc::new(data),
+        alpha,
+        flip_y: command.d < 0.0,
+        blend,
+    })
+}
+
+pub(super) fn show_shading_op_at(
+    vm: &Vm<()>,
+    id: u32,
+    command: crate::Matrix,
+    alpha: f32,
+    blend: BlendMode,
+) -> Result<DrawOp, String> {
+    show_shading_mark(vm, id, command, alpha, blend)
+}
+
+fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
+    let id = args[0].max(0.0).trunc() as u32;
     let command = crate::Matrix::new(
         f64::from(args[1]),
         f64::from(args[2]),
@@ -1003,19 +1148,7 @@ fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
         f64::from(args[5]),
         f64::from(args[6]),
     );
-    let data = shading_from_vm(shading, command)?;
-    let bbox = match &data.kind {
-        ShadingKind::Sampled { bounds, .. } => *bounds,
-        _ => PageBox::default().crop,
-    };
-    let alpha = paint_color(vm, true)[3];
-    Ok(DrawOp::Shading {
-        bbox,
-        shading: Arc::new(data),
-        alpha,
-        flip_y: command.d < 0.0,
-        blend: blend_mode(vm),
-    })
+    show_shading_mark(vm, id, command, paint_color(vm, true)[3], blend_mode(vm))
 }
 
 fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
@@ -1041,6 +1174,14 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
     })
 }
 
+struct CmykRecording {
+    depth: u32,
+    alpha: f32,
+    blend: BlendMode,
+    previous_mask: Option<u32>,
+    commands: Vec<VmTileCommand>,
+}
+
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
 /// clip scopes, isolated/gray groups, soft-masked path/image/shading marks
@@ -1061,6 +1202,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
     let mut raw: Vec<RawSegment> = Vec::new();
     let mut active_soft_mask: Option<u32> = None;
     let mut soft_mask_cache: Vec<(u32, Arc<DisplayList>)> = Vec::new();
+    let mut cmyk_record: Option<CmykRecording> = None;
     let mut fill_shading: Option<ShadingSelection> = None;
     let mut stroke_shading: Option<ShadingSelection> = None;
     let mut fill_pattern: Option<PatternSelection> = None;
@@ -1086,6 +1228,73 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 continue;
             };
             let args = command.args;
+            if let Some(record) = cmyk_record.as_mut() {
+                match opcode {
+                    HostCommandOpcode::BeginGroup => record.depth = record.depth.saturating_add(1),
+                    HostCommandOpcode::EndGroup if record.depth == 0 => {
+                        let record = cmyk_record.take().expect("record checked above");
+                        let cmy = convert_cell_commands(
+                            &record.commands,
+                            &vm,
+                            None,
+                            false,
+                            Some(InkPass::Cmy),
+                        )?;
+                        let k = convert_cell_commands(
+                            &record.commands,
+                            &vm,
+                            None,
+                            false,
+                            Some(InkPass::K),
+                        )?;
+                        let mut op = DrawOp::CmykGroup {
+                            alpha: record.alpha,
+                            blend: record.blend,
+                            cmy: cmy.ops,
+                            k: k.ops,
+                            icc: None,
+                            intent: 0,
+                            bpc: None,
+                        };
+                        if let Some(mask_id) = record.previous_mask {
+                            let mask = vm
+                                .soft_mask_spec(mask_id)
+                                .ok_or_else(|| soft_mask_missing(mask_id))?;
+                            op = soft_mask_op(&vm, mask, &mut soft_mask_cache, mask_id, vec![op])?;
+                        }
+                        push_output_op(&mut frames, &mut list, op);
+                        active_soft_mask = record.previous_mask;
+                        continue;
+                    }
+                    HostCommandOpcode::EndGroup => {
+                        record.depth = record.depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                match cell_command_style(opcode) {
+                    CellCommandStyle::Skip => {}
+                    CellCommandStyle::Unstyled => record.commands.push(VmTileCommand {
+                        opcode: opcode as u16,
+                        args,
+                        style: None,
+                    }),
+                    CellCommandStyle::Styled => {
+                        let style = vm.tile_style_snapshot();
+                        record.commands.push(VmTileCommand {
+                            opcode: opcode as u16,
+                            args,
+                            style: Some(style),
+                        });
+                    }
+                    CellCommandStyle::PageDevice => {
+                        return Err(
+                            "page-device commands inside a CMYK transparency group are not supported"
+                                .to_string(),
+                        );
+                    }
+                }
+                continue;
+            }
             text.refresh_render_mode(&vm);
             if !matches!(
                 opcode,
@@ -1326,13 +1535,23 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     let flags = args[0].max(0.0).trunc() as u32;
                     let previous_mask = active_soft_mask;
                     active_soft_mask = None;
-                    if flags & 4 != 0 {
+                    if flags & 16 != 0 {
+                        cmyk_record = Some(CmykRecording {
+                            depth: 0,
+                            alpha: paint_color(&vm, true)[3],
+                            blend: blend_mode(&vm),
+                            previous_mask,
+                            commands: Vec::new(),
+                        });
+                    } else if flags & 4 != 0 {
                         frames.push(OutputFrame {
                             group: Some(GroupFrame {
                                 alpha: 1.0,
                                 blend: blend_mode(&vm),
                                 isolated: false,
+                                knockout: false,
                                 gray: false,
+                                passthrough: false,
                                 mask: previous_mask,
                                 previous_mask,
                             }),
@@ -1476,6 +1695,9 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
             StepOutcome::Completed | StepOutcome::PageBoundary | StepOutcome::Breakpoint => break,
         }
     }
+    if cmyk_record.is_some() {
+        return Err("vm display list CMYK transparency group was not closed".to_string());
+    }
     text.refresh_render_mode(&vm);
     text.flush_clip(&mut frames);
     close_frames_to(&mut frames, &mut list, 0, &vm, &mut soft_mask_cache)?;
@@ -1571,3 +1793,126 @@ pub fn layout_page_from_page_content(content: &PageContent) -> Result<LayoutPage
 
 #[cfg(test)]
 mod tests;
+
+fn glyph_outline(segments: &[PathSegment], origin: Point) -> Arc<GlyphOutline> {
+    let to_clip = |point: Point| ClipPoint {
+        x: (point.x.wrapping_sub(origin.x)) as f32 / 1_000_000.0,
+        y: (point.y.wrapping_sub(origin.y)) as f32 / 1_000_000.0,
+    };
+    let mut normalized: Vec<PathSegment<ClipPoint>> = Vec::with_capacity(segments.len());
+    for segment in segments {
+        normalized.push(match segment {
+            PathSegment::MoveTo(point) => PathSegment::MoveTo(to_clip(*point)),
+            PathSegment::LineTo(point) => PathSegment::LineTo(to_clip(*point)),
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => PathSegment::CubicTo {
+                control1: to_clip(*control1),
+                control2: to_clip(*control2),
+                to: to_clip(*to),
+            },
+            PathSegment::Close => PathSegment::Close,
+        });
+    }
+    Arc::new(GlyphOutline {
+        segments: normalized,
+        shape: crate::interp::glyph_shape_hash(segments, origin),
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TextPaintSelections {
+    fill_shading: Option<ShadingSelection>,
+    stroke_shading: Option<ShadingSelection>,
+    fill_pattern: Option<PatternSelection>,
+    stroke_pattern: Option<PatternSelection>,
+}
+
+impl TextPaintSelections {
+    pub(in crate::ps_vm::output) fn new(
+        fill_shading: Option<ShadingSelection>,
+        stroke_shading: Option<ShadingSelection>,
+        fill_pattern: Option<PatternSelection>,
+        stroke_pattern: Option<PatternSelection>,
+    ) -> Self {
+        Self {
+            fill_shading,
+            stroke_shading,
+            fill_pattern,
+            stroke_pattern,
+        }
+    }
+
+    fn fill_shading(&self) -> Option<ShadingSelection> {
+        self.fill_shading
+    }
+
+    fn stroke_shading(&self) -> Option<ShadingSelection> {
+        self.stroke_shading
+    }
+
+    fn fill_pattern(&self) -> Option<PatternSelection> {
+        self.fill_pattern
+    }
+
+    fn stroke_pattern(&self) -> Option<PatternSelection> {
+        self.stroke_pattern
+    }
+}
+
+fn cell_paint_color(
+    style: &VmTileStyle,
+    fill: bool,
+    ink: Option<InkPass>,
+) -> Result<[f32; 4], String> {
+    let base = tile_paint_color(style, fill);
+    let Some(pass) = ink else {
+        return Ok(base);
+    };
+    let entry = if fill { &style.fill } else { &style.stroke };
+    if entry[3].round() as i32 != 4 {
+        return Err(format!(
+            "vm display list CMYK transparency group {} colour is not DeviceCMYK",
+            if fill { "fill" } else { "stroke" }
+        ));
+    }
+    let mut color = crate::interp::ink_pass_color(pass, &[entry[4], entry[5], entry[6], entry[7]]);
+    color[3] = base[3];
+    Ok(color)
+}
+
+fn cell_ctm(ctm: [f32; 6], base: Option<crate::Matrix>) -> crate::Matrix {
+    let matrix = tile_matrix(ctm);
+    match base {
+        Some(base) => matrix.then(base),
+        None => matrix,
+    }
+}
+
+struct CellStateSave {
+    fill_shading: Option<ShadingSelection>,
+    stroke_shading: Option<ShadingSelection>,
+    fill_pattern: Option<PatternSelection>,
+    stroke_pattern: Option<PatternSelection>,
+    active_soft_mask: Option<u32>,
+}
+
+fn find_group_end(commands: &[VmTileCommand], start: usize) -> Option<usize> {
+    let mut depth = 0u32;
+    for (offset, command) in commands[start + 1..].iter().enumerate() {
+        let opcode = HostCommandOpcode::from_u16(command.opcode)?;
+        match opcode {
+            HostCommandOpcode::BeginGroup => depth = depth.saturating_add(1),
+            HostCommandOpcode::EndGroup => {
+                if depth == 0 {
+                    return Some(start + 1 + offset);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
