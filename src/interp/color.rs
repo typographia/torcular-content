@@ -3628,34 +3628,25 @@ pub(crate) fn convert_device_n_image(
 ) -> Result<(), String> {
     let components = space.components();
     debug_assert!(components > 1);
-    // 8- and 16-bit samples carry whole bytes; 1/2/4-bit packed tints are
-    // rare enough to leave on the unconverted path.
-    let bytes_per_sample = match image.bits_per_component {
-        8 => 1usize,
-        16 => 2,
-        other => {
-            return Err(format!(
-                "{components}-component DeviceN image at {other} bits per component is not tint-converted"
-            ));
-        }
-    };
+    let bits = image.bits_per_component;
+    if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+        return Err(format!(
+            "{components}-component DeviceN image at {bits} bits per component is not tint-converted"
+        ));
+    }
     if !matches!(image.filter, ImageFilter::Raw) {
         return Err(format!(
             "{components}-component DeviceN image with {:?} samples is not tint-converted",
             image.filter
         ));
     }
-    if image.mask_ranges.is_some() {
-        return Err(format!(
-            "{components}-component DeviceN image with a colour-key /Mask is not tint-converted"
-        ));
-    }
     let width = image.width as usize;
     let height = image.height as usize;
-    let row_bytes = width
+    let row_bits = width
         .checked_mul(components)
-        .and_then(|value| value.checked_mul(bytes_per_sample))
+        .and_then(|value| value.checked_mul(bits as usize))
         .ok_or_else(|| "DeviceN image dimensions overflow".to_string())?;
+    let row_bytes = row_bits.div_ceil(8);
     let needed = row_bytes
         .checked_mul(height)
         .ok_or_else(|| "DeviceN image dimensions overflow".to_string())?;
@@ -3665,27 +3656,47 @@ pub(crate) fn convert_device_n_image(
             image.data.len()
         ));
     }
-    let maximum = if bytes_per_sample == 1 { 255 } else { 65535 };
+    let maximum = (1u32 << bits) - 1;
+    let mask_ranges = if image.smask.is_none() {
+        image
+            .mask_ranges
+            .as_deref()
+            .filter(|ranges| ranges.len() >= components * 2)
+    } else {
+        None
+    };
+    let mut mask_alpha = mask_ranges.map(|_| Vec::with_capacity(width * height));
     let decode = image.decode.as_ref().map(|decode| decode.as_slice());
     let mut rgba = Vec::with_capacity(width * height * 3);
     let mut samples = Vec::with_capacity(components);
-    for pixel in 0..width * height {
-        samples.clear();
-        for component in 0..components {
-            let offset = (pixel * components + component) * bytes_per_sample;
-            let sample = if bytes_per_sample == 1 {
-                u32::from(image.data[offset])
-            } else {
-                (u32::from(image.data[offset]) << 8) | u32::from(image.data[offset + 1])
-            };
-            samples.push(decoded_component(decode, component, sample, maximum));
+    for y in 0..height {
+        let row = &image.data[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..width {
+            samples.clear();
+            let mut masked = mask_ranges.is_some();
+            for component in 0..components {
+                let sample =
+                    device_n_sample(row, (x * components + component) * bits as usize, bits);
+                if let Some(ranges) = mask_ranges {
+                    let value = i64::from(sample);
+                    let low = ranges[component * 2].clamp(0, i64::from(maximum));
+                    let high = ranges[component * 2 + 1].clamp(0, i64::from(maximum));
+                    if value < low || value > high {
+                        masked = false;
+                    }
+                }
+                samples.push(decoded_component(decode, component, sample, maximum));
+            }
+            if let Some(alpha) = mask_alpha.as_mut() {
+                alpha.push(if masked { 0 } else { 255 });
+            }
+            let rgb = space.to_rgba(&samples);
+            rgba.extend_from_slice(&[
+                (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]);
         }
-        let rgb = space.to_rgba(&samples);
-        rgba.extend_from_slice(&[
-            (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-            (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-            (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
-        ]);
     }
     image.data = Arc::new(rgba);
     image.color_space = ImageColorSpace::Rgb;
@@ -3696,7 +3707,48 @@ pub(crate) fn convert_device_n_image(
     image.icc = None;
     image.lab = false;
     image.decode = None;
+    image.mask_ranges = None;
+    if let Some(alpha) = mask_alpha {
+        image.smask = Some(Arc::new(ImageData {
+            lab: false,
+            width: image.width,
+            height: image.height,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(alpha),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        }));
+    }
     Ok(())
+}
+
+fn device_n_sample(row: &[u8], bit_offset: usize, bits: u8) -> u32 {
+    match bits {
+        8 => u32::from(row[bit_offset / 8]),
+        16 => {
+            let index = bit_offset / 8;
+            (u32::from(row[index]) << 8) | u32::from(row[index + 1])
+        }
+        _ => {
+            let byte = row[bit_offset / 8];
+            let shift = 8 - bits as usize - (bit_offset % 8);
+            let mask = ((1u16 << bits) - 1) as u8;
+            u32::from((byte >> shift) & mask)
+        }
+    }
 }
 
 pub(crate) fn image_data(

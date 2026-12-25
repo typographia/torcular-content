@@ -6428,6 +6428,77 @@ fn a_devicen_image_bakes_decode_and_16_bit_samples() {
 }
 
 #[test]
+fn a_devicen_image_bakes_one_bit_samples_and_colour_key_mask() {
+    let mut doc = Document::new();
+    let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+    let image_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 1,
+            "BitsPerComponent" => 1,
+            "Mask" => vec![1.into(), 1.into(), 1.into(), 1.into()],
+            "ColorSpace" => vec![
+                Object::Name(b"DeviceN".to_vec().into()),
+                Object::Array(vec![
+                    Object::Name(b"A".to_vec().into()),
+                    Object::Name(b"B".to_vec().into()),
+                ]),
+                Object::Name(b"DeviceRGB".to_vec().into()),
+                Object::Reference(tint),
+            ],
+        },
+        vec![0xC0],
+    ));
+    let (doc, page_id) = page_with_resources(
+        doc,
+        dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+        b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+    );
+    let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+    interpreter.run_page(&doc, page_id).unwrap();
+    let (_layout, display_list) = interpreter.finish_page();
+    let image = find_image(&display_list.ops).expect("image op");
+    assert_eq!(image.color_space, ImageColorSpace::Rgb);
+    assert_eq!(image.data.to_vec(), vec![255, 255, 0, 0, 0, 0]);
+    assert!(image.mask_ranges.is_none());
+    let smask = image.smask.as_deref().expect("mask became an smask");
+    assert_eq!(smask.color_space, ImageColorSpace::Gray);
+    assert_eq!(smask.data.to_vec(), vec![0, 255]);
+}
+
+#[test]
+fn a_devicen_image_bakes_four_bit_samples_with_row_padding() {
+    let mut doc = Document::new();
+    let tint = type4_function(&mut doc, "{ 0 }", 2, 3);
+    let image_id = devicen_image_xobject(
+        &mut doc,
+        tint,
+        &[b"A", b"B"],
+        2,
+        2,
+        4,
+        None,
+        vec![0xF0, 0x0F, 0xF0, 0x0F],
+    );
+    let (doc, page_id) = page_with_resources(
+        doc,
+        dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+        b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+    );
+    let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+    interpreter.run_page(&doc, page_id).unwrap();
+    let (_layout, display_list) = interpreter.finish_page();
+    let image = find_image(&display_list.ops).expect("image op");
+    assert_eq!(image.color_space, ImageColorSpace::Rgb);
+    assert_eq!(
+        image.data.to_vec(),
+        vec![255, 0, 0, 0, 255, 0, 255, 0, 0, 0, 255, 0]
+    );
+}
+
+#[test]
 fn a_coded_two_component_devicen_is_reported_not_converted() {
     // A DCT-coded image's bytes are a JPEG codestream, not raw tints, so
     // the parse-time conversion cannot apply; the image is kept and the
