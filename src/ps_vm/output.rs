@@ -974,6 +974,59 @@ fn shading_from_vm(shading: &VmShading, command: crate::Matrix) -> Result<Shadin
     })
 }
 
+#[derive(Clone, Copy)]
+struct ShadingSelection {
+    id: u32,
+    matrix: crate::Matrix,
+}
+
+fn shading_selection(args: &[f32; 8]) -> ShadingSelection {
+    ShadingSelection {
+        id: args[0].max(0.0).trunc() as u32,
+        matrix: crate::Matrix::new(
+            f64::from(args[1]),
+            f64::from(args[2]),
+            f64::from(args[3]),
+            f64::from(args[4]),
+            f64::from(args[5]),
+            f64::from(args[6]),
+        ),
+    }
+}
+
+fn selected_shading_op(
+    vm: &Vm<()>,
+    selection: ShadingSelection,
+    bbox: Rect,
+    even_odd: bool,
+    segments: Vec<PathSegment>,
+    fill: bool,
+) -> Result<DrawOp, String> {
+    let shading = vm
+        .shading_spec(selection.id)
+        .ok_or_else(|| format!("vm display list shading {} is not registered", selection.id))?;
+    let data = shading_from_vm(shading, selection.matrix)?;
+    let shading_bbox = match &data.kind {
+        ShadingKind::Sampled { bounds, .. } => *bounds,
+        _ => bbox,
+    };
+    let alpha = paint_color(vm, fill)[3];
+    let shading_op = DrawOp::Shading {
+        bbox: shading_bbox,
+        shading: Arc::new(data),
+        alpha,
+        flip_y: selection.matrix.d < 0.0,
+        blend: blend_mode(vm),
+    };
+    Ok(DrawOp::Clip {
+        bbox,
+        segments: segments.into(),
+        even_odd,
+        stroke: None,
+        ops: vec![shading_op],
+    })
+}
+
 fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
     let id = args[0].max(0.0).trunc() as u32;
     let shading = vm
@@ -1027,11 +1080,11 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
 
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
-/// clip scopes, isolated/gray groups and soft-masked path/image/shading marks
-/// (with path/image mask cells) are converted; text, shading/tiling patterns
-/// and unsupported nested cell commands are rejected with an error so callers
-/// keep the legacy path for those pages until the remaining output slices
-/// land.
+/// clip scopes, isolated/gray groups, soft-masked path/image/shading marks
+/// (with path/image mask cells) and fill-shading pattern fills are converted;
+/// text, tiling/stroke-shading patterns and unsupported nested cell commands
+/// are rejected with an error so callers keep the legacy path for those pages
+/// until the remaining output slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -1043,6 +1096,9 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
     let mut raw: Vec<RawSegment> = Vec::new();
     let mut active_soft_mask: Option<u32> = None;
     let mut soft_mask_cache: Vec<(u32, Arc<DisplayList>)> = Vec::new();
+    let mut fill_shading: Option<ShadingSelection> = None;
+    let mut stroke_shading: Option<ShadingSelection> = None;
+    let mut shading_saves: Vec<(Option<ShadingSelection>, Option<ShadingSelection>)> = Vec::new();
     let mut steps = 0u64;
     loop {
         let outcome = vm.step().map_err(page_output_error)?;
@@ -1115,26 +1171,49 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         HostCommandOpcode::Eofill | HostCommandOpcode::EofillStroke
                     );
                     let bbox = segment_bbox(&segments);
-                    let op = DrawOp::Path {
-                        segments,
-                        bbox,
-                        fill: fill.then(|| paint_color(&vm, true)),
-                        stroke: stroke.then(|| Box::new(paint_color(&vm, false))),
-                        width: stroke_width(&vm),
-                        stroke_style: stroke_style(&vm),
-                        even_odd,
-                        glyph: None,
-                        rect_aa: false,
-                        blend: blend_mode(&vm),
+                    if stroke && stroke_shading.is_some() {
+                        return Err(display_list_unsupported(
+                            HostCommandOpcode::SetStrokeShading,
+                        ));
+                    }
+                    let (path_fill, path_stroke) = if let Some(selection) = fill_shading {
+                        if fill {
+                            let shading_op = selected_shading_op(
+                                &vm,
+                                selection,
+                                bbox,
+                                even_odd,
+                                segments.clone(),
+                                true,
+                            )?;
+                            push_output_op(&mut frames, &mut list, shading_op);
+                        }
+                        (false, stroke)
+                    } else {
+                        (fill, stroke)
                     };
-                    push_mark_op(
-                        &mut frames,
-                        &mut list,
-                        op,
-                        &vm,
-                        active_soft_mask,
-                        &mut soft_mask_cache,
-                    )?;
+                    if path_fill || path_stroke {
+                        let op = DrawOp::Path {
+                            segments,
+                            bbox,
+                            fill: path_fill.then(|| paint_color(&vm, true)),
+                            stroke: path_stroke.then(|| Box::new(paint_color(&vm, false))),
+                            width: stroke_width(&vm),
+                            stroke_style: stroke_style(&vm),
+                            even_odd,
+                            glyph: None,
+                            rect_aa: false,
+                            blend: blend_mode(&vm),
+                        };
+                        push_mark_op(
+                            &mut frames,
+                            &mut list,
+                            op,
+                            &vm,
+                            active_soft_mask,
+                            &mut soft_mask_cache,
+                        )?;
+                    }
                 }
                 HostCommandOpcode::ShowImage => {
                     let op = show_image_op(&vm, &args)?;
@@ -1179,10 +1258,17 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         });
                     }
                 }
-                HostCommandOpcode::SaveState => save_depths.push(frames.len()),
+                HostCommandOpcode::SaveState => {
+                    save_depths.push(frames.len());
+                    shading_saves.push((fill_shading, stroke_shading));
+                }
                 HostCommandOpcode::RestoreState => {
                     if let Some(depth) = save_depths.pop() {
                         close_frames_to(&mut frames, &mut list, depth)?;
+                    }
+                    if let Some((fill, stroke)) = shading_saves.pop() {
+                        fill_shading = fill;
+                        stroke_shading = stroke;
                     }
                 }
                 HostCommandOpcode::BeginGroup => {
@@ -1199,12 +1285,18 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         .ok_or_else(|| display_list_unsupported(HostCommandOpcode::EndGroup))?;
                     close_output_frame(&mut frames, &mut list, frame);
                 }
+                HostCommandOpcode::SetFillShading => {
+                    fill_shading = Some(shading_selection(&args));
+                }
+                HostCommandOpcode::SetStrokeShading => {
+                    stroke_shading = Some(shading_selection(&args));
+                }
+                HostCommandOpcode::SetFillColor => fill_shading = None,
+                HostCommandOpcode::SetStrokeColor => stroke_shading = None,
                 HostCommandOpcode::ShowText
                 | HostCommandOpcode::ShowTextWide
                 | HostCommandOpcode::SetFillPattern
-                | HostCommandOpcode::SetStrokePattern
-                | HostCommandOpcode::SetFillShading
-                | HostCommandOpcode::SetStrokeShading => {
+                | HostCommandOpcode::SetStrokePattern => {
                     return Err(display_list_unsupported(opcode));
                 }
                 _ => {}
@@ -1596,6 +1688,41 @@ mod tests {
         assert!(matches!(mask.ops[0], DrawOp::Path { .. }));
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], DrawOp::Path { .. }));
+    }
+
+    #[test]
+    fn display_list_from_vm_content_converts_fill_shading_patterns() {
+        let mut vm = Vm::<()>::default();
+        vm.define_shading(
+            3,
+            VmShading {
+                kind: VmShadingKind::Axial {
+                    start: [0.0, 0.0],
+                    end: [10.0, 0.0],
+                },
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+            },
+        );
+        let program = compile_program(
+            &parse_ps_program("3 1 0 0 1 10 20 setfillshading 0 0 5 5 rect fill").expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Clip { ops, bbox, .. } = &list.ops[0] else {
+            panic!("expected shading clip op");
+        };
+        assert_eq!(*bbox, Rect::new(0, 0, 5_000_000, 5_000_000));
+        assert_eq!(ops.len(), 1);
+        let DrawOp::Shading { shading, .. } = &ops[0] else {
+            panic!("expected shading child");
+        };
+        assert!(matches!(shading.kind, ShadingKind::Axial { .. }));
     }
 
     #[test]
