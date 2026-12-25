@@ -159,6 +159,12 @@ fn core_postscript_matches_ghostscript() {
         "false { 10 } { 20 } ifelse",
         "0 1 1 4 { add } for",
         "0 [1 2 3] { add } forall",
+        "1 2 3 count 4 1 roll pop pop pop",
+        "1 2 3 clear count",
+        "1 2 mark 3 4 counttomark /n exch def cleartomark pop pop n",
+        "1 2 mark 3 4 counttomark cleartomark pop pop count",
+        "2 dict dup /a 1 put dup /b 2 put length",
+        "3 array dup 0 7 put 0 get",
         "/x 4 def x x mul",
         "/d 2 dict def d /y 5 put d /y get",
         "3 setlinewidth currentlinewidth",
@@ -473,7 +479,9 @@ fn gen_real_expr(rng: &mut Rng, depth: u32) -> String {
                 let pair = ATAN_PAIRS[rng.pick(ATAN_PAIRS.len())];
                 format!("{pair} atan")
             } else {
-                let values = ["0.5", "1.5", "2.5", "3.25", "4.75"];
+                let values = [
+                    "-0.5", "-1.5", "-2.5", "-3.25", "-4.75", "0.5", "1.5", "2.5", "3.25", "4.75",
+                ];
                 let value = values[rng.pick(values.len())];
                 format!("{value} round")
             }
