@@ -1136,10 +1136,11 @@ fn pdf_cid_font_metrics_and_two_byte_show() {
     decoded.restore_vm(&mut vm).expect("restore CID page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 1);
+    assert_eq!(commands.len(), 2);
     assert_eq!(commands[0].opcode_name(), Some("show_text"));
     assert_eq!(commands[0].args[0], 1.0);
     assert_eq!(commands[0].args[7], 1.0);
+    assert_eq!(commands[1].opcode_name(), Some("end_text"));
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 5.0).abs() < 1e-4);
 }
 
@@ -1380,8 +1381,9 @@ fn pdf_vertical_cid_font_uses_vertical_advance() {
     decoded.restore_vm(&mut vm).expect("restore vertical page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 1);
+    assert_eq!(commands.len(), 2);
     assert_eq!(commands[0].args[7], 1.0);
+    assert_eq!(commands[1].opcode_name(), Some("end_text"));
     assert!((commands[0].args[5] - -2.5).abs() < 1e-4);
     assert!((commands[0].args[6] - -7.5).abs() < 1e-4);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 0.0).abs() < 1e-4);
@@ -1458,9 +1460,10 @@ fn pdf_shift_jis_font_lowers_mixed_one_and_two_byte_codes() {
     decoded.restore_vm(&mut vm).expect("restore shift-jis page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.len(), 3);
     assert_eq!(commands[0].args[7], 0x82a0 as f32);
     assert_eq!(commands[1].args[7], 0x0041 as f32);
+    assert_eq!(commands[2].opcode_name(), Some("end_text"));
     assert!((commands[1].args[5] - 10.0).abs() < 1e-4);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 20.0).abs() < 1e-4);
 }
@@ -1575,10 +1578,11 @@ end"
         .expect("restore embedded CMap page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 3);
+    assert_eq!(commands.len(), 4);
     assert_eq!(commands[0].args[7] as u32, 0x41);
     assert_eq!(commands[1].args[7] as u32, 0x8001);
     assert_eq!(commands[2].args[7] as u32, 0x810203);
+    assert_eq!(commands[3].opcode_name(), Some("end_text"));
     assert!((commands[0].args[5] - 0.0).abs() < 1e-4);
     assert!((commands[1].args[5] - 5.0).abs() < 1e-4);
     assert!((commands[2].args[5] - 11.0).abs() < 1e-4);
@@ -1676,9 +1680,10 @@ fn pdf_vertical_cid_font_uses_w2_origins_and_dw2_default() {
         .expect("restore vertical origin page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.len(), 3);
     assert_eq!(commands[0].args[7] as u32, 1);
     assert_eq!(commands[1].args[7] as u32, 2);
+    assert_eq!(commands[2].opcode_name(), Some("end_text"));
     assert!((commands[0].args[5] - -2.5).abs() < 1e-4);
     assert!((commands[0].args[6] - -7.5).abs() < 1e-4);
     assert!((commands[1].args[5] - -3.5).abs() < 1e-4);
@@ -1793,7 +1798,7 @@ end"
         .expect("restore four-byte CMap page");
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     let commands = vm.host_commands();
-    assert_eq!(commands.len(), 3);
+    assert_eq!(commands.len(), 4);
     assert_eq!(commands[0].opcode_name(), Some("set_text_matrix"));
     assert_eq!(commands[0].args, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
     assert_eq!(commands[1].opcode_name(), Some("show_text_wide"));
@@ -1803,6 +1808,7 @@ end"
     );
     assert_eq!(commands[2].opcode_name(), Some("show_text"));
     assert_eq!(commands[2].args[7] as u32, 0x41);
+    assert_eq!(commands[3].opcode_name(), Some("end_text"));
     assert!((commands[2].args[5] - 7.0).abs() < 1e-4);
     assert!((vm.read_host(crate::ps_vm::HostRegister::TextMatrixE) - 12.0).abs() < 1e-4);
 }

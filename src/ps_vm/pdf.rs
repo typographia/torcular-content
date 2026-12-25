@@ -404,6 +404,7 @@ where
         }
         "ET" => {
             exact(operator, &operation.operands, 0)?;
+            out.push_str("endtext\n");
         }
         "Tf" => {
             let [name, size] = operation.operands.as_slice() else {
@@ -1683,10 +1684,10 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::Eoclip
                     | HostCommandOpcode::ShowText
                     | HostCommandOpcode::ShowTextWide
+                    | HostCommandOpcode::EndText
                     | HostCommandOpcode::ShowImage
                     | HostCommandOpcode::ShowShading => Some(true),
                     HostCommandOpcode::BeginText
-                    | HostCommandOpcode::EndText
                     | HostCommandOpcode::SetFont
                     | HostCommandOpcode::Concat
                     | HostCommandOpcode::SetFillColorSpace
@@ -1900,10 +1901,10 @@ impl LowerState {
                         | HostCommandOpcode::Eoclip
                         | HostCommandOpcode::ShowText
                         | HostCommandOpcode::ShowTextWide
+                        | HostCommandOpcode::EndText
                         | HostCommandOpcode::ShowImage
                         | HostCommandOpcode::ShowShading => Some(true),
                         HostCommandOpcode::BeginText
-                        | HostCommandOpcode::EndText
                         | HostCommandOpcode::SetFont
                         | HostCommandOpcode::Concat
                         | HostCommandOpcode::SetFillColorSpace

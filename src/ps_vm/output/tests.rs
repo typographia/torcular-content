@@ -1307,3 +1307,69 @@ fn display_list_from_pdf_vm_matches_legacy_for_text_render_modes() {
         );
     }
 }
+
+fn pdf_page_from_font_builder<F>(
+    content: &[u8],
+    build_font: F,
+) -> (torcular_syntax::Document, torcular_syntax::ObjectId)
+where
+    F: FnOnce(&mut torcular_syntax::Document) -> torcular_syntax::Object,
+{
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let font_object = build_font(&mut document);
+    let font_id = match font_object {
+        torcular_syntax::Object::Reference(id) => id,
+        other => document.add_object(other),
+    };
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        torcular_syntax::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+fn display_lists_for_pdf(
+    document: &torcular_syntax::Document,
+    page_id: torcular_syntax::ObjectId,
+) -> (torcular_display::DisplayList, torcular_display::DisplayList) {
+    let content = crate::ps_vm::pdf_page_content(
+        document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let encoded = content.encode().expect("encode page content");
+    let content = crate::ps_vm::PageContent::decode(&encoded).expect("decode page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    (vm_list, legacy_list)
+}
+
+mod text_metadata;

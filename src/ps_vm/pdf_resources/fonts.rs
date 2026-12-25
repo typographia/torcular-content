@@ -77,5 +77,34 @@ fn font_program(font: &crate::Font) -> Option<FontProgram> {
 pub(super) fn attach_font_metadata(font: &crate::Font, mut metrics: FontMetrics) -> FontMetrics {
     metrics.text_map = font_text_map(font);
     metrics.font_program = font_program(font);
+    metrics.base_name = font.base_name.to_string();
+    metrics.has_descriptor = font.has_descriptor;
+    metrics.flags = font.flags;
+    metrics.font_weight = font.font_weight;
+    metrics.italic_angle = font.italic_angle;
+    metrics.has_widths = font.has_widths;
+    metrics.glyph_names = font
+        .simple_glyph_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(code, name)| (code as u32, name.clone()))
+        .collect();
+    metrics.cid_from_code = font
+        .cid_from_code
+        .as_ref()
+        .map(|mapping| mapping.iter().map(|(code, cid)| (*code, *cid)).collect());
+    metrics.embedded_cmap = font
+        .embedded_cmap
+        .as_ref()
+        .map(|cmap| cmap.cid_pairs().collect());
+    metrics.cid_to_gid = font.cid_to_gid.clone();
+    metrics.identity_encoding = font.identity_encoding;
+    metrics.unicode_utf16 = font.unicode_utf16;
+    metrics.cid_ordering = font
+        .cid_ordering
+        .as_ref()
+        .map(|ordering| ordering.to_string());
+    metrics.standard_font_cid = font.standard_font_cid;
     metrics
 }

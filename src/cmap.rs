@@ -698,6 +698,22 @@ impl EmbeddedCmap {
     pub(crate) fn mapped_codes(&self) -> impl Iterator<Item = u32> + '_ {
         self.cid_map.keys().copied()
     }
+
+    pub(crate) fn cid_pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.cid_map
+            .iter()
+            .map(|(code, cid)| (*code, u32::from(*cid)))
+    }
+
+    pub(crate) fn from_parts(codespaces: &[(u32, u32, u8)], cids: &[(u32, u32)]) -> Self {
+        Self {
+            codespaces: codespaces.to_vec(),
+            cid_map: cids
+                .iter()
+                .map(|(code, cid)| (*code, u16::try_from(*cid).unwrap_or(0)))
+                .collect(),
+        }
+    }
 }
 
 fn bytes_value(bytes: &[u8]) -> Option<u32> {

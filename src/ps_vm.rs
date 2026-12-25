@@ -895,7 +895,7 @@ pub const HOST_COMMAND_LIMIT: usize = 65_536;
 /// allocation).
 pub const TRACE_CAPACITY: usize = 64;
 pub const SAMPLE_CAPACITY: usize = 128;
-const OPCODE_COUNT: usize = 136;
+const OPCODE_COUNT: usize = 148;
 
 /// One entry of the optional execution trace ring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1990,6 +1990,25 @@ impl<G: Clone> VmCheckpoint<G> {
                             .font_program
                             .as_ref()
                             .map_or(0, |program| 16 + program.data.len())
+                        + metrics.base_name.len()
+                        + metrics
+                            .glyph_names
+                            .iter()
+                            .map(|(_, name)| 8 + name.len())
+                            .sum::<usize>()
+                        + metrics
+                            .cid_from_code
+                            .as_ref()
+                            .map_or(0, |entries| entries.len() * 12)
+                        + metrics
+                            .embedded_cmap
+                            .as_ref()
+                            .map_or(0, |entries| entries.len() * 12)
+                        + metrics.cid_to_gid.as_ref().map_or(0, |map| map.len() * 2)
+                        + metrics
+                            .cid_ordering
+                            .as_ref()
+                            .map_or(0, |ordering| ordering.len())
                 })
                 .sum::<usize>()
             + self
@@ -2208,6 +2227,32 @@ pub struct FontMetrics {
     /// from the PDF font's encoding/ToUnicode tables for host text painting.
     pub text_map: Vec<(u32, String)>,
     pub font_program: Option<FontProgram>,
+    /// PDF `/BaseFont` name (empty when lowered without a PDF font).
+    pub base_name: String,
+    /// Whether the PDF font dictionary carried a `/FontDescriptor`.
+    pub has_descriptor: bool,
+    /// `/FontDescriptor /Flags` for substitute selection (0 when absent).
+    pub flags: u32,
+    pub font_weight: Option<f64>,
+    pub italic_angle: Option<f64>,
+    /// The simple font dictionary carried a `/Widths` array.
+    pub has_widths: bool,
+    /// Sparse simple-font `/Differences` code → glyph name map.
+    pub glyph_names: Vec<(u32, String)>,
+    /// Predefined CMap source code → CID mapping (non-identity CMap only).
+    pub cid_from_code: Option<Vec<(u32, u32)>>,
+    /// Embedded CMap stream source code → CID mapping.
+    pub embedded_cmap: Option<Vec<(u32, u32)>>,
+    /// `/CIDToGIDMap` stream values, when the stream is present.
+    pub cid_to_gid: Option<Vec<u16>>,
+    /// The font's Encoding named Identity-H/V.
+    pub identity_encoding: bool,
+    /// A predefined Uni* CMap carries UTF-16BE code units directly.
+    pub unicode_utf16: bool,
+    /// Descendant `/CIDSystemInfo /Ordering`, when present.
+    pub cid_ordering: Option<String>,
+    /// Unembedded standard font Identity CMap uses the standard glyph order.
+    pub standard_font_cid: bool,
 }
 
 impl FontMetrics {
@@ -2300,6 +2345,41 @@ impl FontMetrics {
     }
 
     #[must_use]
+    pub fn with_base_name(mut self, base_name: impl Into<String>) -> Self {
+        self.base_name = base_name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_glyph_names(mut self, mut entries: Vec<(u32, String)>) -> Self {
+        entries.sort_by_key(|(code, _)| *code);
+        entries.dedup_by_key(|(code, _)| *code);
+        self.glyph_names = entries;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cid_mapping(
+        mut self,
+        cid_from_code: Option<Vec<(u32, u32)>>,
+        embedded_cmap: Option<Vec<(u32, u32)>>,
+        cid_to_gid: Option<Vec<u16>>,
+    ) -> Self {
+        self.cid_from_code = cid_from_code.map(|mut entries| {
+            entries.sort_by_key(|(code, _)| *code);
+            entries.dedup_by_key(|(code, _)| *code);
+            entries
+        });
+        self.embedded_cmap = embedded_cmap.map(|mut entries| {
+            entries.sort_by_key(|(code, _)| *code);
+            entries.dedup_by_key(|(code, _)| *code);
+            entries
+        });
+        self.cid_to_gid = cid_to_gid;
+        self
+    }
+
+    #[must_use]
     pub fn text_for_code(&self, code: u32) -> Option<&str> {
         self.text_map
             .binary_search_by_key(&code, |(candidate, _)| *candidate)
@@ -2314,6 +2394,36 @@ impl FontMetrics {
         self.code_bytes.clamp(1, 4)
     }
 
+    /// Byte length of one source code under the font's codespaces or legacy
+    /// code shape.  Mixed Shift-JIS/GBK codes are one or two bytes; fixed
+    /// two-byte shapes are always two.
+    #[must_use]
+    pub(crate) fn code_len_for(&self, code: u32) -> u8 {
+        if self.has_codespaces() {
+            let mut length = None;
+            for range in &self.codespaces {
+                if range.low <= code && code <= range.high {
+                    length =
+                        Some(length.map_or(range.bytes, |current: u8| current.max(range.bytes)));
+                }
+            }
+            if let Some(length) = length {
+                return length;
+            }
+        }
+        match self.code_bytes() {
+            2 => 2,
+            3 | 4 => {
+                if code > 0xff {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    }
+
     #[must_use]
     pub fn is_vertical(&self) -> bool {
         self.vertical
@@ -2326,7 +2436,7 @@ impl FontMetrics {
 
     /// The one-byte shape field stored in PSVC/PSPS/PSPC.  The high bit
     /// carries the vertical flag; extra codespace/origin metadata follows the
-    /// width table in the current v18/v15/v17 layouts.
+    /// width table in the current PSVC/PSPS/PSPC layouts.
     #[must_use]
     pub(crate) fn encoded_code_bytes(&self) -> u8 {
         self.code_bytes() | if self.vertical { 0x80 } else { 0 }
@@ -4595,16 +4705,35 @@ impl<G: Clone> Vm<G> {
             blend_mode: host(HostRegister::BlendMode),
             text: [
                 host(HostRegister::TextFont),
-                host(HostRegister::TextSize),
+                if self.host_registers.is_set(HostRegister::TextSize) {
+                    host(HostRegister::TextSize)
+                } else {
+                    1.0
+                },
                 host(HostRegister::TextRenderMode),
                 host(HostRegister::TextCharSpacing),
                 host(HostRegister::TextWordSpacing),
-                host(HostRegister::TextHorizontalScale),
+                if self
+                    .host_registers
+                    .is_set(HostRegister::TextHorizontalScale)
+                {
+                    host(HostRegister::TextHorizontalScale)
+                } else {
+                    100.0
+                },
                 host(HostRegister::TextRise),
-                host(HostRegister::TextMatrixA),
+                if self.host_registers.is_set(HostRegister::TextMatrixA) {
+                    host(HostRegister::TextMatrixA)
+                } else {
+                    1.0
+                },
                 host(HostRegister::TextMatrixB),
                 host(HostRegister::TextMatrixC),
-                host(HostRegister::TextMatrixD),
+                if self.host_registers.is_set(HostRegister::TextMatrixD) {
+                    host(HostRegister::TextMatrixD)
+                } else {
+                    1.0
+                },
                 host(HostRegister::TextMatrixE),
                 host(HostRegister::TextMatrixF),
             ],
@@ -5941,6 +6070,9 @@ impl<G: Clone> Vm<G> {
                 self.write_host(HostRegister::TextMatrixD, text_d);
                 self.write_host(HostRegister::TextMatrixE, text_e);
                 self.write_host(HostRegister::TextMatrixF, text_f);
+            }
+            OpCode::EndText => {
+                self.emit_host_command(HostCommandOpcode::EndText, &[])?;
             }
             OpCode::SetTextMatrix => {
                 let f = self.pop_number(operator)?;
@@ -7625,7 +7757,7 @@ fn get_tile_style(reader: &mut CpReader<'_>) -> Result<VmTileStyle, CheckpointEr
 fn tile_command_style_kind(opcode: u16) -> Option<bool> {
     match opcode {
         0..=5 | 20 | 21 | 35 | 36 | 38 | 39 | 40 | 41 => Some(false),
-        6 | 7 | 8 | 9 | 12 | 13 | 19 | 34 | 37 | 42 | 43 => Some(true),
+        6 | 7 | 8 | 9 | 11 | 12 | 13 | 19 | 34 | 37 | 42 | 43 => Some(true),
         _ => None,
     }
 }
@@ -7886,7 +8018,7 @@ pub(crate) fn get_soft_mask(reader: &mut CpReader<'_>) -> Result<VmSoftMask, Che
 }
 
 /// Serializes the FontMetrics fields appended after the dense width table
-/// in PSVC v18, PSPS v15 and PSPC v17.
+/// in PSVC/PSPS/PSPC.
 fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     put_var_len(out, metrics.codespaces.len())?;
     for range in &metrics.codespaces {
@@ -7925,7 +8057,96 @@ fn put_font_metrics_extra(metrics: &FontMetrics, out: &mut Vec<u8>) -> Result<()
         }
         None => out.push(0),
     }
+    out.push((!metrics.base_name.is_empty()) as u8);
+    if !metrics.base_name.is_empty() {
+        put_bytes(out, metrics.base_name.as_bytes())?;
+    }
+    put_u8(out, u8::from(metrics.has_descriptor));
+    put_u32(out, metrics.flags);
+    for value in [metrics.font_weight, metrics.italic_angle] {
+        match value {
+            Some(value) => {
+                out.push(1);
+                put_u64(out, value.to_bits());
+            }
+            None => out.push(0),
+        }
+    }
+    put_u8(out, u8::from(metrics.has_widths));
+    put_var_len(out, metrics.glyph_names.len())?;
+    for (code, name) in &metrics.glyph_names {
+        put_var_u32(out, *code);
+        put_bytes(out, name.as_bytes())?;
+    }
+    put_optional_cid_pairs(&metrics.cid_from_code, out)?;
+    put_optional_cid_pairs(&metrics.embedded_cmap, out)?;
+    match &metrics.cid_to_gid {
+        Some(map) => {
+            out.push(1);
+            put_var_len(out, map.len())?;
+            for gid in map {
+                put_var_u32(out, u32::from(*gid));
+            }
+        }
+        None => out.push(0),
+    }
+    out.push(
+        u8::from(metrics.identity_encoding)
+            | (u8::from(metrics.unicode_utf16) << 1)
+            | (u8::from(metrics.standard_font_cid) << 2),
+    );
+    match &metrics.cid_ordering {
+        Some(ordering) => {
+            out.push(1);
+            put_bytes(out, ordering.as_bytes())?;
+        }
+        None => out.push(0),
+    }
     Ok(())
+}
+
+fn put_optional_cid_pairs(
+    entries: &Option<Vec<(u32, u32)>>,
+    out: &mut Vec<u8>,
+) -> Result<(), CheckpointError> {
+    match entries {
+        Some(entries) => {
+            out.push(1);
+            put_var_len(out, entries.len())?;
+            for (code, cid) in entries {
+                put_var_u32(out, *code);
+                put_var_u32(out, *cid);
+            }
+        }
+        None => out.push(0),
+    }
+    Ok(())
+}
+
+fn get_optional_cid_pairs(
+    reader: &mut CpReader<'_>,
+) -> Result<Option<Vec<(u32, u32)>>, CheckpointError> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => {
+            let count = reader.var_len()?;
+            if count > reader.bytes.len() {
+                return Err(CheckpointError(
+                    "font metric CID map is invalid".to_string(),
+                ));
+            }
+            let mut entries = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                entries.push((reader.var_u32()?, reader.var_u32()?));
+            }
+            entries.sort_by_key(|(code, _)| *code);
+            entries.dedup_by_key(|(code, _)| *code);
+            Ok(Some(entries))
+        }
+        _ => Err(CheckpointError(
+            "font metric CID map tag is invalid".to_string(),
+        )),
+    }
 }
 
 /// Decodes the extra FontMetrics metadata written by
@@ -8029,6 +8250,108 @@ fn get_font_metrics_extra(
             ))
         }
     };
+    metrics.base_name = match reader.u8()? {
+        0 => String::new(),
+        1 => String::from_utf8(reader.bytes()?)
+            .map_err(|_| CheckpointError("font metric base name is not UTF-8".to_string()))?,
+        _ => {
+            return Err(CheckpointError(
+                "font metric base name tag is invalid".to_string(),
+            ))
+        }
+    };
+    metrics.has_descriptor = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(CheckpointError(
+                "font metric descriptor flag is invalid".to_string(),
+            ))
+        }
+    };
+    metrics.flags = reader.u32()?;
+    let read_optional_f64 = |reader: &mut CpReader<'_>| -> Result<Option<f64>, CheckpointError> {
+        match reader.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(f64::from_bits(reader.u64()?))),
+            _ => Err(CheckpointError(
+                "font metric optional number tag is invalid".to_string(),
+            )),
+        }
+    };
+    metrics.font_weight = read_optional_f64(reader)?;
+    metrics.italic_angle = read_optional_f64(reader)?;
+    metrics.has_widths = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(CheckpointError(
+                "font metric widths flag is invalid".to_string(),
+            ))
+        }
+    };
+    let glyph_count = reader.var_len()?;
+    if glyph_count > reader.bytes.len() {
+        return Err(CheckpointError(
+            "font metric glyph name table is invalid".to_string(),
+        ));
+    }
+    let mut glyph_names = Vec::with_capacity(glyph_count.min(256));
+    for _ in 0..glyph_count {
+        let code = reader.var_u32()?;
+        let name = String::from_utf8(reader.bytes()?)
+            .map_err(|_| CheckpointError("font metric glyph name is not UTF-8".to_string()))?;
+        glyph_names.push((code, name));
+    }
+    glyph_names.sort_by_key(|(code, _)| *code);
+    glyph_names.dedup_by_key(|(code, _)| *code);
+    metrics.glyph_names = glyph_names;
+    metrics.cid_from_code = get_optional_cid_pairs(reader)?;
+    metrics.embedded_cmap = get_optional_cid_pairs(reader)?;
+    metrics.cid_to_gid = match reader.u8()? {
+        0 => None,
+        1 => {
+            let count = reader.var_len()?;
+            if count > reader.bytes.len() {
+                return Err(CheckpointError(
+                    "font metric CIDToGID map is invalid".to_string(),
+                ));
+            }
+            let mut map = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                map.push(u16::try_from(reader.var_u32()?).map_err(|_| {
+                    CheckpointError("font metric CIDToGID entry overflows u16".to_string())
+                })?);
+            }
+            Some(map)
+        }
+        _ => {
+            return Err(CheckpointError(
+                "font metric CIDToGID tag is invalid".to_string(),
+            ))
+        }
+    };
+    let flags = reader.u8()?;
+    if flags & !0x07 != 0 {
+        return Err(CheckpointError(
+            "font metric encoding flags are invalid".to_string(),
+        ));
+    }
+    metrics.identity_encoding = flags & 1 != 0;
+    metrics.unicode_utf16 = flags & 2 != 0;
+    metrics.standard_font_cid = flags & 4 != 0;
+    metrics.cid_ordering =
+        match reader.u8()? {
+            0 => None,
+            1 => Some(String::from_utf8(reader.bytes()?).map_err(|_| {
+                CheckpointError("font metric CID ordering is not UTF-8".to_string())
+            })?),
+            _ => {
+                return Err(CheckpointError(
+                    "font metric CID ordering tag is invalid".to_string(),
+                ))
+            }
+        };
     Ok(())
 }
 
@@ -8164,9 +8487,9 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v19 adds fill+stroke and transparency-group commands alongside the
-/// soft-mask tables, with per-font text maps/embedded programs and dict capacity.
-const CHECKPOINT_VERSION: u32 = 20;
+/// PSVC v21 adds per-font descriptor base name/flags, glyph names and
+/// CMap/CIDToGID encoding metadata.
+const CHECKPOINT_VERSION: u32 = 21;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -9056,7 +9379,7 @@ mod tests {
         vm.push_compiled(program);
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         let commands = vm.host_commands();
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 4);
         assert_eq!(commands[0].opcode_name(), Some("show_text"));
         assert_eq!(commands[0].args[0], 7.0);
         assert_eq!(commands[0].args[5], 10.0);
@@ -9066,6 +9389,7 @@ mod tests {
         assert_eq!(commands[1].args[7], 66.0);
         assert!((commands[2].args[5] - 15.0).abs() < 1e-4);
         assert_eq!(commands[2].args[7], 67.0);
+        assert_eq!(commands[3].opcode_name(), Some("end_text"));
 
         let page = PageContent::from_pdf_content_with_fonts(
             content,
@@ -9496,11 +9820,12 @@ mod tests {
         vm.push_compiled(program);
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         let commands = vm.host_commands();
-        assert_eq!(commands.len(), 4);
+        assert_eq!(commands.len(), 5);
         assert_eq!(commands[0].args[7] as u32, 0x41);
         assert_eq!(commands[1].args[7] as u32, 0x8001);
         assert_eq!(commands[2].args[7] as u32, 0x810203);
         assert_eq!(commands[3].args[7] as u32, 0x41);
+        assert_eq!(commands[4].opcode_name(), Some("end_text"));
         assert!((commands[0].args[5] - 0.0).abs() < 1e-4);
         assert!((commands[3].args[5] - 19.0).abs() < 1e-4);
         assert!((vm.read_host(HostRegister::TextMatrixE) - 24.0).abs() < 1e-4);
@@ -9626,7 +9951,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 17);
+        assert_eq!(snapshot.as_bytes()[4], 18);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -9636,7 +9961,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 19);
+        assert_eq!(encoded[4], 20);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -9783,7 +10108,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 17);
+        assert_eq!(snapshot.as_bytes()[4], 18);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -9795,7 +10120,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 19);
+        assert_eq!(encoded[4], 20);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();
@@ -10525,5 +10850,52 @@ mod tests {
             .filter_map(HostCommand::opcode_name)
             .collect();
         assert_eq!(names, vec!["moveto", "lineto", "stroke"]);
+    }
+    #[test]
+    fn font_metrics_descriptor_and_cmap_metadata_roundtrip_through_codecs() {
+        let mut metrics = FontMetrics::new_with_encoding(vec![0.5; 4], 0.25, 2, false)
+            .with_text_map(vec![(1, "A".to_string())])
+            .with_base_name("AGaramond")
+            .with_glyph_names(vec![(0, ".notdef".to_string()), (65, "B".to_string())])
+            .with_cid_mapping(
+                Some(vec![(0x3042, 5)]),
+                Some(vec![(0x8001, 10)]),
+                Some(vec![0, 2, 3]),
+            );
+        metrics.has_descriptor = true;
+        metrics.flags = 34;
+        metrics.font_weight = Some(600.0);
+        metrics.italic_angle = Some(-12.0);
+        metrics.has_widths = true;
+        metrics.identity_encoding = true;
+        metrics.unicode_utf16 = true;
+        metrics.standard_font_cid = true;
+        metrics.cid_ordering = Some("Japan1".to_string());
+
+        let program = compile_program(&parse_ps_program("/x 1 def").expect("parse"));
+        let mut vm = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+        vm.define_font(9, metrics.clone());
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+
+        let checkpoint_bytes = vm.checkpoint().encode().expect("encode PSVC");
+        let checkpoint = VmCheckpoint::<()>::decode(&checkpoint_bytes).expect("decode checkpoint");
+        let mut restored = Vm::<()>::default();
+        restored.restore_checkpoint(checkpoint);
+        assert_eq!(restored.font_metrics(9), Some(&metrics));
+
+        let snapshot = vm.page_snapshot().expect("PSPS");
+        let mut jumped = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+        jumped
+            .restore_page_snapshot(&snapshot, Arc::clone(&program))
+            .expect("restore PSPS");
+        assert_eq!(jumped.font_metrics(9), Some(&metrics));
+
+        let content = PageContent::from_vm_minimal(&vm);
+        let encoded = content.encode().expect("encode PSPC");
+        let decoded = PageContent::decode(&encoded).expect("decode PSPC");
+        assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
+        let mut content_vm = Vm::<()>::default();
+        decoded.restore_vm(&mut content_vm).expect("restore page");
+        assert_eq!(content_vm.font_metrics(9), Some(&metrics));
     }
 }

@@ -45,8 +45,8 @@ use validate::{validate_snap_exec, validate_snap_object, validate_snap_undo, val
 pub type ProgramDigest = [u8; 32];
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PSPS";
-/// PSPS v16 adds per-font embedded font programs and dictionary capacity.
-const SNAPSHOT_VERSION: u8 = 17;
+/// PSPS v18 adds per-font substitute and CMap/CIDToGID encoding metadata.
+const SNAPSHOT_VERSION: u8 = 18;
 const HEADER_LEN: usize = 4 + 1 + 1 + 32;
 
 /// An immutable, compact serialized VM page snapshot.
@@ -1316,7 +1316,7 @@ fn decode_snapshot<G: CheckpointHostCodec>(
 }
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";
-const CONTENT_VERSION: u8 = 19;
+const CONTENT_VERSION: u8 = 20;
 
 /// Serializable page content for either execution target.
 ///
@@ -1694,7 +1694,7 @@ impl PageContent {
     }
 
     /// Serializes the page content (program IR + context + target payload) as
-    /// a self-contained `PSPC` v17 byte stream.  Minimal VM content omits the
+    /// a self-contained `PSPC` v20 byte stream.  Minimal VM content omits the
     /// snapshot payload (one presence byte).
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
         let mut out = Vec::new();
@@ -1762,7 +1762,7 @@ impl PageContent {
         Ok(out)
     }
 
-    /// Decodes a `PSPC` v17 page content blob.
+    /// Decodes a `PSPC` v20 page content blob.
     pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
         let mut reader = CpReader { bytes, pos: 0 };
         if reader.take(4)? != CONTENT_MAGIC {

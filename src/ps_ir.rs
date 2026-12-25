@@ -169,6 +169,8 @@ pub enum OpCode {
     SetFillShading,
     SetStrokeShading,
     ShowShading,
+    /// Ends a PDF text object; emits the numeric host `EndText` event.
+    EndText,
 }
 
 impl OpCode {
@@ -321,6 +323,7 @@ impl OpCode {
             "setfillshading" => Self::SetFillShading,
             "setstrokeshading" => Self::SetStrokeShading,
             "showshading" => Self::ShowShading,
+            "endtext" => Self::EndText,
             _ => return None,
         })
     }
@@ -474,6 +477,7 @@ impl OpCode {
             Self::SetFillShading => "setfillshading",
             Self::SetStrokeShading => "setstrokeshading",
             Self::ShowShading => "showshading",
+            Self::EndText => "endtext",
         }
     }
 
@@ -626,6 +630,7 @@ impl OpCode {
             144 => Self::SetFillShading,
             145 => Self::SetStrokeShading,
             146 => Self::ShowShading,
+            147 => Self::EndText,
             _ => return None,
         })
     }
@@ -1485,7 +1490,8 @@ mod tests {
         assert_eq!(OpCode::from_u8(135), Some(OpCode::CurrentTextRenderMode));
         assert_eq!(OpCode::from_u8(136), Some(OpCode::FillStroke));
         assert_eq!(OpCode::from_u8(146), Some(OpCode::ShowShading));
-        assert_eq!(OpCode::from_u8(147), None);
+        assert_eq!(OpCode::from_u8(147), Some(OpCode::EndText));
+        assert_eq!(OpCode::from_u8(148), None);
         let encoded = program.encode().expect("encode");
         let decoded = PsProgram::decode(&encoded).expect("decode");
         assert_eq!(decoded, program);

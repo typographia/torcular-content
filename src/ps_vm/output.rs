@@ -20,7 +20,10 @@ use super::{
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
 mod text;
-use text::{TextOutput, TextPaintSelections, TextSink};
+use text::{
+    push_mark_op, soft_mask_op, tiling_pattern_mark, tiling_pattern_op, TextGlyphContext,
+    TextOutput, TextPaintSelections, TextSink,
+};
 
 fn context_matrix(vm: &Vm<()>) -> crate::Matrix {
     crate::Matrix::new(
@@ -381,6 +384,13 @@ fn stroke_style(vm: &Vm<()>) -> Option<Arc<StrokeStyle>> {
         .map(|register| vm.read_host(register).max(0.0))
         .collect();
     let dash_offset = vm.read_context(ContextRegister::DashPhase);
+    if cap == StrokeCap::Butt
+        && join == StrokeJoin::Miter
+        && (miter_limit - 10.0).abs() < f32::EPSILON
+        && dash.is_empty()
+    {
+        return None;
+    }
     Some(Arc::new(StrokeStyle {
         cap,
         join,
@@ -456,18 +466,26 @@ fn tile_stroke_style(style: &VmTileStyle) -> Option<Arc<StrokeStyle>> {
         _ => StrokeJoin::Miter,
     };
     let count = usize::from(style.dash_count).min(8);
-    let dash = style.dash[..count]
+    let dash: Vec<f32> = style.dash[..count]
         .iter()
         .map(|value| value.max(0.0))
         .collect();
+    let miter_limit = if style.miter_limit > 0.0 {
+        style.miter_limit
+    } else {
+        10.0
+    };
+    if cap == StrokeCap::Butt
+        && join == StrokeJoin::Miter
+        && (miter_limit - 10.0).abs() < f32::EPSILON
+        && dash.is_empty()
+    {
+        return None;
+    }
     Some(Arc::new(StrokeStyle {
         cap,
         join,
-        miter_limit: if style.miter_limit > 0.0 {
-            style.miter_limit
-        } else {
-            10.0
-        },
+        miter_limit,
         dash,
         dash_offset: style.dash_phase,
         residual: None,
@@ -516,167 +534,6 @@ fn nested_image_missing(image_id: u32) -> String {
     format!("vm nested output image {image_id} is not registered")
 }
 
-fn convert_cell_commands(
-    commands: &[VmTileCommand],
-    vm: &Vm<()>,
-    base: Option<crate::Matrix>,
-) -> Result<DisplayList, String> {
-    let mut list = DisplayList::default();
-    let mut raw: Vec<RawSegment> = Vec::new();
-    for command in commands {
-        let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
-            continue;
-        };
-        let args = &command.args;
-        match opcode {
-            HostCommandOpcode::MoveTo => {
-                raw.push(RawSegment::Move(f64::from(args[0]), f64::from(args[1])))
-            }
-            HostCommandOpcode::LineTo => {
-                raw.push(RawSegment::Line(f64::from(args[0]), f64::from(args[1])))
-            }
-            HostCommandOpcode::CurveTo => raw.push(RawSegment::Cubic(
-                f64::from(args[0]),
-                f64::from(args[1]),
-                f64::from(args[2]),
-                f64::from(args[3]),
-                f64::from(args[4]),
-                f64::from(args[5]),
-            )),
-            HostCommandOpcode::ClosePath => raw.push(RawSegment::Close),
-            HostCommandOpcode::Rect => {
-                let (x, y, w, h) = (
-                    f64::from(args[0]),
-                    f64::from(args[1]),
-                    f64::from(args[2]),
-                    f64::from(args[3]),
-                );
-                raw.push(RawSegment::Move(x, y));
-                raw.push(RawSegment::Line(x + w, y));
-                raw.push(RawSegment::Line(x + w, y + h));
-                raw.push(RawSegment::Line(x, y + h));
-                raw.push(RawSegment::Close);
-            }
-            HostCommandOpcode::NewPath => raw.clear(),
-            HostCommandOpcode::Fill
-            | HostCommandOpcode::Eofill
-            | HostCommandOpcode::Stroke
-            | HostCommandOpcode::FillStroke
-            | HostCommandOpcode::EofillStroke => {
-                let Some(style) = &command.style else {
-                    return Err(format!("vm nested output {opcode:?} has no style snapshot"));
-                };
-                if raw.is_empty() {
-                    continue;
-                }
-                let ctm = match base {
-                    Some(base) => tile_matrix(style.ctm).then(base),
-                    None => tile_matrix(style.ctm),
-                };
-                let segments = transform_segments(&raw, ctm);
-                raw.clear();
-                let fill = matches!(
-                    opcode,
-                    HostCommandOpcode::Fill
-                        | HostCommandOpcode::Eofill
-                        | HostCommandOpcode::FillStroke
-                        | HostCommandOpcode::EofillStroke
-                );
-                let stroke = matches!(
-                    opcode,
-                    HostCommandOpcode::Stroke
-                        | HostCommandOpcode::FillStroke
-                        | HostCommandOpcode::EofillStroke
-                );
-                let even_odd = matches!(
-                    opcode,
-                    HostCommandOpcode::Eofill | HostCommandOpcode::EofillStroke
-                );
-                let bbox = segment_bbox(&segments);
-                list.push(DrawOp::Path {
-                    segments,
-                    bbox,
-                    fill: fill.then(|| tile_paint_color(style, true)),
-                    stroke: stroke.then(|| Box::new(tile_paint_color(style, false))),
-                    width: if style.line_width > 0.0 {
-                        style.line_width
-                    } else {
-                        1.0
-                    },
-                    stroke_style: stroke.then(|| tile_stroke_style(style)).flatten(),
-                    even_odd,
-                    glyph: None,
-                    rect_aa: false,
-                    blend: tile_blend_mode(style.blend_mode),
-                });
-            }
-            HostCommandOpcode::ShowImage => {
-                let Some(style) = &command.style else {
-                    return Err("vm nested output ShowImage has no style snapshot".to_string());
-                };
-                let image_id = args[0].max(0.0).trunc() as u32;
-                let spec = vm
-                    .image_spec(image_id)
-                    .ok_or_else(|| nested_image_missing(image_id))?;
-                let image = Arc::new(image_data_from_spec(spec)?);
-                let mut matrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
-                if let Some(base) = base {
-                    let combined = tile_matrix(matrix).then(base);
-                    matrix = [
-                        combined.a as f32,
-                        combined.b as f32,
-                        combined.c as f32,
-                        combined.d as f32,
-                        combined.e as f32,
-                        combined.f as f32,
-                    ];
-                }
-                let bbox = image_bbox(matrix);
-                let fill = tile_paint_color(style, true);
-                let tint = image.image_mask.then_some(fill);
-                list.push(DrawOp::Image {
-                    bbox,
-                    image,
-                    matrix,
-                    tint,
-                    ink: None,
-                    intent: 0,
-                    bpc: None,
-                    alpha: fill[3],
-                    blend: tile_blend_mode(style.blend_mode),
-                });
-            }
-            HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => raw.clear(),
-            _ => return Err(nested_cell_op_unsupported(opcode)),
-        }
-    }
-    Ok(list)
-}
-
-fn soft_mask_op(
-    vm: &Vm<()>,
-    mask: &VmSoftMask,
-    cache: &mut Vec<(u32, Arc<DisplayList>)>,
-    mask_id: u32,
-    ops: Vec<DrawOp>,
-) -> Result<DrawOp, String> {
-    let mask_list = if let Some((_, existing)) = cache.iter().find(|(id, _)| *id == mask_id) {
-        Arc::clone(existing)
-    } else {
-        let converted = Arc::new(convert_cell_commands(&mask.commands, vm, None)?);
-        cache.push((mask_id, Arc::clone(&converted)));
-        converted
-    };
-    Ok(DrawOp::SoftMask {
-        mask: mask_list,
-        luminance: mask.luminosity,
-        blend: BlendMode::Normal,
-        transfer: mask.transfer.map(Arc::new),
-        backdrop: mask.backdrop,
-        ops,
-    })
-}
-
 struct GroupFrame {
     alpha: f32,
     blend: BlendMode,
@@ -706,26 +563,6 @@ fn push_output_op(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, op: Dra
     } else {
         list.push(op);
     }
-}
-
-fn push_mark_op(
-    frames: &mut Vec<OutputFrame>,
-    list: &mut DisplayList,
-    op: DrawOp,
-    vm: &Vm<()>,
-    active_soft_mask: Option<u32>,
-    cache: &mut Vec<(u32, Arc<DisplayList>)>,
-) -> Result<(), String> {
-    let op = if let Some(mask_id) = active_soft_mask {
-        let mask = vm
-            .soft_mask_spec(mask_id)
-            .ok_or_else(|| format!("vm display list soft mask {mask_id} is not registered"))?;
-        soft_mask_op(vm, mask, cache, mask_id, vec![op])?
-    } else {
-        op
-    };
-    push_output_op(frames, list, op);
-    Ok(())
 }
 
 fn close_output_frame(
@@ -1095,6 +932,7 @@ fn selected_shading_op(
     fill: bool,
 ) -> Result<DrawOp, String> {
     let shading_op = selected_shading_mark(vm, selection, bbox, fill)?;
+    let segments = crate::interp::simplify_clip_segments(segments, bbox, even_odd);
     Ok(DrawOp::Clip {
         bbox,
         segments: segments.into(),
@@ -1122,62 +960,6 @@ fn pattern_selection(args: &[f32; 8]) -> PatternSelection {
             f64::from(args[6]),
         ),
     }
-}
-
-fn tiling_pattern_mark(
-    vm: &Vm<()>,
-    selection: PatternSelection,
-    bbox: Rect,
-    fill: bool,
-) -> Result<DrawOp, String> {
-    let pattern = vm
-        .pattern_spec(selection.id)
-        .ok_or_else(|| format!("vm display list pattern {} is not registered", selection.id))?;
-    let cell = Arc::new(convert_cell_commands(
-        &pattern.commands,
-        vm,
-        Some(selection.matrix),
-    )?);
-    let pattern_data = Arc::new(TilingPatternData {
-        cell,
-        matrix: [
-            selection.matrix.a as f32,
-            selection.matrix.b as f32,
-            selection.matrix.c as f32,
-            selection.matrix.d as f32,
-            selection.matrix.e as f32,
-            selection.matrix.f as f32,
-        ],
-        bbox: pattern.bbox,
-        x_step: pattern.x_step,
-        y_step: pattern.y_step,
-        colored: pattern.colored,
-    });
-    let color = paint_color(vm, fill);
-    Ok(DrawOp::TilingPattern {
-        bbox,
-        pattern: pattern_data,
-        tint: (!pattern.colored).then(|| [color[0], color[1], color[2], 1.0]),
-        alpha: color[3].clamp(0.0, 1.0),
-        blend: blend_mode(vm),
-    })
-}
-
-fn tiling_pattern_op(
-    vm: &Vm<()>,
-    selection: PatternSelection,
-    bbox: Rect,
-    segments: Vec<PathSegment>,
-    even_odd: bool,
-) -> Result<DrawOp, String> {
-    let op = tiling_pattern_mark(vm, selection, bbox, true)?;
-    Ok(DrawOp::Clip {
-        bbox,
-        segments: segments.into(),
-        even_odd,
-        stroke: None,
-        ops: vec![op],
-    })
 }
 
 fn stroke_pattern_clip(
@@ -1638,22 +1420,19 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         fill_pattern,
                         stroke_pattern,
                     );
+                    let context = TextGlyphContext::from_vm(
+                        &vm,
+                        selections,
+                        context_matrix(&vm),
+                        text.render_mode(),
+                    );
                     let mut sink = TextSink::new(
                         &mut frames,
                         &mut list,
                         active_soft_mask,
                         &mut soft_mask_cache,
                     );
-                    text.emit_glyph(
-                        &vm,
-                        &mut sink,
-                        selections,
-                        font_id,
-                        code,
-                        linear,
-                        paint,
-                        context_matrix(&vm),
-                    )?;
+                    text.emit_glyph(&vm, &mut sink, context, font_id, code, linear, paint)?;
                 }
                 HostCommandOpcode::ShowTextWide => {
                     let font_id = args[0].max(0.0).trunc() as u32;
@@ -1675,22 +1454,19 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         fill_pattern,
                         stroke_pattern,
                     );
+                    let context = TextGlyphContext::from_vm(
+                        &vm,
+                        selections,
+                        context_matrix(&vm),
+                        text.render_mode(),
+                    );
                     let mut sink = TextSink::new(
                         &mut frames,
                         &mut list,
                         active_soft_mask,
                         &mut soft_mask_cache,
                     );
-                    text.emit_glyph(
-                        &vm,
-                        &mut sink,
-                        selections,
-                        font_id,
-                        code,
-                        (a, b, c, d),
-                        (e, f),
-                        context_matrix(&vm),
-                    )?;
+                    text.emit_glyph(&vm, &mut sink, context, font_id, code, (a, b, c, d), (e, f))?;
                 }
                 _ => {}
             }
