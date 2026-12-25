@@ -186,6 +186,13 @@ fn core_postscript_matches_ghostscript() {
         "3 4 moveto currentpoint add",
         "true setstrokeadjust gsave false setstrokeadjust grestore currentstrokeadjust",
         "true setoverprint gsave false setoverprint grestore currentoverprint",
+        "6 3 and",
+        "6 3 or",
+        "6 not",
+        "8 2 bitshift",
+        "-8 -2 bitshift",
+        "3 cvr",
+        "12 5 and 9 3 or add",
     ];
     compare_cases("core", &cases);
 }
