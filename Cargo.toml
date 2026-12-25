@@ -78,6 +78,8 @@ rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15
 signature = "3"
 sha1 = "0.11"
 sha2 = "0.11"
+aes = "0.8"
+md-5 = "0.11"
 const-oid = { version = "0.10", features = ["db"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 des = "0.8"

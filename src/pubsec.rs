@@ -14,6 +14,9 @@ use rsa::pkcs8::DecodePrivateKey;
 use rsa::RsaPrivateKey;
 use x509_cert::certificate::Certificate;
 
+#[path = "pubsec_p12.rs"]
+mod p12;
+
 /// id-envelopedData
 const ID_ENVELOPED_DATA: &str = "1.2.840.113549.1.7.3";
 /// rsaEncryption
@@ -135,42 +138,36 @@ fn decrypt_cbc_aes(key: &[u8], iv: &[u8], data: &[u8], key_len: usize) -> Result
 /// bundle supplied by the host.
 pub fn unlock_pubsec(file: &torcular_syntax::PdfFile, pem: &str) -> Result<Vec<u8>, String> {
     let recipient = PubSecRecipient::from_pem(pem)?;
-    let blobs = file
-        .pubsec_recipients()
-        .map_err(|error| error.to_string())?;
-    if blobs.is_empty() {
-        return Err("Adobe.PubSec document has no /Recipients entries".to_string());
-    }
-    let mut matched_errors = Vec::new();
-    for blob in blobs {
-        let content = match recipient.unwrap(&blob) {
-            Ok(content) => content,
-            Err(error) if error.starts_with("no recipientInfo matches") => continue,
-            Err(error) => {
-                matched_errors.push(error);
-                continue;
-            }
-        };
-        return match content.decrypt_payload()? {
-            Some(key) => Ok(key),
-            None => Ok(content.key),
-        };
-    }
-    if let Some(error) = matched_errors.into_iter().next() {
-        return Err(error);
-    }
-    Err("no /Recipients entry matches the supplied key".to_string())
+    recipient.unlock(file)
+}
+
+/// Unwrap the file key of a PDF using a PEM or PKCS#12 bundle read as bytes.
+/// `password` applies to password-protected PKCS#12 bundles and is ignored
+/// for PEM bundles.
+pub fn unlock_pubsec_with_password(
+    file: &torcular_syntax::PdfFile,
+    bundle: &[u8],
+    password: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let recipient = PubSecRecipient::from_bundle_with_password(bundle, password)?;
+    recipient.unlock(file)
 }
 
 impl PubSecRecipient {
     /// Parse a PEM bundle containing one certificate and one RSA private key
     /// (PKCS#8 or PKCS#1).
     pub fn from_pem(pem: &str) -> Result<Self, String> {
+        Self::from_pem_with_password(pem, None)
+    }
+
+    /// Parse a PEM bundle.  `password` is accepted for API symmetry with
+    /// PKCS#12 bundles; encrypted PEM keys are not supported.
+    pub fn from_pem_with_password(pem: &str, _password: Option<&str>) -> Result<Self, String> {
         use x509_cert::der::DecodePem;
 
         if !pem.contains("-----BEGIN ") {
             return Err(
-                "key bundle is not PEM; convert PKCS#12 to PEM with `openssl pkcs12 -legacy -nodes -in bundle.pfx -out bundle.pem`"
+                "key bundle is not PEM; pass PKCS#12/PFX data as bytes, or convert it to PEM with `openssl pkcs12 -legacy -nodes -in bundle.pfx -out bundle.pem`"
                     .to_string(),
             );
         }
@@ -219,8 +216,74 @@ impl PubSecRecipient {
         }
         Ok(Self {
             certificate: certificate.ok_or("PEM bundle has no certificate")?,
-            key: key.ok_or("PEM bundle has no RSA private key (PKCS#8 or PKCS#1)")?,
+            key: key.ok_or("PEM bundle has no RSA private key (PKCS#8 or PKCS#1; encrypted PEM keys are not supported)")?,
         })
+    }
+
+    /// Parse a PEM or PKCS#12 bundle encoded as bytes.  PKCS#12 bundles are
+    /// treated as unencrypted or protected by an empty password.
+    pub fn from_bundle(bundle: &[u8]) -> Result<Self, String> {
+        Self::from_bundle_with_password(bundle, None)
+    }
+
+    /// Parse a PEM or PKCS#12 bundle encoded as bytes.  `password` protects a
+    /// PKCS#12 bundle; `None` tries the empty password.
+    pub fn from_bundle_with_password(
+        bundle: &[u8],
+        password: Option<&str>,
+    ) -> Result<Self, String> {
+        if bundle.first() == Some(&0x30) {
+            return Self::from_pkcs12(bundle, password);
+        }
+        if let Ok(text) = std::str::from_utf8(bundle) {
+            if text.contains("-----BEGIN ") {
+                return Self::from_pem_with_password(text, password);
+            }
+            if text.trim().is_empty() {
+                return Err("key bundle is empty".to_string());
+            }
+            return Err(
+                "key bundle is not PEM or PKCS#12 (expected a PEM block or a DER PFX SEQUENCE)"
+                    .to_string(),
+            );
+        }
+        Err("key bundle is not PEM or PKCS#12 (DER PFX must start with a SEQUENCE tag)".to_string())
+    }
+
+    /// Parse a password-protected or unencrypted PKCS#12/PFX bundle.
+    pub fn from_pkcs12(bytes: &[u8], password: Option<&str>) -> Result<Self, String> {
+        let (certificate, key) = p12::parse_pkcs12(bytes, password)?;
+        Ok(Self { certificate, key })
+    }
+
+    /// Unwrap the file key of a PDF from its /Recipients blobs using this
+    /// recipient.
+    pub fn unlock(&self, file: &torcular_syntax::PdfFile) -> Result<Vec<u8>, String> {
+        let blobs = file
+            .pubsec_recipients()
+            .map_err(|error| error.to_string())?;
+        if blobs.is_empty() {
+            return Err("Adobe.PubSec document has no /Recipients entries".to_string());
+        }
+        let mut matched_errors = Vec::new();
+        for blob in blobs {
+            let content = match self.unwrap(&blob) {
+                Ok(content) => content,
+                Err(error) if error.starts_with("no recipientInfo matches") => continue,
+                Err(error) => {
+                    matched_errors.push(error);
+                    continue;
+                }
+            };
+            return match content.decrypt_payload()? {
+                Some(key) => Ok(key),
+                None => Ok(content.key),
+            };
+        }
+        if let Some(error) = matched_errors.into_iter().next() {
+            return Err(error);
+        }
+        Err("no /Recipients entry matches the supplied key".to_string())
     }
 
     pub fn certificate(&self) -> &Certificate {
@@ -367,6 +430,12 @@ mod tests {
         assert!(error.contains("24 bytes"), "{error}");
         assert!(error.contains("AESV2"), "{error}");
         assert!(error.contains("16 bytes"), "{error}");
+        assert!(
+            error.contains(
+                "Adobe.PubSec file encryption key is 24 bytes but /CFM /AESV2 requires 16 bytes"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -534,6 +603,110 @@ mod tests {
         let state = EncryptionState::decode_pubsec(&document, vec![0; 16]).unwrap();
         assert_eq!(state.get_stream_filter().method(), b"V2");
         assert_eq!(state.get_string_filter().method(), b"V2");
+    }
+
+    const MODERN_PFX: &[u8] = include_bytes!("../tests/fixtures/pubsec/recipient-modern.pfx");
+    const LEGACY_PFX: &[u8] = include_bytes!("../tests/fixtures/pubsec/recipient-legacy.pfx");
+    const LEGACY_RC2_128_PFX: &[u8] =
+        include_bytes!("../tests/fixtures/pubsec/recipient-legacy-rc2-128.pfx");
+    const LEGACY_PBES1_DES_PFX: &[u8] =
+        include_bytes!("../tests/fixtures/pubsec/recipient-legacy-pbes1-des.pfx");
+    const PBES2_AES128_192_PFX: &[u8] =
+        include_bytes!("../tests/fixtures/pubsec/recipient-pbes2-aes128-aes192.pfx");
+    const UNENCRYPTED_PFX: &[u8] =
+        include_bytes!("../tests/fixtures/pubsec/recipient-unencrypted.pfx");
+    const UNENCRYPTED_NOMAC_PFX: &[u8] =
+        include_bytes!("../tests/fixtures/pubsec/recipient-unencrypted-nomac.pfx");
+    const PFX_PASSWORD: &str = "testpass";
+
+    fn assert_pfx_unlocks_the_recipient(pfx: &[u8], password: Option<&str>) {
+        let recipient =
+            PubSecRecipient::from_bundle_with_password(pfx, password).expect("PKCS#12 bundle");
+        let content = recipient.unwrap(CMS).expect("unwrap with PKCS#12 key");
+        assert_eq!(content.key.len(), 24);
+        assert_eq!(content.algorithm, "1.2.840.113549.3.7");
+    }
+
+    #[test]
+    fn loads_modern_pkcs12_bundle_and_extracts_the_compliant_fixture() {
+        assert_pfx_unlocks_the_recipient(MODERN_PFX, Some(PFX_PASSWORD));
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pubsec/pubsec_s5_compliant.pdf"
+        ))
+        .expect("fixture");
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let key = unlock_pubsec_with_password(&file, MODERN_PFX, Some(PFX_PASSWORD))
+            .expect("unlock with modern PKCS#12");
+        let document = file.document_with_pubsec_key(key).expect("pubsec document");
+        let page = document.page_iter().next().expect("page");
+        let content = document.get_page_content(page);
+        assert!(String::from_utf8_lossy(&content).contains("Hello PubSec"));
+    }
+
+    #[test]
+    fn loads_legacy_and_rc2_128_pkcs12_bundles() {
+        assert_pfx_unlocks_the_recipient(LEGACY_PFX, Some(PFX_PASSWORD));
+        assert_pfx_unlocks_the_recipient(LEGACY_RC2_128_PFX, Some(PFX_PASSWORD));
+        assert_pfx_unlocks_the_recipient(LEGACY_PBES1_DES_PFX, Some(PFX_PASSWORD));
+    }
+
+    #[test]
+    fn loads_pbes2_aes128_cert_and_aes192_key_with_sha512_mac() {
+        assert_pfx_unlocks_the_recipient(PBES2_AES128_192_PFX, Some(PFX_PASSWORD));
+    }
+
+    #[test]
+    fn loads_unencrypted_pkcs12_bundles_with_and_without_mac() {
+        assert_pfx_unlocks_the_recipient(UNENCRYPTED_PFX, Some(PFX_PASSWORD));
+        assert_pfx_unlocks_the_recipient(UNENCRYPTED_NOMAC_PFX, None);
+        assert_pfx_unlocks_the_recipient(UNENCRYPTED_NOMAC_PFX, Some("ignored"));
+        let error = PubSecRecipient::from_bundle(UNENCRYPTED_PFX).unwrap_err();
+        assert!(error.contains("MAC verification failed"), "{error}");
+    }
+
+    #[test]
+    fn rejects_wrong_or_missing_pkcs12_password_without_leaking_it() {
+        for pfx in [
+            MODERN_PFX,
+            LEGACY_PFX,
+            LEGACY_RC2_128_PFX,
+            LEGACY_PBES1_DES_PFX,
+            PBES2_AES128_192_PFX,
+            UNENCRYPTED_PFX,
+        ] {
+            let error = PubSecRecipient::from_bundle_with_password(pfx, None).unwrap_err();
+            assert!(error.contains("MAC verification failed"), "{error}");
+            let wrong = "wrong-secret-xyz";
+            let error = PubSecRecipient::from_bundle_with_password(pfx, Some(wrong)).unwrap_err();
+            assert!(error.contains("MAC verification failed"), "{error}");
+            assert!(!error.contains(wrong), "{error}");
+        }
+    }
+
+    #[test]
+    fn from_bundle_accepts_pem_bytes_and_rejects_garbage() {
+        let recipient = PubSecRecipient::from_bundle(PEM.as_bytes()).expect("PEM bytes");
+        assert_eq!(recipient.unwrap(CMS).expect("unwrap").key.len(), 24);
+        let error = PubSecRecipient::from_bundle(b"not a key bundle").expect_err("garbage bundle");
+        assert!(error.contains("not PEM or PKCS#12"), "{error}");
+        let error =
+            PubSecRecipient::from_pkcs12(b"\x30\x03\x02\x01\x03", None).expect_err("truncated PFX");
+        assert!(error.contains("PKCS#12"), "{error}");
+    }
+
+    #[test]
+    fn pkcs12_parser_reports_unsupported_pbe_algorithms() {
+        let mut der = Vec::new();
+        der.extend_from_slice(&[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d]);
+        der.push(0x02);
+        der.push(0x03);
+        let error = p12::unsupported_pbe_for_test(&der).expect_err("unknown PBE");
+        assert!(
+            error.contains("unsupported PKCS#12 PBE algorithm"),
+            "{error}"
+        );
+        assert!(error.contains("1.2.840.113549.2.3"), "{error}");
     }
 
     fn hex_bytes(text: &str) -> Vec<u8> {
