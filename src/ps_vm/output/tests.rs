@@ -1,5 +1,6 @@
 use super::*;
 use crate::ps_vm::{compile_program, parse_ps_program};
+use torcular_syntax::lopdf::{dictionary, Stream};
 
 #[test]
 fn layout_page_from_vm_content_records_show_text_glyphs() {
@@ -459,4 +460,148 @@ fn display_list_from_vm_content_reports_unsupported_ops() {
     let content = PageContent::from_vm_minimal(&vm);
     let error = display_list_from_page_content(&content).expect_err("text unsupported");
     assert!(error.contains("ShowText"), "{error}");
+}
+
+fn simple_pdf(content: &[u8]) -> (torcular_syntax::Document, torcular_syntax::ObjectId) {
+    let mut document = torcular_syntax::Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+    });
+    document.objects.insert(
+        pages_id,
+        torcular_syntax::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    (document, page_id)
+}
+
+#[test]
+fn layout_page_from_pdf_vm_matches_legacy_interpreter() {
+    let (document, page_id) = simple_pdf(b"BT /F1 12 Tf 1 0 0 1 10 20 Tm (Hi) Tj ET 0 0 5 5 re f");
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_page = layout_page_from_page_content(&content).expect("vm layout page");
+    let mut legacy = crate::Interpreter::for_text(&document, page_id, 1, PageBox::default());
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (legacy_page, _) = legacy.finish_page();
+    assert_eq!(vm_page.glyphs.len(), legacy_page.glyphs.len());
+    assert!(!vm_page.glyphs.is_empty());
+    for index in 0..vm_page.glyphs.len() {
+        let vm_glyph = vm_page.glyph(index).expect("vm glyph");
+        let legacy_glyph = legacy_page.glyph(index).expect("legacy glyph");
+        assert_eq!(
+            vm_glyph.glyph.text.as_char(),
+            legacy_glyph.glyph.text.as_char(),
+            "glyph {index}"
+        );
+        assert_eq!(vm_glyph.origin, legacy_glyph.origin, "glyph {index} origin");
+        assert_eq!(
+            vm_glyph.glyph.advance, legacy_glyph.glyph.advance,
+            "glyph {index} advance"
+        );
+    }
+    let vm_text: String = (0..vm_page.glyphs.len())
+        .map(|index| vm_page.text(vm_page.glyphs[index].text))
+        .collect();
+    let legacy_text: String = (0..legacy_page.glyphs.len())
+        .map(|index| legacy_page.text(legacy_page.glyphs[index].text))
+        .collect();
+    assert_eq!(vm_text, "Hi");
+    assert_eq!(vm_text, legacy_text);
+}
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_interpreter() {
+    let (document, page_id) = simple_pdf(b"0.25 0.5 0.75 rg 0 0 5 5 re f");
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_eq!(vm_list.ops.len(), legacy_list.ops.len());
+    assert!(!vm_list.ops.is_empty());
+    for (index, (vm_op, legacy_op)) in vm_list.ops.iter().zip(legacy_list.ops.iter()).enumerate() {
+        match (vm_op, legacy_op) {
+            (
+                DrawOp::Path {
+                    segments: vm_segments,
+                    fill: vm_fill,
+                    stroke: vm_stroke,
+                    even_odd: vm_even_odd,
+                    blend: vm_blend,
+                    ..
+                },
+                DrawOp::Path {
+                    segments: legacy_segments,
+                    fill: legacy_fill,
+                    stroke: legacy_stroke,
+                    even_odd: legacy_even_odd,
+                    blend: legacy_blend,
+                    ..
+                },
+            ) => {
+                assert_eq!(vm_segments.len(), legacy_segments.len(), "op {index}");
+                for (vm_segment, legacy_segment) in vm_segments.iter().zip(legacy_segments.iter()) {
+                    assert!(
+                        format!("{vm_segment:?}") == format!("{legacy_segment:?}"),
+                        "op {index} segment mismatch: {vm_segment:?} vs {legacy_segment:?}"
+                    );
+                }
+                assert_eq!(vm_even_odd, legacy_even_odd, "op {index} even_odd");
+                assert_eq!(vm_blend, legacy_blend, "op {index} blend");
+                assert_eq!(
+                    vm_stroke.is_some(),
+                    legacy_stroke.is_some(),
+                    "op {index} stroke"
+                );
+                let close_color =
+                    |left: Option<[f32; 4]>, right: Option<[f32; 4]>| match (left, right) {
+                        (Some(left), Some(right)) => left
+                            .iter()
+                            .zip(right.iter())
+                            .all(|(left, right)| (left - right).abs() < 1e-5),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                assert!(close_color(*vm_fill, *legacy_fill), "op {index} fill");
+            }
+            _ => panic!("op {index} kind mismatch: {vm_op:?} vs {legacy_op:?}"),
+        }
+    }
 }
