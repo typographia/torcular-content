@@ -6,12 +6,14 @@
 use std::sync::Arc;
 
 use torcular_display::{
-    BlendMode, DisplayList, DrawOp, PathSegment, StrokeCap, StrokeJoin, StrokeStyle,
+    BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter as DisplayImageFilter,
+    PathSegment, StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
 use super::{
-    ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, PageContent, StepOutcome, Vm,
+    ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, ImageAlphaKind, ImageFilter,
+    ImageSpec, PageContent, StepOutcome, Vm,
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
@@ -452,11 +454,155 @@ fn begin_group_frame(vm: &Vm<()>, flags: u32) -> Result<OutputFrame, String> {
     })
 }
 
+fn image_data_from_spec(spec: &ImageSpec) -> Result<ImageData, String> {
+    let color_space = match spec.components {
+        1 => ImageColorSpace::Gray,
+        3 => ImageColorSpace::Rgb,
+        4 => ImageColorSpace::Cmyk,
+        _ => {
+            return Err(format!(
+                "vm display list image has {} components",
+                spec.components
+            ))
+        }
+    };
+    let filter = match spec.filter {
+        ImageFilter::Raw => DisplayImageFilter::Raw,
+        ImageFilter::Dct => DisplayImageFilter::Dct,
+        ImageFilter::Jpx => DisplayImageFilter::Jpx,
+        ImageFilter::Ccitt => DisplayImageFilter::Ccitt {
+            k: 0,
+            columns: 0,
+            black_is_1: false,
+        },
+        ImageFilter::Jbig2 => DisplayImageFilter::Jbig2 { globals: None },
+        ImageFilter::Mask => {
+            return Err("vm display list image mask metadata is not lowered".to_string())
+        }
+    };
+    let mut smask = None;
+    let mut mask_ranges = None;
+    let mut matte = None;
+    if let Some(alpha) = &spec.alpha {
+        if let Some(values) = alpha.matte {
+            matte = Some(Arc::new(values.to_vec()));
+        }
+        match &alpha.kind {
+            ImageAlphaKind::Coverage {
+                width,
+                height,
+                data,
+            } => {
+                smask = Some(Arc::new(ImageData {
+                    lab: false,
+                    width: *width,
+                    height: *height,
+                    bits_per_component: 8,
+                    color_space: ImageColorSpace::Gray,
+                    filter: DisplayImageFilter::Raw,
+                    data: Arc::new(data.clone()),
+                    palette: None,
+                    cmyk_palette: None,
+                    cmyk_palette_icc: None,
+                    palette_icc: None,
+                    palette_src: None,
+                    mask_ranges: None,
+                    decode: None,
+                    image_mask: false,
+                    smask: None,
+                    mask_image: None,
+                    matte: None,
+                    icc: None,
+                    interpolate: false,
+                }));
+            }
+            ImageAlphaKind::Ranges { ranges, .. } => {
+                mask_ranges = Some(Arc::new(ranges.clone()));
+            }
+        }
+    }
+    Ok(ImageData {
+        lab: false,
+        width: spec.width,
+        height: spec.height,
+        bits_per_component: 8,
+        color_space,
+        filter,
+        data: Arc::new(spec.data.clone()),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges,
+        decode: None,
+        image_mask: false,
+        smask,
+        mask_image: None,
+        matte,
+        icc: None,
+        interpolate: false,
+    })
+}
+
+fn image_bbox(matrix: [f32; 6]) -> Rect {
+    let m = crate::Matrix::new(
+        f64::from(matrix[0]),
+        f64::from(matrix[1]),
+        f64::from(matrix[2]),
+        f64::from(matrix[3]),
+        f64::from(matrix[4]),
+        f64::from(matrix[5]),
+    );
+    let corners = [
+        m.apply_xy(0.0, 0.0),
+        m.apply_xy(1.0, 0.0),
+        m.apply_xy(1.0, 1.0),
+        m.apply_xy(0.0, 1.0),
+    ];
+    let mut left = i64::MAX;
+    let mut bottom = i64::MAX;
+    let mut right = i64::MIN;
+    let mut top = i64::MIN;
+    for (x, y) in corners {
+        let x = crate::to_micro(x);
+        let y = crate::to_micro(y);
+        left = left.min(x);
+        right = right.max(x);
+        bottom = bottom.min(y);
+        top = top.max(y);
+    }
+    Rect::new(left, bottom, right, top)
+}
+
+fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
+    let image_id = args[0].max(0.0).trunc() as u32;
+    let spec = vm
+        .image_spec(image_id)
+        .ok_or_else(|| format!("vm display list image {image_id} is not registered"))?;
+    let image = Arc::new(image_data_from_spec(spec)?);
+    let matrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
+    let bbox = image_bbox(matrix);
+    let fill = paint_color(vm, true);
+    let tint = image.image_mask.then_some(fill);
+    Ok(DrawOp::Image {
+        bbox,
+        image,
+        matrix,
+        tint,
+        ink: None,
+        intent: 0,
+        bpc: None,
+        alpha: fill[3],
+        blend: blend_mode(vm),
+    })
+}
+
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
-/// commands into a [`DisplayList`].  Path/paint ops, clip scopes and
-/// isolated/gray transparency groups are converted; text, images, shadings,
-/// patterns and soft masks are rejected with an error so callers keep the
-/// legacy path for those pages until the remaining output slices land.
+/// commands into a [`DisplayList`].  Path/paint ops, images, clip scopes and
+/// isolated/gray transparency groups are converted; text, shadings, patterns
+/// and soft masks are rejected with an error so callers keep the legacy path
+/// for those pages until the remaining output slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -552,6 +698,10 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     };
                     push_output_op(&mut frames, &mut list, op);
                 }
+                HostCommandOpcode::ShowImage => {
+                    let op = show_image_op(&vm, &args)?;
+                    push_output_op(&mut frames, &mut list, op);
+                }
                 HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => {
                     if !raw.is_empty() {
                         let ctm = context_matrix(&vm);
@@ -591,7 +741,6 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 }
                 HostCommandOpcode::ShowText
                 | HostCommandOpcode::ShowTextWide
-                | HostCommandOpcode::ShowImage
                 | HostCommandOpcode::ShowShading
                 | HostCommandOpcode::SetFillPattern
                 | HostCommandOpcode::SetStrokePattern
@@ -814,6 +963,58 @@ mod tests {
         assert!(!even_odd);
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], DrawOp::Path { .. }));
+    }
+
+    #[test]
+    fn display_list_from_vm_content_converts_showimage_with_alpha_mask() {
+        let mut vm = Vm::<()>::default();
+        vm.define_image(
+            7,
+            ImageSpec {
+                width: 2,
+                height: 1,
+                components: 3,
+                filter: ImageFilter::Raw,
+                data: vec![255, 0, 0, 0, 0, 255],
+                alpha: Some(crate::ps_vm::ImageAlphaMask {
+                    kind: ImageAlphaKind::Coverage {
+                        width: 2,
+                        height: 1,
+                        data: vec![128, 255],
+                    },
+                    matte: None,
+                }),
+            },
+        );
+        let program = compile_program(
+            &parse_ps_program("0.5 setfillalpha 1 0 0 1 10 20 concat 7 showimageid")
+                .expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Image {
+            bbox,
+            image,
+            matrix,
+            alpha,
+            ..
+        } = &list.ops[0]
+        else {
+            panic!("expected image op");
+        };
+        assert_eq!(
+            *bbox,
+            Rect::new(10_000_000, 20_000_000, 11_000_000, 21_000_000)
+        );
+        assert_eq!(*matrix, [1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        assert_eq!(image.color_space, ImageColorSpace::Rgb);
+        assert_eq!(image.filter, DisplayImageFilter::Raw);
+        let smask = image.smask.as_ref().expect("coverage smask");
+        assert_eq!(smask.width, 2);
+        assert_eq!(smask.data.as_slice(), &[128, 255]);
+        assert!((alpha - 0.5).abs() < 1e-6);
     }
 
     #[test]
