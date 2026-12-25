@@ -141,6 +141,7 @@ impl GlyphRecorder {
         vm: &Vm<()>,
         font_id: u32,
         code: u32,
+        linear: (f64, f64, f64, f64),
         paint: (f64, f64),
         state: &TextState,
         ctm: crate::Matrix,
@@ -155,22 +156,31 @@ impl GlyphRecorder {
         interp.ctm = ctm;
         interp.text_object = self.serial;
         interp.show_object = self.serial;
-        let (a, b, c, d) = (1.0, 0.0, 0.0, 1.0);
+        let (a, b, c, d) = linear;
         let text_matrix = crate::Matrix::new(a, b, c, d, paint.0, paint.1);
         interp.text_matrix = text_matrix;
         let trm = state.rendering_matrix(text_matrix, ctm);
-        let sx = trm.a.hypot(trm.b);
-        let sy = trm.c.hypot(trm.d);
-        let origin = ctm.apply_xy(paint.0, paint.1);
-        let origin_x = crate::to_micro(origin.0);
-        let origin_y = crate::to_micro(origin.1);
-        let width_micro = (width * sx * 1_000_000.0).abs().max(1.0) as i64;
-        let height_micro = (sy * 1_000_000.0).abs().max(1.0) as i64;
+        let corners = [
+            trm.apply_xy(0.0, -0.25),
+            trm.apply_xy(width, -0.25),
+            trm.apply_xy(width, 0.75),
+            trm.apply_xy(0.0, 0.75),
+        ];
+        let mut left = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        let mut bottom = f64::INFINITY;
+        let mut top = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            left = left.min(x);
+            right = right.max(x);
+            bottom = bottom.min(y);
+            top = top.max(y);
+        }
         let bbox = Rect::new(
-            origin_x,
-            origin_y - height_micro / 4,
-            origin_x + width_micro,
-            origin_y + height_micro * 3 / 4,
+            crate::to_micro(left).min(crate::to_micro(right)),
+            crate::to_micro(bottom).min(crate::to_micro(top)),
+            crate::to_micro(left).max(crate::to_micro(right)),
+            crate::to_micro(bottom).max(crate::to_micro(top)),
         );
         interp.record_glyph(GlyphInput {
             text: decode_vm_text(metrics.as_ref(), code),
@@ -1548,10 +1558,16 @@ pub fn layout_page_from_page_content(content: &PageContent) -> Result<LayoutPage
                 HostCommandOpcode::ShowText => {
                     let font_id = command.args[0].max(0.0).trunc() as u32;
                     let code = command.args[7].max(0.0).trunc() as u32;
+                    let linear = (
+                        f64::from(command.args[1]),
+                        f64::from(command.args[2]),
+                        f64::from(command.args[3]),
+                        f64::from(command.args[4]),
+                    );
                     let paint = (f64::from(command.args[5]), f64::from(command.args[6]));
                     let state = text_state(&vm);
                     let ctm = context_matrix(&vm);
-                    recorder.record(&mut interp, &vm, font_id, code, paint, &state, ctm);
+                    recorder.record(&mut interp, &vm, font_id, code, linear, paint, &state, ctm);
                 }
                 HostCommandOpcode::ShowTextWide => {
                     let font_id = command.args[0].max(0.0).trunc() as u32;
@@ -1582,7 +1598,16 @@ pub fn layout_page_from_page_content(content: &PageContent) -> Result<LayoutPage
                         e -= advance * a;
                         f -= advance * b;
                     }
-                    recorder.record(&mut interp, &vm, font_id, code, (e, f), &state, ctm);
+                    recorder.record(
+                        &mut interp,
+                        &vm,
+                        font_id,
+                        code,
+                        (a, b, c, d),
+                        (e, f),
+                        &state,
+                        ctm,
+                    );
                 }
                 _ => {}
             }

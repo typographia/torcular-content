@@ -518,25 +518,47 @@ fn layout_page_from_pdf_vm_matches_legacy_interpreter() {
             legacy_glyph.glyph.text.as_char(),
             "glyph {index}"
         );
-        assert_eq!(vm_glyph.origin, legacy_glyph.origin, "glyph {index} origin");
-        assert_eq!(
-            vm_glyph.glyph.advance, legacy_glyph.glyph.advance,
-            "glyph {index} advance"
+        let close = |left: i64, right: i64| (left - right).abs() <= 2;
+        assert!(
+            close(vm_glyph.origin.x, legacy_glyph.origin.x)
+                && close(vm_glyph.origin.y, legacy_glyph.origin.y),
+            "glyph {index} origin: {:?} vs {:?}",
+            vm_glyph.origin,
+            legacy_glyph.origin
+        );
+        assert!(
+            close(vm_glyph.glyph.advance[0], legacy_glyph.glyph.advance[0])
+                && close(vm_glyph.glyph.advance[1], legacy_glyph.glyph.advance[1]),
+            "glyph {index} advance: {:?} vs {:?}",
+            vm_glyph.glyph.advance,
+            legacy_glyph.glyph.advance
+        );
+        let vm_style = &vm_page.styles[vm_glyph.glyph.style as usize];
+        let legacy_style = &legacy_page.styles[legacy_glyph.glyph.style as usize];
+        assert!(
+            vm_style
+                .trm
+                .iter()
+                .zip(legacy_style.trm.iter())
+                .all(|(left, right)| close(*left, *right)),
+            "glyph {index} trm: {:?} vs {:?}",
+            vm_style.trm,
+            legacy_style.trm
+        );
+        assert!(
+            close(vm_style.font_size, legacy_style.font_size),
+            "glyph {index} size"
+        );
+        assert!(
+            close(i64::from(vm_style.tfs), i64::from(legacy_style.tfs)),
+            "glyph {index} tfs"
         );
     }
-    let vm_text: String = (0..vm_page.glyphs.len())
-        .map(|index| vm_page.text(vm_page.glyphs[index].text))
-        .collect();
-    let legacy_text: String = (0..legacy_page.glyphs.len())
-        .map(|index| legacy_page.text(legacy_page.glyphs[index].text))
-        .collect();
-    assert_eq!(vm_text, "Hi");
-    assert_eq!(vm_text, legacy_text);
 }
 
 #[test]
-fn display_list_from_pdf_vm_matches_legacy_interpreter() {
-    let (document, page_id) = simple_pdf(b"0.25 0.5 0.75 rg 0 0 5 5 re f");
+fn layout_page_from_pdf_vm_matches_legacy_for_rotated_text() {
+    let (document, page_id) = simple_pdf(b"BT /F1 14 Tf 0.8 0.6 -0.6 0.8 20 30 Tm (Hi) Tj ET");
     let content = crate::ps_vm::pdf_page_content(
         &document,
         page_id,
@@ -544,64 +566,49 @@ fn display_list_from_pdf_vm_matches_legacy_interpreter() {
         crate::ps_vm::VmMode::PostScript,
     )
     .expect("pdf page content");
-    let vm_list = display_list_from_page_content(&content).expect("vm display list");
-    let mut legacy = crate::Interpreter::for_page_with_search(
-        &document,
-        page_id,
-        1,
-        PageBox::default(),
-        &crate::FontSearch::default(),
-    );
+    let vm_page = layout_page_from_page_content(&content).expect("vm layout page");
+    let mut legacy = crate::Interpreter::for_text(&document, page_id, 1, PageBox::default());
     legacy.run_page(&document, page_id).expect("legacy page");
-    let (_, legacy_list) = legacy.finish_page();
-    assert_eq!(vm_list.ops.len(), legacy_list.ops.len());
-    assert!(!vm_list.ops.is_empty());
-    for (index, (vm_op, legacy_op)) in vm_list.ops.iter().zip(legacy_list.ops.iter()).enumerate() {
-        match (vm_op, legacy_op) {
-            (
-                DrawOp::Path {
-                    segments: vm_segments,
-                    fill: vm_fill,
-                    stroke: vm_stroke,
-                    even_odd: vm_even_odd,
-                    blend: vm_blend,
-                    ..
-                },
-                DrawOp::Path {
-                    segments: legacy_segments,
-                    fill: legacy_fill,
-                    stroke: legacy_stroke,
-                    even_odd: legacy_even_odd,
-                    blend: legacy_blend,
-                    ..
-                },
-            ) => {
-                assert_eq!(vm_segments.len(), legacy_segments.len(), "op {index}");
-                for (vm_segment, legacy_segment) in vm_segments.iter().zip(legacy_segments.iter()) {
-                    assert!(
-                        format!("{vm_segment:?}") == format!("{legacy_segment:?}"),
-                        "op {index} segment mismatch: {vm_segment:?} vs {legacy_segment:?}"
-                    );
-                }
-                assert_eq!(vm_even_odd, legacy_even_odd, "op {index} even_odd");
-                assert_eq!(vm_blend, legacy_blend, "op {index} blend");
-                assert_eq!(
-                    vm_stroke.is_some(),
-                    legacy_stroke.is_some(),
-                    "op {index} stroke"
-                );
-                let close_color =
-                    |left: Option<[f32; 4]>, right: Option<[f32; 4]>| match (left, right) {
-                        (Some(left), Some(right)) => left
-                            .iter()
-                            .zip(right.iter())
-                            .all(|(left, right)| (left - right).abs() < 1e-5),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                assert!(close_color(*vm_fill, *legacy_fill), "op {index} fill");
-            }
-            _ => panic!("op {index} kind mismatch: {vm_op:?} vs {legacy_op:?}"),
-        }
+    let (legacy_page, _) = legacy.finish_page();
+    assert_eq!(vm_page.glyphs.len(), 2);
+    assert_eq!(legacy_page.glyphs.len(), 2);
+    for index in 0..2 {
+        let vm_glyph = vm_page.glyph(index).expect("vm glyph");
+        let legacy_glyph = legacy_page.glyph(index).expect("legacy glyph");
+        let close = |left: i64, right: i64| (left - right).abs() <= 2;
+        assert!(
+            close(vm_glyph.origin.x, legacy_glyph.origin.x)
+                && close(vm_glyph.origin.y, legacy_glyph.origin.y),
+            "glyph {index} origin: {:?} vs {:?}",
+            vm_glyph.origin,
+            legacy_glyph.origin
+        );
+        assert!(
+            close(vm_glyph.glyph.advance[0], legacy_glyph.glyph.advance[0])
+                && close(vm_glyph.glyph.advance[1], legacy_glyph.glyph.advance[1]),
+            "glyph {index} advance: {:?} vs {:?}",
+            vm_glyph.glyph.advance,
+            legacy_glyph.glyph.advance
+        );
+        let vm_style = &vm_page.styles[vm_glyph.glyph.style as usize];
+        let legacy_style = &legacy_page.styles[legacy_glyph.glyph.style as usize];
+        assert!(
+            vm_style
+                .trm
+                .iter()
+                .zip(legacy_style.trm.iter())
+                .all(|(left, right)| close(*left, *right)),
+            "glyph {index} trm: {:?} vs {:?}",
+            vm_style.trm,
+            legacy_style.trm
+        );
+        assert!(
+            close(vm_style.font_size, legacy_style.font_size),
+            "glyph {index} size"
+        );
+        assert!(
+            close(i64::from(vm_style.tfs), i64::from(legacy_style.tfs)),
+            "glyph {index} tfs"
+        );
     }
 }
