@@ -612,3 +612,63 @@ fn layout_page_from_pdf_vm_matches_legacy_for_rotated_text() {
         );
     }
 }
+
+#[test]
+fn display_list_from_pdf_vm_matches_legacy_for_clipped_stroke_and_fill() {
+    let (document, page_id) = simple_pdf(
+        b"1 0 0 RG 2 w 1 J 1 j 4 M 0 0 m 20 5 l 10 20 l S 0 0 20 20 re W n 0.25 0.5 0.75 rg 5 5 10 10 re f",
+    );
+    let content = crate::ps_vm::pdf_page_content(
+        &document,
+        page_id,
+        crate::ps_vm::ContextRegisters::default(),
+        crate::ps_vm::VmMode::PostScript,
+    )
+    .expect("pdf page content");
+    let vm_list = display_list_from_page_content(&content).expect("vm display list");
+    let mut legacy = crate::Interpreter::for_page_with_search(
+        &document,
+        page_id,
+        1,
+        PageBox::default(),
+        &crate::FontSearch::default(),
+    );
+    legacy.run_page(&document, page_id).expect("legacy page");
+    let (_, legacy_list) = legacy.finish_page();
+    assert_eq!(vm_list.ops.len(), legacy_list.ops.len());
+    assert_eq!(
+        format!("{:?}", vm_list.ops[0]),
+        format!("{:?}", legacy_list.ops[0]),
+        "stroke path differs"
+    );
+    match (&vm_list.ops[1], &legacy_list.ops[1]) {
+        (
+            DrawOp::Clip {
+                bbox: vm_bbox,
+                segments: vm_segments,
+                even_odd: vm_even_odd,
+                stroke: vm_stroke,
+                ops: vm_children,
+            },
+            DrawOp::Clip {
+                bbox: legacy_bbox,
+                segments: legacy_segments,
+                even_odd: legacy_even_odd,
+                stroke: legacy_stroke,
+                ops: legacy_children,
+            },
+        ) => {
+            assert_eq!(vm_bbox, legacy_bbox);
+            assert_eq!(vm_even_odd, legacy_even_odd);
+            assert_eq!(vm_stroke, legacy_stroke);
+            assert!(!vm_segments.is_empty());
+            assert_eq!(legacy_segments.len(), 0);
+            assert_eq!(
+                format!("{vm_children:?}"),
+                format!("{legacy_children:?}"),
+                "clipped fill differs"
+            );
+        }
+        other => panic!("expected clip ops, got {other:?}"),
+    }
+}
