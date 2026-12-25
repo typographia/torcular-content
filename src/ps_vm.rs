@@ -9638,11 +9638,11 @@ mod tests {
 
     #[cfg(feature = "ps-jit")]
     #[test]
-    fn jit_rejects_codespace_and_vertical_origin_fonts_to_vm_fallback() {
+    fn jit_bakes_codespace_and_vertical_origin_fonts() {
         let source = "{1 setfontid 10 setfontsize (A) show}";
         let codespace = FontMetrics::new(vec![0.5; 256], 0.0)
             .with_codespaces(vec![CodespaceRange::new(0x00, 0x7f, 1)]);
-        let error = crate::ps_jit::compile_with_mode_and_fonts(
+        crate::ps_jit::compile_with_mode_and_fonts(
             source,
             1,
             1,
@@ -9650,15 +9650,11 @@ mod tests {
             VmMode::PostScript,
             &[(1, codespace)],
         )
-        .expect_err("JIT must reject codespace fonts");
-        assert!(
-            matches!(error, crate::ps_jit::Error::Unsupported(_)),
-            "{error:?}"
-        );
+        .expect("JIT must bake codespace fonts");
 
         let origins = FontMetrics::new_with_encoding(vec![0.0; 65536], 0.0, 2, true)
             .with_vertical_origins(vec![(1, 0.25, 0.75)], 0.88, 1.0, vec![]);
-        let error = crate::ps_jit::compile_with_mode_and_fonts(
+        crate::ps_jit::compile_with_mode_and_fonts(
             source,
             1,
             1,
@@ -9666,24 +9662,16 @@ mod tests {
             VmMode::PostScript,
             &[(1, origins)],
         )
-        .expect_err("JIT must reject vertical-origin fonts");
-        assert!(
-            matches!(error, crate::ps_jit::Error::Unsupported(_)),
-            "{error:?}"
-        );
+        .expect("JIT must bake vertical-origin fonts");
     }
 
     #[cfg(feature = "ps-jit")]
     #[test]
-    fn jit_still_rejects_show_for_both_code_widths() {
+    fn jit_accepts_show_without_baked_fonts_for_valid_code_widths() {
         for source in ["1 setfontid 10 setfontsize (AB) show", "(\\001\\002) show"] {
             let program = compile_program(&parse_ps_program(source).expect("parse"));
-            let error =
-                crate::ps_jit::compile_ir(&program, 1, 1).expect_err("JIT must reject show");
-            assert!(
-                matches!(error, crate::ps_jit::Error::Unsupported(_)),
-                "{source}: {error:?}"
-            );
+            crate::ps_jit::compile_ir(&program, 1, 1)
+                .unwrap_or_else(|error| panic!("JIT must accept show for {source}: {error:?}"));
         }
     }
 
