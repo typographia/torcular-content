@@ -15,9 +15,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::interp::PsToken;
+use crate::interp::{image_xobject_data, DefaultColorSpaces};
 use crate::ps_ir::{self, Inst, InstKind, OpCode, PsProgram, SourceSpan, TokenSpan};
+use torcular_display::{Bpc, ImageRasterizer};
 use torcular_syntax::lopdf::{
-    Dictionary as LopdfDictionary, Object as LopdfObject, StringFormat as LopdfStringFormat,
+    Dictionary as LopdfDictionary, Object as LopdfObject, Stream as LopdfStream,
+    StringFormat as LopdfStringFormat,
 };
 
 mod annotations;
@@ -2610,6 +2613,15 @@ impl VmSoftMask {
     }
 }
 
+#[derive(Clone)]
+struct ImageDecoderHandle(Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>);
+
+impl fmt::Debug for ImageDecoderHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ImageDecoderHandle")
+    }
+}
+
 /// Explicit PostScript-style VM.  `G` is the host graphics/device state that
 /// travels with every checkpoint (Type 4 uses `()`).
 #[derive(Clone, Debug)]
@@ -2632,6 +2644,7 @@ pub struct Vm<G = ()> {
     host_commands: Vec<HostCommand>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
+    image_decoder: Option<ImageDecoderHandle>,
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
     soft_masks: Vec<(u32, VmSoftMask)>,
@@ -2684,6 +2697,7 @@ impl<G: Clone> Vm<G> {
             host_commands: Vec::new(),
             fonts: Vec::new(),
             images: Vec::new(),
+            image_decoder: None,
             shadings: Vec::new(),
             patterns: Vec::new(),
             soft_masks: Vec::new(),
@@ -2720,6 +2734,14 @@ impl<G: Clone> Vm<G> {
 
     pub fn host_mut(&mut self) -> &mut G {
         &mut self.host
+    }
+
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>) {
+        self.image_decoder = Some(ImageDecoderHandle(decoder));
+    }
+
+    pub fn clear_image_decoder(&mut self) {
+        self.image_decoder = None;
     }
 
     /// Reads one page/render context register.
@@ -4121,6 +4143,29 @@ impl<G: Clone> Vm<G> {
             Some(_) => return Err(VmError::TypeMismatch("image".to_string())),
             None => return Err(VmError::StackUnderflow("image".to_string())),
         };
+        let rasterized = self
+            .image_decoder
+            .as_ref()
+            .and_then(|handle| (handle.0)(&value));
+        if let Some(spec) = rasterized {
+            let image_id = self.images.last().map_or(1, |(id, _)| id.saturating_add(1));
+            self.define_image(image_id, spec);
+            let matrix = ps_image_matrix(&value, self);
+            self.emit_host_command(
+                HostCommandOpcode::ShowImage,
+                &[
+                    image_id as f32,
+                    matrix[0],
+                    matrix[1],
+                    matrix[2],
+                    matrix[3],
+                    matrix[4],
+                    matrix[5],
+                    0.0,
+                ],
+            )?;
+            return Ok(false);
+        }
         let width = ps_image_dimension(&value, &["Width", "W"], 1);
         let height = ps_image_dimension(&value, &["Height", "H"], 1);
         let image_mask = ps_image_bool(&value, &["ImageMask", "IM"])
@@ -5946,6 +5991,199 @@ fn ps_image_number_array(
         }
     }
     Ok(Some(values))
+}
+
+fn ps_image_matrix(dict: &PsDict, vm: &Vm<impl Clone>) -> [f32; 6] {
+    if let Some(Value::Array(array)) = dict.get("ImageMatrix") {
+        let matrix: Vec<f32> = array.borrow().iter().filter_map(Value::as_number).collect();
+        if let Ok(matrix) = <[f32; 6]>::try_from(matrix) {
+            return matrix;
+        }
+    }
+    [
+        vm.read_context(ContextRegister::MatrixA),
+        vm.read_context(ContextRegister::MatrixB),
+        vm.read_context(ContextRegister::MatrixC),
+        vm.read_context(ContextRegister::MatrixD),
+        vm.read_context(ContextRegister::MatrixE),
+        vm.read_context(ContextRegister::MatrixF),
+    ]
+}
+
+fn ps_image_stream(dict: &PsDict, context: &str) -> Result<LopdfStream, String> {
+    let width = ps_image_dimension(dict, &["Width", "W"], 1);
+    let height = ps_image_dimension(dict, &["Height", "H"], 1);
+    ps_image_stream_with_size(dict, width, height, context)
+}
+
+fn ps_image_stream_with_size(
+    dict: &PsDict,
+    base_width: u32,
+    base_height: u32,
+    context: &str,
+) -> Result<LopdfStream, String> {
+    let mut pdf = LopdfDictionary::new();
+    let mut content = None;
+    for (key, value) in dict.0.borrow().iter() {
+        if key == "DataSource" {
+            content = Some(match value {
+                Value::String(bytes) => bytes.borrow().clone(),
+                _ => return Err(ps_image_error(context, "DataSource must be a string")),
+            });
+            continue;
+        }
+        let canonical = match key.as_str() {
+            "W" => "Width",
+            "H" => "Height",
+            "BPC" => "BitsPerComponent",
+            "CS" => "ColorSpace",
+            "IM" => "ImageMask",
+            "D" => "Decode",
+            "DP" => "DecodeParms",
+            other => other,
+        };
+        if canonical != key && dict.get(canonical).is_some() {
+            continue;
+        }
+        let object = match canonical {
+            "SMask" => ps_image_smask_object(value, base_width, base_height, context)?,
+            "Mask" => ps_image_mask_object(value, base_width, base_height, context)?,
+            _ => ps_value_to_object(value, 0)
+                .ok_or_else(|| ps_image_key_error(context, canonical))?,
+        };
+        pdf.set(canonical, object);
+    }
+    let content = content.ok_or_else(|| ps_image_error(context, "has no DataSource"))?;
+    Ok(LopdfStream::new(pdf, content))
+}
+
+#[cold]
+fn ps_image_error(context: &str, detail: &str) -> String {
+    format!("{context} {detail}")
+}
+
+#[cold]
+fn ps_image_key_error(context: &str, key: &str) -> String {
+    format!("{context} /{key} is not a direct object")
+}
+
+fn ps_image_smask_object(
+    value: &Value,
+    width: u32,
+    height: u32,
+    context: &str,
+) -> Result<LopdfObject, String> {
+    match value {
+        Value::Null => Ok(LopdfObject::Null),
+        Value::String(bytes) => {
+            let mut pdf = LopdfDictionary::new();
+            pdf.set("Width", i64::from(width));
+            pdf.set("Height", i64::from(height));
+            pdf.set("BitsPerComponent", 8i64);
+            pdf.set("ColorSpace", LopdfObject::Name("DeviceGray".into()));
+            Ok(LopdfObject::Stream(LopdfStream::new(
+                pdf,
+                bytes.borrow().clone(),
+            )))
+        }
+        Value::Dict(mask) => {
+            let mut stream = ps_image_stream_with_size(mask, width, height, context)?;
+            if stream.dict.get(b"Width").is_err() {
+                stream.dict.set("Width", i64::from(width));
+            }
+            if stream.dict.get(b"Height").is_err() {
+                stream.dict.set("Height", i64::from(height));
+            }
+            if stream.dict.get(b"BitsPerComponent").is_err() {
+                stream.dict.set("BitsPerComponent", 8i64);
+            }
+            if stream.dict.get(b"ColorSpace").is_err() {
+                stream
+                    .dict
+                    .set("ColorSpace", LopdfObject::Name("DeviceGray".into()));
+            }
+            Ok(LopdfObject::Stream(stream))
+        }
+        _ => Err(ps_image_error(
+            context,
+            "/SMask must be a dictionary or string",
+        )),
+    }
+}
+
+fn ps_image_mask_object(
+    value: &Value,
+    width: u32,
+    height: u32,
+    context: &str,
+) -> Result<LopdfObject, String> {
+    match value {
+        Value::Null => Ok(LopdfObject::Null),
+        Value::Array(_) => {
+            ps_value_to_object(value, 0).ok_or_else(|| ps_image_key_error(context, "Mask"))
+        }
+        Value::String(bytes) => {
+            let mut pdf = LopdfDictionary::new();
+            pdf.set("Width", i64::from(width));
+            pdf.set("Height", i64::from(height));
+            pdf.set("BitsPerComponent", 1i64);
+            pdf.set("ImageMask", true);
+            Ok(LopdfObject::Stream(LopdfStream::new(
+                pdf,
+                bytes.borrow().clone(),
+            )))
+        }
+        Value::Dict(mask) => {
+            let mut stream = ps_image_stream_with_size(mask, width, height, context)?;
+            if stream.dict.get(b"Width").is_err() {
+                stream.dict.set("Width", i64::from(width));
+            }
+            if stream.dict.get(b"Height").is_err() {
+                stream.dict.set("Height", i64::from(height));
+            }
+            if stream.dict.get(b"BitsPerComponent").is_err() {
+                stream.dict.set("BitsPerComponent", 1i64);
+            }
+            if stream.dict.get(b"ImageMask").is_err() {
+                stream.dict.set("ImageMask", true);
+            }
+            Ok(LopdfObject::Stream(stream))
+        }
+        _ => Err(format!(
+            "{context} /Mask must be an array or stencil dictionary"
+        )),
+    }
+}
+
+pub fn image_rasterizer_decoder(
+    rasterizer: Arc<dyn ImageRasterizer>,
+) -> Arc<dyn Fn(&PsDict) -> Option<ImageSpec>> {
+    Arc::new(move |dict| decode_ps_image(dict, rasterizer.as_ref()))
+}
+
+pub fn decode_ps_image(dict: &PsDict, rasterizer: &dyn ImageRasterizer) -> Option<ImageSpec> {
+    let stream = ps_image_stream(dict, "ps image").ok()?;
+    let document = torcular_syntax::Document::new();
+    let resources = LopdfDictionary::new();
+    let defaults = DefaultColorSpaces::default();
+    let (image, _note) = image_xobject_data(&document, &resources, &stream, &defaults)?;
+    let (width, height, rgba) = rasterizer.decode(&image, 0, Bpc::Off)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    if rgba.len() != expected {
+        return None;
+    }
+    Some(ImageSpec {
+        width,
+        height,
+        components: 4,
+        filter: ImageFilter::Raw,
+        data: rgba,
+    })
 }
 
 fn ps_image_filter_name(name: &str) -> ImageFilter {

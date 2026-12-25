@@ -1030,6 +1030,36 @@ fn ps_image_dictionary_smask_masks_and_matte_reduce_to_rgba() {
 }
 
 #[test]
+fn ps_image_dictionary_uses_rasterizer_for_codec_masked_non_device_images() {
+    let source = "<< /Width 2 /Height 2 /BitsPerComponent 8 \
+        /ColorSpace [/Indexed /DeviceRGB 1 <000000FFFFFF>] /Filter /DCTDecode \
+        /DataSource <FFD8FFD9> \
+        /SMask << /Width 1 /Height 1 /DataSource <80> >> >> image";
+    let rgba: Vec<u8> = (1..=16).collect();
+    let mut vm = Vm::<()>::default();
+    vm.set_image_decoder(crate::ps_vm::image_rasterizer_decoder(Arc::new(
+        FakeRasterizer {
+            result: Some((2, 2, rgba.clone())),
+        },
+    )));
+    let tokens = parse_ps_program(source).expect("parse masked codec image");
+    vm.push_program(&tokens);
+    assert_eq!(
+        vm.run().expect("rasterized ps image"),
+        RunOutcome::Completed
+    );
+    let spec = vm.image_spec(1).expect("image 1");
+    assert_eq!((spec.width, spec.height, spec.components), (2, 2, 4));
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(spec.data, rgba);
+    assert_eq!(vm.host_commands()[0].opcode_name(), Some("show_image"));
+
+    let mut plain = Vm::<()>::default();
+    plain.push_program(&tokens);
+    assert!(plain.run().is_err(), "no rasterizer keeps the codec gap");
+}
+
+#[test]
 fn ps_image_dictionary_mat_and_codec_limits_reject_clearly() {
     let cmyk_matte = ps_image_spec(
         "<< /Width 1 /Height 1 /ColorSpace /DeviceCMYK /DataSource <00000000> \
