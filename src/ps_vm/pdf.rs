@@ -1672,7 +1672,8 @@ fn capture_tiling_pattern(
                     | HostCommandOpcode::SetFillPattern
                     | HostCommandOpcode::SetStrokePattern
                     | HostCommandOpcode::SetSoftMask
-                    | HostCommandOpcode::ClearSoftMask => Some(false),
+                    | HostCommandOpcode::ClearSoftMask
+                    | HostCommandOpcode::SetTextMatrix => Some(false),
                     HostCommandOpcode::Fill
                     | HostCommandOpcode::Eofill
                     | HostCommandOpcode::Stroke
@@ -1687,7 +1688,6 @@ fn capture_tiling_pattern(
                     HostCommandOpcode::BeginText
                     | HostCommandOpcode::EndText
                     | HostCommandOpcode::SetFont
-                    | HostCommandOpcode::SetTextMatrix
                     | HostCommandOpcode::Concat
                     | HostCommandOpcode::SetFillColorSpace
                     | HostCommandOpcode::SetStrokeColorSpace
@@ -1889,7 +1889,8 @@ impl LowerState {
                         | HostCommandOpcode::SetFillPattern
                         | HostCommandOpcode::SetStrokePattern
                         | HostCommandOpcode::SetSoftMask
-                        | HostCommandOpcode::ClearSoftMask => Some(false),
+                        | HostCommandOpcode::ClearSoftMask
+                        | HostCommandOpcode::SetTextMatrix => Some(false),
                         HostCommandOpcode::Fill
                         | HostCommandOpcode::Eofill
                         | HostCommandOpcode::Stroke
@@ -1904,7 +1905,6 @@ impl LowerState {
                         HostCommandOpcode::BeginText
                         | HostCommandOpcode::EndText
                         | HostCommandOpcode::SetFont
-                        | HostCommandOpcode::SetTextMatrix
                         | HostCommandOpcode::Concat
                         | HostCommandOpcode::SetFillColorSpace
                         | HostCommandOpcode::SetStrokeColorSpace
