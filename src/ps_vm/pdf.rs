@@ -31,9 +31,10 @@ use torcular_syntax::{Document, ObjectId};
 use super::pdf_resources::build_page_resources;
 use super::pdf_resources::{
     build_page_resources_with_annotations, inline_image_spec, merged_page_resources,
-    rasterizer_inline_image, resolve_inline_color_space, ExtGState, PdfAnnotationAppearance,
-    PdfColorSpace, PdfForm, PdfPatternResource, PdfResourceProvider, PdfShadingResource,
-    PdfSoftMaskSource, PdfTilingPattern, PdfType3Font, ResourceMaps,
+    page_transparency_group, rasterizer_inline_image, resolve_inline_color_space, ExtGState,
+    PdfAnnotationAppearance, PdfColorSpace, PdfForm, PdfFormGroup, PdfPatternResource,
+    PdfResourceProvider, PdfShadingResource, PdfSoftMaskSource, PdfTilingPattern, PdfType3Font,
+    ResourceMaps,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{

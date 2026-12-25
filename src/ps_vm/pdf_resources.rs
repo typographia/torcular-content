@@ -931,6 +931,38 @@ pub(crate) fn form_group(document: &Document, dict: &Dictionary) -> Option<PdfFo
     })
 }
 
+pub(crate) fn page_transparency_group(
+    document: &Document,
+    page_id: ObjectId,
+) -> Option<PdfFormGroup> {
+    let page = document.get_dictionary(page_id).ok()?;
+    let group = page.get_deref(b"Group", document).ok()?;
+    let group = group.as_dict().ok()?;
+    if group.get_deref(b"S", document).ok()?.as_name().ok()? != b"Transparency" {
+        return None;
+    }
+    let resources = merged_page_resources(document, page_id);
+    let mut defaults = DefaultColorSpaces::default();
+    parse_default_color_spaces(document, &resources, &mut defaults);
+    let space = group.get_deref(b"CS", document).ok()?;
+    let components = crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
+        .map(|space| space.components())?;
+    if !matches!(components, 1 | 4) {
+        return None;
+    }
+    let knockout = group
+        .get_deref(b"K", document)
+        .ok()
+        .and_then(|value| value.as_bool().ok())
+        .unwrap_or(false);
+    Some(PdfFormGroup {
+        isolated: true,
+        knockout,
+        gray: components == 1,
+        cmyk: components == 4,
+    })
+}
+
 /// A PDF Form XObject ready for inlining by the lowering.
 #[derive(Clone, Debug)]
 pub struct PdfForm {

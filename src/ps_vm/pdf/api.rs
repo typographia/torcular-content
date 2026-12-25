@@ -64,7 +64,7 @@ pub(crate) fn lower_full_with_ctm<P>(
 where
     P: PdfResourceProvider + ?Sized,
 {
-    lower_full_with_ctm_and_annotations(data, provider, next_image_id, inline, ctm, None, &[])
+    lower_full_with_ctm_and_annotations(data, provider, next_image_id, inline, ctm, None, None, &[])
 }
 
 const ANNOTATION_DEFAULT_STATE: &str = "0 setfillgray\n0 setstrokegray\n1 setlinewidth\n0 setlinecap\n0 setlinejoin\n10 setmiterlimit\n[] 0 setdash\n0 setflat\nfalse setoverprint\nfalse setstrokeadjust\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n0 settextrendermode\n0 setcharspacing\n0 setwordspacing\n100 sethorizontalscale\n1 0 0 1 0 0 settextmatrix\n0 setfontsize\n0 setfontid\n";
@@ -98,13 +98,29 @@ pub(crate) fn lower_full_with_ctm_and_annotations<P>(
     inline: Option<&InlineRaster<'_, '_>>,
     ctm: Matrix,
     page_maps: Option<&ResourceMaps>,
+    page_group: Option<&PdfFormGroup>,
     annotations: &[PdfAnnotationAppearance],
 ) -> Result<LowerOutput, String>
 where
     P: PdfResourceProvider + ?Sized,
 {
+    let gray_group = match page_group {
+        Some(group) if group.knockout => {
+            return Err("knockout page transparency groups are not supported".to_string())
+        }
+        Some(group) if group.cmyk => {
+            return Err("DeviceCMYK page transparency groups are not supported".to_string())
+        }
+        Some(group) if group.gray => true,
+        _ => false,
+    };
     let mut state = LowerState::new_for_page(ctm, next_image_id);
     let mut out = String::new();
+    if gray_group {
+        write_numbers(&mut out, &[3.0]);
+        out.push_str("begingroup\n");
+        out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
+    }
     let wrap_page = !annotations.is_empty();
     if wrap_page {
         state.push_gstate(&mut out, true);
@@ -112,6 +128,9 @@ where
     let result = lower_operations(data, provider, page_maps, &mut state, &mut out, inline);
     if wrap_page {
         state.end_isolated_gstate(&mut out);
+    }
+    if gray_group {
+        out.push_str("endgroup\n");
     }
     result?;
     if wrap_page {
@@ -272,6 +291,7 @@ fn build_pdf_page_content(
         f64::from(context.read(crate::ps_vm::ContextRegister::MatrixE)),
         f64::from(context.read(crate::ps_vm::ContextRegister::MatrixF)),
     );
+    let page_group = page_transparency_group(document, page_id);
     let lowered = lower_full_with_ctm_and_annotations(
         &content,
         &resources,
@@ -279,6 +299,7 @@ fn build_pdf_page_content(
         inline_scope.as_ref(),
         initial_matrix,
         Some(&resources),
+        page_group.as_ref(),
         &annotations,
     )?;
     images.extend(lowered.images);
