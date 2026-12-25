@@ -661,7 +661,7 @@ fn display_list_from_pdf_vm_matches_legacy_for_clipped_stroke_and_fill() {
             assert_eq!(vm_bbox, legacy_bbox);
             assert_eq!(vm_even_odd, legacy_even_odd);
             assert_eq!(vm_stroke, legacy_stroke);
-            assert!(!vm_segments.is_empty());
+            assert_eq!(vm_segments.len(), 0);
             assert_eq!(legacy_segments.len(), 0);
             assert_eq!(
                 format!("{vm_children:?}"),

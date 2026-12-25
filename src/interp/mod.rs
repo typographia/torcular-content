@@ -1076,6 +1076,7 @@ mod resources;
 mod run;
 mod text;
 mod util;
+pub(crate) use util::simplify_clip_segments;
 
 pub use api::*;
 pub use appearance::*;

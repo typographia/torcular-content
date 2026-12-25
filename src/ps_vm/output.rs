@@ -1445,15 +1445,18 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => {
                     if !raw.is_empty() {
                         let ctm = context_matrix(&vm);
+                        let even_odd = opcode == HostCommandOpcode::Eoclip;
                         let segments = transform_segments(&raw, ctm);
                         raw.clear();
                         let bbox = segment_bbox(&segments);
+                        let segments =
+                            crate::interp::simplify_clip_segments(segments, bbox, even_odd);
                         frames.push(OutputFrame {
                             group: None,
                             clip: Some(ClipFrame {
                                 bbox,
                                 segments: segments.into(),
-                                even_odd: opcode == HostCommandOpcode::Eoclip,
+                                even_odd,
                             }),
                             ops: Vec::new(),
                         });
