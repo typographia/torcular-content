@@ -13,7 +13,8 @@ use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
 use super::{
     ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, ImageAlphaKind, ImageFilter,
-    ImageSpec, PageContent, StepOutcome, Vm, VmShading, VmShadingKind,
+    ImageSpec, PageContent, StepOutcome, Vm, VmShading, VmShadingKind, VmSoftMask, VmTileCommand,
+    VmTileStyle,
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
@@ -392,6 +393,253 @@ fn display_list_unsupported(opcode: HostCommandOpcode) -> String {
     format!("vm display list output does not support {opcode:?} yet")
 }
 
+fn tile_paint_color(style: &VmTileStyle, fill: bool) -> [f32; 4] {
+    let alpha = if fill {
+        if style.fill_alpha > 0.0 {
+            style.fill_alpha.min(1.0)
+        } else {
+            1.0
+        }
+    } else if style.stroke_alpha > 0.0 {
+        style.stroke_alpha.min(1.0)
+    } else {
+        1.0
+    };
+    let entry = if fill { &style.fill } else { &style.stroke };
+    let space = entry[3] as i32;
+    let (red, green, blue) = if space == 4 {
+        let cyan = entry[4].clamp(0.0, 1.0);
+        let magenta = entry[5].clamp(0.0, 1.0);
+        let yellow = entry[6].clamp(0.0, 1.0);
+        let black = entry[7].clamp(0.0, 1.0);
+        (
+            1.0 - (cyan + black).min(1.0),
+            1.0 - (magenta + black).min(1.0),
+            1.0 - (yellow + black).min(1.0),
+        )
+    } else {
+        (
+            entry[0].clamp(0.0, 1.0),
+            entry[1].clamp(0.0, 1.0),
+            entry[2].clamp(0.0, 1.0),
+        )
+    };
+    [red, green, blue, alpha]
+}
+
+fn tile_stroke_style(style: &VmTileStyle) -> Option<Arc<StrokeStyle>> {
+    let cap = match style.line_cap.round() as i32 {
+        1 => StrokeCap::Round,
+        2 => StrokeCap::Square,
+        _ => StrokeCap::Butt,
+    };
+    let join = match style.line_join.round() as i32 {
+        1 => StrokeJoin::Round,
+        2 => StrokeJoin::Bevel,
+        _ => StrokeJoin::Miter,
+    };
+    let count = usize::from(style.dash_count).min(8);
+    let dash = style.dash[..count]
+        .iter()
+        .map(|value| value.max(0.0))
+        .collect();
+    Some(Arc::new(StrokeStyle {
+        cap,
+        join,
+        miter_limit: if style.miter_limit > 0.0 {
+            style.miter_limit
+        } else {
+            10.0
+        },
+        dash,
+        dash_offset: style.dash_phase,
+        residual: None,
+    }))
+}
+
+fn tile_blend_mode(value: f32) -> BlendMode {
+    match value.round() as i32 {
+        1 => BlendMode::Multiply,
+        2 => BlendMode::Screen,
+        3 => BlendMode::Overlay,
+        4 => BlendMode::Darken,
+        5 => BlendMode::Lighten,
+        6 => BlendMode::ColorDodge,
+        7 => BlendMode::ColorBurn,
+        8 => BlendMode::HardLight,
+        9 => BlendMode::SoftLight,
+        10 => BlendMode::Difference,
+        11 => BlendMode::Exclusion,
+        12 => BlendMode::Hue,
+        13 => BlendMode::Saturation,
+        14 => BlendMode::Color,
+        15 => BlendMode::Luminosity,
+        _ => BlendMode::Normal,
+    }
+}
+
+fn tile_matrix(ctm: [f32; 6]) -> crate::Matrix {
+    crate::Matrix::new(
+        f64::from(ctm[0]),
+        f64::from(ctm[1]),
+        f64::from(ctm[2]),
+        f64::from(ctm[3]),
+        f64::from(ctm[4]),
+        f64::from(ctm[5]),
+    )
+}
+
+#[cold]
+fn nested_cell_op_unsupported(opcode: HostCommandOpcode) -> String {
+    format!("vm nested output does not support {opcode:?}")
+}
+
+#[cold]
+fn nested_image_missing(image_id: u32) -> String {
+    format!("vm nested output image {image_id} is not registered")
+}
+
+fn convert_cell_commands(commands: &[VmTileCommand], vm: &Vm<()>) -> Result<DisplayList, String> {
+    let mut list = DisplayList::default();
+    let mut raw: Vec<RawSegment> = Vec::new();
+    for command in commands {
+        let Some(opcode) = HostCommandOpcode::from_u16(command.opcode) else {
+            continue;
+        };
+        let args = &command.args;
+        match opcode {
+            HostCommandOpcode::MoveTo => {
+                raw.push(RawSegment::Move(f64::from(args[0]), f64::from(args[1])))
+            }
+            HostCommandOpcode::LineTo => {
+                raw.push(RawSegment::Line(f64::from(args[0]), f64::from(args[1])))
+            }
+            HostCommandOpcode::CurveTo => raw.push(RawSegment::Cubic(
+                f64::from(args[0]),
+                f64::from(args[1]),
+                f64::from(args[2]),
+                f64::from(args[3]),
+                f64::from(args[4]),
+                f64::from(args[5]),
+            )),
+            HostCommandOpcode::ClosePath => raw.push(RawSegment::Close),
+            HostCommandOpcode::Rect => {
+                let (x, y, w, h) = (
+                    f64::from(args[0]),
+                    f64::from(args[1]),
+                    f64::from(args[2]),
+                    f64::from(args[3]),
+                );
+                raw.push(RawSegment::Move(x, y));
+                raw.push(RawSegment::Line(x + w, y));
+                raw.push(RawSegment::Line(x + w, y + h));
+                raw.push(RawSegment::Line(x, y + h));
+                raw.push(RawSegment::Close);
+            }
+            HostCommandOpcode::NewPath => raw.clear(),
+            HostCommandOpcode::Fill
+            | HostCommandOpcode::Eofill
+            | HostCommandOpcode::Stroke
+            | HostCommandOpcode::FillStroke
+            | HostCommandOpcode::EofillStroke => {
+                let Some(style) = &command.style else {
+                    return Err(format!("vm nested output {opcode:?} has no style snapshot"));
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let segments = transform_segments(&raw, tile_matrix(style.ctm));
+                raw.clear();
+                let fill = matches!(
+                    opcode,
+                    HostCommandOpcode::Fill
+                        | HostCommandOpcode::Eofill
+                        | HostCommandOpcode::FillStroke
+                        | HostCommandOpcode::EofillStroke
+                );
+                let stroke = matches!(
+                    opcode,
+                    HostCommandOpcode::Stroke
+                        | HostCommandOpcode::FillStroke
+                        | HostCommandOpcode::EofillStroke
+                );
+                let even_odd = matches!(
+                    opcode,
+                    HostCommandOpcode::Eofill | HostCommandOpcode::EofillStroke
+                );
+                let bbox = segment_bbox(&segments);
+                list.push(DrawOp::Path {
+                    segments,
+                    bbox,
+                    fill: fill.then(|| tile_paint_color(style, true)),
+                    stroke: stroke.then(|| Box::new(tile_paint_color(style, false))),
+                    width: if style.line_width > 0.0 {
+                        style.line_width
+                    } else {
+                        1.0
+                    },
+                    stroke_style: stroke.then(|| tile_stroke_style(style)).flatten(),
+                    even_odd,
+                    glyph: None,
+                    rect_aa: false,
+                    blend: tile_blend_mode(style.blend_mode),
+                });
+            }
+            HostCommandOpcode::ShowImage => {
+                let Some(style) = &command.style else {
+                    return Err("vm nested output ShowImage has no style snapshot".to_string());
+                };
+                let image_id = args[0].max(0.0).trunc() as u32;
+                let spec = vm
+                    .image_spec(image_id)
+                    .ok_or_else(|| nested_image_missing(image_id))?;
+                let image = Arc::new(image_data_from_spec(spec)?);
+                let matrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
+                let bbox = image_bbox(matrix);
+                let fill = tile_paint_color(style, true);
+                let tint = image.image_mask.then_some(fill);
+                list.push(DrawOp::Image {
+                    bbox,
+                    image,
+                    matrix,
+                    tint,
+                    ink: None,
+                    intent: 0,
+                    bpc: None,
+                    alpha: fill[3],
+                    blend: tile_blend_mode(style.blend_mode),
+                });
+            }
+            _ => return Err(nested_cell_op_unsupported(opcode)),
+        }
+    }
+    Ok(list)
+}
+
+fn soft_mask_op(
+    vm: &Vm<()>,
+    mask: &VmSoftMask,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+    mask_id: u32,
+    ops: Vec<DrawOp>,
+) -> Result<DrawOp, String> {
+    let mask_list = if let Some((_, existing)) = cache.iter().find(|(id, _)| *id == mask_id) {
+        Arc::clone(existing)
+    } else {
+        let converted = Arc::new(convert_cell_commands(&mask.commands, vm)?);
+        cache.push((mask_id, Arc::clone(&converted)));
+        converted
+    };
+    Ok(DrawOp::SoftMask {
+        mask: mask_list,
+        luminance: mask.luminosity,
+        blend: BlendMode::Normal,
+        transfer: mask.transfer.map(Arc::new),
+        backdrop: mask.backdrop,
+        ops,
+    })
+}
+
 struct GroupFrame {
     alpha: f32,
     blend: BlendMode,
@@ -417,6 +665,26 @@ fn push_output_op(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, op: Dra
     } else {
         list.push(op);
     }
+}
+
+fn push_mark_op(
+    frames: &mut Vec<OutputFrame>,
+    list: &mut DisplayList,
+    op: DrawOp,
+    vm: &Vm<()>,
+    active_soft_mask: Option<u32>,
+    cache: &mut Vec<(u32, Arc<DisplayList>)>,
+) -> Result<(), String> {
+    let op = if let Some(mask_id) = active_soft_mask {
+        let mask = vm
+            .soft_mask_spec(mask_id)
+            .ok_or_else(|| format!("vm display list soft mask {mask_id} is not registered"))?;
+        soft_mask_op(vm, mask, cache, mask_id, vec![op])?
+    } else {
+        op
+    };
+    push_output_op(frames, list, op);
+    Ok(())
 }
 
 fn close_output_frame(frames: &mut Vec<OutputFrame>, list: &mut DisplayList, frame: OutputFrame) {
@@ -759,10 +1027,11 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
 
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
 /// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
-/// clip scopes and isolated/gray transparency groups are converted; text,
-/// shading/tiling patterns and soft masks are rejected with an error so
-/// callers keep the legacy path for those pages until the remaining output
-/// slices land.
+/// clip scopes, isolated/gray groups and soft-masked path/image/shading marks
+/// (with path/image mask cells) are converted; text, shading/tiling patterns
+/// and unsupported nested cell commands are rejected with an error so callers
+/// keep the legacy path for those pages until the remaining output slices
+/// land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -772,6 +1041,8 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
     let mut frames: Vec<OutputFrame> = Vec::new();
     let mut save_depths: Vec<usize> = Vec::new();
     let mut raw: Vec<RawSegment> = Vec::new();
+    let mut active_soft_mask: Option<u32> = None;
+    let mut soft_mask_cache: Vec<(u32, Arc<DisplayList>)> = Vec::new();
     let mut steps = 0u64;
     loop {
         let outcome = vm.step().map_err(page_output_error)?;
@@ -856,16 +1127,41 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         rect_aa: false,
                         blend: blend_mode(&vm),
                     };
-                    push_output_op(&mut frames, &mut list, op);
+                    push_mark_op(
+                        &mut frames,
+                        &mut list,
+                        op,
+                        &vm,
+                        active_soft_mask,
+                        &mut soft_mask_cache,
+                    )?;
                 }
                 HostCommandOpcode::ShowImage => {
                     let op = show_image_op(&vm, &args)?;
-                    push_output_op(&mut frames, &mut list, op);
+                    push_mark_op(
+                        &mut frames,
+                        &mut list,
+                        op,
+                        &vm,
+                        active_soft_mask,
+                        &mut soft_mask_cache,
+                    )?;
                 }
                 HostCommandOpcode::ShowShading => {
                     let op = show_shading_op(&vm, &args)?;
-                    push_output_op(&mut frames, &mut list, op);
+                    push_mark_op(
+                        &mut frames,
+                        &mut list,
+                        op,
+                        &vm,
+                        active_soft_mask,
+                        &mut soft_mask_cache,
+                    )?;
                 }
+                HostCommandOpcode::SetSoftMask => {
+                    active_soft_mask = Some(args[0].max(0.0).trunc() as u32);
+                }
+                HostCommandOpcode::ClearSoftMask => active_soft_mask = None,
                 HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => {
                     if !raw.is_empty() {
                         let ctm = context_matrix(&vm);
@@ -908,9 +1204,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 | HostCommandOpcode::SetFillPattern
                 | HostCommandOpcode::SetStrokePattern
                 | HostCommandOpcode::SetFillShading
-                | HostCommandOpcode::SetStrokeShading
-                | HostCommandOpcode::SetSoftMask
-                | HostCommandOpcode::ClearSoftMask => {
+                | HostCommandOpcode::SetStrokeShading => {
                     return Err(display_list_unsupported(opcode));
                 }
                 _ => {}
@@ -1217,6 +1511,91 @@ mod tests {
             }
             other => panic!("unexpected shading kind {other:?}"),
         }
+    }
+
+    #[test]
+    fn display_list_from_vm_content_wraps_soft_masked_marks() {
+        let mut vm = Vm::<()>::default();
+        let style = VmTileStyle {
+            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            fill: [1.0, 1.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            stroke: [0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            line_width: 1.0,
+            miter_limit: 10.0,
+            line_cap: 0.0,
+            line_join: 0.0,
+            dash_phase: 0.0,
+            dash_count: 0,
+            dash: [0.0; 8],
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            blend_mode: 0.0,
+            text: [
+                0.0, 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            ],
+        };
+        let mask = VmSoftMask {
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            luminosity: false,
+            backdrop: Some([0.0, 0.0, 0.0, 1.0]),
+            transfer: None,
+            commands: vec![
+                VmTileCommand {
+                    opcode: HostCommandOpcode::MoveTo as u16,
+                    args: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    style: None,
+                },
+                VmTileCommand {
+                    opcode: HostCommandOpcode::LineTo as u16,
+                    args: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    style: None,
+                },
+                VmTileCommand {
+                    opcode: HostCommandOpcode::LineTo as u16,
+                    args: [10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    style: None,
+                },
+                VmTileCommand {
+                    opcode: HostCommandOpcode::LineTo as u16,
+                    args: [0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    style: None,
+                },
+                VmTileCommand {
+                    opcode: HostCommandOpcode::ClosePath as u16,
+                    args: [0.0; 8],
+                    style: None,
+                },
+                VmTileCommand {
+                    opcode: HostCommandOpcode::Fill as u16,
+                    args: [0.0; 8],
+                    style: Some(style),
+                },
+            ],
+        };
+        vm.define_soft_mask(1, mask);
+        let program = compile_program(
+            &parse_ps_program("1 setsoftmask 0 0 5 5 rect fill clearsoftmask").expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::SoftMask {
+            mask,
+            luminance,
+            backdrop,
+            ops,
+            ..
+        } = &list.ops[0]
+        else {
+            panic!("expected soft mask op");
+        };
+        assert!(!luminance);
+        assert_eq!(*backdrop, Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(mask.ops.len(), 1);
+        assert!(matches!(mask.ops[0], DrawOp::Path { .. }));
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], DrawOp::Path { .. }));
     }
 
     #[test]
