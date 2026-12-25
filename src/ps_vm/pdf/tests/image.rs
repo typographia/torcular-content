@@ -621,6 +621,85 @@ fn codec_xobject_smask_and_mask_keep_alpha_metadata() {
     );
 }
 
+fn jpeg_frame_dimensions(data: &[u8]) -> (u32, u32) {
+    let mut offset = 2usize;
+    while offset + 9 <= data.len() {
+        if data[offset] != 0xFF {
+            break;
+        }
+        let marker = data[offset + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            offset += 2;
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            let height = u32::from(u16::from_be_bytes([data[offset + 5], data[offset + 6]]));
+            let width = u32::from(u16::from_be_bytes([data[offset + 7], data[offset + 8]]));
+            return (width, height);
+        }
+        offset += 2 + length;
+    }
+    panic!("JPEG fixture has no SOF frame");
+}
+
+#[test]
+fn non_device_dct_image_decodes_and_converts_indexed_palette() {
+    let jpeg =
+        include_bytes!("../../../../../torcular-render/tests/fixtures/embedded-icc-gray.jpg");
+    let (width, height) = jpeg_frame_dimensions(jpeg);
+    let mut palette = Vec::with_capacity(256 * 3);
+    for value in 0..=255u8 {
+        palette.extend_from_slice(&[value, 0, 0]);
+    }
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => i64::from(width),
+                    "Height" => i64::from(height),
+                    "BitsPerComponent" => 8,
+                    "ColorSpace" => vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        255.into(),
+                        Object::string_literal(palette.clone()),
+                    ],
+                    "Filter" => "DCTDecode",
+                },
+                jpeg.to_vec(),
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!(
+        (spec.width, spec.height, spec.components),
+        (width, height, 3)
+    );
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(spec.data.len(), width as usize * height as usize * 3);
+    for pixel in spec.data.chunks_exact(3) {
+        assert_eq!(pixel[1], 0);
+        assert_eq!(pixel[2], 0);
+    }
+    assert!(
+        spec.data.chunks_exact(3).any(|pixel| pixel[0] != 0),
+        "decoded grayscale indices should map through the palette"
+    );
+}
+
 #[test]
 fn smask_on_cmyk_and_resolved_gray_images_converts_to_rgba() {
     let (document, page_id) = page_document(
@@ -1216,7 +1295,7 @@ fn ps_image_dictionary_codec_masks_become_alpha_metadata() {
         "<< /Width 1 /Height 1 /ColorSpace [/Indexed /DeviceRGB 0 <000000>] \
             /BitsPerComponent 1 /DataSource <80> /Filter /DCTDecode >> image",
     );
-    assert!(error.to_string().contains("device colour space"), "{error}");
+    assert!(error.to_string().contains("DCT"), "{error}");
 
     let dct = ps_image_spec(
         "<< /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \

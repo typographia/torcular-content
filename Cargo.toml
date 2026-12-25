@@ -51,6 +51,7 @@ torcular-display = { git = "https://github.com/typographia/torcular-display.git"
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
 encoding_rs = "0.8"
 indexmap = "2"
+jpeg-decoder = { version = "0.3", default-features = false }
 qrcodegen = "1.8"
 pdf417 = { git = "https://github.com/typographia/pdf417.git", rev = "d412693ee314812c73aee99e522448952ae68e68" }
 datamatrix = { git = "https://github.com/typographia/datamatrix.git", rev = "8654f2a22aaf708100baaca99fcdb7346058e9bf" }

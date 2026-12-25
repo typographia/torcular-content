@@ -622,6 +622,91 @@ fn apply_matte_pixel(rgb: [u8; 3], alpha: u8, matte: [f32; 3]) -> [u8; 3] {
     ]
 }
 
+fn decode_dct_raw_samples(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    space: &PdfColorSpace,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let mut decoder = jpeg_decoder::Decoder::new(data);
+    decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
+    let pixels = decoder
+        .decode()
+        .map_err(|error| format!("{context} DCT decode: {error}"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| format!("{context} DCT decode has no image info"))?;
+    if u32::from(info.width) != width || u32::from(info.height) != height {
+        return Err(format!(
+            "{context} DCT dimensions {}x{} do not match {}x{}",
+            info.width, info.height, width, height
+        ));
+    }
+    let (pixels, components) = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => (pixels, 1usize),
+        jpeg_decoder::PixelFormat::RGB24 => (pixels, 3usize),
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            let mut pixels = pixels;
+            if jpeg_has_adobe_marker(data) {
+                for byte in &mut pixels {
+                    *byte = 255 - *byte;
+                }
+            }
+            (pixels, 4usize)
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            return Err(format!("{context} 16-bit DCT samples are not supported"))
+        }
+    };
+    if components != space.components() {
+        return Err(format!(
+            "{context} DCT has {components} components but its colour space needs {}",
+            space.components()
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(components))
+        .ok_or_else(|| format!("{context} DCT dimensions overflow"))?;
+    if pixels.len() < expected {
+        return Err(format!(
+            "{context} DCT decoded {} bytes, expected {expected}",
+            pixels.len()
+        ));
+    }
+    Ok(pixels)
+}
+
+fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
+    let mut offset = 2usize;
+    while offset + 4 <= data.len() {
+        if data[offset] != 0xFF {
+            return false;
+        }
+        let marker = data[offset + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            offset += 2;
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return false;
+        }
+        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if length < 2 || offset + 2 + length > data.len() {
+            return false;
+        }
+        if marker == 0xEE {
+            let segment = &data[offset + 4..offset + 2 + length];
+            if segment.starts_with(b"Adobe") {
+                return true;
+            }
+        }
+        offset += 2 + length;
+    }
+    false
+}
+
 fn soft_mask_alpha_data(
     smask: &SoftMaskSpec,
     context: &str,
@@ -804,6 +889,22 @@ pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageS
         return convert_raw_mask(width, height, &data, decode.as_deref(), context);
     }
     if filter != ImageFilter::Raw {
+        if filter == ImageFilter::Dct && device_components(&space).is_none() {
+            let samples = decode_dct_raw_samples(&data, width, height, &space, context)?;
+            return decode_image_request(ImageDecodeRequest {
+                width,
+                height,
+                bits: 8,
+                space,
+                data: samples,
+                decode,
+                filter: ImageFilter::Raw,
+                image_mask: false,
+                mask,
+                smask,
+                context,
+            });
+        }
         let components = device_components(&space).ok_or_else(|| {
             format!("{context} with {filter:?} codec needs a device colour space")
         })?;
@@ -1116,9 +1217,6 @@ fn image_spec_result(
     let space = image_space(document, color_space, color_spaces)
         .ok_or_else(|| "pdf image colour space is not resolved".to_string())?;
     if filter != ImageFilter::Raw {
-        let components = device_components(&space).ok_or_else(|| {
-            format!("pdf image with {filter:?} codec needs a device colour space")
-        })?;
         let bits = image_i64(Some(document), dict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
         let bits = u8::try_from(bits).map_err(|_| "pdf image bit depth is invalid".to_string())?;
         let smask = parse_pdf_smask(document, dict, color_spaces)?;
@@ -1129,17 +1227,42 @@ fn image_spec_result(
         } else {
             None
         };
-        let alpha = codec_alpha_mask(&space, bits, smask, mask, "pdf image")?;
+        if device_components(&space).is_some() {
+            let components = device_components(&space).expect("checked device space");
+            let alpha = codec_alpha_mask(&space, bits, smask, mask, "pdf image")?;
+            let data = stream
+                .decompressed_before_image_filter()
+                .map_err(|error| format!("pdf image codec decode: {error}"))?;
+            return Ok(ImageSpec {
+                width,
+                height,
+                components,
+                filter,
+                data,
+                alpha,
+            });
+        }
+        if filter != ImageFilter::Dct {
+            return Err(format!(
+                "pdf image with {filter:?} codec needs a device colour space"
+            ));
+        }
+        let decode = image_decode_array(Some(document), dict)?;
         let data = stream
             .decompressed_before_image_filter()
             .map_err(|error| format!("pdf image codec decode: {error}"))?;
-        return Ok(ImageSpec {
+        return decode_image_request(ImageDecodeRequest {
             width,
             height,
-            components,
-            filter,
+            bits,
+            space,
             data,
-            alpha,
+            decode,
+            filter,
+            image_mask: false,
+            mask,
+            smask,
+            context: "pdf image",
         });
     }
     let bits = image_i64(Some(document), dict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(8);
@@ -1225,9 +1348,6 @@ pub fn inline_image_spec(
     let space = resolve_inline_color_space(color_space, lookup)
         .ok_or_else(|| "pdf inline image colour space is not resolved".to_string())?;
     if filter != ImageFilter::Raw {
-        let components = device_components(&space).ok_or_else(|| {
-            "pdf inline image with an image filter needs a device colour space".to_string()
-        })?;
         if image_object(None, dict, &[b"SMask"]).is_some() {
             return Err("pdf inline image /SMask is not lowered".to_string());
         }
@@ -1237,10 +1357,31 @@ pub fn inline_image_spec(
             None
         };
         let bits = u8::try_from(bits).unwrap_or(8);
-        let alpha = codec_alpha_mask(&space, bits, None, mask, "pdf inline image")?;
         let data = stream
             .decompressed_before_image_filter()
             .map_err(|error| format!("pdf inline image decode: {error}"))?;
+        if device_components(&space).is_none() {
+            if filter != ImageFilter::Dct {
+                return Err(
+                    "pdf inline image with an image filter needs a device colour space".to_string(),
+                );
+            }
+            return decode_image_request(ImageDecodeRequest {
+                width,
+                height,
+                bits,
+                space,
+                data,
+                decode: None,
+                filter,
+                image_mask: false,
+                mask,
+                smask: None,
+                context: "pdf inline image",
+            });
+        }
+        let components = device_components(&space).expect("checked device space");
+        let alpha = codec_alpha_mask(&space, bits, None, mask, "pdf inline image")?;
         return Ok(ImageSpec {
             width,
             height,
