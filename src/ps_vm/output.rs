@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use torcular_display::{
     BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter as DisplayImageFilter,
-    PathSegment, StrokeCap, StrokeJoin, StrokeStyle,
+    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
 use super::{
     ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, ImageAlphaKind, ImageFilter,
-    ImageSpec, PageContent, StepOutcome, Vm,
+    ImageSpec, PageContent, StepOutcome, Vm, VmShading, VmShadingKind,
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
@@ -596,6 +596,144 @@ fn image_bbox(matrix: [f32; 6]) -> Rect {
     Rect::new(left, bottom, right, top)
 }
 
+fn rect_from_points(points: [f32; 4]) -> Rect {
+    Rect::new(
+        crate::to_micro(f64::from(points[0])),
+        crate::to_micro(f64::from(points[1])),
+        crate::to_micro(f64::from(points[2])),
+        crate::to_micro(f64::from(points[3])),
+    )
+}
+
+fn transform_bbox(matrix: crate::Matrix, points: [f32; 4]) -> Rect {
+    let corners = [
+        matrix.apply_xy(f64::from(points[0]), f64::from(points[1])),
+        matrix.apply_xy(f64::from(points[2]), f64::from(points[1])),
+        matrix.apply_xy(f64::from(points[2]), f64::from(points[3])),
+        matrix.apply_xy(f64::from(points[0]), f64::from(points[3])),
+    ];
+    let mut left = i64::MAX;
+    let mut bottom = i64::MAX;
+    let mut right = i64::MIN;
+    let mut top = i64::MIN;
+    for (x, y) in corners {
+        let x = crate::to_micro(x);
+        let y = crate::to_micro(y);
+        left = left.min(x);
+        right = right.max(x);
+        bottom = bottom.min(y);
+        top = top.max(y);
+    }
+    Rect::new(left, bottom, right, top)
+}
+
+fn shading_from_vm(shading: &VmShading, command: crate::Matrix) -> Result<ShadingData, String> {
+    let spec_matrix = crate::Matrix::new(
+        f64::from(shading.matrix[0]),
+        f64::from(shading.matrix[1]),
+        f64::from(shading.matrix[2]),
+        f64::from(shading.matrix[3]),
+        f64::from(shading.matrix[4]),
+        f64::from(shading.matrix[5]),
+    );
+    let full = command.then(spec_matrix);
+    let scale = ((full.a.hypot(full.b) + full.c.hypot(full.d)) / 2.0) as f32;
+    let (kind, bbox) = match &shading.kind {
+        VmShadingKind::Axial { start, end } => {
+            let (sx, sy) = full.apply_xy(f64::from(start[0]), f64::from(start[1]));
+            let (ex, ey) = full.apply_xy(f64::from(end[0]), f64::from(end[1]));
+            (
+                ShadingKind::Axial {
+                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
+                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
+                },
+                PageBox::default().crop,
+            )
+        }
+        VmShadingKind::Radial {
+            start,
+            start_radius,
+            end,
+            end_radius,
+        } => {
+            let (sx, sy) = full.apply_xy(f64::from(start[0]), f64::from(start[1]));
+            let (ex, ey) = full.apply_xy(f64::from(end[0]), f64::from(end[1]));
+            (
+                ShadingKind::Radial {
+                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
+                    start_radius: *start_radius * scale * 1_000_000.0,
+                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
+                    end_radius: *end_radius * scale * 1_000_000.0,
+                },
+                PageBox::default().crop,
+            )
+        }
+        VmShadingKind::Raster {
+            width,
+            height,
+            bottom_up,
+            bounds,
+            pixels,
+        } => {
+            let bounds = transform_bbox(full, *bounds);
+            let clip = shading.bbox.map(|bbox| transform_bbox(full, bbox));
+            (
+                ShadingKind::Sampled {
+                    bounds,
+                    clip,
+                    background: shading.background,
+                    width: *width,
+                    height: *height,
+                    bottom_up: *bottom_up,
+                    pixels: Arc::new(pixels.to_vec()),
+                },
+                bounds,
+            )
+        }
+    };
+    Ok(ShadingData {
+        kind,
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        stops: shading.stops.clone(),
+        extend: shading.extend,
+        background: shading.background,
+        bbox: shading.bbox.map(rect_from_points),
+        cmyk_stops: None,
+        cmyk_background: None,
+        cmyk_pixels: None,
+        icc: None,
+        source: None,
+    })
+}
+
+fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
+    let id = args[0].max(0.0).trunc() as u32;
+    let shading = vm
+        .shading_spec(id)
+        .ok_or_else(|| format!("vm display list shading {id} is not registered"))?;
+    let command = crate::Matrix::new(
+        f64::from(args[1]),
+        f64::from(args[2]),
+        f64::from(args[3]),
+        f64::from(args[4]),
+        f64::from(args[5]),
+        f64::from(args[6]),
+    );
+    let data = shading_from_vm(shading, command)?;
+    let bbox = match &data.kind {
+        ShadingKind::Sampled { bounds, .. } => *bounds,
+        _ => PageBox::default().crop,
+    };
+    let alpha = paint_color(vm, true)[3];
+    Ok(DrawOp::Shading {
+        bbox,
+        shading: Arc::new(data),
+        alpha,
+        flip_y: command.d < 0.0,
+        blend: blend_mode(vm),
+    })
+}
+
 fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
     let image_id = args[0].max(0.0).trunc() as u32;
     let spec = vm
@@ -620,10 +758,11 @@ fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
 }
 
 /// Runs a VM-target [`PageContent`] and converts its path and paint host
-/// commands into a [`DisplayList`].  Path/paint ops, images, clip scopes and
-/// isolated/gray transparency groups are converted; text, shadings, patterns
-/// and soft masks are rejected with an error so callers keep the legacy path
-/// for those pages until the remaining output slices land.
+/// commands into a [`DisplayList`].  Path/paint ops, images, `sh` shadings,
+/// clip scopes and isolated/gray transparency groups are converted; text,
+/// shading/tiling patterns and soft masks are rejected with an error so
+/// callers keep the legacy path for those pages until the remaining output
+/// slices land.
 pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayList, String> {
     let mut vm = Vm::<()>::default();
     content
@@ -723,6 +862,10 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     let op = show_image_op(&vm, &args)?;
                     push_output_op(&mut frames, &mut list, op);
                 }
+                HostCommandOpcode::ShowShading => {
+                    let op = show_shading_op(&vm, &args)?;
+                    push_output_op(&mut frames, &mut list, op);
+                }
                 HostCommandOpcode::Clip | HostCommandOpcode::Eoclip => {
                     if !raw.is_empty() {
                         let ctm = context_matrix(&vm);
@@ -762,7 +905,6 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                 }
                 HostCommandOpcode::ShowText
                 | HostCommandOpcode::ShowTextWide
-                | HostCommandOpcode::ShowShading
                 | HostCommandOpcode::SetFillPattern
                 | HostCommandOpcode::SetStrokePattern
                 | HostCommandOpcode::SetFillShading
@@ -1036,6 +1178,45 @@ mod tests {
         assert_eq!(smask.width, 2);
         assert_eq!(smask.data.as_slice(), &[128, 255]);
         assert!((alpha - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn display_list_from_vm_content_converts_show_shading() {
+        let mut vm = Vm::<()>::default();
+        vm.define_shading(
+            3,
+            VmShading {
+                kind: VmShadingKind::Axial {
+                    start: [0.0, 0.0],
+                    end: [10.0, 0.0],
+                },
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+            },
+        );
+        let program = compile_program(
+            &parse_ps_program("1 0 0 1 10 20 concat 3 showshading").expect("parse"),
+        );
+        vm.push_compiled(program);
+        let content = PageContent::from_vm_minimal(&vm);
+        let list = display_list_from_page_content(&content).expect("display list");
+        assert_eq!(list.ops.len(), 1);
+        let DrawOp::Shading { shading, alpha, .. } = &list.ops[0] else {
+            panic!("expected shading op");
+        };
+        assert!((alpha - 1.0).abs() < 1e-6);
+        match &shading.kind {
+            ShadingKind::Axial { start, end } => {
+                assert!((start[0] - 10_000_000.0).abs() < 1.0);
+                assert!((start[1] - 20_000_000.0).abs() < 1.0);
+                assert!((end[0] - 20_000_000.0).abs() < 1.0);
+                assert!((end[1] - 20_000_000.0).abs() < 1.0);
+            }
+            other => panic!("unexpected shading kind {other:?}"),
+        }
     }
 
     #[test]
