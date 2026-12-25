@@ -694,7 +694,7 @@ fn decode_jpx_raw_samples(
     height: u32,
     space: &PdfColorSpace,
     context: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Option<(u32, u32, Vec<u8>)>), String> {
     let settings = hayro_jpeg2000::DecodeSettings::default();
     let jpx = hayro_jpeg2000::Image::new(data, &settings)
         .map_err(|error| format!("{context} JPX decode: {error}"))?;
@@ -707,18 +707,15 @@ fn decode_jpx_raw_samples(
             height
         ));
     }
-    if jpx.has_alpha() {
+    let components = jpx.color_space().num_channels() as usize;
+    if components != space.components() {
         return Err(format!(
-            "{context} JPX alpha is not supported for a non-device colour space"
-        ));
-    }
-    let channels = jpx.color_space().num_channels() as usize;
-    if channels != space.components() {
-        return Err(format!(
-            "{context} JPX has {channels} components but its colour space needs {}",
+            "{context} JPX has {components} components but its colour space needs {}",
             space.components()
         ));
     }
+    let has_alpha = jpx.has_alpha();
+    let channels = components + usize::from(has_alpha);
     let mut decoder = hayro_jpeg2000::DecoderContext::default();
     let decoded = jpx
         .decode(&mut decoder)
@@ -734,7 +731,17 @@ fn decode_jpx_raw_samples(
             pixels.len()
         ));
     }
-    Ok(pixels[..expected].to_vec())
+    if !has_alpha {
+        return Ok((pixels[..expected].to_vec(), None));
+    }
+    let pixel_count = width as usize * height as usize;
+    let mut samples = Vec::with_capacity(pixel_count * components);
+    let mut alpha = Vec::with_capacity(pixel_count);
+    for pixel in pixels[..expected].chunks_exact(channels) {
+        samples.extend_from_slice(&pixel[..components]);
+        alpha.push(pixel[components]);
+    }
+    Ok((samples, Some((width, height, alpha))))
 }
 
 fn decode_ccitt_raw_samples(
@@ -1139,14 +1146,33 @@ pub(crate) fn decode_image_request(request: ImageDecodeRequest) -> Result<ImageS
                     context,
                 });
             }
+            let mut embedded_alpha = None;
             let samples = match filter {
                 ImageFilter::Dct => decode_dct_raw_samples(&data, width, height, &space, context)?,
-                ImageFilter::Jpx => decode_jpx_raw_samples(&data, width, height, &space, context)?,
+                ImageFilter::Jpx => {
+                    let (samples, alpha) =
+                        decode_jpx_raw_samples(&data, width, height, &space, context)?;
+                    embedded_alpha = alpha;
+                    samples
+                }
                 _ => {
                     return Err(format!(
                         "{context} with {filter:?} codec needs a device colour space"
                     ))
                 }
+            };
+            let smask = if smask.is_none() && mask.is_none() {
+                embedded_alpha.map(|(width, height, data)| SoftMaskSpec {
+                    width,
+                    height,
+                    bits: 8,
+                    space: PdfColorSpace::Gray,
+                    data,
+                    decode: None,
+                    matte: None,
+                })
+            } else {
+                smask
             };
             return decode_image_request(ImageDecodeRequest {
                 width,

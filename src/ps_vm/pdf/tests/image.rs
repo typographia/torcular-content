@@ -739,6 +739,58 @@ fn non_device_jpx_image_decodes_and_converts_devicen_tints() {
 }
 
 #[test]
+fn non_device_jpx_image_extracts_embedded_alpha_coverage() {
+    let jpx = include_bytes!("../../../../tests/fixtures/jp2-gray-alpha.jp2");
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let image = hayro_jpeg2000::Image::new(jpx, &settings).expect("jpx fixture");
+    let (width, height) = (image.width(), image.height());
+    assert!(image.has_alpha());
+    let mut palette = Vec::with_capacity(256 * 3);
+    for value in 0..=255u8 {
+        palette.extend_from_slice(&[value, 0, 0]);
+    }
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => i64::from(width),
+                    "Height" => i64::from(height),
+                    "BitsPerComponent" => 8,
+                    "ColorSpace" => vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        255.into(),
+                        Object::string_literal(palette.clone()),
+                    ],
+                    "Filter" => "JPXDecode",
+                },
+                jpx.to_vec(),
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!(
+        (spec.width, spec.height, spec.components),
+        (width, height, 4)
+    );
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(spec.data.len(), width as usize * height as usize * 4);
+    for pixel in spec.data.chunks_exact(4) {
+        assert_eq!(pixel[1], 0);
+        assert_eq!(pixel[2], 0);
+    }
+    let alphas: std::collections::BTreeSet<u8> =
+        spec.data.chunks_exact(4).map(|pixel| pixel[3]).collect();
+    assert!(alphas.len() > 1, "fixture alpha should vary: {alphas:?}");
+}
+
+#[test]
 fn non_device_ccitt_image_decodes_group4_bits_into_indexed_palette() {
     let data = vec![
         38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64,
