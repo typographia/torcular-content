@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use crate::ps_ir::{InstKind, OpCode, SourceSpan};
 use crate::ps_vm::{
-    ContextRegister, ContextRegisters, FontMetrics, HostCommandOpcode, HostRegister, JitPageState,
-    PageContent, VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY, COLOR_SPACE_RGB,
-    CONTEXT_REGISTER_COUNT, HOST_REGISTER_COUNT,
+    CodespaceRange, ContextRegister, ContextRegisters, FontMetrics, HostCommandOpcode,
+    HostRegister, JitPageState, PageContent, VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY,
+    COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT, HOST_REGISTER_COUNT, MAX_SHOW_TEXT_CODE,
 };
 
 use wasm_encoder::{
@@ -407,6 +407,7 @@ struct BakedFont {
     vertical: bool,
     default_bits: u32,
     runs: Vec<WidthRun>,
+    codespaces: Vec<CodespaceRange>,
 }
 
 fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
@@ -423,10 +424,17 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
                 metrics.code_bytes
             )));
         }
-        if !metrics.codespaces.is_empty() {
-            return Err(Error::Unsupported(format!(
-                "font {id} uses embedded CMap codespace ranges; keep the VM fallback"
-            )));
+        for range in &metrics.codespaces {
+            if !range.is_supported() {
+                return Err(Error::Unsupported(format!(
+                    "font {id} has an unsupported codespace range"
+                )));
+            }
+            if range.high > MAX_SHOW_TEXT_CODE {
+                return Err(Error::Unsupported(format!(
+                    "font {id} codespace exceeds the exact ShowText range"
+                )));
+            }
         }
         if !metrics.vertical_origins.is_empty()
             || !metrics.horizontal_width_overrides.is_empty()
@@ -501,6 +509,7 @@ fn bake_fonts(fonts: &[(u32, FontMetrics)]) -> Result<Vec<BakedFont>, Error> {
             vertical: metrics.vertical,
             default_bits,
             runs,
+            codespaces: metrics.codespaces.clone(),
         });
     }
     Ok(baked)
@@ -8727,7 +8736,7 @@ fn build_helpers(
     }
     out.push((FontInfo, build_font_info_helper(fonts)));
     out.push((FontWidth, build_font_width_helper(fonts)));
-    out.push((Show, build_show_helper()));
+    out.push((Show, build_show_helper(fonts)));
     out.push((ShowImage, build_show_image_helper()));
     out.push((SetFont, build_setfont_helper(program, fonts)));
     out.push((
@@ -9439,7 +9448,7 @@ fn emit_defaulted_state_f32(
     h.end();
 }
 
-fn build_show_helper() -> Hb {
+fn build_show_helper(fonts: &[BakedFont]) -> Hb {
     let mut h = Hb::new(3);
     let state = h.local(ValType::I32);
     let word = h.local(ValType::I32);
@@ -9448,6 +9457,8 @@ fn build_show_helper() -> Hb {
     let pos = h.local(ValType::I32);
     let byte = h.local(ValType::I32);
     let chunk_len = h.local(ValType::I32);
+    let codespace_font = h.local(ValType::I32);
+    let candidate = h.local(ValType::I32);
     let code = h.local(ValType::I32);
     let low = h.local(ValType::I32);
     let packed = h.local(ValType::I32);
@@ -9655,6 +9666,72 @@ fn build_show_helper() -> Hb {
 
     h.i32c(1);
     h.set(chunk_len);
+    h.i32c(0);
+    h.set(codespace_font);
+    for (index, font) in fonts.iter().enumerate() {
+        if font.codespaces.is_empty() {
+            continue;
+        }
+        h.get(font_index);
+        h.i32c((index + 1) as i32);
+        h.eq();
+        h.if_empty();
+        h.i32c(1);
+        h.set(codespace_font);
+        for range in &font.codespaces {
+            let size = i32::from(range.bytes);
+            h.i32c(size);
+            h.get(chunk_len);
+            h.gt_s();
+            h.get(pos);
+            h.i32c(size);
+            h.add();
+            h.get(len);
+            h.le_s();
+            h.and();
+            h.i32c(0);
+            h.set(candidate);
+            for k in 0..size {
+                h.get(candidate);
+                h.i32c(8);
+                h.shl();
+                h.heap_base();
+                h.get(string_rel);
+                h.add();
+                h.i32c(8);
+                h.add();
+                h.get(pos);
+                if k > 0 {
+                    h.i32c(k);
+                    h.add();
+                }
+                h.i32c(4);
+                h.mul();
+                h.add();
+                h.load(0);
+                h.i32c(0xff);
+                h.and();
+                h.or();
+                h.set(candidate);
+            }
+            h.i32c(range.low as i32);
+            h.get(candidate);
+            h.le_u();
+            h.and();
+            h.get(candidate);
+            h.i32c(range.high as i32);
+            h.le_u();
+            h.and();
+            h.if_empty();
+            h.i32c(size);
+            h.set(chunk_len);
+            h.end();
+        }
+        h.end();
+    }
+    h.get(codespace_font);
+    h.eqz();
+    h.if_empty();
     h.get(code_bytes);
     h.i32c(2);
     h.eq();
@@ -9704,67 +9781,89 @@ fn build_show_helper() -> Hb {
     h.end();
     h.end();
     h.end();
+    h.end();
 
     h.i32c(0);
     h.set(code);
+    // A legacy two-byte shape with one trailing byte keeps the byte in the
+    // high position; a codespace split never requests more bytes than remain.
+    h.get(codespace_font);
+    h.eqz();
+    h.get(code_bytes);
+    h.i32c(2);
+    h.eq();
+    h.and();
     h.get(chunk_len);
     h.i32c(2);
     h.eq();
-    h.if_empty();
+    h.and();
     h.get(pos);
     h.i32c(1);
     h.add();
     h.get(len);
-    h.lt_u();
-    h.if_empty();
-    h.heap_base();
-    h.get(string_rel);
-    h.add();
-    h.i32c(8);
-    h.add();
-    h.get(pos);
-    h.i32c(1);
-    h.add();
-    h.i32c(4);
-    h.mul();
-    h.add();
-    h.load(0);
-    h.i32c(0xff);
+    h.ge_s();
     h.and();
-    h.set(low);
+    h.if_empty();
     h.get(byte);
     h.i32c(8);
     h.shl();
-    h.get(low);
-    h.or();
     h.set(code);
-    h.get(pos);
-    h.i32c(2);
-    h.add();
-    h.set(pos);
     h.else_();
-    h.get(byte);
-    h.i32c(8);
-    h.shl();
-    h.get(byte);
-    h.get(code_bytes);
-    h.i32c(2);
-    h.eq();
-    h.select();
-    h.set(code);
-    h.get(pos);
-    h.i32c(1);
-    h.add();
-    h.set(pos);
+    for k in 0..4u32 {
+        h.get(chunk_len);
+        h.i32c(k as i32);
+        h.gt_s();
+        h.get(pos);
+        h.i32c(k as i32);
+        h.add();
+        h.get(len);
+        h.lt_u();
+        h.and();
+        h.if_empty();
+        h.heap_base();
+        h.get(string_rel);
+        h.add();
+        h.i32c(8);
+        h.add();
+        h.get(pos);
+        if k > 0 {
+            h.i32c(k as i32);
+            h.add();
+        }
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(0);
+        h.i32c(0xff);
+        h.and();
+        h.set(low);
+        h.get(code);
+        h.i32c(8);
+        h.shl();
+        h.get(low);
+        h.or();
+        h.set(code);
+        h.end();
+    }
     h.end();
+    h.get(chunk_len);
+    h.get(len);
+    h.get(pos);
+    h.sub();
+    h.lt_s();
+    h.if_empty();
+    h.get(chunk_len);
+    h.set(candidate);
     h.else_();
-    h.get(byte);
-    h.set(code);
+    h.get(len);
     h.get(pos);
-    h.i32c(1);
+    h.sub();
+    h.set(candidate);
+    h.end();
+    h.get(pos);
+    h.get(candidate);
     h.add();
     h.set(pos);
-    h.end();
 
     h.get(font_index);
     h.get(code);
