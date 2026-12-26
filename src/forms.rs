@@ -138,6 +138,12 @@ pub struct FormField {
     /// Canonical `/BS /S` border style (`solid`, `dashed`, `beveled`,
     /// `inset`, `underline`); `None` without a border dictionary/array.
     pub border_style: Option<String>,
+    /// Text colour from inherited `/DA` (`g`/`rg`/`k`), normalized to RGB.
+    pub text_color: Option<[f32; 3]>,
+    /// Widget background colour from `/MK /BG`.
+    pub fill_color: Option<[f32; 3]>,
+    /// Widget border colour from `/MK /BC`.
+    pub border_color: Option<[f32; 3]>,
 }
 
 impl FormField {
@@ -526,7 +532,7 @@ fn walk_field(
     let current_is_field = dict.has(b"FT") || is_widget;
     if let Some(kids) = kids {
         for kid in kids {
-            if current_is_field && is_widget_object(document, kid) {
+            if current_is_field && crate::forms_support::is_widget_object(document, kid) {
                 continue;
             }
             walk_field(
@@ -552,7 +558,7 @@ fn walk_field(
     let choice_is_combo = merged.field_type == Some(FieldType::Choice) && flags & (1 << 17) != 0;
     let choice_is_multi = merged.field_type == Some(FieldType::Choice) && flags & (1 << 21) != 0;
     let options = merged.options.clone().unwrap_or_default();
-    let selected_indices = selected_indices(document, dict, options.len());
+    let selected_indices = crate::forms_support::selected_indices(document, dict, options.len());
     let mut value = if selected_indices.is_empty() || merged.field_type != Some(FieldType::Choice) {
         merged.value.clone()
     } else {
@@ -659,6 +665,12 @@ fn walk_field(
         })
     });
     let widget_page = widget_page.or_else(|| widgets.first().and_then(|widget| widget.page));
+    let (text_color, fill_color, border_color) = crate::forms_support::field_colours(
+        document,
+        dict,
+        widget_dicts.first().map(|(_, widget)| widget),
+        merged.default_appearance.as_deref(),
+    );
     fields.push(FormField {
         name,
         field_type: field_type.unwrap_or(FieldType::Unknown),
@@ -707,25 +719,10 @@ fn walk_field(
         max_len,
         border_width: merged.border_width,
         border_style: merged.border_style.clone(),
+        text_color,
+        fill_color,
+        border_color,
     });
-}
-
-/// Valid `/I` entries: a number or an array of numbers inside `/Opt`.
-fn selected_indices(document: &Document, dict: &Dictionary, option_count: usize) -> Vec<usize> {
-    let Some(object) = dict.get_deref(b"I", document).ok() else {
-        return Vec::new();
-    };
-    let raw: Vec<i64> = match object {
-        Object::Array(values) => values
-            .iter()
-            .filter_map(|value| value.as_i64().ok())
-            .collect(),
-        other => other.as_i64().ok().into_iter().collect(),
-    };
-    raw.into_iter()
-        .filter(|index| *index >= 0 && (*index as usize) < option_count)
-        .map(|index| index as usize)
-        .collect()
 }
 
 /// XFA `datasets` leaf values, loaded once per enumeration.
@@ -759,17 +756,6 @@ fn string_value(object: Option<&Object>) -> Option<String> {
         Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
         _ => None,
     }
-}
-
-fn is_widget_object(document: &Document, object: &Object) -> bool {
-    let dict = match object {
-        Object::Reference(id) => document.get_dictionary(*id).ok(),
-        Object::Dictionary(dict) => Some(dict),
-        _ => None,
-    };
-    dict.and_then(|dict| dict.get(b"Subtype").and_then(Object::as_name).ok())
-        .map(|name| name == b"Widget")
-        .unwrap_or(false)
 }
 
 fn field_type(name: &[u8]) -> FieldType {
@@ -1586,6 +1572,10 @@ mod tests {
             "FT" => "Tx",
             "Ff" => 4,
             "DA" => Object::string_literal(b"/F1 9 Tf 0 g".to_vec()),
+            "MK" => dictionary! {
+                "BG" => vec![Object::Real(0.25), Object::Real(0.5), Object::Real(0.75)],
+                "BC" => vec![Object::Real(1.0), Object::Real(0.0), Object::Real(0.0)],
+            },
             "Q" => 2,
             "MaxLen" => 7,
             "V" => Object::string_literal(b"parent value".to_vec()),
@@ -1637,6 +1627,9 @@ mod tests {
         assert_eq!(child.field_type, FieldType::Text);
         assert_eq!(child.flags, 4);
         assert_eq!(child.default_appearance.as_deref(), Some("/F1 9 Tf 0 g"));
+        assert_eq!(child.text_color, Some([0.0, 0.0, 0.0]));
+        assert_eq!(child.fill_color, Some([0.25, 0.5, 0.75]));
+        assert_eq!(child.border_color, Some([1.0, 0.0, 0.0]));
         assert_eq!(child.alignment, Some(2));
         assert_eq!(child.max_len, Some(7));
         assert_eq!(child.value.as_deref(), Some("parent value"));

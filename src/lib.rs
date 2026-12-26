@@ -16,6 +16,7 @@ pub mod attachments;
 pub mod cmap;
 pub mod font;
 pub mod forms;
+mod forms_support;
 mod glyphnames_agl;
 pub mod images;
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
