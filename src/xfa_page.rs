@@ -2943,4 +2943,125 @@ mod tests {
             "expected blue form pixel, got {center:?}"
         );
     }
+
+    fn document_with_packets(template: &str, datasets: &str) -> (Document, ObjectId) {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {},
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let template_id =
+            document.add_object(Stream::new(dictionary! {}, template.as_bytes().to_vec()));
+        let datasets_id =
+            document.add_object(Stream::new(dictionary! {}, datasets.as_bytes().to_vec()));
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Reference(template_id),
+                Object::string_literal(b"datasets".to_vec()),
+                Object::Reference(datasets_id),
+            ]),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "NeedsRendering" => true,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        (document, page_id)
+    }
+
+    #[test]
+    fn written_field_updates_render_from_the_saved_xfa_packets() {
+        const SAVED_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="Page1">
+                <contentArea x="0" y="0" w="400pt" h="400pt"/>
+                <medium short="400pt" long="400pt"/>
+              </pageArea>
+            </pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <field name="A" x="10pt" y="10pt" w="180pt" h="18pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>old A</text></value>
+              </field>
+              <subform name="Items" layout="tb" x="10pt" y="40pt" w="180pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="0pt" y="0pt" w="100pt" h="16pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old V</text></value>
+                </field>
+              </subform>
+            </subform>
+          </subform>
+        </template>"#;
+        const SAVED_DATASETS: &str = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+          <xfa:data><form1><body>
+            <A>data A</A>
+            <Items><V>one</V></Items>
+            <Items><V>two</V></Items>
+          </body></form1></xfa:data>
+        </xfa:datasets>"#;
+        let (mut document, page_id) = document_with_packets(SAVED_TEMPLATE, SAVED_DATASETS);
+        let report = torcular_xfa::write_field_updates(
+            &mut document,
+            &[
+                torcular_xfa::XfaFieldValue {
+                    path: "form1.body.A".to_string(),
+                    value: "saved A".to_string(),
+                },
+                torcular_xfa::XfaFieldValue {
+                    path: "form1.body.Items[1].V".to_string(),
+                    value: "second".to_string(),
+                },
+            ],
+        )
+        .expect("writeback")
+        .expect("xfa packets");
+        assert_eq!(report.datasets.len(), 2);
+        assert_eq!(report.template.len(), 1);
+
+        let render = layout_xfa_page_with_datasets(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let texts: Vec<String> = render
+            .layout
+            .text_items()
+            .iter()
+            .map(|item| item.text.clone())
+            .collect();
+        assert!(texts.contains(&"saved A".to_string()), "{texts:?}");
+        assert!(texts.contains(&"one".to_string()), "{texts:?}");
+        assert!(texts.contains(&"second".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"data A".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"two".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"old A".to_string()), "{texts:?}");
+    }
 }
