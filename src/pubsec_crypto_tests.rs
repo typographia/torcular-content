@@ -414,9 +414,11 @@ fn reports_explicit_errors_for_unsupported_content_ciphers_and_curves() {
     let content = unwrap_enveloped_with_kek(KEK_CAMELLIA_CMS, KEK_AES256_KEY)
         .expect("Camellia envelope unwrap");
     assert_eq!(content.algorithm, "1.2.392.200011.61.1.1.1.4");
-    let error = content.decrypt_payload().unwrap_err();
-    assert!(error.contains("Camellia-256-CBC"), "{error}");
-    assert!(error.contains("1.2.392.200011.61.1.1.1.4"), "{error}");
+    let payload = content
+        .decrypt_payload()
+        .expect("Camellia decrypt")
+        .unwrap();
+    assert_eq!(payload, b"camellia payload");
 
     let cert_start = P384_PEM.find("-----BEGIN CERTIFICATE-----").unwrap();
     let cert_end =

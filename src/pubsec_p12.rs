@@ -45,6 +45,9 @@ const OID_HMAC_SHA512: &str = "1.2.840.113549.2.11";
 const OID_AES128_CBC: &str = "2.16.840.1.101.3.4.1.2";
 const OID_AES192_CBC: &str = "2.16.840.1.101.3.4.1.22";
 const OID_AES256_CBC: &str = "2.16.840.1.101.3.4.1.42";
+const OID_CAMELLIA128_CBC: &str = "1.2.392.200011.61.1.1.1.2";
+const OID_CAMELLIA192_CBC: &str = "1.2.392.200011.61.1.1.1.3";
+const OID_CAMELLIA256_CBC: &str = "1.2.392.200011.61.1.1.1.4";
 const OID_3DES_CBC: &str = "1.2.840.113549.3.7";
 
 const OID_SHA1: &str = "1.3.14.3.2.26";
@@ -1003,6 +1006,8 @@ fn decrypt_pbes2(
         decrypt_3des_cbc(&key, iv, ciphertext)
     } else if cipher_oid.starts_with("2.16.840.1.101.3.4.1.") {
         decrypt_aes_cbc(&key, iv, ciphertext)
+    } else if cipher_oid.starts_with("1.2.392.200011.61.1.1.1.") {
+        super::decrypt_cbc_camellia(&key, iv, ciphertext, key.len())
     } else {
         decrypt_rc2_cbc(&key, iv, ciphertext, rc2_bits)
     }
@@ -1072,6 +1077,17 @@ fn parse_pbes2_scheme<'a>(scheme: &AlgId<'a>) -> Result<(String, &'a [u8], usize
             let key_len = match scheme.oid.as_str() {
                 OID_AES128_CBC => 16,
                 OID_AES192_CBC => 24,
+                _ => 32,
+            };
+            Ok((scheme.oid.clone(), params.value, key_len, 0))
+        }
+        OID_CAMELLIA128_CBC | OID_CAMELLIA192_CBC | OID_CAMELLIA256_CBC => {
+            if params.tag != 0x04 || params.value.len() != 16 {
+                return Err("PBES2 Camellia-CBC IV must be a 16-byte OCTET STRING".to_string());
+            }
+            let key_len = match scheme.oid.as_str() {
+                OID_CAMELLIA128_CBC => 16,
+                OID_CAMELLIA192_CBC => 24,
                 _ => 32,
             };
             Ok((scheme.oid.clone(), params.value, key_len, 0))
