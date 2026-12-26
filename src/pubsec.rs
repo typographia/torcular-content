@@ -23,6 +23,11 @@ use sha1::Sha1;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use x509_cert::certificate::Certificate;
 
+#[path = "pubsec_cms.rs"]
+mod cms_extra;
+#[cfg(test)]
+#[path = "pubsec_crypto_tests.rs"]
+mod crypto_tests;
 #[path = "pubsec_p12.rs"]
 mod p12;
 
@@ -48,6 +53,7 @@ const OID_AES128_WRAP_PAD: &str = "2.16.840.1.101.3.4.1.8";
 const OID_AES192_WRAP_PAD: &str = "2.16.840.1.101.3.4.1.28";
 const OID_AES256_WRAP_PAD: &str = "2.16.840.1.101.3.4.1.48";
 const OID_CMS3DES_WRAP: &str = "1.2.840.113549.1.9.16.3.6";
+const OID_CMS_RC2_WRAP: &str = "1.2.840.113549.1.9.16.3.7";
 
 /// The private key held by one PubSec recipient.
 #[derive(Clone, Debug)]
@@ -223,6 +229,18 @@ pub fn unlock_pubsec_with_password(
     recipient.unlock(file)
 }
 
+/// Unwrap a PDF file key from a PEM or PKCS#12 bundle, supplying the external
+/// recipient key material needed when the PKCS#12 authSafe is id-envelopedData.
+pub fn unlock_pubsec_with_recipient(
+    file: &torcular_syntax::PdfFile,
+    bundle: &[u8],
+    password: Option<&str>,
+    recipient: &PubSecRecipient,
+) -> Result<Vec<u8>, String> {
+    let recipient = PubSecRecipient::from_bundle_with_recipient(bundle, password, recipient)?;
+    recipient.unlock(file)
+}
+
 impl PubSecRecipient {
     /// Parse a PEM bundle containing one certificate and one private key
     /// (PKCS#8, PKCS#1, SEC1 or an encrypted PEM key).
@@ -326,7 +344,43 @@ impl PubSecRecipient {
 
     /// Parse a password-protected or unencrypted PKCS#12/PFX bundle.
     pub fn from_pkcs12(bytes: &[u8], password: Option<&str>) -> Result<Self, String> {
-        let (certificate, key) = p12::parse_pkcs12(bytes, password)?;
+        let (certificate, key) = p12::parse_pkcs12(bytes, password, None)?;
+        Ok(Self { certificate, key })
+    }
+
+    /// Parse a PKCS#12/PFX bundle whose authSafe may be id-envelopedData,
+    /// using `recipient` to decrypt the outer recipient envelope.
+    pub fn from_bundle_with_recipient(
+        bundle: &[u8],
+        password: Option<&str>,
+        recipient: &PubSecRecipient,
+    ) -> Result<Self, String> {
+        if bundle.first() == Some(&0x30) {
+            return Self::from_pkcs12_with_recipient(bundle, password, recipient);
+        }
+        if let Ok(text) = std::str::from_utf8(bundle) {
+            if text.contains("-----BEGIN ") {
+                return Self::from_pem_with_password(text, password);
+            }
+            if text.trim().is_empty() {
+                return Err("key bundle is empty".to_string());
+            }
+            return Err(
+                "key bundle is not PEM or PKCS#12 (expected a PEM block or a DER PFX SEQUENCE)"
+                    .to_string(),
+            );
+        }
+        Err("key bundle is not PEM or PKCS#12 (DER PFX must start with a SEQUENCE tag)".to_string())
+    }
+
+    /// Parse a password-protected or unencrypted PKCS#12/PFX bundle whose
+    /// authSafe may be id-envelopedData, using `recipient` for the outer envelope.
+    pub fn from_pkcs12_with_recipient(
+        bytes: &[u8],
+        password: Option<&str>,
+        recipient: &PubSecRecipient,
+    ) -> Result<Self, String> {
+        let (certificate, key) = p12::parse_pkcs12(bytes, password, Some(recipient))?;
         Ok(Self { certificate, key })
     }
 
@@ -424,6 +478,12 @@ impl PubSecRecipient {
                 _ => Err("rsaesOaep recipientInfo requires an RSA private key".to_string()),
             };
         }
+        if oid == cms_extra::ID_RSA_KEM {
+            return match &self.key {
+                RecipientKey::Rsa(key) => cms_extra::unwrap_rsa_kem(key, info),
+                _ => Err("id-rsa-kem recipientInfo requires an RSA private key".to_string()),
+            };
+        }
         Err(format!("unsupported key transport algorithm {oid}"))
     }
 
@@ -437,7 +497,7 @@ impl PubSecRecipient {
                 continue;
             }
             let algorithm_oid = kari.key_enc_alg.oid.to_string();
-            let Some(hash) = digest_for_key_agreement(&algorithm_oid) else {
+            let Some(scheme) = cms_extra::key_agreement_scheme(&algorithm_oid) else {
                 return Err(unsupported_key_agreement_error(&algorithm_oid));
             };
             let curve = match &self.key {
@@ -457,10 +517,24 @@ impl PubSecRecipient {
                 .map_err(|error| format!("invalid KeyWrapAlgorithm parameters: {error}"))?;
             let (wrap_kind, kek_bits) = parse_key_wrap_algorithm(&wrap_algorithm)?;
             let originator = resolve_originator_public_key(&kari.originator, enveloped, curve)?;
-            let shared = ecdh_shared_secret(&self.key, &originator)?;
+            let (hash, shared, ukm_bytes) = match scheme {
+                cms_extra::KeyAgreementScheme::Ecdh(hash) => {
+                    let shared = ecdh_shared_secret(&self.key, &originator)?;
+                    let ukm = kari.ukm.as_ref().map(|value| value.as_bytes().to_vec());
+                    (hash, shared, ukm)
+                }
+                cms_extra::KeyAgreementScheme::Mqv(hash) => {
+                    let ukm = kari
+                        .ukm
+                        .as_ref()
+                        .ok_or("MQV key agreement requires ukm containing MQVuserKeyingMaterial")?;
+                    let (ephemeral, added) = cms_extra::parse_mqv_ukm(curve, ukm.as_bytes())?;
+                    let shared = cms_extra::mqv_shared_secret(&self.key, &originator, &ephemeral)?;
+                    (hash, shared, added)
+                }
+            };
             let wrap_encoded = wrap_algorithm.to_der().map_err(|error| error.to_string())?;
-            let ukm = kari.ukm.as_ref().map(OctetString::as_bytes);
-            let shared_info = ecc_cms_shared_info(&wrap_encoded, ukm, kek_bits)?;
+            let shared_info = ecc_cms_shared_info(&wrap_encoded, ukm_bytes.as_deref(), kek_bits)?;
             let kek = x963_kdf(hash, &shared, (kek_bits / 8) as usize, &shared_info);
             let cek = unwrap_cek(&wrap_kind, &kek, recipient_key.enc_key.as_bytes())?;
             return Ok(Some(cek));
@@ -877,21 +951,11 @@ enum EcPublicKey {
     P384(p384::PublicKey),
 }
 
-fn digest_for_key_agreement(oid: &str) -> Option<DigestAlgorithm> {
-    match oid {
-        "1.3.133.16.840.63.0.2" | "1.3.133.16.840.63.0.3" => Some(DigestAlgorithm::Sha1),
-        "1.3.132.1.11.0" | "1.3.132.1.14.0" => Some(DigestAlgorithm::Sha224),
-        "1.3.132.1.11.1" | "1.3.132.1.14.1" => Some(DigestAlgorithm::Sha256),
-        "1.3.132.1.11.2" | "1.3.132.1.14.2" => Some(DigestAlgorithm::Sha384),
-        "1.3.132.1.11.3" | "1.3.132.1.14.3" => Some(DigestAlgorithm::Sha512),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum KeyWrapKind {
     Aes { key_len: usize, pad: bool },
     Cms3Des,
+    CmsRc2 { effective_bits: usize },
 }
 
 fn parse_key_wrap_algorithm(
@@ -924,11 +988,21 @@ fn parse_key_wrap_algorithm(
             pad: true,
         },
         OID_CMS3DES_WRAP => KeyWrapKind::Cms3Des,
+        OID_CMS_RC2_WRAP => {
+            let parameters = algorithm
+                .parameters
+                .as_ref()
+                .ok_or("id-alg-CMSRC2wrap is missing RC2ParameterVersion parameters")?;
+            let encoded = parameters.to_der().map_err(|error| error.to_string())?;
+            let effective_bits = p12::parse_rc2_wrap_parameter(&encoded)?;
+            KeyWrapKind::CmsRc2 { effective_bits }
+        }
         other => return Err(format!("unsupported key wrap algorithm {other}")),
     };
     let kek_bits = match kind {
         KeyWrapKind::Aes { key_len, .. } => (key_len * 8) as u32,
         KeyWrapKind::Cms3Des => 192,
+        KeyWrapKind::CmsRc2 { effective_bits } => effective_bits as u32,
     };
     Ok((kind, kek_bits))
 }
@@ -945,6 +1019,9 @@ fn unwrap_cek(kind: &KeyWrapKind, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>,
             p12::aes_key_unwrap(kek, wrapped, *pad)
         }
         KeyWrapKind::Cms3Des => p12::cms3des_key_unwrap(kek, wrapped),
+        KeyWrapKind::CmsRc2 { effective_bits } => {
+            p12::cmsrc2_key_unwrap(kek, wrapped, *effective_bits)
+        }
     }
 }
 

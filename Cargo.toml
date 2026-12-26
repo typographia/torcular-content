@@ -75,7 +75,7 @@ wasm-encoder = { version = "0.263", optional = true }
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
 x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
-rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding", "hazmat"] }
 signature = "3"
 sha1 = "0.11"
 sha2 = "0.11"

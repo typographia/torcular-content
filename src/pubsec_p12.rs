@@ -365,6 +365,7 @@ fn parse_content_info(tlv: Tlv<'_>) -> Result<(&str, Tlv<'_>), String> {
 pub(super) fn parse_pkcs12(
     bundle: &[u8],
     password: Option<&str>,
+    recipient: Option<&super::PubSecRecipient>,
 ) -> Result<(Certificate, super::RecipientKey), String> {
     let mut top = TlvReader::new(bundle);
     let outer = top.read()?;
@@ -410,16 +411,24 @@ pub(super) fn parse_pkcs12(
             data
         }
         OID_ENVELOPED_DATA => {
-            return Err(
-                "unsupported PKCS#12 authSafe content type id-envelopedData (1.2.840.113549.1.7.3): encrypted authSafe requires an external recipient private key"
-                    .to_string(),
-            )
+            let Some(recipient) = recipient else {
+                return Err(
+                    "unsupported PKCS#12 authSafe content type id-envelopedData (1.2.840.113549.1.7.3): encrypted authSafe requires an external recipient private key"
+                        .to_string(),
+                );
+            };
+            let content = recipient.unwrap(auth_safe_tlv.raw).map_err(|error| {
+                format!("PKCS#12 enveloped authSafe decryption failed: {error}")
+            })?;
+            let data = content
+                .decrypt_payload()?
+                .ok_or("PKCS#12 enveloped authSafe has no encrypted content")?;
+            if let Some(mac_tlv) = mac_data {
+                verify_mac(mac_tlv, &data, password)?;
+            }
+            data
         }
-        other => {
-            return Err(format!(
-                "unsupported PKCS#12 authSafe content type {other}"
-            ))
-        }
+        other => return Err(format!("unsupported PKCS#12 authSafe content type {other}")),
     };
 
     let mut safe_outer = TlvReader::new(&authenticated_safe);
@@ -1129,6 +1138,24 @@ pub(super) fn parse_cms_rc2_parameters(der: &[u8]) -> Result<(Vec<u8>, usize), S
     Ok((iv.to_vec(), bits))
 }
 
+pub(super) fn parse_rc2_wrap_parameter(der: &[u8]) -> Result<usize, String> {
+    let mut outer = TlvReader::new(der);
+    let tlv = outer.read()?;
+    outer.finish()?;
+    if tlv.tag != 0x02 {
+        return Err("id-alg-CMSRC2wrap parameter must be RC2ParameterVersion INTEGER".to_string());
+    }
+    let version = parse_uint(&tlv, "RC2ParameterVersion")?;
+    match version {
+        160 => Ok(40),
+        120 => Ok(64),
+        58 => Ok(128),
+        other => Err(format!(
+            "unsupported RC2ParameterVersion {other} for id-alg-CMSRC2wrap"
+        )),
+    }
+}
+
 fn pkcs12_kdf(
     hash: HashAlg,
     password: &[u8],
@@ -1465,7 +1492,7 @@ fn rc2_decrypt_block(block: &[u8; 8], schedule: &[u16; 64]) -> [u8; 8] {
     out
 }
 
-pub(super) fn decrypt_rc2_cbc(
+pub(super) fn rc2_decrypt_cbc_raw(
     key: &[u8],
     iv: &[u8],
     data: &[u8],
@@ -1487,6 +1514,16 @@ pub(super) fn decrypt_rc2_cbc(
         }
         previous.copy_from_slice(chunk);
     }
+    Ok(out)
+}
+
+pub(super) fn decrypt_rc2_cbc(
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    effective_bits: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = rc2_decrypt_cbc_raw(key, iv, data, effective_bits)?;
     unpad(&mut out, 8)?;
     Ok(out)
 }
@@ -1720,6 +1757,43 @@ where
         previous.copy_from_slice(chunk);
     }
     Ok(out)
+}
+
+pub(super) fn cmsrc2_key_unwrap(
+    kek: &[u8],
+    wrapped: &[u8],
+    effective_bits: usize,
+) -> Result<Vec<u8>, String> {
+    if wrapped.len() < 24 || !wrapped.len().is_multiple_of(8) {
+        return Err("CMSRC2wrap ciphertext is not a valid wrapped-key length".to_string());
+    }
+    let iv2 = [0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05];
+    let mut temp2 = rc2_decrypt_cbc_raw(kek, &iv2, wrapped, effective_bits)?;
+    temp2.reverse();
+    let (iv, temp1) = temp2.split_at(8);
+    let plain = rc2_decrypt_cbc_raw(kek, iv, temp1, effective_bits)?;
+    if plain.len() < 9 {
+        return Err("CMSRC2wrap plaintext is too short".to_string());
+    }
+    let split = plain.len() - 8;
+    let (lcekpad, icv) = plain.split_at(split);
+    let mut hasher = Sha1::new();
+    hasher.update(lcekpad);
+    let digest = hasher.finalize();
+    if !constant_time_eq(&digest[..8], icv) {
+        return Err("CMSRC2wrap key checksum mismatch".to_string());
+    }
+    let length = lcekpad[0] as usize;
+    let pad = lcekpad
+        .len()
+        .checked_sub(length + 1)
+        .ok_or("CMSRC2wrap CEK length exceeds plaintext")?;
+    if pad > 7 {
+        return Err(format!(
+            "CMSRC2wrap ciphertext has {pad} padding bytes (maximum 7)"
+        ));
+    }
+    Ok(lcekpad[1..1 + length].to_vec())
 }
 
 pub(super) fn cms3des_key_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, String> {

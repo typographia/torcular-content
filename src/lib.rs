@@ -85,7 +85,7 @@ pub use metadata::{document_metadata, parse_xmp, xmp_packet, DocumentMetadata, X
 pub use ocsp::{OcspCertStatus, OcspResponse};
 pub use outline::{document_outlines, OutlineItem};
 pub use page::{document_info, DocumentInfo, PageInfo, PageTreeError};
-pub use pubsec::{unlock_pubsec, EnvelopedContent, PubSecRecipient};
+pub use pubsec::{unlock_pubsec, unlock_pubsec_with_recipient, EnvelopedContent, PubSecRecipient};
 pub use regions::{
     line_for_box, page_regions, LayoutRegion, PageRegions, RegionKind, RegionOverlap,
     RegionTextLine,
