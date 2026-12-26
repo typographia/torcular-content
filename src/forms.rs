@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use torcular_layout::Rect;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
+use crate::forms_support::string_value;
 use crate::metadata::decode_pdf_string;
 use crate::to_micro;
 
@@ -67,7 +68,7 @@ pub struct ChoiceOption {
 
 /// One widget control of a field (radio groups and checkboxes have one per
 /// choice; a text field normally has one).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FormWidget {
     pub rect: Option<Rect>,
     /// 1-based page carrying this widget, when resolved.
@@ -78,6 +79,9 @@ pub struct FormWidget {
     pub current_state: Option<String>,
     /// Annotation `/F` flags on this widget dictionary, when present.
     pub annotation_flags: Option<u32>,
+    pub text_color: Option<[f32; 3]>,
+    pub fill_color: Option<[f32; 3]>,
+    pub border_color: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -649,6 +653,9 @@ fn walk_field(
                 .ok()
                 .and_then(|object| object.as_i64().ok())
                 .and_then(|flags| u32::try_from(flags.max(0)).ok()),
+            text_color: crate::forms_support::widget_colours(document, widget).0,
+            fill_color: crate::forms_support::widget_colours(document, widget).1,
+            border_color: crate::forms_support::widget_colours(document, widget).2,
         })
         .collect::<Vec<_>>();
     let rect = rect.or_else(|| widgets.first().and_then(|widget| widget.rect));
@@ -748,14 +755,6 @@ fn xfa_value(values: &[(String, String)], name: &str) -> Option<String> {
         .filter(|(path, _)| path.ends_with(&format!(".{name}")))
         .min_by_key(|(path, _)| path.len())
         .map(|(_, value)| value.clone())
-}
-
-fn string_value(object: Option<&Object>) -> Option<String> {
-    match object? {
-        Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
-        Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
-        _ => None,
-    }
 }
 
 fn field_type(name: &[u8]) -> FieldType {
@@ -1561,6 +1560,9 @@ mod tests {
             "Type" => "Annot",
             "Subtype" => "Widget",
             "Rect" => vec![10.into(), 20.into(), 110.into(), 40.into()],
+            "MK" => dictionary! {
+                "C" => vec![Object::Real(0.0), Object::Real(1.0), Object::Real(0.0)],
+            },
         });
         let local_id = document.add_object(dictionary! {
             "T" => Object::string_literal(b"local".to_vec()),
@@ -1630,6 +1632,7 @@ mod tests {
         assert_eq!(child.text_color, Some([0.0, 0.0, 0.0]));
         assert_eq!(child.fill_color, Some([0.25, 0.5, 0.75]));
         assert_eq!(child.border_color, Some([1.0, 0.0, 0.0]));
+        assert_eq!(child.widgets[0].text_color, Some([0.0, 1.0, 0.0]));
         assert_eq!(child.alignment, Some(2));
         assert_eq!(child.max_len, Some(7));
         assert_eq!(child.value.as_deref(), Some("parent value"));

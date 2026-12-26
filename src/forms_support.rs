@@ -1,6 +1,20 @@
+//! Field support helpers: choice indices, widget predicates and style colours.
+
 //! Field support helpers: choice index validation and style colours.
 
 use torcular_syntax::{Dictionary, Document, Object};
+
+pub(crate) fn string_value(object: Option<&Object>) -> Option<String> {
+    match object? {
+        Object::String(bytes, _) => Some(torcular_content_string(bytes)),
+        Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
+        _ => None,
+    }
+}
+
+fn torcular_content_string(bytes: &[u8]) -> String {
+    crate::metadata::decode_pdf_string(bytes)
+}
 
 pub(crate) fn is_widget_object(document: &Document, object: &Object) -> bool {
     let dict = match object {
@@ -117,6 +131,18 @@ pub(crate) fn field_colours(
     let border = mk_colour(document, dict, b"BC")
         .or_else(|| widget.and_then(|widget| mk_colour(document, widget, b"BC")));
     (text, fill, border)
+}
+
+/// `(text, fill, border)` colours on one widget dictionary.
+pub(crate) fn widget_colours(
+    document: &Document,
+    widget: &Dictionary,
+) -> (Option<[f32; 3]>, Option<[f32; 3]>, Option<[f32; 3]>) {
+    (
+        mk_colour(document, widget, b"C"),
+        mk_colour(document, widget, b"BG"),
+        mk_colour(document, widget, b"BC"),
+    )
 }
 
 #[cfg(test)]
