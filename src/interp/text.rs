@@ -1397,6 +1397,7 @@ impl Interpreter {
             override_gid,
             glyph_text,
             width_override,
+            vertical_width_override,
             shaped_offset,
             char_code,
             word_space,
@@ -1409,6 +1410,7 @@ impl Interpreter {
                     .text
                     .unwrap_or_else(|| font.decode_text(glyph.code, glyph.code_len)),
                 glyph.width,
+                glyph.vertical_width,
                 glyph.offset,
                 glyph.char_code.unwrap_or(glyph.code),
                 glyph
@@ -1425,6 +1427,7 @@ impl Interpreter {
                     actual_len,
                     None,
                     font.decode_text(code, actual_len),
+                    None,
                     None,
                     (0.0, 0.0),
                     code,
@@ -1542,7 +1545,7 @@ impl Interpreter {
                     .unwrap_or(0),
                 vertical: font.vertical,
                 w_vertical: if font.vertical {
-                    font.vertical_width(code)
+                    vertical_width_override.unwrap_or_else(|| font.vertical_width(code))
                 } else {
                     0.0
                 },

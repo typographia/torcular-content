@@ -874,18 +874,7 @@ pub(crate) fn free_text_border_style(
 pub(crate) fn shaped_run_advance(font: &Font, text: &str, size: f64) -> Option<f64> {
     let first = text.chars().next()? as u32;
     let (face, index, _, _) = font.render_face(first, font.code_len)?;
-    let rtl = text.chars().next().is_some_and(|character| {
-        matches!(
-            unicode_bidi::bidi_class(character),
-            unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL | unicode_bidi::BidiClass::AN
-        )
-    });
-    let direction = if rtl {
-        crate::font::ShapeDirection::RightToLeft
-    } else {
-        crate::font::ShapeDirection::LeftToRight
-    };
-    let run = crate::font::shape_text(&face, index, text, direction)?;
+    let run = crate::font::shape_text(&face, index, text, crate::font::ShapeDirection::Auto)?;
     let advance: i64 = run
         .glyphs
         .iter()
@@ -2551,6 +2540,23 @@ pub(crate) fn line_is_complex_ltr(line: &[RichRun]) -> bool {
     complex
 }
 
+pub(crate) fn line_has_mixed_direction(line: &[RichRun]) -> bool {
+    let mut has_rtl = false;
+    let mut has_ltr = false;
+    for run in line {
+        for character in run.text.chars() {
+            match unicode_bidi::bidi_class(character) {
+                unicode_bidi::BidiClass::R
+                | unicode_bidi::BidiClass::AL
+                | unicode_bidi::BidiClass::AN => has_rtl = true,
+                unicode_bidi::BidiClass::L => has_ltr = true,
+                _ => {}
+            }
+        }
+    }
+    has_rtl && has_ltr
+}
+
 pub(crate) fn run_is_rtl(run: &RichRun) -> bool {
     run.text
         .chars()
@@ -2653,12 +2659,7 @@ pub(crate) fn emit_hb_run(
 ) -> Option<f64> {
     let first = run.text.chars().next()? as u32;
     let (face, index, _, _) = face_font.render_face(first, face_font.code_len)?;
-    let direction = if rtl {
-        crate::font::ShapeDirection::RightToLeft
-    } else {
-        crate::font::ShapeDirection::LeftToRight
-    };
-    let shaped = crate::font::shape_text(&face, index, &run.text, direction)?;
+    let shaped = crate::font::shape_text_bidi(&face, index, &run.text, rtl)?;
     let upem = f64::from(shaped.units_per_em);
     let glyphs = &shaped.glyphs;
     if glyphs.iter().any(|glyph| glyph.glyph_id > 0xFFFF) {
@@ -3057,7 +3058,8 @@ pub(crate) fn emit_styled_free_text(
         let inner = (plate_width - margin_left - margin_right).max(0.0);
         for (line_index, line) in lines.iter().enumerate() {
             let line_rtl = line_is_uniform_rtl(&line.runs);
-            let line_hb = line_rtl || line_is_complex_ltr(&line.runs);
+            let line_hb =
+                line_rtl || line_is_complex_ltr(&line.runs) || line_has_mixed_direction(&line.runs);
             let indent = if line_index == 0 {
                 props.text_indent
             } else {
