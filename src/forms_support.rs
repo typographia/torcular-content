@@ -183,6 +183,28 @@ pub(crate) fn widget_rotation(document: &Document, widget: &Dictionary) -> Optio
     Some(((rotation % 360) + 360) % 360)
 }
 
+/// Normal, rollover and down button captions from `/MK /CA`, `/RC`, `/AC`.
+pub(crate) fn widget_captions(
+    document: &Document,
+    widget: &Dictionary,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mk = widget
+        .get_deref(b"MK", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok());
+    let text = |key: &[u8]| -> Option<String> {
+        let mk = mk?;
+        let object = mk.get_deref(key, document).ok()?;
+        let value = match object {
+            Object::String(bytes, _) => crate::metadata::decode_pdf_string(bytes),
+            Object::Name(name) => String::from_utf8_lossy(name).into_owned(),
+            _ => return None,
+        };
+        (!value.is_empty()).then_some(value)
+    };
+    (text(b"CA"), text(b"RC"), text(b"AC"))
+}
+
 /// `(text, fill, border)` colours on one widget dictionary.
 pub(crate) fn widget_colours(
     document: &Document,

@@ -86,6 +86,9 @@ pub struct FormWidget {
     pub border_style: Option<String>,
     /// Normalized `/MK /R` widget rotation (0, 90, 180, 270).
     pub rotation: Option<i64>,
+    pub caption: Option<String>,
+    pub rollover_caption: Option<String>,
+    pub down_caption: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -593,6 +596,8 @@ fn walk_field(
         .iter()
         .map(|(id, widget)| {
             let colours = crate::forms_support::widget_colours(document, widget);
+            let (caption, rollover_caption, down_caption) =
+                crate::forms_support::widget_captions(document, widget);
             let (border_width, border_style, _, _) =
                 crate::annotations::extracted_border(document, widget);
             FormWidget {
@@ -626,6 +631,9 @@ fn walk_field(
             border_width,
             border_style,
             rotation: crate::forms_support::widget_rotation(document, widget),
+            caption,
+            rollover_caption,
+            down_caption,
             }
         })
         .collect::<Vec<_>>();
@@ -1534,6 +1542,9 @@ mod tests {
             "MK" => dictionary! {
                 "C" => vec![Object::Real(0.0), Object::Real(1.0), Object::Real(0.0)],
                 "R" => Object::Integer(450),
+                "CA" => Object::string_literal(b"Go".to_vec()),
+                "RC" => Object::string_literal(b"Roll".to_vec()),
+                "AC" => Object::string_literal(b"Down".to_vec()),
             },
             "BS" => dictionary! {
                 "W" => Object::Real(1.5),
@@ -1612,6 +1623,9 @@ mod tests {
         assert_eq!(child.widgets[0].border_width, Some(1.5));
         assert_eq!(child.widgets[0].border_style.as_deref(), Some("dashed"));
         assert_eq!(child.widgets[0].rotation, Some(90));
+        assert_eq!(child.widgets[0].caption.as_deref(), Some("Go"));
+        assert_eq!(child.widgets[0].rollover_caption.as_deref(), Some("Roll"));
+        assert_eq!(child.widgets[0].down_caption.as_deref(), Some("Down"));
         assert_eq!(child.alignment, Some(2));
         assert_eq!(child.max_len, Some(7));
         assert_eq!(child.value.as_deref(), Some("parent value"));
