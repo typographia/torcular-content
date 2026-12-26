@@ -76,6 +76,8 @@ pub struct FormWidget {
     pub on_state: Option<String>,
     /// `/AS` current appearance state.
     pub current_state: Option<String>,
+    /// Annotation `/F` flags on this widget dictionary, when present.
+    pub annotation_flags: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,6 +614,11 @@ fn walk_field(
                 .ok()
                 .and_then(|object| object.as_name().ok())
                 .map(|name| String::from_utf8_lossy(name).into_owned()),
+            annotation_flags: widget
+                .get(b"F")
+                .ok()
+                .and_then(|object| object.as_i64().ok())
+                .and_then(|flags| u32::try_from(flags.max(0)).ok()),
         })
         .collect::<Vec<_>>();
     let rect = rect.or_else(|| widgets.first().and_then(|widget| widget.rect));
