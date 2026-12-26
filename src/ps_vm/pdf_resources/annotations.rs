@@ -226,6 +226,7 @@ fn appearance_from_generated(
                 cmyk_icc: group.icc.is_some(),
             }),
             raw_resources: None,
+            error: None,
         },
         rect: [
             rect.left as f32 / 1_000_000.0,
@@ -394,6 +395,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 bbox: Some([min_x, min_y, max_x, max_y]),
                 group,
                 raw_resources: Some(raw_resources),
+                error: None,
             };
             out.push(PdfAnnotationAppearance {
                 form,

@@ -147,16 +147,22 @@ fn form_xobject_is_inlined_between_implicit_save_and_restore() {
             bbox: Some([0.0, 0.0, 10.0, 20.0]),
             group: None,
             raw_resources: None,
+            error: None,
         },
     );
     let source = lower_with_provider(b"/Fm1 Do", &resources)
         .expect("lower")
         .0;
-    assert!(source.starts_with("gsave\n"), "{source}");
+    assert!(source.contains("/__torcular_pdf_forms"), "{source}");
+    assert!(
+        source.contains("__torcular_pdf_forms /f1 { gsave\n"),
+        "{source}"
+    );
     assert!(source.contains("2 0 0 2 5 6 concat"), "{source}");
     assert!(source.contains("0 0 10 20 rect clip newpath"), "{source}");
     assert!(source.contains("1 0 0 setfillrgbcolor"), "{source}");
-    assert!(source.trim_end().ends_with("grestore"), "{source}");
+    assert!(source.contains("grestore\n } put"), "{source}");
+    assert!(source.trim_end().ends_with("/f1 get exec"), "{source}");
     let vm = run_source(&source);
     let names = opcode_names(&vm);
     assert_eq!(
@@ -1964,6 +1970,7 @@ fn sparse_w2_without_cid0_falls_back_to_horizontal_half_and_dw2() {
 }
 
 mod fonts;
+mod forms;
 mod groups;
 mod image;
 mod pattern;

@@ -35,6 +35,7 @@ use super::pdf_resources::{
     resolve_inline_color_space, CellCommandStyle, ExtGState, PdfAnnotationAppearance,
     PdfColorSpace, PdfForm, PdfFormGroup, PdfPatternResource, PdfResourceProvider,
     PdfShadingResource, PdfSoftMaskSource, PdfTilingPattern, PdfType3Font, ResourceMaps,
+    MAX_FORM_FRAME_DEPTH,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
@@ -552,6 +553,8 @@ struct LowerState {
     images: Vec<(u32, ImageSpec)>,
     next_image_id: u32,
     next_soft_mask_id: u32,
+    form_frames: Vec<(u32, String)>,
+    next_form_frame: u32,
     form_depth: u8,
     type3_depth: u8,
     pattern_depth: u8,
@@ -575,6 +578,8 @@ impl Default for LowerState {
             images: Vec::new(),
             next_image_id: 1,
             next_soft_mask_id: 1,
+            form_frames: Vec::new(),
+            next_form_frame: 1,
             form_depth: 0,
             type3_depth: 0,
             pattern_depth: 0,
@@ -772,7 +777,45 @@ impl LowerState {
         state
     }
 
+    fn form_definitions_prefix(&self) -> String {
+        if self.form_frames.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "/__torcular_pdf_forms {} dict def",
+            self.form_frames.len()
+        );
+        for (id, body) in &self.form_frames {
+            let _ = write!(out, "__torcular_pdf_forms /f{id} {{ ");
+            out.push_str(body);
+            out.push_str(" } put\n");
+        }
+        out
+    }
+
+    fn source_with_form_frames(&self, source: String) -> String {
+        let prefix = self.form_definitions_prefix();
+        if prefix.is_empty() {
+            return source;
+        }
+        let mut full = prefix;
+        full.push_str(&source);
+        full
+    }
+
+    fn alloc_form_frame(&mut self) -> Result<u32, String> {
+        if self.next_form_frame > 65_536 {
+            return Err("pdf Form XObject frame limit exceeded".to_string());
+        }
+        let id = self.next_form_frame;
+        self.next_form_frame = self.next_form_frame.saturating_add(1);
+        Ok(id)
+    }
+
     fn into_output(self, source: String) -> LowerOutput {
+        let source = self.source_with_form_frames(source);
         LowerOutput {
             source,
             fonts: self.fonts,
@@ -1386,7 +1429,10 @@ fn lower_form(
     inline: Option<&InlineRaster<'_, '_>>,
     page_maps: Option<&ResourceMaps>,
 ) -> Result<(), String> {
-    if state.form_depth >= 8 {
+    if let Some(error) = &form.error {
+        return Err(error.clone());
+    }
+    if state.form_depth >= MAX_FORM_FRAME_DEPTH {
         return Err("pdf Form XObject nesting is too deep".to_string());
     }
     if let Some(group) = &form.group {
@@ -1394,16 +1440,18 @@ fn lower_form(
             return Err("ICCBased DeviceCMYK transparency groups are not supported".to_string());
         }
     }
+    let frame_id = state.alloc_form_frame()?;
     let mask_group = form.group.is_none()
         && state.active_soft_mask.is_some()
         && state.soft_mask_depth == 0
         && state.pattern_depth == 0;
     let has_group = form.group.is_some() || mask_group;
     state.form_depth += 1;
-    state.push_gstate(out, true);
+    let mut body = String::new();
+    state.push_gstate(&mut body, true);
     if let Some(matrix) = form.matrix {
-        write_numbers(out, &matrix);
-        out.push_str("concat\n");
+        write_numbers(&mut body, &matrix);
+        body.push_str("concat\n");
         state.ctm = Matrix::new(
             f64::from(matrix[0]),
             f64::from(matrix[1]),
@@ -1416,16 +1464,16 @@ fn lower_form(
     }
     state.stream_ctm = state.ctm;
     if let Some([x0, y0, x1, y1]) = form.bbox {
-        write_numbers(out, &[x0, y0, x1 - x0, y1 - y0]);
-        out.push_str("rect clip newpath\n");
+        write_numbers(&mut body, &[x0, y0, x1 - x0, y1 - y0]);
+        body.push_str("rect clip newpath\n");
     }
     if let Some(group) = &form.group {
-        write_numbers(out, &[group.form_begin_flags() as f32]);
-        out.push_str("begingroup\n");
-        out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
+        write_numbers(&mut body, &[group.form_begin_flags() as f32]);
+        body.push_str("begingroup\n");
+        body.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
         state.active_soft_mask = None;
     } else if mask_group {
-        out.push_str("4 begingroup\n");
+        body.push_str("4 begingroup\n");
         state.active_soft_mask = None;
     }
     let child_inline;
@@ -1444,15 +1492,18 @@ fn lower_form(
         &form.resources,
         page_maps,
         state,
-        out,
+        &mut body,
         inline,
     );
     if has_group {
-        out.push_str("endgroup\n");
+        body.push_str("endgroup\n");
     }
-    state.end_isolated_gstate(out);
+    state.end_isolated_gstate(&mut body);
     state.form_depth -= 1;
-    result
+    result?;
+    state.form_frames.push((frame_id, body));
+    let _ = writeln!(out, "__torcular_pdf_forms /f{frame_id} get exec");
+    Ok(())
 }
 
 #[cold]
@@ -1626,6 +1677,7 @@ fn capture_tiling_pattern(
         None,
     )?;
     source.push_str("grestore\n");
+    let source = cell_state.source_with_form_frames(source);
     let tokens =
         parse_ps_program(&source).map_err(|error| format!("tiling pattern cell PS: {error}"))?;
     let program = compile_program(&tokens);
@@ -1808,6 +1860,7 @@ impl LowerState {
         if mask.form.group.is_some() {
             source.push_str("endgroup\n");
         }
+        let source = cell_state.source_with_form_frames(source);
         let tokens =
             parse_ps_program(&source).map_err(|error| format!("soft mask group PS: {error}"))?;
         let program = compile_program(&tokens);

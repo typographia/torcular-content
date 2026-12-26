@@ -898,7 +898,18 @@ pub struct ResourceMaps {
     pub cmyk_icc: BTreeSet<Vec<u8>>,
 }
 
-/// A PDF Form XObject ready for inlining by the lowering.
+#[cold]
+fn recursive_form_error(name: &[u8]) -> String {
+    format!(
+        "recursive pdf Form XObject {:?}",
+        String::from_utf8_lossy(name)
+    )
+}
+
+/// Maximum Form XObject nesting collected/lowered by the VM path.
+pub(crate) const MAX_FORM_FRAME_DEPTH: u8 = 8;
+
+/// A PDF Form XObject ready for lowering into a VM frame.
 #[derive(Clone, Debug)]
 pub struct PdfForm {
     pub content: Vec<u8>,
@@ -910,6 +921,23 @@ pub struct PdfForm {
     /// inherited parent dictionaries), kept so inline images inside the form
     /// can be rasterized with the same resource scope.
     pub raw_resources: Option<Dictionary>,
+    /// Set when the form could not be collected (a recursive Form XObject or
+    /// the nesting limit); lowering rejects the page instead of dropping it.
+    pub error: Option<String>,
+}
+
+impl PdfForm {
+    fn failed(error: impl Into<String>) -> Self {
+        Self {
+            content: Vec::new(),
+            matrix: None,
+            resources: ResourceMaps::default(),
+            bbox: None,
+            group: None,
+            raw_resources: None,
+            error: Some(error.into()),
+        }
+    }
 }
 
 /// One Type3 font's glyph programs and resource scope for lowering.
@@ -1787,15 +1815,30 @@ impl<'a, 'r> Builder<'a, 'r> {
         parent_dicts: &[&Dictionary],
         depth: u8,
     ) {
-        if depth >= 8 {
-            return;
-        }
         let Ok(xobjects) = dict
             .get_deref(b"XObject", self.document)
             .and_then(Object::as_dict)
         else {
             return;
         };
+        if depth >= MAX_FORM_FRAME_DEPTH {
+            for (name, value) in xobjects.iter() {
+                if out.contains_key(name.as_slice()) {
+                    continue;
+                }
+                let Some(stream) = stream_for(self.document, value) else {
+                    continue;
+                };
+                if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+                    continue;
+                }
+                out.insert(
+                    name.to_vec(),
+                    PdfForm::failed("pdf Form XObject nesting is too deep"),
+                );
+            }
+            return;
+        }
         for (name, value) in xobjects.iter() {
             if out.contains_key(name.as_slice()) {
                 continue;
@@ -1809,6 +1852,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             let object_id = value.as_reference().ok();
             if let Some(id) = object_id {
                 if self.visiting.contains(&id) {
+                    out.insert(name.to_vec(), PdfForm::failed(recursive_form_error(name)));
                     continue;
                 }
             }
@@ -1844,6 +1888,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     bbox,
                     group,
                     raw_resources: Some(raw_resources),
+                    error: None,
                 },
             );
         }

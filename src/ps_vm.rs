@@ -1134,7 +1134,16 @@ const STDOUT_NAME: &str = "%stdout";
 const STDERR_NAME: &str = "%stderr";
 const FILE_HANDLE_KEY: &str = "__torcular_file_handle__";
 const MAX_FILE_HANDLE_ID: u32 = 1 << 24;
-const MAX_VIRTUAL_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum size of one sandboxed virtual file in bytes.
+pub const MAX_VIRTUAL_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of virtual files (including `%stdin`/`%stdout`/`%stderr`).
+pub const MAX_VIRTUAL_FILES: usize = 4096;
+/// Maximum number of open/closed file handles retained in one table.
+pub const MAX_FILE_HANDLES: usize = 65_536;
+/// Maximum offset accepted by `setfileposition` and positioned host writes.
+pub const MAX_VIRTUAL_FILE_POSITION: usize = MAX_VIRTUAL_FILE_BYTES;
+const FILE_TABLE_MAGIC: &[u8; 4] = b"PSFT";
+const FILE_TABLE_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VirtualFile {
@@ -1153,11 +1162,40 @@ struct OpenFile {
     open: bool,
 }
 
+/// Borrowed view of one virtual file in a [`FileTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileEntry<'a> {
+    pub name: &'a str,
+    pub data: &'a [u8],
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Borrowed view of one open or closed handle in a [`FileTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHandleView<'a> {
+    pub id: u32,
+    pub path: &'a str,
+    pub readable: bool,
+    pub writable: bool,
+    pub append: bool,
+    pub position: u64,
+    pub open: bool,
+}
+
+/// Sandboxed host-owned virtual file table.  PostScript `file` only resolves
+/// names registered here; no host filesystem path is ever opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileTable {
+pub struct FileTable {
     files: Vec<(String, VirtualFile)>,
     handles: Vec<OpenFile>,
     current_input: Option<u32>,
+}
+
+impl Default for FileTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn file_entry<'a>(files: &'a [(String, VirtualFile)], name: &str) -> Option<&'a VirtualFile> {
@@ -1192,7 +1230,10 @@ fn is_standard_stream(name: &str) -> bool {
 }
 
 impl FileTable {
-    fn new() -> Self {
+    /// Creates a table holding the three standard streams (`%stdin`,
+    /// `%stdout`, `%stderr`) and no host files.
+    #[must_use]
+    pub fn new() -> Self {
         let mut table = Self {
             files: Vec::new(),
             handles: Vec::new(),
@@ -1233,6 +1274,305 @@ impl FileTable {
             Ok(index) => self.files[index].1 = file,
             Err(index) => self.files.insert(index, (name.to_string(), file)),
         }
+    }
+
+    /// Registers or replaces a virtual file with host-supplied bytes.  Names
+    /// are UTF-8 strings; contents are arbitrary bytes.  A new file past the
+    /// table count limit or any file larger than [`MAX_VIRTUAL_FILE_BYTES`]
+    /// is rejected with [`VmError::LimitExceeded`].
+    pub fn define_file(
+        &mut self,
+        name: &str,
+        bytes: impl AsRef<[u8]>,
+        readable: bool,
+        writable: bool,
+    ) -> Result<(), VmError> {
+        let data = bytes.as_ref();
+        if data.len() > MAX_VIRTUAL_FILE_BYTES {
+            return Err(VmError::LimitExceeded);
+        }
+        if !self.file_exists(name) && self.files.len() >= MAX_VIRTUAL_FILES {
+            return Err(VmError::LimitExceeded);
+        }
+        self.insert_file(
+            name,
+            VirtualFile {
+                data: data.to_vec(),
+                readable,
+                writable,
+            },
+        );
+        for handle in &mut self.handles {
+            if handle.path == name
+                && ((handle.readable && !readable) || (handle.writable && !writable))
+            {
+                handle.open = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the registered virtual file names in sorted order.
+    #[must_use]
+    pub fn file_names(&self) -> Vec<&str> {
+        self.files.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Iterates over the registered files with borrowed byte slices.
+    pub fn entries(&self) -> impl Iterator<Item = FileEntry<'_>> + '_ {
+        self.files.iter().map(|(name, file)| FileEntry {
+            name: name.as_str(),
+            data: file.data.as_slice(),
+            readable: file.readable,
+            writable: file.writable,
+        })
+    }
+
+    /// Returns the current bytes of a registered virtual file.
+    #[must_use]
+    pub fn file_contents(&self, name: &str) -> Option<&[u8]> {
+        self.lookup_file(name).map(|file| file.data.as_slice())
+    }
+
+    /// Returns the current byte length of a registered virtual file.
+    #[must_use]
+    pub fn file_len(&self, name: &str) -> Option<usize> {
+        self.lookup_file(name).map(|file| file.data.len())
+    }
+
+    /// Returns whether a virtual file name is registered.
+    #[must_use]
+    pub fn file_exists(&self, name: &str) -> bool {
+        self.lookup_file(name).is_some()
+    }
+
+    /// Returns whether a registered virtual file grants read access.
+    #[must_use]
+    pub fn file_readable(&self, name: &str) -> bool {
+        self.lookup_file(name).is_some_and(|file| file.readable)
+    }
+
+    /// Returns whether a registered virtual file grants write access.
+    #[must_use]
+    pub fn file_writable(&self, name: &str) -> bool {
+        self.lookup_file(name).is_some_and(|file| file.writable)
+    }
+
+    /// Removes a virtual file and closes all open handles that refer to it.
+    pub fn remove_file(&mut self, name: &str) -> bool {
+        if self.remove_file_entry(name).is_none() {
+            return false;
+        }
+        for handle in &mut self.handles {
+            if handle.path == name {
+                handle.open = false;
+            }
+        }
+        true
+    }
+
+    /// Iterates over every handle (open or closed) in numeric id order.
+    pub fn handles(&self) -> impl Iterator<Item = FileHandleView<'_>> + '_ {
+        self.handles
+            .iter()
+            .enumerate()
+            .map(|(index, handle)| FileHandleView {
+                id: index as u32 + 1,
+                path: handle.path.as_str(),
+                readable: handle.readable,
+                writable: handle.writable,
+                append: handle.append,
+                position: handle.position as u64,
+                open: handle.open,
+            })
+    }
+
+    /// Looks up one handle by its numeric id.
+    #[must_use]
+    pub fn handle_info(&self, id: u32) -> Option<FileHandleView<'_>> {
+        let handle = self.handle(id)?;
+        Some(FileHandleView {
+            id,
+            path: handle.path.as_str(),
+            readable: handle.readable,
+            writable: handle.writable,
+            append: handle.append,
+            position: handle.position as u64,
+            open: handle.open,
+        })
+    }
+
+    /// Currently selected input handle, if `currentfile` has opened one.
+    #[must_use]
+    pub fn current_input_id(&self) -> Option<u32> {
+        self.current_input
+    }
+
+    /// Opens a handle on a registered file using PostScript access strings
+    /// (`r`, `w`, `a`, `r+`, `w+`, `a+`).
+    pub fn open_file(&mut self, name: &str, access: &str) -> Result<u32, VmError> {
+        self.open_handle(name.to_string(), access)
+    }
+
+    /// Closes a handle by numeric id.
+    pub fn close_file(&mut self, id: u32) -> Result<(), VmError> {
+        self.close_handle(id)
+    }
+
+    /// Returns whether a handle exists and is open.
+    #[must_use]
+    pub fn handle_open(&self, id: u32) -> bool {
+        self.status_handle(id)
+    }
+
+    /// Returns the current byte offset of an open handle.
+    pub fn handle_position(&self, id: u32) -> Result<u64, VmError> {
+        self.position(id).map(|position| position as u64)
+    }
+
+    /// Sets the current byte offset of an open handle.
+    pub fn set_handle_position(&mut self, id: u32, position: u64) -> Result<(), VmError> {
+        let position = usize::try_from(position).map_err(|_| VmError::LimitExceeded)?;
+        self.set_position(id, position)
+    }
+
+    /// Reads up to `max_len` bytes from an open handle at its current offset.
+    pub fn read_handle(&mut self, id: u32, max_len: usize) -> Result<Vec<u8>, VmError> {
+        if max_len > MAX_VIRTUAL_FILE_BYTES {
+            return Err(VmError::LimitExceeded);
+        }
+        self.read_upto(id, max_len)
+    }
+
+    /// Writes bytes to an open handle at its current offset and advances it.
+    pub fn write_handle(&mut self, id: u32, bytes: &[u8]) -> Result<(), VmError> {
+        self.write_bytes(id, bytes)
+    }
+
+    /// Returns the id of the current input handle, opening `%stdin` if
+    /// needed.
+    pub fn current_input_handle(&mut self) -> Result<u32, VmError> {
+        self.current_input()
+    }
+
+    /// Reads up to `max_len` bytes from a registered file starting at
+    /// `offset` without touching any handle.  Reading at or past EOF yields
+    /// an empty vector; an unknown file yields
+    /// [`VmError::UndefinedFilename`].
+    pub fn read_at(&self, name: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, VmError> {
+        let file = self
+            .lookup_file(name)
+            .ok_or_else(|| VmError::UndefinedFilename(name.to_string()))?;
+        let offset = usize::try_from(offset).map_err(|_| VmError::LimitExceeded)?;
+        if offset > MAX_VIRTUAL_FILE_POSITION || max_len > MAX_VIRTUAL_FILE_BYTES {
+            return Err(VmError::LimitExceeded);
+        }
+        let start = offset.min(file.data.len());
+        let end = start.saturating_add(max_len).min(file.data.len());
+        Ok(file.data[start..end].to_vec())
+    }
+
+    /// Writes bytes into a registered writable file at `offset`, zero-filling
+    /// any gap, without touching any handle.  The write is bounded by
+    /// [`MAX_VIRTUAL_FILE_BYTES`].
+    pub fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), VmError> {
+        let file = self
+            .files
+            .iter_mut()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, file)| file)
+            .ok_or_else(|| VmError::UndefinedFilename(name.to_string()))?;
+        if !file.writable {
+            return Err(VmError::InvalidAccess(format!(
+                "file {name:?} is not writable"
+            )));
+        }
+        let position = usize::try_from(offset).map_err(|_| VmError::LimitExceeded)?;
+        if position > MAX_VIRTUAL_FILE_POSITION {
+            return Err(VmError::LimitExceeded);
+        }
+        write_virtual_file(file, position, bytes)?;
+        Ok(())
+    }
+
+    /// Checks the table invariants (sorted unique names, per-file size,
+    /// handle/offset limits and open-handle references).
+    pub fn validate(&self) -> Result<(), VmError> {
+        if self.files.len() > MAX_VIRTUAL_FILES || self.handles.len() > MAX_FILE_HANDLES {
+            return Err(VmError::LimitExceeded);
+        }
+        if self.files.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(VmError::InvalidAccess(
+                "file table entries are not sorted and unique".to_string(),
+            ));
+        }
+        for (_, file) in &self.files {
+            if file.data.len() > MAX_VIRTUAL_FILE_BYTES {
+                return Err(VmError::LimitExceeded);
+            }
+        }
+        for handle in &self.handles {
+            if handle.position > MAX_VIRTUAL_FILE_POSITION {
+                return Err(VmError::LimitExceeded);
+            }
+            if handle.open {
+                let Some(file) = file_entry(&self.files, &handle.path) else {
+                    return Err(VmError::InvalidAccess(
+                        "open file handle references a missing file".to_string(),
+                    ));
+                };
+                if handle.readable && !file.readable {
+                    return Err(VmError::InvalidAccess(
+                        "open file handle has unsupported read access".to_string(),
+                    ));
+                }
+                if handle.writable && !file.writable {
+                    return Err(VmError::InvalidAccess(
+                        "open file handle has unsupported write access".to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(id) = self.current_input {
+            if handle_index(id)
+                .and_then(|index| self.handles.get(index))
+                .is_none()
+            {
+                return Err(VmError::InvalidAccess(
+                    "current input handle is invalid".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes this table with a standalone `PSFT` v1 header (bytes-safe for
+    /// hosts and wasm bridges).
+    pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(FILE_TABLE_MAGIC);
+        out.push(FILE_TABLE_VERSION);
+        put_file_table(self, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes a standalone `PSFT` v1 file table, validating all bounds and
+    /// references.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointError> {
+        let mut reader = CpReader { bytes, pos: 0 };
+        if reader.take(4)? != FILE_TABLE_MAGIC {
+            return Err(CheckpointError("bad file table magic".to_string()));
+        }
+        if reader.u8()? != FILE_TABLE_VERSION {
+            return Err(CheckpointError(
+                "unsupported file table version".to_string(),
+            ));
+        }
+        let table = get_file_table(&mut reader)?;
+        if reader.pos != bytes.len() {
+            return Err(CheckpointError("trailing bytes in file table".to_string()));
+        }
+        Ok(table)
     }
 
     fn lookup_file(&self, name: &str) -> Option<&VirtualFile> {
@@ -1298,11 +1638,11 @@ impl FileTable {
                 0
             }
         };
-        let next = u32::try_from(self.handles.len().saturating_add(1))
-            .map_err(|_| VmError::LimitExceeded)?;
-        if next > MAX_FILE_HANDLE_ID {
+        if self.handles.len() >= MAX_FILE_HANDLES {
             return Err(VmError::LimitExceeded);
         }
+        let next = u32::try_from(self.handles.len().saturating_add(1))
+            .map_err(|_| VmError::LimitExceeded)?;
         self.handles.push(OpenFile {
             path: name,
             readable,
@@ -1474,21 +1814,7 @@ impl FileTable {
         if bytes.is_empty() {
             return Ok(());
         }
-        let position = handle.position;
-        let end = position
-            .checked_add(bytes.len())
-            .ok_or(VmError::LimitExceeded)?;
-        if end > MAX_VIRTUAL_FILE_BYTES {
-            return Err(VmError::LimitExceeded);
-        }
-        if position > file.data.len() {
-            file.data.resize(position, 0);
-        }
-        if end > file.data.len() {
-            file.data.resize(end, 0);
-        }
-        file.data[position..end].copy_from_slice(bytes);
-        handle.position = end;
+        handle.position = write_virtual_file(file, handle.position, bytes)?;
         Ok(())
     }
 
@@ -1505,6 +1831,9 @@ impl FileTable {
     }
 
     fn set_position(&mut self, id: u32, position: usize) -> Result<(), VmError> {
+        if position > MAX_VIRTUAL_FILE_POSITION {
+            return Err(VmError::LimitExceeded);
+        }
         let handle = self.require_open_handle(id, "setfileposition")?;
         handle.position = position;
         Ok(())
@@ -1525,7 +1854,8 @@ impl FileTable {
         Ok(id)
     }
 
-    fn delete_file(&mut self, name: &str) -> Result<(), VmError> {
+    /// Deletes a non-standard virtual file and closes its handles.
+    pub fn delete_file(&mut self, name: &str) -> Result<(), VmError> {
         if is_standard_stream(name) {
             return Err(VmError::InvalidAccess(format!(
                 "deletefile: standard stream {name:?} is protected"
@@ -1548,7 +1878,8 @@ impl FileTable {
         Ok(())
     }
 
-    fn rename_file(&mut self, old: &str, new: &str) -> Result<(), VmError> {
+    /// Renames a non-standard virtual file and retargets its handles.
+    pub fn rename_file(&mut self, old: &str, new: &str) -> Result<(), VmError> {
         if is_standard_stream(old) || is_standard_stream(new) {
             return Err(VmError::InvalidAccess(
                 "renamefile: standard stream is protected".to_string(),
@@ -1579,6 +1910,30 @@ impl FileTable {
         }
         Ok(())
     }
+}
+
+fn write_virtual_file(
+    file: &mut VirtualFile,
+    position: usize,
+    bytes: &[u8],
+) -> Result<usize, VmError> {
+    if bytes.is_empty() {
+        return Ok(position);
+    }
+    let end = position
+        .checked_add(bytes.len())
+        .ok_or(VmError::LimitExceeded)?;
+    if end > MAX_VIRTUAL_FILE_BYTES {
+        return Err(VmError::LimitExceeded);
+    }
+    if position > file.data.len() {
+        file.data.resize(position, 0);
+    }
+    if end > file.data.len() {
+        file.data.resize(end, 0);
+    }
+    file.data[position..end].copy_from_slice(bytes);
+    Ok(end)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -1667,7 +2022,7 @@ fn put_file_table(table: &FileTable, out: &mut Vec<u8>) -> Result<(), Checkpoint
 
 fn get_file_table(reader: &mut CpReader<'_>) -> Result<FileTable, CheckpointError> {
     let file_count = reader.var_len()?;
-    if file_count > reader.bytes.len() {
+    if file_count > MAX_VIRTUAL_FILES || file_count > reader.bytes.len() {
         return Err(CheckpointError("file table is invalid".to_string()));
     }
     let mut files = Vec::with_capacity(file_count.min(1024));
@@ -1675,6 +2030,9 @@ fn get_file_table(reader: &mut CpReader<'_>) -> Result<FileTable, CheckpointErro
         let name = String::from_utf8(reader.bytes()?)
             .map_err(|_| CheckpointError("file name is not UTF-8".to_string()))?;
         let data = reader.bytes()?;
+        if data.len() > MAX_VIRTUAL_FILE_BYTES {
+            return Err(CheckpointError("file data is too large".to_string()));
+        }
         let flags = reader.u8()?;
         if flags & !0b11 != 0 {
             return Err(CheckpointError("file flags are invalid".to_string()));
@@ -1693,7 +2051,7 @@ fn get_file_table(reader: &mut CpReader<'_>) -> Result<FileTable, CheckpointErro
         return Err(CheckpointError("duplicate file name".to_string()));
     }
     let handle_count = reader.var_len()?;
-    if handle_count > MAX_FILE_HANDLE_ID as usize || handle_count > reader.bytes.len() {
+    if handle_count > MAX_FILE_HANDLES || handle_count > reader.bytes.len() {
         return Err(CheckpointError("file handle table is invalid".to_string()));
     }
     let mut handles = Vec::with_capacity(handle_count);
@@ -1706,6 +2064,9 @@ fn get_file_table(reader: &mut CpReader<'_>) -> Result<FileTable, CheckpointErro
         }
         let position = usize::try_from(reader.var_u64()?)
             .map_err(|_| CheckpointError("file position overflow".to_string()))?;
+        if position > MAX_VIRTUAL_FILE_POSITION {
+            return Err(CheckpointError("file position is out of range".to_string()));
+        }
         handles.push(OpenFile {
             path,
             readable: flags & 1 != 0,
@@ -1728,11 +2089,15 @@ fn get_file_table(reader: &mut CpReader<'_>) -> Result<FileTable, CheckpointErro
         }
         _ => return Err(CheckpointError("current input flag is invalid".to_string())),
     };
-    Ok(FileTable {
+    let table = FileTable {
         files,
         handles,
         current_input,
-    })
+    };
+    table
+        .validate()
+        .map_err(|error| CheckpointError(format!("file table is invalid: {error}")))?;
+    Ok(table)
 }
 
 const EMPTY_PROC: u32 = u32::MAX;
@@ -3300,48 +3665,53 @@ impl<G: Clone> Vm<G> {
 
     /// Registers or replaces a sandboxed virtual file.  PostScript `file`
     /// only resolves names in this host table; no host filesystem path is
-    /// ever opened.
+    /// ever opened.  Oversized files and tables past the bounded limits are
+    /// rejected with [`VmError::LimitExceeded`].
     pub fn define_file(
         &mut self,
         name: &str,
         bytes: impl AsRef<[u8]>,
         readable: bool,
         writable: bool,
-    ) {
-        self.files.insert_file(
-            name,
-            VirtualFile {
-                data: bytes.as_ref().to_vec(),
-                readable,
-                writable,
-            },
-        );
+    ) -> Result<(), VmError> {
+        self.files.define_file(name, bytes, readable, writable)
     }
 
     /// Returns the current bytes of a registered virtual file (including
     /// `%stdin`, `%stdout` and `%stderr`).
     pub fn file_contents(&self, name: &str) -> Option<&[u8]> {
-        self.files
-            .lookup_file(name)
-            .map(|file| file.data.as_slice())
+        self.files.file_contents(name)
     }
 
     /// Returns whether a virtual file name is registered.
     pub fn file_exists(&self, name: &str) -> bool {
-        self.files.lookup_file(name).is_some()
+        self.files.file_exists(name)
     }
 
     /// Removes a host-registered virtual file and closes its open handles.
     pub fn remove_file(&mut self, name: &str) -> bool {
-        if self.files.remove_file_entry(name).is_none() {
-            return false;
-        }
-        for handle in &mut self.files.handles {
-            if handle.path == name {
-                handle.open = false;
-            }
-        }
-        true
+        self.files.remove_file(name)
+    }
+
+    /// Registered virtual file names in sorted order.
+    #[must_use]
+    pub fn file_names(&self) -> Vec<&str> {
+        self.files.file_names()
+    }
+
+    /// Reads a byte range from a registered file without using a handle.
+    pub fn read_file_at(
+        &self,
+        name: &str,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, VmError> {
+        self.files.read_at(name, offset, max_len)
+    }
+
+    /// Writes bytes to a registered writable file at an explicit offset.
+    pub fn write_file_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), VmError> {
+        self.files.write_at(name, offset, bytes)
     }
 
     /// Bytes written to the standard output stream so far.
@@ -3369,8 +3739,35 @@ impl<G: Clone> Vm<G> {
         self.stderr_bytes()
     }
 
-    pub(crate) fn file_table(&self) -> &FileTable {
+    /// Returns the full host-facing virtual file table.
+    #[must_use]
+    pub fn file_table(&self) -> &FileTable {
         &self.files
+    }
+
+    /// Mutable access to the host-facing virtual file table.
+    pub fn file_table_mut(&mut self) -> &mut FileTable {
+        &mut self.files
+    }
+
+    /// Replaces the complete virtual file table after validating its bounds
+    /// and handle references.
+    pub fn replace_file_table(&mut self, files: FileTable) -> Result<(), VmError> {
+        files.validate()?;
+        self.files = files;
+        Ok(())
+    }
+
+    /// Encodes the virtual file table as a standalone `PSFT` v1 byte stream.
+    pub fn export_file_table(&self) -> Result<Vec<u8>, CheckpointError> {
+        self.files.encode()
+    }
+
+    /// Decodes and installs a standalone `PSFT` v1 file table.
+    pub fn import_file_table(&mut self, bytes: &[u8]) -> Result<(), CheckpointError> {
+        let table = FileTable::decode(bytes)?;
+        self.files = table;
+        Ok(())
     }
 
     pub(crate) fn set_file_table(&mut self, files: FileTable) {

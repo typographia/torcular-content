@@ -1678,6 +1678,18 @@ impl PageContent {
         &self.soft_masks
     }
 
+    /// Replaces the sandboxed virtual file table carried by page content.
+    pub fn with_file_table(mut self, files: FileTable) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Returns the sandboxed virtual file table carried by page content.
+    #[must_use]
+    pub fn file_table(&self) -> &FileTable {
+        &self.files
+    }
+
     #[must_use]
     pub fn vm_snapshot(&self) -> Option<&PageSnapshot> {
         self.vm_snapshot.as_ref()

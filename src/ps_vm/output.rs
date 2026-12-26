@@ -359,7 +359,41 @@ fn blend_mode(vm: &Vm<()>) -> BlendMode {
     }
 }
 
+fn stroke_scale(ctm: crate::Matrix) -> f64 {
+    ctm.a.abs().max(ctm.b.abs())
+}
+
+fn stroke_residual(ctm: crate::Matrix) -> Option<[f32; 6]> {
+    let scale = stroke_scale(ctm);
+    if scale <= 0.0 {
+        return None;
+    }
+    let x_unit = if ctm.b == 0.0 {
+        ctm.a.abs()
+    } else {
+        ctm.a.hypot(ctm.b)
+    };
+    let y_unit = if ctm.c == 0.0 {
+        ctm.d.abs()
+    } else {
+        ctm.c.hypot(ctm.d)
+    };
+    if (x_unit - y_unit).abs() <= 1e-4 * scale.max(1.0) {
+        return None;
+    }
+    Some([
+        (ctm.a / scale) as f32,
+        (ctm.b / scale) as f32,
+        (ctm.c / scale) as f32,
+        (ctm.d / scale) as f32,
+        0.0,
+        0.0,
+    ])
+}
+
 fn stroke_style(vm: &Vm<()>) -> Option<Arc<StrokeStyle>> {
+    let ctm = context_matrix(vm);
+    let scale = stroke_scale(ctm);
     let cap = match vm.read_host(HostRegister::LineCap).round() as i32 {
         1 => StrokeCap::Round,
         2 => StrokeCap::Square,
@@ -386,13 +420,15 @@ fn stroke_style(vm: &Vm<()>) -> Option<Arc<StrokeStyle>> {
     let dash: Vec<f32> = registers
         .into_iter()
         .take(count)
-        .map(|register| vm.read_host(register).max(0.0))
+        .map(|register| (f64::from(vm.read_host(register).max(0.0)) * scale) as f32)
         .collect();
-    let dash_offset = vm.read_context(ContextRegister::DashPhase);
+    let dash_offset = (f64::from(vm.read_context(ContextRegister::DashPhase)) * scale) as f32;
+    let residual = stroke_residual(ctm);
     if cap == StrokeCap::Butt
         && join == StrokeJoin::Miter
         && (miter_limit - 10.0).abs() < f32::EPSILON
         && dash.is_empty()
+        && residual.is_none()
     {
         return None;
     }
@@ -402,17 +438,14 @@ fn stroke_style(vm: &Vm<()>) -> Option<Arc<StrokeStyle>> {
         miter_limit,
         dash,
         dash_offset,
-        residual: None,
+        residual,
     }))
 }
 
 fn stroke_width(vm: &Vm<()>) -> f32 {
     let width = vm.read_context(ContextRegister::LineWidth);
-    if width > 0.0 {
-        width
-    } else {
-        1.0
-    }
+    let width = if width > 0.0 { width } else { 1.0 };
+    (f64::from(width) * stroke_scale(context_matrix(vm))) as f32
 }
 
 #[cold]

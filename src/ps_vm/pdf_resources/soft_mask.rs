@@ -111,6 +111,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 bbox: Some(bbox),
                 group,
                 raw_resources,
+                error: None,
             },
             page_fallback,
             backdrop,

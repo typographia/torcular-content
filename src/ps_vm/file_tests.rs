@@ -16,7 +16,8 @@ fn run_ok(vm: &mut Vm<()>, source: &str) {
 
 fn vm_with_file(name: &str, data: &[u8], readable: bool, writable: bool) -> Vm<()> {
     let mut vm = Vm::<()>::default();
-    vm.define_file(name, data, readable, writable);
+    vm.define_file(name, data, readable, writable)
+        .expect("define file");
     vm
 }
 
@@ -37,10 +38,11 @@ fn host_file_table_defaults_and_host_readback() {
     assert_eq!(vm.stdout_bytes(), b"");
     assert_eq!(vm.stderr_bytes(), b"");
 
-    vm.define_file("data", b"hello", true, false);
+    vm.define_file("data", b"hello", true, false)
+        .expect("define file");
     assert!(vm.file_exists("data"));
     assert_eq!(vm.file_contents("data"), Some(&b"hello"[..]));
-    vm.define_file("out", b"", true, true);
+    vm.define_file("out", b"", true, true).expect("define file");
     run_ok(&mut vm, "(out) (r+) file dup (hi) writestring closefile");
     assert_eq!(vm.file_contents("out"), Some(&b"hi"[..]));
 
@@ -370,7 +372,8 @@ fn status_currentfile_and_delete_rename() {
     );
 
     let mut vm = Vm::<()>::default();
-    vm.define_file("%stdin", b"input", true, false);
+    vm.define_file("%stdin", b"input", true, false)
+        .expect("define file");
     run_ok(&mut vm, "currentfile read");
     assert_eq!(vm.operands(), &[Value::Number(105.0), Value::Bool(true)]);
     run_ok(&mut vm, "currentfile (0123) readstring");
@@ -458,7 +461,8 @@ fn checkpoint_roundtrip_preserves_file_table_and_handles() {
         .expect("parse"),
     );
     let mut vm = Vm::<()>::default();
-    vm.define_file("cf", b"data", true, true);
+    vm.define_file("cf", b"data", true, true)
+        .expect("define file");
     vm.push_compiled(Arc::clone(&program));
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     assert_eq!(vm.file_contents("cf"), Some(&b"dXta"[..]));
@@ -510,7 +514,8 @@ fn page_snapshot_and_page_content_preserve_file_state() {
         .expect("parse"),
     );
     let mut vm = Vm::<()>::default();
-    vm.define_file("pf", b"data", true, true);
+    vm.define_file("pf", b"data", true, true)
+        .expect("define file");
     vm.push_compiled(Arc::clone(&program));
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
 
@@ -607,7 +612,8 @@ fn dict_capacity_survives_checkpoint_snapshot_and_content() {
 #[test]
 fn type4_file_operators_are_safe_noops() {
     let mut vm = Vm::<()>::new_type4();
-    vm.define_file("tf", b"abc", true, true);
+    vm.define_file("tf", b"abc", true, true)
+        .expect("define file");
     let tokens = parse_ps_program("(tf) (r+) file").expect("parse");
     vm.push_program(&tokens);
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
@@ -621,9 +627,364 @@ fn type4_file_operators_are_safe_noops() {
     )
     .expect("parse");
     let mut vm = Vm::<()>::new_type4();
-    vm.define_file("tf", b"abc", true, true);
+    vm.define_file("tf", b"abc", true, true)
+        .expect("define file");
     vm.push_program(&tokens);
     assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
     assert_eq!(vm.file_contents("tf"), Some(&b"abc"[..]));
     assert!(vm.file_exists("tf"));
+}
+
+#[test]
+fn host_file_table_inject_extract_offsets_and_codec_roundtrip() {
+    let mut table = FileTable::new();
+    assert_eq!(table.file_names(), vec!["%stderr", "%stdin", "%stdout"]);
+    table
+        .define_file("bin", [0u8, 255, 128, 1], true, true)
+        .expect("define binary file");
+    assert_eq!(table.file_len("bin"), Some(4));
+    assert!(table.file_readable("bin"));
+    assert!(table.file_writable("bin"));
+    assert_eq!(
+        table.read_at("bin", 1, 2).expect("read range"),
+        vec![255, 128]
+    );
+    assert_eq!(
+        table.read_at("bin", 4, 2).expect("read at EOF"),
+        Vec::<u8>::new()
+    );
+    assert!(matches!(
+        table.read_at("missing", 0, 1),
+        Err(VmError::UndefinedFilename(_))
+    ));
+
+    table.write_at("bin", 1, &[9, 8]).expect("overwrite");
+    assert_eq!(table.file_contents("bin"), Some(&[0, 9, 8, 1][..]));
+    table.write_at("bin", 6, &[7]).expect("zero-fill gap");
+    assert_eq!(table.file_contents("bin"), Some(&[0, 9, 8, 1, 0, 0, 7][..]));
+
+    table
+        .define_file("ro", b"x", true, false)
+        .expect("define ro");
+    assert!(matches!(
+        table.write_at("ro", 0, b"y"),
+        Err(VmError::InvalidAccess(_))
+    ));
+
+    let entries: Vec<_> = table
+        .entries()
+        .map(|entry| {
+            (
+                entry.name.to_string(),
+                entry.data.to_vec(),
+                entry.readable,
+                entry.writable,
+            )
+        })
+        .collect();
+    assert!(entries.iter().any(|(name, data, readable, writable)| {
+        name == "bin" && data == &[0, 9, 8, 1, 0, 0, 7] && *readable && *writable
+    }));
+
+    let handle = table.open_file("bin", "r+").expect("open binary file");
+    assert!(table.handle_open(handle));
+    assert_eq!(table.handle_position(handle).expect("position"), 0);
+    assert_eq!(
+        table.read_handle(handle, 2).expect("handle read"),
+        vec![0, 9]
+    );
+    table.set_handle_position(handle, 1).expect("seek");
+    table.write_handle(handle, &[5]).expect("handle write");
+    assert_eq!(table.file_contents("bin").expect("bin")[1], 5);
+    table.close_file(handle).expect("close handle");
+    assert!(!table.handle_open(handle));
+    assert_eq!(table.current_input_id(), None);
+    let current = table.current_input_handle().expect("stdin handle");
+    assert_eq!(table.current_input_id(), Some(current));
+    assert_eq!(table.read_handle(current, 1).expect("stdin read"), b"");
+
+    let encoded = table.encode().expect("encode PSFT");
+    assert_eq!(&encoded[..5], b"PSFT\x01");
+    let decoded = FileTable::decode(&encoded).expect("decode PSFT");
+    assert_eq!(decoded, table);
+
+    let mut vm = Vm::<()>::default();
+    vm.replace_file_table(table.clone()).expect("replace table");
+    assert_eq!(vm.file_names(), table.file_names());
+    assert_eq!(
+        vm.read_file_at("bin", 2, 3).expect("vm read"),
+        vec![8, 1, 0]
+    );
+    vm.write_file_at("bin", 0, &[42]).expect("vm write");
+    assert_eq!(vm.file_contents("bin").expect("bin")[0], 42);
+    let exported = vm.export_file_table().expect("export PSFT");
+    let mut imported = Vm::<()>::default();
+    imported.import_file_table(&exported).expect("import PSFT");
+    assert_eq!(imported.file_contents("bin"), vm.file_contents("bin"));
+    assert!(imported.remove_file("bin"));
+    assert!(!imported.file_exists("bin"));
+    assert_eq!(imported.file_contents("bin"), None);
+}
+
+#[test]
+fn host_file_table_enforces_bounded_limits() {
+    let mut table = FileTable::new();
+    table
+        .define_file("f", b"abc", true, true)
+        .expect("define f");
+    assert!(matches!(
+        table.write_at("f", MAX_VIRTUAL_FILE_BYTES as u64, b"x"),
+        Err(VmError::LimitExceeded)
+    ));
+    assert!(matches!(
+        table.write_at("f", MAX_VIRTUAL_FILE_POSITION as u64 + 1, b"x"),
+        Err(VmError::LimitExceeded)
+    ));
+    assert!(matches!(
+        table.read_at("f", MAX_VIRTUAL_FILE_POSITION as u64 + 1, 1),
+        Err(VmError::LimitExceeded)
+    ));
+    assert!(matches!(
+        table.define_file("huge", vec![0u8; MAX_VIRTUAL_FILE_BYTES + 1], true, false),
+        Err(VmError::LimitExceeded)
+    ));
+
+    let id = table.open_file("f", "r+").expect("open f");
+    assert!(matches!(
+        table.set_handle_position(id, MAX_VIRTUAL_FILE_POSITION as u64 + 1),
+        Err(VmError::LimitExceeded)
+    ));
+    table
+        .set_handle_position(id, MAX_VIRTUAL_FILE_POSITION as u64)
+        .expect("position at limit");
+    assert!(matches!(
+        table.write_handle(id, b"x"),
+        Err(VmError::LimitExceeded)
+    ));
+    table.close_file(id).expect("close f");
+
+    let mut vm = Vm::<()>::default();
+    vm.define_file("m", b"abc", true, true).expect("define m");
+    assert!(matches!(
+        run_source(
+            &mut vm,
+            "(m) (r+) file /h exch def h 67108864 setfileposition h (x) writestring"
+        ),
+        Err(VmError::LimitExceeded)
+    ));
+
+    let mut full = FileTable::new();
+    full.define_file("f", b"", true, false).expect("define f");
+    while full.file_names().len() < MAX_VIRTUAL_FILES {
+        let name = format!("f{}", full.file_names().len());
+        full.define_file(&name, b"", true, false)
+            .expect("fill table");
+    }
+    assert!(matches!(
+        full.define_file("overflow", b"", true, false),
+        Err(VmError::LimitExceeded)
+    ));
+}
+
+#[test]
+fn file_table_codec_rejects_malformed_and_invalid_references() {
+    assert!(FileTable::decode(b"BAD!").is_err());
+    let valid = FileTable::new().encode().expect("encode table");
+    assert_eq!(&valid[..5], b"PSFT\x01");
+    let mut bad_version = valid.clone();
+    bad_version[4] = 2;
+    assert!(FileTable::decode(&bad_version).is_err());
+    let mut trailing = valid;
+    trailing.push(0);
+    assert!(FileTable::decode(&trailing).is_err());
+
+    let mut payload = Vec::new();
+    put_var_len(&mut payload, 1).expect("file count");
+    put_bytes(&mut payload, b"f").expect("file name");
+    put_bytes(&mut payload, b"a").expect("file data");
+    payload.push(0b11);
+    put_var_len(&mut payload, 1).expect("handle count");
+    put_bytes(&mut payload, b"missing").expect("handle path");
+    payload.push(0b1111);
+    put_var_u64(&mut payload, 0);
+    payload.push(0);
+    let mut missing_handle = b"PSFT".to_vec();
+    missing_handle.push(1);
+    missing_handle.extend(&payload);
+    assert!(FileTable::decode(&missing_handle).is_err());
+
+    let mut payload = Vec::new();
+    put_var_len(&mut payload, 1).expect("file count");
+    put_bytes(&mut payload, b"f").expect("file name");
+    put_bytes(&mut payload, b"a").expect("file data");
+    payload.push(0b11);
+    put_var_len(&mut payload, 1).expect("handle count");
+    put_bytes(&mut payload, b"f").expect("handle path");
+    payload.push(0b1111);
+    put_var_u64(&mut payload, MAX_VIRTUAL_FILE_POSITION as u64 + 1);
+    payload.push(0);
+    let mut bad_position = b"PSFT".to_vec();
+    bad_position.push(1);
+    bad_position.extend(&payload);
+    assert!(FileTable::decode(&bad_position).is_err());
+
+    let mut invalid = FileTable::new();
+    invalid.files.reverse();
+    let mut vm = Vm::<()>::default();
+    assert!(matches!(
+        vm.replace_file_table(invalid),
+        Err(VmError::InvalidAccess(_))
+    ));
+}
+
+#[test]
+fn page_content_minimal_host_file_table_roundtrip_and_offsets() {
+    let mut table = FileTable::new();
+    table
+        .define_file("input", [0u8, 1, 2, 3, 4], true, true)
+        .expect("define input");
+    let content = PageContent::from_page_source(
+        "(input) (r+) file /h exch def h (012) readstring pop h 1 setfileposition h (AB) writestring h fileposition h closefile",
+        crate::ps_vm::ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("page content source")
+    .with_file_table(table.clone());
+    assert_eq!(content.file_table(), &table);
+    let bytes = content.encode().expect("encode PSPC");
+    assert_eq!(&bytes[..4], b"PSPC");
+    assert_eq!(bytes[4], 20);
+    let decoded = PageContent::decode(&bytes).expect("decode PSPC");
+    assert_eq!(decoded.file_table(), &table);
+
+    let mut stale = Vm::<()>::default();
+    stale
+        .define_file("stale", b"old", true, false)
+        .expect("stale file");
+    decoded.restore_vm(&mut stale).expect("restore PSPC");
+    assert!(!stale.file_exists("stale"));
+    assert_eq!(stale.file_contents("input"), Some(&[0, 1, 2, 3, 4][..]));
+    assert_eq!(stale.run().expect("run page"), RunOutcome::Completed);
+    let operands = stale.operands();
+    assert_string(&operands[0], &[0, 1, 2]);
+    assert_eq!(operands[1], Value::Number(3.0));
+    assert_eq!(
+        stale.file_contents("input"),
+        Some(&[0, b'A', b'B', 3, 4][..])
+    );
+}
+
+#[test]
+fn page_content_full_snapshot_preserves_host_file_handles() {
+    let program = compile_program(
+        &parse_ps_program("(log) (r+) file /h exch def h (XY) writestring h 1 setfileposition")
+            .expect("parse"),
+    );
+    let mut table = FileTable::new();
+    table
+        .define_file("log", b"base", true, true)
+        .expect("define log");
+    let mut vm = Vm::<()>::default();
+    vm.replace_file_table(table).expect("replace table");
+    vm.push_compiled(Arc::clone(&program));
+    assert_eq!(vm.run().expect("run"), RunOutcome::Completed);
+    assert_eq!(vm.file_contents("log"), Some(&b"XYse"[..]));
+    let handle = vm
+        .file_table()
+        .handle_info(1)
+        .expect("host-populated handle");
+    assert_eq!(handle.path, "log");
+    assert_eq!(handle.position, 1);
+    assert!(handle.open);
+
+    let snapshot = vm.page_snapshot().expect("PSPS");
+    assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
+    assert_eq!(snapshot.as_bytes()[4], 18);
+    let mut restored = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
+    restored
+        .restore_page_snapshot(&snapshot, Arc::clone(&program))
+        .expect("restore PSPS");
+    assert_eq!(restored.file_contents("log"), Some(&b"XYse"[..]));
+    assert_eq!(
+        restored.file_table().handle_info(1).map(|h| h.position),
+        Some(1)
+    );
+    restored.push_program(&parse_ps_program("h (01) readstring").expect("parse continuation"));
+    assert_eq!(restored.run().expect("continue"), RunOutcome::Completed);
+    assert_string(&restored.operands()[0], b"Ys");
+    assert_eq!(restored.operands()[1], Value::Bool(true));
+
+    let content = PageContent::from_vm(&vm).expect("PSPC full");
+    let bytes = content.encode().expect("encode PSPC");
+    assert_eq!(bytes[4], 20);
+    let decoded = PageContent::decode(&bytes).expect("decode PSPC");
+    assert_eq!(
+        decoded.file_table().handle_info(1).map(|h| h.position),
+        Some(1)
+    );
+    let mut content_vm = Vm::<()>::default();
+    decoded.restore_vm(&mut content_vm).expect("restore PSPC");
+    content_vm.push_program(&parse_ps_program("h (01) readstring").expect("parse continuation"));
+    assert_eq!(content_vm.run().expect("continue"), RunOutcome::Completed);
+    assert_string(&content_vm.operands()[0], b"Ys");
+    assert_eq!(content_vm.operands()[1], Value::Bool(true));
+
+    let checkpoint = vm.checkpoint();
+    let decoded_checkpoint = VmCheckpoint::<()>::decode(&checkpoint.encode().expect("encode PSVC"))
+        .expect("decode PSVC");
+    let mut checkpoint_vm = Vm::<()>::default();
+    checkpoint_vm.restore_checkpoint(decoded_checkpoint);
+    assert_eq!(checkpoint_vm.file_contents("log"), Some(&b"XYse"[..]));
+    assert_eq!(
+        checkpoint_vm
+            .file_table()
+            .handle_info(1)
+            .map(|h| h.position),
+        Some(1)
+    );
+}
+
+#[test]
+fn host_unsupported_and_outside_table_files_are_rejected() {
+    let mut vm = Vm::<()>::default();
+    for source in [
+        "(missing) (r) file",
+        "(/etc/passwd) (r) file",
+        "(../outside) (r) file",
+        "() (r) file",
+        "(\\377) (r) file",
+    ] {
+        assert!(
+            matches!(
+                run_source(&mut vm, source),
+                Err(VmError::UndefinedFilename(_))
+            ),
+            "{source}"
+        );
+    }
+    for source in ["(missing) deletefile", "(missing) (new) renamefile"] {
+        assert!(
+            matches!(
+                run_source(&mut vm, source),
+                Err(VmError::UndefinedFilename(_))
+            ),
+            "{source}"
+        );
+    }
+    for source in [
+        "(missing) status",
+        "(../outside) status",
+        "(/etc/passwd) status",
+    ] {
+        assert_eq!(
+            run_source(&mut vm, source).unwrap_or_else(|error| panic!("{source}: {error:?}")),
+            RunOutcome::Completed
+        );
+    }
+    assert_eq!(
+        vm.operands(),
+        &[Value::Bool(false), Value::Bool(false), Value::Bool(false)]
+    );
+    assert!(!vm.file_exists("/etc/passwd"));
+    assert!(!vm.file_exists("../outside"));
 }
