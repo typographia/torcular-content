@@ -80,7 +80,7 @@ pub struct FormWidget {
     pub annotation_flags: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FormField {
     /// Fully qualified field name (`parent.child`).
     pub name: String,
@@ -133,6 +133,11 @@ pub struct FormField {
     pub alignment: Option<i64>,
     /// Inherited `/MaxLen`, also accepted on a widget kid.
     pub max_len: Option<usize>,
+    /// Explicit `/BS /W` or `/Border[2]` border width in points.
+    pub border_width: Option<f32>,
+    /// Canonical `/BS /S` border style (`solid`, `dashed`, `beveled`,
+    /// `inset`, `underline`); `None` without a border dictionary/array.
+    pub border_style: Option<String>,
 }
 
 impl FormField {
@@ -371,6 +376,8 @@ struct Inherited {
     default_value: Option<String>,
     rich_text: Option<String>,
     options: Option<Vec<ChoiceOption>>,
+    border_width: Option<f32>,
+    border_style: Option<String>,
 }
 
 fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited) -> Inherited {
@@ -417,6 +424,11 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
     }
     if let Some(options) = choice_options(document, dict) {
         merged.options = Some(options);
+    }
+    let (width, style, _, _) = crate::annotations::extracted_border(document, dict);
+    if width.is_some() || style.is_some() {
+        merged.border_width = width;
+        merged.border_style = style;
     }
     merged
 }
@@ -693,6 +705,8 @@ fn walk_field(
         default_appearance: merged.default_appearance.clone(),
         alignment: merged.alignment,
         max_len,
+        border_width: merged.border_width,
+        border_style: merged.border_style.clone(),
     });
 }
 

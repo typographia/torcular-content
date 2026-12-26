@@ -103,6 +103,101 @@ fn annotation_has_appearance(dict: &torcular_syntax::Dictionary, document: &Docu
     }
 }
 
+pub(crate) fn extracted_border(
+    document: &Document,
+    dict: &torcular_syntax::Dictionary,
+) -> (Option<f32>, Option<String>, Vec<f32>, Option<[f32; 2]>) {
+    let border_dictionary = dict
+        .get_deref(b"BS", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok());
+    let border_array = dict
+        .get_deref(b"Border", document)
+        .ok()
+        .and_then(|object| object.as_array().ok());
+    if border_dictionary.is_none() && border_array.is_none() {
+        return (None, None, Vec::new(), None);
+    }
+    let number_list = |values: &[Object]| -> Vec<f32> {
+        values
+            .iter()
+            .filter_map(|value| {
+                document
+                    .dereference(value)
+                    .ok()
+                    .and_then(|(_, value)| value.as_float().ok())
+            })
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0) as f32)
+            .collect()
+    };
+    let mut border_width = border_dictionary
+        .and_then(|bs| bs.get_deref(b"W", document).ok())
+        .and_then(|value| value.as_float().ok())
+        .or_else(|| {
+            border_array
+                .and_then(|array| array.get(2))
+                .and_then(|value| value.as_float().ok())
+        })
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 100.0) as f32);
+    if border_width.is_none() && border_dictionary.is_some() {
+        border_width = Some(1.0);
+    }
+    let bs_dash = border_dictionary
+        .and_then(|bs| bs.get_deref(b"D", document).ok())
+        .and_then(|object| object.as_array().ok())
+        .map(|array| number_list(array))
+        .unwrap_or_default();
+    let border_dash = if !bs_dash.is_empty() {
+        bs_dash
+    } else {
+        border_array
+            .and_then(|array| array.get(3))
+            .and_then(|object| object.as_array().ok())
+            .map(|array| number_list(array))
+            .unwrap_or_default()
+    };
+    let raw_style = border_dictionary
+        .and_then(|bs| bs.get_deref(b"S", document).ok())
+        .and_then(|object| object.as_name().ok())
+        .map(|name| {
+            match name {
+                b"S" => "solid",
+                b"D" => "dashed",
+                b"B" => "beveled",
+                b"I" => "inset",
+                b"U" => "underline",
+                other => return String::from_utf8_lossy(other).to_ascii_lowercase(),
+            }
+            .to_string()
+        });
+    let border_style = raw_style.or_else(|| {
+        Some(if border_dash.is_empty() {
+            "solid".to_string()
+        } else {
+            "dashed".to_string()
+        })
+    });
+    let border_radii = border_array.and_then(|array| {
+        if array.len() < 3 {
+            return None;
+        }
+        let horizontal = document
+            .dereference(array.first()?)
+            .ok()
+            .and_then(|(_, value)| value.as_float().ok())?
+            .clamp(0.0, 100.0) as f32;
+        let vertical = document
+            .dereference(array.get(1)?)
+            .ok()
+            .and_then(|(_, value)| value.as_float().ok())?
+            .clamp(0.0, 100.0) as f32;
+        Some([horizontal, vertical])
+    });
+    (border_width, border_style, border_dash, border_radii)
+}
+
 fn annotation_from_dict(
     document: &Document,
     page: u32,
@@ -174,93 +269,8 @@ fn annotation_from_dict(
         .and_then(|action| action.get_deref(b"URI", document).ok())
         .and_then(|value| value.as_str().ok())
         .map(decode_pdf_string);
-    let border_dictionary = dict
-        .get_deref(b"BS", document)
-        .ok()
-        .and_then(|object| object.as_dict().ok());
-    let border_array = dict
-        .get_deref(b"Border", document)
-        .ok()
-        .and_then(|object| object.as_array().ok());
-    let number_list = |values: &[Object]| -> Vec<f32> {
-        values
-            .iter()
-            .filter_map(|value| {
-                document
-                    .dereference(value)
-                    .ok()
-                    .and_then(|(_, value)| value.as_float().ok())
-            })
-            .filter(|value| value.is_finite())
-            .map(|value| value.clamp(0.0, 100.0) as f32)
-            .collect()
-    };
-    let border_width = border_dictionary
-        .and_then(|bs| bs.get_deref(b"W", document).ok())
-        .and_then(|value| value.as_float().ok())
-        .or_else(|| {
-            border_array
-                .and_then(|array| array.get(2))
-                .and_then(|value| value.as_float().ok())
-        })
-        .filter(|value| value.is_finite())
-        .map(|value| value.clamp(0.0, 100.0) as f32);
-    let bs_dash = border_dictionary
-        .and_then(|bs| bs.get_deref(b"D", document).ok())
-        .and_then(|object| object.as_array().ok())
-        .map(|array| number_list(array))
-        .unwrap_or_default();
-    let border_dash = if !bs_dash.is_empty() {
-        bs_dash
-    } else {
-        border_array
-            .and_then(|array| array.get(3))
-            .and_then(|object| object.as_array().ok())
-            .map(|array| number_list(array))
-            .unwrap_or_default()
-    };
-    let raw_style = border_dictionary
-        .and_then(|bs| bs.get_deref(b"S", document).ok())
-        .and_then(|object| object.as_name().ok())
-        .map(|name| {
-            match name {
-                b"S" => "solid",
-                b"D" => "dashed",
-                b"B" => "beveled",
-                b"I" => "inset",
-                b"U" => "underline",
-                other => return String::from_utf8_lossy(other).to_ascii_lowercase(),
-            }
-            .to_string()
-        });
-    let border_style = raw_style.or_else(|| {
-        let has_border = border_dictionary.is_some()
-            || border_array.is_some()
-            || !border_dash.is_empty();
-        has_border.then(|| {
-            if border_dash.is_empty() {
-                "solid".to_string()
-            } else {
-                "dashed".to_string()
-            }
-        })
-    });
-    let border_radii = border_array.and_then(|array| {
-        if array.len() < 3 {
-            return None;
-        }
-        let horizontal = document
-            .dereference(array.first()?)
-            .ok()
-            .and_then(|(_, value)| value.as_float().ok())?
-            .clamp(0.0, 100.0) as f32;
-        let vertical = document
-            .dereference(array.get(1)?)
-            .ok()
-            .and_then(|(_, value)| value.as_float().ok())?
-            .clamp(0.0, 100.0) as f32;
-        Some([horizontal, vertical])
-    });
+    let (border_width, border_style, border_dash, border_radii) =
+        extracted_border(document, dict);
     let quad_points = dict
         .get_deref(b"QuadPoints", document)
         .ok()
