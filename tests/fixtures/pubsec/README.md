@@ -78,3 +78,11 @@ PKCS#8/PKCS#1/SEC1 keys in `crates/torcular-content/src/pubsec_crypto_tests.rs`.
   -pwri_password openssl-pwri-secret` CMS using id-alg-PWRI-KEK (PBKDF2
   default SHA-1, 2048 iterations, RFC 3211 double CBC), payload
   `openssl pwri ok`.
+
+## P-192/P-224 CMS fixtures
+
+`recipient-ec-p192.{pem,cms}` and `recipient-ec-p224.{pem,cms}` were generated
+with OpenSSL 3.5 (`ecparam -name prime192v1`/`secp224r1`, PKCS#8 private key,
+self-signed `CN=p192-test`/`CN=p224-test` certificate, `cms -encrypt -binary
+-aes-256-cbc` over `p192-eckey-ok`/`p224-eckey-ok`).  They exercise P-192 and
+P-224 ECDH key agreement (OIDs 1.2.840.10045.3.1.1 and 1.3.132.0.33).

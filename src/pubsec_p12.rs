@@ -797,7 +797,7 @@ fn parse_cert_bag(tlv: Tlv<'_>) -> Result<Option<Certificate>, String> {
 }
 
 fn parse_private_key(der: &[u8]) -> Result<super::RecipientKey, String> {
-    super::parse_recipient_key_der(der).map_err(|error| {
+    super::cms_extra::parse_recipient_key_der(der).map_err(|error| {
         format!("PKCS#12 private key is not a supported RSA or EC private key: {error}")
     })
 }

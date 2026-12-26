@@ -515,6 +515,34 @@ fn unwraps_p521_ecdh_cms_recipient() {
 }
 
 #[test]
+fn unwraps_p192_and_p224_ecdh_cms_recipients() {
+    for (pem, cms, payload) in [
+        (
+            include_str!("../tests/fixtures/pubsec/recipient-ec-p192.pem"),
+            include_bytes!("../tests/fixtures/pubsec/recipient-ec-p192.cms").as_slice(),
+            "p192-eckey-ok",
+        ),
+        (
+            include_str!("../tests/fixtures/pubsec/recipient-ec-p224.pem"),
+            include_bytes!("../tests/fixtures/pubsec/recipient-ec-p224.cms").as_slice(),
+            "p224-eckey-ok",
+        ),
+    ] {
+        let recipient = PubSecRecipient::from_pem(pem).expect("EC recipient");
+        let content = recipient.unwrap(cms).expect("unwrap EC ECDH CMS");
+        assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.42");
+        assert_eq!(content.key.len(), 32);
+        assert_eq!(
+            content
+                .decrypt_payload()
+                .expect("decrypt")
+                .expect("payload"),
+            payload.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn unwraps_kek_recipient_info_with_aes_wrap_and_wrap_pad() {
     let content = unwrap_enveloped_with_kek(KEK_AES256_CMS, KEK_AES256_KEY).expect("KEK AES256");
     assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.2");

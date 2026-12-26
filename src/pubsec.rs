@@ -52,6 +52,10 @@ const ID_RSAES_OAEP: &str = "1.2.840.113549.1.1.7";
 const ID_MGF1: &str = "1.2.840.113549.1.1.8";
 const ID_PSPECIFIED: &str = "1.2.840.113549.1.1.9";
 const ID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+type P192SecretKey = p192::elliptic_curve::SecretKey<p192::NistP192>;
+type P192PublicKey = p192::elliptic_curve::PublicKey<p192::NistP192>;
+const CURVE_P192: &str = "1.2.840.10045.3.1.1";
+const CURVE_P224: &str = "1.3.132.0.33";
 const CURVE_P256: &str = "1.2.840.10045.3.1.7";
 const CURVE_P384: &str = "1.3.132.0.34";
 const CURVE_P521: &str = "1.3.132.0.35";
@@ -73,6 +77,8 @@ const OID_CMS_RC2_WRAP: &str = "1.2.840.113549.1.9.16.3.7";
 #[derive(Clone, Debug)]
 pub(crate) enum RecipientKey {
     Rsa(PrivateKey),
+    P192(P192SecretKey),
+    P224(p224::SecretKey),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
     P521(p521::SecretKey),
@@ -85,6 +91,16 @@ impl RecipientKey {
         match self {
             Self::Rsa(key) => rsa::PublicKey::from_pkcs1_der(raw)
                 .is_ok_and(|candidate| candidate == key.to_public_key()),
+            Self::P192(key) => spki
+                .to_der()
+                .ok()
+                .and_then(|der| P192PublicKey::from_public_key_der(&der).ok())
+                .is_some_and(|public| public == key.public_key()),
+            Self::P224(key) => spki
+                .to_der()
+                .ok()
+                .and_then(|der| p224::PublicKey::from_public_key_der(&der).ok())
+                .is_some_and(|public| public == key.public_key()),
             Self::P256(key) => spki
                 .to_der()
                 .ok()
@@ -522,6 +538,8 @@ impl PubSecRecipient {
                 return Err(unsupported_key_agreement_error(&algorithm_oid));
             };
             let curve = match &self.key {
+                RecipientKey::P192(_) => EcCurve::P192,
+                RecipientKey::P224(_) => EcCurve::P224,
                 RecipientKey::P256(_) => EcCurve::P256,
                 RecipientKey::P384(_) => EcCurve::P384,
                 RecipientKey::P521(_) => EcCurve::P521,
@@ -588,43 +606,6 @@ impl PubSecRecipient {
         }
     }
 }
-fn parse_recipient_key_der(der: &[u8]) -> Result<RecipientKey, String> {
-    if let Ok(key) = PrivateKey::from_pkcs8_der(der) {
-        return Ok(RecipientKey::Rsa(key));
-    }
-    if let Ok(key) = PrivateKey::from_pkcs1_der(der) {
-        return Ok(RecipientKey::Rsa(key));
-    }
-    if let Ok(key) = p256::SecretKey::from_pkcs8_der(der) {
-        return Ok(RecipientKey::P256(key));
-    }
-    if let Ok(key) = p384::SecretKey::from_pkcs8_der(der) {
-        return Ok(RecipientKey::P384(key));
-    }
-    if let Ok(key) = p521::SecretKey::from_pkcs8_der(der) {
-        return Ok(RecipientKey::P521(key));
-    }
-    if let Ok(key) = p256::SecretKey::from_sec1_der(der) {
-        return Ok(RecipientKey::P256(key));
-    }
-    if let Ok(key) = p384::SecretKey::from_sec1_der(der) {
-        return Ok(RecipientKey::P384(key));
-    }
-    if let Ok(key) = p521::SecretKey::from_sec1_der(der) {
-        return Ok(RecipientKey::P521(key));
-    }
-    if let Some(curve) = cms_extra::ec_private_key_curve_oid(der) {
-        return Err(format!(
-            "unsupported EC curve {}; supported curves are P-256, P-384 and P-521",
-            cms_extra::curve_label(&curve)
-        ));
-    }
-    Err(
-        "private key is not a supported RSA, P-256, P-384 or P-521 key (PKCS#8, PKCS#1 or SEC1)"
-            .to_string(),
-    )
-}
-
 #[cold]
 fn invalid_key_wrap_parameters_error(error: der::Error) -> String {
     format!("invalid KeyWrapAlgorithm parameters: {error}")
@@ -719,7 +700,7 @@ fn decode_key_pem_block(
 ) -> Result<RecipientKey, String> {
     if label == "ENCRYPTED PRIVATE KEY" {
         let plain = p12::decrypt_encrypted_private_key_info_der(der, password)?;
-        return parse_recipient_key_der(&plain);
+        return cms_extra::parse_recipient_key_der(&plain);
     }
     let header = |name: &str| {
         headers
@@ -751,9 +732,9 @@ fn decode_key_pem_block(
         let dek = dek_info.ok_or("encrypted PEM private key is missing DEK-Info header")?;
         let (cipher, iv_hex) = dek.split_once(',').ok_or("malformed PEM DEK-Info header")?;
         let plain = p12::decrypt_legacy_pem_der(cipher.trim(), iv_hex.trim(), der, password)?;
-        return parse_recipient_key_der(&plain);
+        return cms_extra::parse_recipient_key_der(&plain);
     }
-    parse_recipient_key_der(der)
+    cms_extra::parse_recipient_key_der(der)
 }
 
 #[cold]
@@ -985,12 +966,16 @@ fn enveloped_content(enveloped: &EnvelopedData, key: Vec<u8>) -> Result<Envelope
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EcCurve {
+    P192,
+    P224,
     P256,
     P384,
     P521,
 }
 
 enum EcPublicKey {
+    P192(P192PublicKey),
+    P224(p224::PublicKey),
     P256(p256::PublicKey),
     P384(p384::PublicKey),
     P521(p521::PublicKey),
@@ -1137,6 +1122,8 @@ fn check_curve_parameters(parameters: Option<&Any>, curve: EcCurve) -> Result<()
         .map_err(|_| "unsupported EC parameters (expected a named curve)".to_string())?;
     let oid = oid.to_string();
     let expected = match curve {
+        EcCurve::P192 => CURVE_P192,
+        EcCurve::P224 => CURVE_P224,
         EcCurve::P256 => CURVE_P256,
         EcCurve::P384 => CURVE_P384,
         EcCurve::P521 => CURVE_P521,
@@ -1150,7 +1137,7 @@ fn check_curve_parameters(parameters: Option<&Any>, curve: EcCurve) -> Result<()
             ));
         }
         return Err(format!(
-            "unsupported originator EC curve {}; supported curves are P-256, P-384 and P-521",
+            "unsupported originator EC curve {}; supported curves are P-192, P-224, P-256, P-384 and P-521",
             cms_extra::curve_label(&oid)
         ));
     }
@@ -1159,6 +1146,12 @@ fn check_curve_parameters(parameters: Option<&Any>, curve: EcCurve) -> Result<()
 
 fn parse_ec_point(curve: EcCurve, bytes: &[u8]) -> Result<EcPublicKey, String> {
     match curve {
+        EcCurve::P192 => P192PublicKey::from_sec1_bytes(bytes)
+            .map(EcPublicKey::P192)
+            .map_err(|_| "invalid P-192 originator public key".to_string()),
+        EcCurve::P224 => p224::PublicKey::from_sec1_bytes(bytes)
+            .map(EcPublicKey::P224)
+            .map_err(|_| "invalid P-224 originator public key".to_string()),
         EcCurve::P256 => p256::PublicKey::from_sec1_bytes(bytes)
             .map(EcPublicKey::P256)
             .map_err(|_| "invalid P-256 originator public key".to_string()),
@@ -1247,6 +1240,22 @@ fn resolve_originator_public_key(
 fn ecdh_shared_secret(key: &RecipientKey, public: &EcPublicKey) -> Result<Vec<u8>, String> {
     use p256::elliptic_curve::point::AffineCoordinates as _;
     match (key, public) {
+        (RecipientKey::P192(secret), EcPublicKey::P192(public)) => {
+            use p192::elliptic_curve::point::AffineCoordinates as _;
+            let scalar = secret.to_nonzero_scalar();
+            let scalar_ref: &p192::Scalar = scalar.as_ref();
+            let shared =
+                (p192::ProjectivePoint::from(*public.as_affine()) * scalar_ref).to_affine();
+            Ok(shared.x().as_slice().to_vec())
+        }
+        (RecipientKey::P224(secret), EcPublicKey::P224(public)) => {
+            use p224::elliptic_curve::point::AffineCoordinates as _;
+            let scalar = secret.to_nonzero_scalar();
+            let scalar_ref: &p224::Scalar = scalar.as_ref();
+            let shared =
+                (p224::ProjectivePoint::from(*public.as_affine()) * scalar_ref).to_affine();
+            Ok(shared.x().as_slice().to_vec())
+        }
         (RecipientKey::P256(secret), EcPublicKey::P256(public)) => {
             let scalar = secret.to_nonzero_scalar();
             let scalar_ref: &p256::Scalar = scalar.as_ref();

@@ -10,6 +10,8 @@ use der::{Any, Decode, Encode, EncodingRules, Sequence, SliceReader, Tag, TagNum
 use rsa::traits::PublicKeyParts as _;
 
 use super::*;
+use rsa::pkcs1::DecodeRsaPrivateKey as _;
+use rsa::pkcs8::DecodePrivateKey as _;
 
 pub(super) const ID_RSA_KEM: &str = "1.2.840.113549.1.9.16.3.14";
 const ID_KEM_RSA: &str = "1.0.18033.2.2.4";
@@ -260,6 +262,32 @@ pub(super) fn parse_mqv_ukm(
     ))
 }
 
+fn mqv_bar_p192(public: &P192PublicKey) -> Result<p192::Scalar, String> {
+    use p192::elliptic_curve::point::AffineCoordinates as _;
+    use p192::elliptic_curve::PrimeField as _;
+    let x = public.as_affine().x();
+    let x = x.as_slice();
+    let mut bytes = [0u8; 24];
+    bytes[12..].copy_from_slice(&x[12..]);
+    bytes[11] = 1;
+    p192::Scalar::from_repr(p192::FieldBytes::from(bytes))
+        .into_option()
+        .ok_or_else(|| "invalid P-192 MQV scalar".to_string())
+}
+
+fn mqv_bar_p224(public: &p224::PublicKey) -> Result<p224::Scalar, String> {
+    use p224::elliptic_curve::point::AffineCoordinates as _;
+    use p224::elliptic_curve::PrimeField as _;
+    let x = public.as_affine().x();
+    let x = x.as_slice();
+    let mut bytes = [0u8; 28];
+    bytes[14..].copy_from_slice(&x[14..]);
+    bytes[13] = 1;
+    p224::Scalar::from_repr(p224::FieldBytes::from(bytes))
+        .into_option()
+        .ok_or_else(|| "invalid P-224 MQV scalar".to_string())
+}
+
 fn mqv_bar_p256(public: &p256::PublicKey) -> Result<p256::Scalar, String> {
     use p256::elliptic_curve::point::AffineCoordinates as _;
     use p256::elliptic_curve::PrimeField as _;
@@ -308,6 +336,34 @@ pub(super) fn mqv_shared_secret(
 ) -> Result<Vec<u8>, String> {
     use p256::elliptic_curve::point::AffineCoordinates as _;
     match (key, originator, ephemeral) {
+        (
+            RecipientKey::P192(secret),
+            EcPublicKey::P192(originator),
+            EcPublicKey::P192(ephemeral),
+        ) => {
+            use p192::elliptic_curve::point::AffineCoordinates as _;
+            let bar = mqv_bar_p192(ephemeral)?;
+            let recipient = secret.to_nonzero_scalar();
+            let recipient_scalar: &p192::Scalar = recipient.as_ref();
+            let originator_point = p192::ProjectivePoint::from(*originator.as_affine());
+            let ephemeral_point = p192::ProjectivePoint::from(*ephemeral.as_affine());
+            let point = (ephemeral_point + originator_point * &bar) * recipient_scalar;
+            Ok(point.to_affine().x().as_slice().to_vec())
+        }
+        (
+            RecipientKey::P224(secret),
+            EcPublicKey::P224(originator),
+            EcPublicKey::P224(ephemeral),
+        ) => {
+            use p224::elliptic_curve::point::AffineCoordinates as _;
+            let bar = mqv_bar_p224(ephemeral)?;
+            let recipient = secret.to_nonzero_scalar();
+            let recipient_scalar: &p224::Scalar = recipient.as_ref();
+            let originator_point = p224::ProjectivePoint::from(*originator.as_affine());
+            let ephemeral_point = p224::ProjectivePoint::from(*ephemeral.as_affine());
+            let point = (ephemeral_point + originator_point * &bar) * recipient_scalar;
+            Ok(point.to_affine().x().as_slice().to_vec())
+        }
         (
             RecipientKey::P256(secret),
             EcPublicKey::P256(originator),
@@ -788,4 +844,53 @@ pub(super) fn unwrap_password_recipient(
     .map_err(|error| format!("PasswordRecipientInfo PBKDF2: {error}"))?;
     unwrap_cek(&kind, &kek, info.enc_key.as_bytes())
         .map_err(|error| format!("PasswordRecipientInfo key unwrap failed: {error}"))
+}
+
+pub(super) fn parse_recipient_key_der(der: &[u8]) -> Result<RecipientKey, String> {
+    if let Ok(key) = PrivateKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::Rsa(key));
+    }
+    if let Ok(key) = PrivateKey::from_pkcs1_der(der) {
+        return Ok(RecipientKey::Rsa(key));
+    }
+    if let Ok(key) = P192SecretKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::P192(key));
+    }
+    if let Ok(key) = p224::SecretKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::P224(key));
+    }
+    if let Ok(key) = p256::SecretKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::P256(key));
+    }
+    if let Ok(key) = p384::SecretKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::P384(key));
+    }
+    if let Ok(key) = p521::SecretKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::P521(key));
+    }
+    if let Ok(key) = P192SecretKey::from_sec1_der(der) {
+        return Ok(RecipientKey::P192(key));
+    }
+    if let Ok(key) = p224::SecretKey::from_sec1_der(der) {
+        return Ok(RecipientKey::P224(key));
+    }
+    if let Ok(key) = p256::SecretKey::from_sec1_der(der) {
+        return Ok(RecipientKey::P256(key));
+    }
+    if let Ok(key) = p384::SecretKey::from_sec1_der(der) {
+        return Ok(RecipientKey::P384(key));
+    }
+    if let Ok(key) = p521::SecretKey::from_sec1_der(der) {
+        return Ok(RecipientKey::P521(key));
+    }
+    if let Some(curve) = ec_private_key_curve_oid(der) {
+        return Err(format!(
+            "unsupported EC curve {}; supported curves are P-192, P-224, P-256, P-384 and P-521",
+            curve_label(&curve)
+        ));
+    }
+    Err(
+        "private key is not a supported RSA, P-192, P-224, P-256, P-384 or P-521 key (PKCS#8, PKCS#1 or SEC1)"
+            .to_string(),
+    )
 }
