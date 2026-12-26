@@ -810,8 +810,8 @@ fn decode_ccitt_raw_samples(
     params: CcittParams,
     context: &str,
 ) -> Result<Vec<u8>, String> {
-    if params.k >= 0 {
-        return Err(format!("{context} CCITT Group 3 is not supported"));
+    if params.k > 0 {
+        return Err(format!("{context} CCITT Group 3 2D is not supported"));
     }
     let decoded_width = if params.columns != 0 {
         u32::from(params.columns)
@@ -836,39 +836,132 @@ fn decode_ccitt_raw_samples(
         if row_index >= height as usize {
             return;
         }
-        let row = &mut out[row_index * row_bytes..(row_index + 1) * row_bytes];
-        let mut black = false;
-        let mut start = 0usize;
-        for &position in transitions {
-            let position = usize::from(position).min(width as usize);
-            if black {
-                for bit in start..position {
-                    row[bit / 8] &= !(1 << (7 - bit % 8));
-                }
-            }
-            black = !black;
-            start = position;
-        }
-        if black {
-            for bit in start..width as usize {
-                row[bit / 8] &= !(1 << (7 - bit % 8));
-            }
-        }
+        paint_ccitt_raw_row(
+            &mut out[row_index * row_bytes..(row_index + 1) * row_bytes],
+            width as usize,
+            transitions,
+        );
         row_index += 1;
     };
-    fax::decoder::decode_g4(
-        data.iter().copied(),
-        width as u16,
-        Some(height as u16),
-        &mut line,
-    )
-    .ok_or_else(|| format!("{context} CCITT decode failed"))?;
+    if params.k == 0 {
+        decode_ccitt_g3_raw_samples(
+            data,
+            width as usize,
+            height as usize,
+            row_bytes,
+            &mut out,
+        )
+        .ok_or_else(|| format!("{context} CCITT Group 3 decode failed"))?;
+    } else {
+        fax::decoder::decode_g4(
+            data.iter().copied(),
+            width as u16,
+            Some(height as u16),
+            &mut line,
+        )
+        .ok_or_else(|| format!("{context} CCITT decode failed"))?;
+    }
     if params.black_is_1 {
         for byte in &mut out {
             *byte = !*byte;
         }
     }
     Ok(out)
+}
+
+fn paint_ccitt_raw_row(row: &mut [u8], width: usize, transitions: &[u16]) {
+    let mut black = false;
+    let mut start = 0usize;
+    for &position in transitions {
+        let position = usize::from(position).min(width);
+        if black {
+            for bit in start..position {
+                row[bit / 8] &= !(1 << (7 - bit % 8));
+            }
+        }
+        black = !black;
+        start = position;
+    }
+    if black {
+        for bit in start..width {
+            row[bit / 8] &= !(1 << (7 - bit % 8));
+        }
+    }
+}
+
+/// Decodes one-dimensional Group 3 rows (T.4 1D, `/K 0`) into packed PDF
+/// samples.  EOL-framed rows and bare width-delimited rows are both handled;
+/// trailing padding bytes keep the run-code lookahead satisfied at stream end.
+fn decode_ccitt_g3_raw_samples(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    row_bytes: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    use fax::BitReader as _;
+    if data.is_empty() {
+        return None;
+    }
+    let input = data
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(0u8).take(2))
+        .map(Ok::<u8, std::convert::Infallible>);
+    let mut reader = fax::ByteReader::new(input).ok()?;
+    let eol_framed = reader.peek(12) == Some(1);
+    if eol_framed {
+        reader.consume(12).ok()?;
+    }
+    let mut transitions: Vec<u16> = Vec::new();
+    for row_index in 0..height {
+        if reader.peek(1).is_none() {
+            return Some(());
+        }
+        transitions.clear();
+        let mut x = 0usize;
+        let mut black = false;
+        let mut codes = 0usize;
+        while x < width {
+            let mut run = 0u32;
+            loop {
+                let part = if black {
+                    fax::maps::black::decode(&mut reader)?
+                } else {
+                    fax::maps::white::decode(&mut reader)?
+                };
+                run = run.saturating_add(u32::from(part));
+                if part < 64 {
+                    break;
+                }
+            }
+            x = x.saturating_add(run as usize);
+            transitions.push(x.min(width) as u16);
+            black = !black;
+            codes += 1;
+            if codes > width + 16 {
+                return None;
+            }
+        }
+        paint_ccitt_raw_row(
+            &mut out[row_index * row_bytes..(row_index + 1) * row_bytes],
+            width,
+            &transitions,
+        );
+        if row_index + 1 < height && eol_framed {
+            let mut fill = 0usize;
+            while reader.peek(12) != Some(1) {
+                if reader.peek(1) == Some(0) && fill < 16 {
+                    reader.consume(1).ok()?;
+                    fill += 1;
+                } else {
+                    return None;
+                }
+            }
+            reader.consume(12).ok()?;
+        }
+    }
+    Some(())
 }
 
 fn decode_jbig2_raw_samples(

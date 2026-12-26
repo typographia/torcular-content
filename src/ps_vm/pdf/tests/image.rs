@@ -835,6 +835,70 @@ fn non_device_ccitt_image_decodes_group4_bits_into_indexed_palette() {
 }
 
 #[test]
+fn non_device_ccitt_group3_image_decodes_eol_and_bare_rows() {
+    let framed = vec![
+        0x00, 0x19, 0x80, 0x09, 0xaa, 0x1d, 0x0e, 0x87, 0x43, 0x80, 0x09, 0xaf, 0x18, 0xe0,
+    ];
+    let mut expected = Vec::new();
+    for row in [
+        [1u8; 8],
+        [0, 1, 0, 1, 0, 1, 0, 1],
+        [0, 0, 1, 1, 1, 0, 0, 1],
+    ] {
+        for bit in row {
+            expected.extend_from_slice(if bit == 0 {
+                &[255, 0, 0]
+            } else {
+                &[0, 0, 255]
+            });
+        }
+    }
+    for (data, eol) in [
+        (framed.clone(), true),
+        (
+            vec![0x99, 0xaa, 0x1d, 0x0e, 0x87, 0x43, 0x9a, 0xf1, 0x8e],
+            false,
+        ),
+    ] {
+        let (document, page_id) = page_document(
+            |document| {
+                let image = image_resource_entry(
+                    document,
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Image",
+                        "Width" => 8,
+                        "Height" => 3,
+                        "BitsPerComponent" => 1,
+                        "ColorSpace" => vec![
+                            Object::Name("Indexed".into()),
+                            Object::Name("DeviceRGB".into()),
+                            1.into(),
+                            Object::string_literal(vec![255, 0, 0, 0, 0, 255]),
+                        ],
+                        "Filter" => "CCITTFaxDecode",
+                        "DecodeParms" => dictionary! {
+                            "K" => 0,
+                            "Columns" => 8,
+                            "BlackIs1" => false,
+                            "EndOfLine" => eol,
+                        },
+                    },
+                    data,
+                );
+                dictionary! { "XObject" => dictionary! { "Im1" => image } }
+            },
+            b"/Im1 Do",
+        );
+        let (resources, _, images) = build_page_resources(&document, page_id);
+        let spec = image_spec_by_name(&resources, &images, b"Im1");
+        assert_eq!((spec.width, spec.height, spec.components), (8, 3, 3));
+        assert_eq!(spec.filter, ImageFilter::Raw);
+        assert_eq!(spec.data, expected);
+    }
+}
+
+#[test]
 fn non_device_jbig2_image_decodes_bits_into_indexed_palette() {
     let data = include_bytes!(
         "../../../../../torcular-render/tests/fixtures/jbig2-generic-template0.jbig2"
