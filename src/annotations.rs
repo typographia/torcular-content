@@ -34,6 +34,8 @@ pub struct Annotation {
     pub has_appearance: bool,
     /// `/C` in 0..=1.
     pub color: Option<[f32; 3]>,
+    /// `/IC` interior/fill colour in 0..=1.
+    pub fill_color: Option<[f32; 3]>,
     /// `/A /URI` target when the action is a URI.
     pub uri: Option<String>,
     /// `/BS /W` or `/Border[2]` border width in points, when explicit.
@@ -245,27 +247,30 @@ fn annotation_from_dict(
                 )
             })
         });
-    let color = dict
-        .get_deref(b"C", document)
-        .ok()
-        .and_then(|object| object.as_array().ok())
-        .and_then(|array| {
-            let values = array
-                .iter()
-                .filter_map(|value| {
-                    document
-                        .dereference(value)
-                        .ok()
-                        .and_then(|(_, value)| value.as_float().ok())
-                })
-                .collect::<Vec<_>>();
-            let value = |index: usize| values.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            match values.len() {
-                1 => Some([value(0), value(0), value(0)]),
-                3 | 4 => Some([value(0), value(1), value(2)]),
-                _ => None,
-            }
-        });
+    let colour_array = |key: &[u8]| {
+        dict.get_deref(key, document)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+            .and_then(|array| {
+                let values = array
+                    .iter()
+                    .filter_map(|value| {
+                        document
+                            .dereference(value)
+                            .ok()
+                            .and_then(|(_, value)| value.as_float().ok())
+                    })
+                    .collect::<Vec<_>>();
+                let value = |index: usize| values.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                match values.len() {
+                    1 => Some([value(0), value(0), value(0)]),
+                    3 | 4 => Some([value(0), value(1), value(2)]),
+                    _ => None,
+                }
+            })
+    };
+    let color = colour_array(b"C");
+    let fill_color = colour_array(b"IC");
     let uri = dict
         .get_deref(b"A", document)
         .ok()
@@ -321,6 +326,7 @@ fn annotation_from_dict(
             .clamp(0, i64::from(u32::MAX)) as u32,
         has_appearance: annotation_has_appearance(dict, document),
         color,
+        fill_color,
         uri,
         border_width,
         border_style,
