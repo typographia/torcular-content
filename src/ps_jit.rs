@@ -1371,6 +1371,8 @@ enum StaticImageValue {
     Array(usize),
     Dict(usize),
     Unknown,
+    RuntimeNumber,
+    RuntimeBool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1683,7 +1685,9 @@ fn static_image_value_hash(
             Some(hash)
         }
         StaticImageValue::Null => Some(image_hash_step(IMAGE_HASH_OFFSET, 0x07)),
-        StaticImageValue::Unknown => None,
+        StaticImageValue::Unknown
+        | StaticImageValue::RuntimeNumber
+        | StaticImageValue::RuntimeBool => None,
     }
 }
 
@@ -1742,6 +1746,7 @@ struct BakedImages {
     images: Vec<(u32, ImageSpec)>,
     observations: BTreeMap<(u32, u32), Vec<ImageSiteObservation>>,
     host_fallback_sites: BTreeSet<(u32, u32)>,
+    non_dict_sites: BTreeSet<(u32, u32)>,
     fixed_mode: bool,
 }
 
@@ -1816,7 +1821,8 @@ impl BakedImages {
                         ));
                     };
                     let host_fallback = self.host_fallback_sites.contains(&site);
-                    let replacement = if variants.len() == 1 && !host_fallback {
+                    let mixed_non_dict = self.non_dict_sites.contains(&site);
+                    let replacement = if variants.len() == 1 && !host_fallback && !mixed_non_dict {
                         BakedImageSite::Fixed {
                             image_id: variants[0].image_id,
                             matrix: variants[0].matrix,
@@ -1861,7 +1867,9 @@ fn static_image_value_known(arena: &ImageArena, value: &StaticImageValue, depth:
                 .iter()
                 .all(|(_, value)| image_abs_value_known(arena, value, depth + 1))
         }),
-        StaticImageValue::Unknown => false,
+        StaticImageValue::Unknown
+        | StaticImageValue::RuntimeNumber
+        | StaticImageValue::RuntimeBool => false,
     }
 }
 
@@ -1926,7 +1934,9 @@ fn image_abs_value_to_vm(
             }
             crate::ps_vm::Value::Dict(dict)
         }
-        StaticImageValue::Unknown => return None,
+        StaticImageValue::Unknown
+        | StaticImageValue::RuntimeNumber
+        | StaticImageValue::RuntimeBool => return None,
     })
 }
 
@@ -2005,6 +2015,207 @@ fn decode_static_image_dictionary(
     Ok((spec, matrix))
 }
 
+const MAX_IMAGE_CHOICE_VARIANTS: usize = 256;
+
+fn image_non_static_error(detail: &str) -> String {
+    format!("image dictionary contains non-static values ({detail})")
+}
+
+fn expand_image_value_for_bake(
+    src: &ImageArena,
+    dst: &mut ImageArena,
+    value: &ImageAbsValue,
+    depth: usize,
+) -> Result<Vec<ImageAbsValue>, String> {
+    if depth > 64 {
+        return Err(image_non_static_error(
+            "value nesting exceeds the static baking depth limit",
+        ));
+    }
+    match value {
+        ImageAbsValue::Static(StaticImageValue::Number(_))
+        | ImageAbsValue::Static(StaticImageValue::Bool(_))
+        | ImageAbsValue::Static(StaticImageValue::Null)
+        | ImageAbsValue::Static(StaticImageValue::Name(_)) => Ok(vec![value.clone()]),
+        ImageAbsValue::Static(StaticImageValue::String(id)) => {
+            let bytes = src
+                .strings
+                .get(*id)
+                .ok_or_else(|| image_non_static_error("string handle is invalid"))?;
+            let new_id = dst.add_string(bytes.clone());
+            Ok(vec![ImageAbsValue::Static(StaticImageValue::String(
+                new_id,
+            ))])
+        }
+        ImageAbsValue::Static(StaticImageValue::Array(id)) => {
+            let items = src
+                .arrays
+                .get(*id)
+                .ok_or_else(|| image_non_static_error("array handle is invalid"))?;
+            let mut combinations: Vec<Vec<ImageAbsValue>> = vec![Vec::new()];
+            for item in items {
+                let expanded = expand_image_value_for_bake(src, dst, item, depth + 1)?;
+                if expanded.is_empty() {
+                    return Err(image_non_static_error(
+                        "array contains an empty alternative set",
+                    ));
+                }
+                if combinations.len() > MAX_IMAGE_CHOICE_VARIANTS / expanded.len() {
+                    return Err(format!(
+                        "image dictionary bounded choice expansion exceeds the static limit of {MAX_IMAGE_CHOICE_VARIANTS} variants"
+                    ));
+                }
+                let mut next = Vec::with_capacity(combinations.len() * expanded.len());
+                for prefix in combinations {
+                    for alternative in &expanded {
+                        let mut combined = prefix.clone();
+                        combined.push(alternative.clone());
+                        next.push(combined);
+                    }
+                }
+                combinations = next;
+            }
+            let mut out = Vec::with_capacity(combinations.len());
+            for items in combinations {
+                let new_id = dst.add_array(items);
+                out.push(ImageAbsValue::Static(StaticImageValue::Array(new_id)));
+            }
+            Ok(out)
+        }
+        ImageAbsValue::Static(StaticImageValue::Dict(id)) => {
+            let entries = src
+                .dicts
+                .get(*id)
+                .ok_or_else(|| image_non_static_error("dictionary handle is invalid"))?;
+            let mut combinations: Vec<Vec<(u32, ImageAbsValue)>> = vec![Vec::new()];
+            for (key, item) in entries {
+                let expanded = expand_image_value_for_bake(src, dst, item, depth + 1)?;
+                if expanded.is_empty() {
+                    return Err(image_non_static_error(
+                        "dictionary contains an empty alternative set",
+                    ));
+                }
+                if combinations.len() > MAX_IMAGE_CHOICE_VARIANTS / expanded.len() {
+                    return Err(format!(
+                        "image dictionary bounded choice expansion exceeds the static limit of {MAX_IMAGE_CHOICE_VARIANTS} variants"
+                    ));
+                }
+                let mut next = Vec::with_capacity(combinations.len() * expanded.len());
+                for prefix in combinations {
+                    for alternative in &expanded {
+                        let mut combined = prefix.clone();
+                        combined.push((*key, alternative.clone()));
+                        next.push(combined);
+                    }
+                }
+                combinations = next;
+            }
+            let mut out = Vec::with_capacity(combinations.len());
+            for entries in combinations {
+                let new_id = dst.add_dict(entries);
+                out.push(ImageAbsValue::Static(StaticImageValue::Dict(new_id)));
+            }
+            Ok(out)
+        }
+        ImageAbsValue::Choice(values) => {
+            let mut out: Vec<ImageAbsValue> = Vec::new();
+            for alternative in values {
+                let expanded = expand_image_value_for_bake(src, dst, alternative, depth + 1)?;
+                for item in expanded {
+                    if out.len() >= MAX_IMAGE_CHOICE_VARIANTS {
+                        return Err(format!(
+                            "image dictionary bounded choice expansion exceeds the static limit of {MAX_IMAGE_CHOICE_VARIANTS} variants"
+                        ));
+                    }
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Err(image_non_static_error("empty alternative set"));
+            }
+            Ok(out)
+        }
+        ImageAbsValue::Static(StaticImageValue::Unknown)
+        | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+        | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => Err(image_non_static_error(
+            "unbounded runtime value cannot be statically baked",
+        )),
+        ImageAbsValue::Mark => Err(image_non_static_error(
+            "runtime mark value cannot be statically baked",
+        )),
+        ImageAbsValue::Proc(_) => Err(image_non_static_error(
+            "runtime procedure value cannot be statically baked",
+        )),
+        ImageAbsValue::Save(_) => Err(image_non_static_error(
+            "runtime save value cannot be statically baked",
+        )),
+    }
+}
+
+fn expand_image_dict_alternatives(
+    program: &PsProgram,
+    arena: &ImageArena,
+    dict_id: usize,
+    decoder: Option<&dyn Fn(&PsDict) -> Option<ImageSpec>>,
+) -> Result<Vec<(u32, ImageSpec, Option<[f32; 6]>)>, String> {
+    let mut expanded_arena = ImageArena::default();
+    let expanded = expand_image_value_for_bake(
+        arena,
+        &mut expanded_arena,
+        &ImageAbsValue::Static(StaticImageValue::Dict(dict_id)),
+        0,
+    )?;
+    let mut out = Vec::with_capacity(expanded.len());
+    for value in expanded {
+        let ImageAbsValue::Static(StaticImageValue::Dict(new_id)) = value else {
+            return Err(image_non_static_error(
+                "expanded dictionary alternative has an invalid type",
+            ));
+        };
+        let (spec, matrix) =
+            decode_static_image_dictionary(program, &expanded_arena, new_id, decoder)?;
+        let hash = image_abs_value_hash(
+            &expanded_arena,
+            &ImageAbsValue::Static(StaticImageValue::Dict(new_id)),
+        )
+        .ok_or_else(|| image_non_static_error("image dictionary is not statically hashable"))?;
+        let variant = (hash, spec, matrix);
+        if !out.contains(&variant) {
+            out.push(variant);
+        }
+    }
+    Ok(out)
+}
+
+fn for_loop_active(current: f32, step: f32, limit: f32) -> bool {
+    if step == 0.0 {
+        return false;
+    }
+    if step >= 0.0 {
+        current <= limit
+    } else {
+        current >= limit
+    }
+}
+
+fn for_loop_iteration_count(current: f32, step: f32, limit: f32) -> Option<u64> {
+    if step == 0.0 {
+        return Some(0);
+    }
+    let mut current = current;
+    let mut count = 0u64;
+    while for_loop_active(current, step, limit) {
+        count += 1;
+        if count > 10_000 {
+            return None;
+        }
+        current += step;
+    }
+    Some(count)
+}
+
 fn baked_site_compatible(left: &BakedImageSite, right: &BakedImageSite) -> bool {
     match (left, right) {
         (BakedImageSite::Spec { matrix: left }, BakedImageSite::Spec { matrix: right }) => {
@@ -2032,6 +2243,7 @@ struct ImageScanState<'a> {
     loop_scan_depth: u32,
     exit_requested: bool,
     stop_at_image_capacity: bool,
+    dynamic_image_boundary: bool,
     saves: Vec<ScanSaveFrame>,
     host_image_decode: bool,
     host_decoder: Option<Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>>,
@@ -2064,7 +2276,7 @@ impl<'a> ImageScanState<'a> {
             baked: BakedImages::default(),
             arena,
             dict_stack: vec![user_dict],
-            stack: vec![ImageAbsValue::Static(StaticImageValue::Unknown); inputs],
+            stack: vec![ImageAbsValue::Static(StaticImageValue::RuntimeNumber); inputs],
             ordered: true,
             next_image_id: 1,
             executing: Vec::new(),
@@ -2072,6 +2284,7 @@ impl<'a> ImageScanState<'a> {
             loop_scan_depth: 0,
             exit_requested: false,
             stop_at_image_capacity: false,
+            dynamic_image_boundary: false,
             saves: Vec::new(),
             host_image_decode,
             host_decoder,
@@ -2079,6 +2292,23 @@ impl<'a> ImageScanState<'a> {
     }
 
     fn finish_baked(mut self) -> Result<BakedImages, Error> {
+        if self.host_image_decode {
+            for proc in 0..self.program.proc_count() as u32 {
+                for (pc, inst) in self.program.instructions(proc).enumerate() {
+                    if let InstKind::Name(id) = inst.decode() {
+                        if self.program.name(id) != Some("image") {
+                            continue;
+                        }
+                        let site = (proc, pc as u32);
+                        if !self.baked.sites.contains_key(&site) {
+                            self.baked.sites.insert(site, BakedImageSite::HostDecode);
+                            self.baked.host_fallback_sites.insert(site);
+                            self.baked.fixed_mode = true;
+                        }
+                    }
+                }
+            }
+        }
         if self.baked.fixed_mode {
             self.baked.normalize_fixed_sites()?;
         }
@@ -2119,10 +2349,105 @@ impl<'a> ImageScanState<'a> {
             ImageAbsValue::Static(StaticImageValue::Bool(value)) => {
                 Some(if value { 1.0 } else { 0.0 })
             }
-            ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+            ImageAbsValue::Static(StaticImageValue::Unknown)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => None,
             ImageAbsValue::Choice(_) => None,
             _ if self.mode == VmMode::Type4 => Some(0.0),
             _ => None,
+        }
+    }
+
+    fn number_alternatives(value: &ImageAbsValue, mode: VmMode) -> Option<Vec<f32>> {
+        fn collect(value: &ImageAbsValue, mode: VmMode, out: &mut Vec<f32>) -> bool {
+            fn push_unique(out: &mut Vec<f32>, value: f32) {
+                let bits = value.to_bits();
+                if !out.iter().any(|existing| existing.to_bits() == bits) {
+                    out.push(value);
+                }
+            }
+            match value {
+                ImageAbsValue::Static(StaticImageValue::Number(value)) => {
+                    push_unique(out, *value);
+                    true
+                }
+                ImageAbsValue::Static(StaticImageValue::Bool(value)) => {
+                    push_unique(out, if *value { 1.0 } else { 0.0 });
+                    true
+                }
+                ImageAbsValue::Static(StaticImageValue::Unknown)
+                | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+                | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => false,
+                ImageAbsValue::Choice(values) => {
+                    if values.is_empty() {
+                        return false;
+                    }
+                    for inner in values {
+                        if !collect(inner, mode, out) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ if mode == VmMode::Type4 => {
+                    push_unique(out, 0.0);
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut out = Vec::new();
+        if collect(value, mode, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn push_numeric_alternatives(&mut self, values: &[f32]) {
+        if values.len() == 1 {
+            self.push_static(StaticImageValue::Number(values[0]));
+            return;
+        }
+        let choice = values
+            .iter()
+            .map(|value| ImageAbsValue::Static(StaticImageValue::Number(*value)))
+            .collect();
+        self.stack.push(ImageAbsValue::Choice(choice));
+    }
+
+    fn push_bool_alternatives(&mut self, values: &[bool]) {
+        let mut unique = Vec::new();
+        for value in values {
+            if !unique.contains(value) {
+                unique.push(*value);
+            }
+        }
+        if unique.len() == 1 {
+            self.push_static(StaticImageValue::Bool(unique[0]));
+            return;
+        }
+        let choice = unique
+            .into_iter()
+            .map(|value| ImageAbsValue::Static(StaticImageValue::Bool(value)))
+            .collect();
+        self.stack.push(ImageAbsValue::Choice(choice));
+    }
+
+    fn is_runtime_numeric_value(value: &ImageAbsValue) -> bool {
+        match value {
+            ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => true,
+            ImageAbsValue::Choice(values) => values.iter().any(Self::is_runtime_numeric_value),
+            _ => false,
+        }
+    }
+
+    fn push_runtime_unknown_numeric(&mut self, runtime_bool: bool) {
+        if runtime_bool {
+            self.push_static(StaticImageValue::RuntimeBool);
+        } else {
+            self.push_static(StaticImageValue::RuntimeNumber);
         }
     }
 
@@ -2138,7 +2463,9 @@ impl<'a> ImageScanState<'a> {
         match self.pop_value() {
             ImageAbsValue::Static(StaticImageValue::Bool(value)) => Some(value),
             ImageAbsValue::Static(StaticImageValue::Number(value)) => Some(value != 0.0),
-            ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+            ImageAbsValue::Static(StaticImageValue::Unknown)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => None,
             ImageAbsValue::Choice(_) => None,
             _ if self.mode == VmMode::Type4 => Some(false),
             _ => None,
@@ -2148,7 +2475,9 @@ impl<'a> ImageScanState<'a> {
     fn pop_proc(&mut self) -> Option<Option<u32>> {
         match self.pop_value() {
             ImageAbsValue::Proc(proc) => Some(Some(proc)),
-            ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+            ImageAbsValue::Static(StaticImageValue::Unknown)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+            | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => None,
             ImageAbsValue::Choice(_) => None,
             _ if self.mode == VmMode::Type4 => Some(None),
             _ => None,
@@ -2325,12 +2654,25 @@ impl<'a> ImageScanState<'a> {
         for site in &branch.baked.host_fallback_sites {
             self.baked.host_fallback_sites.insert(*site);
         }
+        for site in &branch.baked.non_dict_sites {
+            self.baked.non_dict_sites.insert(*site);
+        }
         for (site, entry) in &branch.baked.sites {
             if let Some(existing) = self.baked.sites.get(site) {
                 if !baked_site_compatible(existing, entry) {
                     if matches!(existing, BakedImageSite::Spec { .. })
                         && matches!(entry, BakedImageSite::Spec { .. })
                     {
+                        self.baked.fixed_mode = true;
+                    } else if (matches!(existing, BakedImageSite::Spec { .. })
+                        || matches!(existing, BakedImageSite::NonDictionary))
+                        && (matches!(entry, BakedImageSite::Spec { .. })
+                            || matches!(entry, BakedImageSite::NonDictionary))
+                    {
+                        if matches!(entry, BakedImageSite::Spec { .. }) {
+                            self.baked.sites.insert(*site, entry.clone());
+                        }
+                        self.baked.non_dict_sites.insert(*site);
                         self.baked.fixed_mode = true;
                     } else if matches!(existing, BakedImageSite::HostDecode)
                         || matches!(entry, BakedImageSite::HostDecode)
@@ -2369,6 +2711,183 @@ impl<'a> ImageScanState<'a> {
             && self.arena.strings[..start.arena.strings.len()] == start.arena.strings
             && self.arena.arrays[..start.arena.arrays.len()] == start.arena.arrays
             && self.arena.dicts[..start.arena.dicts.len()] == start.arena.dicts
+    }
+
+    fn value_references_changed_objects(
+        value: &ImageAbsValue,
+        strings: &[bool],
+        arrays: &[bool],
+        dicts: &[bool],
+    ) -> bool {
+        match value {
+            ImageAbsValue::Static(StaticImageValue::String(id)) => {
+                strings.get(*id).copied().unwrap_or(true)
+            }
+            ImageAbsValue::Static(StaticImageValue::Array(id)) => {
+                arrays.get(*id).copied().unwrap_or(true)
+            }
+            ImageAbsValue::Static(StaticImageValue::Dict(id)) => {
+                dicts.get(*id).copied().unwrap_or(true)
+            }
+            ImageAbsValue::Choice(values) => values
+                .iter()
+                .any(|inner| Self::value_references_changed_objects(inner, strings, arrays, dicts)),
+            _ => false,
+        }
+    }
+
+    fn poison_changed_state(&mut self, start: &Self) {
+        let mut changed_strings = vec![false; start.arena.strings.len()];
+        let mut changed_arrays = vec![false; start.arena.arrays.len()];
+        let mut changed_dicts = vec![false; start.arena.dicts.len()];
+        for index in 0..start.arena.strings.len() {
+            if self.arena.strings.get(index) != Some(&start.arena.strings[index]) {
+                changed_strings[index] = true;
+            }
+        }
+        for index in 0..start.arena.arrays.len() {
+            if self.arena.arrays.get(index) != Some(&start.arena.arrays[index]) {
+                changed_arrays[index] = true;
+            }
+        }
+        for index in 0..start.arena.dicts.len() {
+            if self.arena.dicts.get(index) != Some(&start.arena.dicts[index]) {
+                changed_dicts[index] = true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for index in 0..start.arena.arrays.len() {
+                if !changed_arrays[index]
+                    && start.arena.arrays.get(index).is_some_and(|items| {
+                        items.iter().any(|item| {
+                            Self::value_references_changed_objects(
+                                item,
+                                &changed_strings,
+                                &changed_arrays,
+                                &changed_dicts,
+                            )
+                        })
+                    })
+                {
+                    changed_arrays[index] = true;
+                    changed = true;
+                }
+            }
+            for index in 0..start.arena.dicts.len() {
+                if !changed_dicts[index]
+                    && start.arena.dicts.get(index).is_some_and(|entries| {
+                        entries.iter().any(|(_, value)| {
+                            Self::value_references_changed_objects(
+                                value,
+                                &changed_strings,
+                                &changed_arrays,
+                                &changed_dicts,
+                            )
+                        })
+                    })
+                {
+                    changed_dicts[index] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if self.stack.len() == start.stack.len() {
+            for (value, start_value) in self.stack.iter_mut().zip(start.stack.iter()) {
+                if value != start_value
+                    || Self::value_references_changed_objects(
+                        value,
+                        &changed_strings,
+                        &changed_arrays,
+                        &changed_dicts,
+                    )
+                {
+                    *value = ImageAbsValue::Static(StaticImageValue::Unknown);
+                }
+            }
+        }
+        for dict_id in &self.dict_stack {
+            let start_entries = start.arena.dicts.get(*dict_id).cloned().unwrap_or_default();
+            let Some(entries) = self.arena.dicts.get_mut(*dict_id) else {
+                continue;
+            };
+            for (key, value) in entries.iter_mut() {
+                let start_value = start_entries
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, value)| value);
+                if start_value != Some(&*value)
+                    || Self::value_references_changed_objects(
+                        value,
+                        &changed_strings,
+                        &changed_arrays,
+                        &changed_dicts,
+                    )
+                {
+                    *value = ImageAbsValue::Static(StaticImageValue::Unknown);
+                }
+            }
+        }
+    }
+
+    fn forall_collection_items(&self, collection: &ImageAbsValue) -> Option<Vec<ImageAbsValue>> {
+        match collection {
+            ImageAbsValue::Static(StaticImageValue::Array(id)) => {
+                self.arena.arrays.get(*id).cloned()
+            }
+            ImageAbsValue::Static(StaticImageValue::String(id)) => {
+                self.arena.strings.get(*id).map(|bytes| {
+                    bytes
+                        .iter()
+                        .map(|byte| {
+                            ImageAbsValue::Static(StaticImageValue::Number(f32::from(*byte)))
+                        })
+                        .collect()
+                })
+            }
+            ImageAbsValue::Static(StaticImageValue::Dict(id)) => {
+                self.arena.dicts.get(*id).map(|entries| {
+                    let mut sorted: Vec<_> = entries
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            self.program
+                                .name(*key)
+                                .map(|name| (name.to_string(), *key, value.clone()))
+                        })
+                        .collect();
+                    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+                    let mut items = Vec::with_capacity(sorted.len() * 2);
+                    for (_, key, value) in sorted {
+                        items.push(ImageAbsValue::Static(StaticImageValue::Name(key)));
+                        items.push(value);
+                    }
+                    items
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn continue_after_dynamic_loop(&mut self, start: &Self, emitted_images: bool) -> bool {
+        if !self.ordered {
+            self.invalidate();
+            return false;
+        }
+        if self.stack != start.stack
+            || self.dict_stack != start.dict_stack
+            || self.saves != start.saves
+        {
+            self.invalidate();
+            return false;
+        }
+        self.poison_changed_state(start);
+        if emitted_images {
+            self.dynamic_image_boundary = true;
+        }
+        true
     }
 
     fn merge_choice_value(left: &ImageAbsValue, right: &ImageAbsValue) -> ImageAbsValue {
@@ -2423,10 +2942,23 @@ impl<'a> ImageScanState<'a> {
             );
             remaps.push(remap);
         }
-        let length = stacks[0].len();
-        if stacks.iter().any(|stack| stack.len() != length) {
+        let min_len = stacks.iter().map(Vec::len).min().unwrap_or(0);
+        let max_len = stacks.iter().map(Vec::len).max().unwrap_or(0);
+        if max_len.saturating_sub(min_len) > 1 {
             return false;
         }
+        if max_len != min_len {
+            for stack in &mut stacks {
+                if stack.len() < max_len {
+                    let top = stack
+                        .last()
+                        .cloned()
+                        .unwrap_or(ImageAbsValue::Static(StaticImageValue::RuntimeNumber));
+                    stack.push(top);
+                }
+            }
+        }
+        let length = max_len;
         let mut merged = Vec::with_capacity(length);
         for index in 0..length {
             let mut value = stacks[0][index].clone();
@@ -2762,6 +3294,8 @@ impl<'a> ImageScanState<'a> {
                 let unknown_key = matches!(
                     &key,
                     ImageAbsValue::Static(StaticImageValue::Unknown)
+                        | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+                        | ImageAbsValue::Static(StaticImageValue::RuntimeBool)
                         | ImageAbsValue::Choice(_)
                         | ImageAbsValue::Mark
                 );
@@ -3022,17 +3556,27 @@ impl<'a> ImageScanState<'a> {
                 }
             }
             OpCode::Cvr => {
-                let value = self.pop_number();
-                match value {
-                    Some(value) => self.push_static(StaticImageValue::Number(value)),
+                let value = self.pop_value();
+                match Self::number_alternatives(&value, self.mode) {
+                    Some(values) => self.push_numeric_alternatives(&values),
+                    None if Self::is_runtime_numeric_value(&value) => {
+                        self.push_runtime_unknown_numeric(false);
+                    }
                     None => self.push_static(StaticImageValue::Unknown),
                 }
             }
             OpCode::Cvi => {
-                let value = self.pop_number();
-                match value {
-                    Some(value) => {
-                        self.push_static(StaticImageValue::Number((value as i32) as f32));
+                let value = self.pop_value();
+                match Self::number_alternatives(&value, self.mode) {
+                    Some(values) => {
+                        let mapped: Vec<f32> = values
+                            .into_iter()
+                            .map(|value| (value as i32) as f32)
+                            .collect();
+                        self.push_numeric_alternatives(&mapped);
+                    }
+                    None if Self::is_runtime_numeric_value(&value) => {
+                        self.push_runtime_unknown_numeric(false);
                     }
                     None => self.push_static(StaticImageValue::Unknown),
                 }
@@ -3044,26 +3588,45 @@ impl<'a> ImageScanState<'a> {
             | OpCode::Idiv
             | OpCode::Mod
             | OpCode::Exp => {
-                let b = self.pop_number();
-                let a = self.pop_number();
-                match (a, b) {
-                    (Some(a), Some(b)) => {
-                        let value = match op {
-                            OpCode::Add => a + b,
-                            OpCode::Sub => a - b,
-                            OpCode::Mul => a * b,
-                            OpCode::Div => a / b,
-                            OpCode::Idiv => (a / b).trunc(),
-                            OpCode::Mod => {
-                                if self.mode == VmMode::Type4 {
-                                    a.rem_euclid(b)
-                                } else {
-                                    a - (a / b).trunc() * b
+                let b = self.pop_value();
+                let a = self.pop_value();
+                match (
+                    Self::number_alternatives(&a, self.mode),
+                    Self::number_alternatives(&b, self.mode),
+                ) {
+                    (Some(a_values), Some(b_values)) => {
+                        let mut out: Vec<f32> = Vec::new();
+                        for a in &a_values {
+                            for b in &b_values {
+                                let a = *a;
+                                let b = *b;
+                                let value = match op {
+                                    OpCode::Add => a + b,
+                                    OpCode::Sub => a - b,
+                                    OpCode::Mul => a * b,
+                                    OpCode::Div => a / b,
+                                    OpCode::Idiv => (a / b).trunc(),
+                                    OpCode::Mod => {
+                                        if self.mode == VmMode::Type4 {
+                                            a.rem_euclid(b)
+                                        } else {
+                                            a - (a / b).trunc() * b
+                                        }
+                                    }
+                                    _ => a.powf(b),
+                                };
+                                let bits = value.to_bits();
+                                if !out.iter().any(|existing| existing.to_bits() == bits) {
+                                    out.push(value);
                                 }
                             }
-                            _ => a.powf(b),
-                        };
-                        self.push_static(StaticImageValue::Number(value));
+                        }
+                        self.push_numeric_alternatives(&out);
+                    }
+                    _ if Self::is_runtime_numeric_value(&a)
+                        || Self::is_runtime_numeric_value(&b) =>
+                    {
+                        self.push_runtime_unknown_numeric(false);
                     }
                     _ => self.push_static(StaticImageValue::Unknown),
                 }
@@ -3079,43 +3642,70 @@ impl<'a> ImageScanState<'a> {
             | OpCode::Ceiling
             | OpCode::Round
             | OpCode::Truncate => {
-                let value = self.pop_number();
-                match value {
-                    Some(value) => {
-                        let value = match op {
-                            OpCode::Neg => -value,
-                            OpCode::Abs => value.abs(),
-                            OpCode::Sqrt => value.max(0.0).sqrt(),
-                            OpCode::Sin => value.to_radians().sin(),
-                            OpCode::Cos => value.to_radians().cos(),
-                            OpCode::Ln => value.max(f32::MIN_POSITIVE).ln(),
-                            OpCode::Log => value.max(f32::MIN_POSITIVE).log10(),
-                            OpCode::Floor => value.floor(),
-                            OpCode::Ceiling => value.ceil(),
-                            OpCode::Round => {
-                                if value.abs() >= 8_388_608.0 {
-                                    value
-                                } else {
-                                    (value + 0.5).floor()
+                let value = self.pop_value();
+                match Self::number_alternatives(&value, self.mode) {
+                    Some(values) => {
+                        let mut out: Vec<f32> = Vec::new();
+                        for value in values {
+                            let mapped = match op {
+                                OpCode::Neg => -value,
+                                OpCode::Abs => value.abs(),
+                                OpCode::Sqrt => value.max(0.0).sqrt(),
+                                OpCode::Sin => value.to_radians().sin(),
+                                OpCode::Cos => value.to_radians().cos(),
+                                OpCode::Ln => value.max(f32::MIN_POSITIVE).ln(),
+                                OpCode::Log => value.max(f32::MIN_POSITIVE).log10(),
+                                OpCode::Floor => value.floor(),
+                                OpCode::Ceiling => value.ceil(),
+                                OpCode::Round => {
+                                    if value.abs() >= 8_388_608.0 {
+                                        value
+                                    } else {
+                                        (value + 0.5).floor()
+                                    }
                                 }
+                                _ => value.trunc(),
+                            };
+                            let bits = mapped.to_bits();
+                            if !out.iter().any(|existing| existing.to_bits() == bits) {
+                                out.push(mapped);
                             }
-                            _ => value.trunc(),
-                        };
-                        self.push_static(StaticImageValue::Number(value));
+                        }
+                        self.push_numeric_alternatives(&out);
+                    }
+                    None if Self::is_runtime_numeric_value(&value) => {
+                        self.push_runtime_unknown_numeric(false);
                     }
                     None => self.push_static(StaticImageValue::Unknown),
                 }
             }
             OpCode::Atan => {
-                let x = self.pop_number();
-                let y = self.pop_number();
-                match (y, x) {
-                    (Some(y), Some(x)) => {
-                        let mut degrees = y.atan2(x).to_degrees();
-                        if degrees < 0.0 {
-                            degrees += 360.0;
+                let x = self.pop_value();
+                let y = self.pop_value();
+                match (
+                    Self::number_alternatives(&y, self.mode),
+                    Self::number_alternatives(&x, self.mode),
+                ) {
+                    (Some(y_values), Some(x_values)) => {
+                        let mut out: Vec<f32> = Vec::new();
+                        for y in &y_values {
+                            for x in &x_values {
+                                let mut degrees = y.atan2(*x).to_degrees();
+                                if degrees < 0.0 {
+                                    degrees += 360.0;
+                                }
+                                let bits = degrees.to_bits();
+                                if !out.iter().any(|existing| existing.to_bits() == bits) {
+                                    out.push(degrees);
+                                }
+                            }
                         }
-                        self.push_static(StaticImageValue::Number(degrees));
+                        self.push_numeric_alternatives(&out);
+                    }
+                    _ if Self::is_runtime_numeric_value(&y)
+                        || Self::is_runtime_numeric_value(&x) =>
+                    {
+                        self.push_runtime_unknown_numeric(false);
                     }
                     _ => self.push_static(StaticImageValue::Unknown),
                 }
@@ -3194,59 +3784,106 @@ impl<'a> ImageScanState<'a> {
                 self.push_static(StaticImageValue::Number(depth));
             }
             OpCode::Eq | OpCode::Ne | OpCode::Gt | OpCode::Ge | OpCode::Lt | OpCode::Le => {
-                let b = self.pop_number();
-                let a = self.pop_number();
-                let value = match (a, b) {
-                    (Some(a), Some(b)) => StaticImageValue::Bool(match op {
-                        OpCode::Eq => a == b,
-                        OpCode::Ne => a != b,
-                        OpCode::Gt => a > b,
-                        OpCode::Ge => a >= b,
-                        OpCode::Lt => a < b,
-                        _ => a <= b,
-                    }),
-                    _ => StaticImageValue::Unknown,
-                };
-                self.push_static(value);
-            }
-            OpCode::And | OpCode::Or | OpCode::Bitshift => {
-                let b = self.pop_number();
-                let a = self.pop_number();
-                let value = match (a, b) {
-                    (Some(a), Some(b)) => {
-                        let a = a as i32;
-                        let b = b as i32;
-                        let result = match op {
-                            OpCode::And => a & b,
-                            OpCode::Or => a | b,
-                            _ => {
-                                if b >= 0 {
-                                    a.wrapping_shl(b as u32) as i32
-                                } else {
-                                    a.wrapping_shr(b.unsigned_abs()) as i32
+                let b = self.pop_value();
+                let a = self.pop_value();
+                match (
+                    Self::number_alternatives(&a, self.mode),
+                    Self::number_alternatives(&b, self.mode),
+                ) {
+                    (Some(a_values), Some(b_values)) => {
+                        let mut out = Vec::new();
+                        for a in &a_values {
+                            for b in &b_values {
+                                let value = match op {
+                                    OpCode::Eq => *a == *b,
+                                    OpCode::Ne => *a != *b,
+                                    OpCode::Gt => *a > *b,
+                                    OpCode::Ge => *a >= *b,
+                                    OpCode::Lt => *a < *b,
+                                    _ => *a <= *b,
+                                };
+                                if !out.contains(&value) {
+                                    out.push(value);
                                 }
                             }
-                        };
+                        }
+                        self.push_bool_alternatives(&out);
+                    }
+                    _ if Self::is_runtime_numeric_value(&a)
+                        || Self::is_runtime_numeric_value(&b) =>
+                    {
+                        self.push_runtime_unknown_numeric(true);
+                    }
+                    _ => self.push_static(StaticImageValue::Unknown),
+                }
+            }
+            OpCode::And | OpCode::Or | OpCode::Bitshift => {
+                let b = self.pop_value();
+                let a = self.pop_value();
+                match (
+                    Self::number_alternatives(&a, self.mode),
+                    Self::number_alternatives(&b, self.mode),
+                ) {
+                    (Some(a_values), Some(b_values)) => {
+                        let mut out: Vec<i32> = Vec::new();
+                        for a in &a_values {
+                            for b in &b_values {
+                                let a = *a as i32;
+                                let b = *b as i32;
+                                let result = match op {
+                                    OpCode::And => a & b,
+                                    OpCode::Or => a | b,
+                                    _ => {
+                                        if b >= 0 {
+                                            a.wrapping_shl(b as u32) as i32
+                                        } else {
+                                            a.wrapping_shr(b.unsigned_abs()) as i32
+                                        }
+                                    }
+                                };
+                                if !out.contains(&result) {
+                                    out.push(result);
+                                }
+                            }
+                        }
                         if self.mode == VmMode::Type4 {
-                            StaticImageValue::Bool(result != 0)
+                            let bools: Vec<bool> =
+                                out.into_iter().map(|value| value != 0).collect();
+                            self.push_bool_alternatives(&bools);
                         } else {
-                            StaticImageValue::Number(result as f32)
+                            let numbers: Vec<f32> =
+                                out.into_iter().map(|value| value as f32).collect();
+                            self.push_numeric_alternatives(&numbers);
                         }
                     }
-                    _ => StaticImageValue::Unknown,
-                };
-                self.push_static(value);
+                    _ if Self::is_runtime_numeric_value(&a)
+                        || Self::is_runtime_numeric_value(&b) =>
+                    {
+                        self.push_runtime_unknown_numeric(self.mode == VmMode::Type4);
+                    }
+                    _ => self.push_static(StaticImageValue::Unknown),
+                }
             }
             OpCode::Not => {
-                let value = self.pop_number();
-                match value {
-                    Some(value) => {
-                        let result = if self.mode == VmMode::Type4 {
-                            StaticImageValue::Bool((value as i32) == 0)
+                let value = self.pop_value();
+                match Self::number_alternatives(&value, self.mode) {
+                    Some(values) => {
+                        if self.mode == VmMode::Type4 {
+                            let bools: Vec<bool> = values
+                                .into_iter()
+                                .map(|value| (value as i32) == 0)
+                                .collect();
+                            self.push_bool_alternatives(&bools);
                         } else {
-                            StaticImageValue::Number((!(value as i32)) as f32)
-                        };
-                        self.push_static(result);
+                            let numbers: Vec<f32> = values
+                                .into_iter()
+                                .map(|value| (!(value as i32)) as f32)
+                                .collect();
+                            self.push_numeric_alternatives(&numbers);
+                        }
+                    }
+                    None if Self::is_runtime_numeric_value(&value) => {
+                        self.push_runtime_unknown_numeric(self.mode == VmMode::Type4);
                     }
                     None => self.push_static(StaticImageValue::Unknown),
                 }
@@ -3401,17 +4038,7 @@ impl<'a> ImageScanState<'a> {
                         let delta: Vec<(u32, ImageSpec)> =
                             self.baked.images[base_images..].to_vec();
                         let unchanged = self.existing_arena_unchanged(&start);
-                        if exited {
-                            if !ordered {
-                                if !delta.is_empty() {
-                                    return Err(Error::Unsupported(
-                                        "operator \"image\": repeat body image control flow is not statically baked"
-                                            .to_string(),
-                                    ));
-                                }
-                                self.invalidate();
-                            }
-                        } else if !ordered {
+                        if !ordered {
                             if !delta.is_empty() {
                                 return Err(Error::Unsupported(
                                     "operator \"image\": repeat body image control flow is not statically baked"
@@ -3419,130 +4046,232 @@ impl<'a> ImageScanState<'a> {
                                 ));
                             }
                             self.invalidate();
-                        } else if !delta.is_empty() {
-                            if unchanged {
+                        } else if exited {
+                            let emitted = !delta.is_empty();
+                            self.continue_after_dynamic_loop(&start, emitted);
+                        } else if unchanged {
+                            if !delta.is_empty() {
                                 self.bake_pattern_to_capacity(base_next, base_images, &delta)?;
-                                self.invalidate();
-                            } else {
-                                let previous_stop = self.stop_at_image_capacity;
-                                self.stop_at_image_capacity = true;
-                                let mut iterations = 1usize;
-                                while self.ordered
-                                    && !self.exit_requested
-                                    && self.baked.images.len() < JIT_HOST_COMMAND_CAPACITY as usize
-                                {
-                                    self.execute_proc(proc)?;
-                                    iterations += 1;
-                                    if self.exit_requested {
-                                        self.exit_requested = false;
-                                        break;
-                                    }
-                                    if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
-                                        break;
-                                    }
-                                }
-                                self.stop_at_image_capacity = previous_stop;
-                                self.exit_requested = false;
-                                self.invalidate();
+                                self.dynamic_image_boundary = true;
                             }
-                        } else if !unchanged {
-                            self.invalidate();
+                        } else {
+                            let previous_stop = self.stop_at_image_capacity;
+                            self.stop_at_image_capacity = true;
+                            let mut iterations = 1usize;
+                            while self.ordered
+                                && !self.exit_requested
+                                && self.baked.images.len() < JIT_HOST_COMMAND_CAPACITY as usize
+                            {
+                                self.execute_proc(proc)?;
+                                iterations += 1;
+                                if self.exit_requested {
+                                    self.exit_requested = false;
+                                    break;
+                                }
+                                if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
+                                    break;
+                                }
+                            }
+                            self.stop_at_image_capacity = previous_stop;
+                            self.exit_requested = false;
+                            let emitted = self.baked.images.len() > base_images;
+                            self.continue_after_dynamic_loop(&start, emitted);
                         }
                     }
                     _ => self.invalidate(),
                 }
             }
             OpCode::For => {
-                let proc = self.pop_proc();
-                let limit = self.pop_number();
-                let step = self.pop_number();
-                let current = self.pop_number();
-                match (proc, current, step, limit) {
-                    (Some(proc_opt), Some(mut current), Some(step), Some(limit)) => {
-                        let mut iterations = 0usize;
-                        self.loop_scan_depth += 1;
-                        while step != 0.0 {
-                            let active = if step >= 0.0 {
-                                current <= limit
+                let proc_value = self.pop_value();
+                let limit_value = self.pop_value();
+                let step_value = self.pop_value();
+                let current_value = self.pop_value();
+                let proc_opt = match proc_value {
+                    ImageAbsValue::Proc(proc) => Some(Some(proc)),
+                    ImageAbsValue::Static(StaticImageValue::Unknown) => None,
+                    ImageAbsValue::Choice(_) => None,
+                    _ if self.mode == VmMode::Type4 => Some(None),
+                    _ => None,
+                };
+                let Some(proc_opt) = proc_opt else {
+                    self.invalidate();
+                    return Ok(());
+                };
+                let fixed_number = |value: &ImageAbsValue| -> Option<f32> {
+                    match value {
+                        ImageAbsValue::Static(StaticImageValue::Number(value)) => Some(*value),
+                        ImageAbsValue::Static(StaticImageValue::Bool(value)) => {
+                            Some(if *value { 1.0 } else { 0.0 })
+                        }
+                        ImageAbsValue::Static(StaticImageValue::Unknown)
+                        | ImageAbsValue::Static(StaticImageValue::RuntimeNumber)
+                        | ImageAbsValue::Static(StaticImageValue::RuntimeBool) => None,
+                        ImageAbsValue::Choice(_) => None,
+                        _ if self.mode == VmMode::Type4 => Some(0.0),
+                        _ => None,
+                    }
+                };
+                let current_fixed = fixed_number(&current_value);
+                let step_fixed = fixed_number(&step_value);
+                let limit_fixed = fixed_number(&limit_value);
+                if let (Some(mut current), Some(step), Some(limit)) =
+                    (current_fixed, step_fixed, limit_fixed)
+                {
+                    let mut iterations = 0usize;
+                    self.loop_scan_depth += 1;
+                    while for_loop_active(current, step, limit) {
+                        if iterations >= MAX_IMAGE_SCAN_LOOP {
+                            self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
+                            return Err(Error::Unsupported(
+                                "operator \"image\": for loop exceeds the static scan budget"
+                                    .to_string(),
+                            ));
+                        }
+                        self.push_static(StaticImageValue::Number(current));
+                        current += step;
+                        if let Some(proc) = proc_opt {
+                            if self.ordered {
+                                self.execute_proc(proc)?;
                             } else {
-                                current >= limit
-                            };
-                            if !active {
                                 break;
                             }
-                            if iterations >= MAX_IMAGE_SCAN_LOOP {
-                                self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
-                                return Err(Error::Unsupported(
-                                    "operator \"image\": for loop exceeds the static scan budget"
-                                        .to_string(),
-                                ));
+                            if self.exit_requested {
+                                self.exit_requested = false;
+                                break;
                             }
-                            self.push_static(StaticImageValue::Number(current));
-                            current += step;
-                            if let Some(proc) = proc_opt {
-                                if self.ordered {
-                                    self.execute_proc(proc)?;
-                                } else {
-                                    break;
-                                }
-                                if self.exit_requested {
-                                    self.exit_requested = false;
-                                    break;
-                                }
-                            } else {
-                                self.stack.pop();
-                            }
-                            iterations += 1;
+                        } else {
+                            self.stack.pop();
                         }
-                        self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
+                        iterations += 1;
                     }
-                    _ => self.invalidate(),
+                    self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
+                    return Ok(());
                 }
+                let Some(proc) = proc_opt else {
+                    self.invalidate();
+                    return Ok(());
+                };
+                let start = self.clone();
+                let base_images = self.baked.images.len();
+                let mut iterations = 0usize;
+                let mut current = current_fixed;
+                self.loop_scan_depth += 1;
+                loop {
+                    if step_fixed == Some(0.0) {
+                        break;
+                    }
+                    if let (Some(cur), Some(step)) = (current, step_fixed) {
+                        if let Some(limit) = limit_fixed {
+                            if !for_loop_active(cur, step, limit) {
+                                break;
+                            }
+                        }
+                    }
+                    if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
+                        break;
+                    }
+                    match current {
+                        Some(cur) => self.push_static(StaticImageValue::Number(cur)),
+                        None => self.push_static(StaticImageValue::RuntimeNumber),
+                    }
+                    self.execute_proc(proc)?;
+                    if !self.ordered {
+                        break;
+                    }
+                    if self.exit_requested {
+                        self.exit_requested = false;
+                        break;
+                    }
+                    if let Some(cur) = current {
+                        current = step_fixed.map(|step| cur + step);
+                    }
+                    iterations += 1;
+                    if self.baked.images.len() >= JIT_HOST_COMMAND_CAPACITY as usize {
+                        break;
+                    }
+                }
+                self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
+                let emitted_images = self.baked.images.len() > base_images;
+                self.continue_after_dynamic_loop(&start, emitted_images);
             }
             OpCode::Forall => {
                 let proc = self.pop_proc();
                 let collection = self.pop_value();
                 match proc {
                     Some(proc) => {
-                        let items = match collection {
-                            ImageAbsValue::Static(StaticImageValue::Array(id)) => {
-                                self.arena.arrays.get(id).cloned().map(|items| items)
+                        if let ImageAbsValue::Choice(alternatives) = collection {
+                            let mut flattened = Vec::new();
+                            let mut pending = alternatives;
+                            while let Some(alternative) = pending.pop() {
+                                match alternative {
+                                    ImageAbsValue::Choice(inner) => pending.extend(inner),
+                                    other => flattened.push(other),
+                                }
                             }
-                            ImageAbsValue::Static(StaticImageValue::String(id)) => {
-                                self.arena.strings.get(id).map(|bytes| {
-                                    bytes
-                                        .iter()
-                                        .map(|byte| {
-                                            ImageAbsValue::Static(StaticImageValue::Number(
-                                                f32::from(*byte),
-                                            ))
-                                        })
-                                        .collect()
-                                })
+                            flattened.reverse();
+                            if !self.ordered || flattened.is_empty() {
+                                self.invalidate();
+                                return Ok(());
                             }
-                            ImageAbsValue::Static(StaticImageValue::Dict(id)) => {
-                                self.arena.dicts.get(id).map(|entries| {
-                                    let mut sorted: Vec<_> = entries
-                                        .iter()
-                                        .filter_map(|(key, value)| {
-                                            self.program
-                                                .name(*key)
-                                                .map(|name| (name.to_string(), *key, value.clone()))
-                                        })
-                                        .collect();
-                                    sorted.sort_by(|left, right| left.0.cmp(&right.0));
-                                    let mut items = Vec::with_capacity(sorted.len() * 2);
-                                    for (_, key, value) in sorted {
-                                        items.push(ImageAbsValue::Static(StaticImageValue::Name(
-                                            key,
-                                        )));
-                                        items.push(value);
+                            let Some(proc) = proc else {
+                                if self.mode == VmMode::Type4 {
+                                    return Ok(());
+                                }
+                                self.invalidate();
+                                return Ok(());
+                            };
+                            let base_next = self.next_image_id;
+                            let base_images = self.baked.images.len();
+                            let base = self.clone();
+                            let mut branches = Vec::with_capacity(flattened.len());
+                            let mut all_collections = true;
+                            for alternative in flattened {
+                                let Some(items) = base.forall_collection_items(&alternative) else {
+                                    all_collections = false;
+                                    break;
+                                };
+                                let mut branch = base.clone();
+                                branch.loop_scan_depth += 1;
+                                for item in items {
+                                    if !branch.ordered || branch.exit_requested {
+                                        break;
                                     }
-                                    items
-                                })
+                                    branch.stack.push(item);
+                                    let result = branch.execute_proc(proc);
+                                    if let Err(error) = result {
+                                        branch.loop_scan_depth =
+                                            branch.loop_scan_depth.saturating_sub(1);
+                                        return Err(error);
+                                    }
+                                }
+                                branch.loop_scan_depth = branch.loop_scan_depth.saturating_sub(1);
+                                branch.exit_requested = false;
+                                branches.push(branch);
                             }
-                            _ => None,
-                        };
+                            if !all_collections || branches.is_empty() {
+                                self.invalidate();
+                                return Ok(());
+                            }
+                            let counts: Vec<usize> = branches
+                                .iter()
+                                .map(|branch| branch.baked.images.len().saturating_sub(base_images))
+                                .collect();
+                            let differing_counts = counts.iter().any(|count| *count != counts[0]);
+                            self.merge_dynamic_branches(base_next, base_images, &branches)?;
+                            if differing_counts {
+                                self.baked.fixed_mode = true;
+                            }
+                            let branch_refs: Vec<&Self> = branches.iter().collect();
+                            if self.merge_branch_state(&base, &branch_refs) {
+                                if self.baked.images.len() > base_images {
+                                    self.baked.fixed_mode = true;
+                                }
+                            } else {
+                                self.invalidate();
+                            }
+                            return Ok(());
+                        }
+                        let items = self.forall_collection_items(&collection);
                         match items {
                             Some(items) => {
                                 if let Some(proc) = proc {
@@ -3552,7 +4281,12 @@ impl<'a> ImageScanState<'a> {
                                             break;
                                         }
                                         self.stack.push(item);
-                                        self.execute_proc(proc)?;
+                                        let result = self.execute_proc(proc);
+                                        if let Err(error) = result {
+                                            self.loop_scan_depth =
+                                                self.loop_scan_depth.saturating_sub(1);
+                                            return Err(error);
+                                        }
                                     }
                                     if self.exit_requested {
                                         self.exit_requested = false;
@@ -3570,6 +4304,8 @@ impl<'a> ImageScanState<'a> {
                 let proc = self.pop_proc();
                 match proc {
                     Some(Some(proc)) if self.ordered => {
+                        let outer_start = self.clone();
+                        let base_images_total = self.baked.images.len();
                         let mut iterations = 0usize;
                         let previous_stop = self.stop_at_image_capacity;
                         self.stop_at_image_capacity = true;
@@ -3611,19 +4347,22 @@ impl<'a> ImageScanState<'a> {
                                     return Ok(());
                                 }
                                 self.bake_pattern_to_capacity(base_next, base_images, &delta)?;
-                                self.invalidate();
+                                self.dynamic_image_boundary = true;
                                 return Ok(());
                             }
                             if self.baked.images.len() >= JIT_HOST_COMMAND_CAPACITY as usize {
                                 self.stop_at_image_capacity = previous_stop;
-                                self.invalidate();
+                                let emitted_images = self.baked.images.len() > base_images_total;
+                                self.continue_after_dynamic_loop(&outer_start, emitted_images);
                                 return Ok(());
                             }
                             iterations += 1;
                             if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
                                 self.stop_at_image_capacity = previous_stop;
                                 if delta.is_empty() {
-                                    self.invalidate();
+                                    let emitted_images =
+                                        self.baked.images.len() > base_images_total;
+                                    self.continue_after_dynamic_loop(&outer_start, emitted_images);
                                     return Ok(());
                                 }
                                 return Err(Error::Unsupported(
@@ -3699,7 +4438,7 @@ impl<'a> ImageScanState<'a> {
 
     fn push_baked_image_entry(&mut self, spec: ImageSpec) -> Result<(), Error> {
         if self.baked.images.len() >= JIT_HOST_COMMAND_CAPACITY as usize {
-            if self.stop_at_image_capacity {
+            if self.stop_at_image_capacity || self.baked.fixed_mode {
                 return Ok(());
             }
             return Err(Error::Unsupported(
@@ -3722,25 +4461,17 @@ impl<'a> ImageScanState<'a> {
         ))
     }
 
-    fn decode_image_dict_alternative(
+    fn decode_image_dict_variants(
         &self,
         dict_id: usize,
-    ) -> Result<(u32, ImageSpec, Option<[f32; 6]>), Error> {
-        let (spec, matrix) = decode_static_image_dictionary(
+    ) -> Result<Vec<(u32, ImageSpec, Option<[f32; 6]>)>, Error> {
+        expand_image_dict_alternatives(
             self.program,
             &self.arena,
             dict_id,
             self.host_decoder.as_deref(),
         )
-        .map_err(|detail| self.decode_error(detail))?;
-        let hash = image_abs_value_hash(
-            &self.arena,
-            &ImageAbsValue::Static(StaticImageValue::Dict(dict_id)),
-        )
-        .ok_or_else(|| {
-            self.decode_error("image dictionary is not statically hashable".to_string())
-        })?;
-        Ok((hash, spec, matrix))
+        .map_err(|detail| self.decode_error(detail))
     }
 
     fn mark_host_decode_site(&mut self, site: (u32, u32)) -> Result<(), Error> {
@@ -3762,6 +4493,30 @@ impl<'a> ImageScanState<'a> {
         }
     }
 
+    fn mark_non_dict_site(&mut self, site: (u32, u32)) -> Result<(), Error> {
+        match self.baked.sites.get(&site) {
+            None => {
+                self.baked.sites.insert(site, BakedImageSite::NonDictionary);
+                Ok(())
+            }
+            Some(BakedImageSite::NonDictionary) | Some(BakedImageSite::HostDecode) => Ok(()),
+            Some(BakedImageSite::Spec { .. })
+            | Some(BakedImageSite::Dynamic { .. })
+            | Some(BakedImageSite::Fixed { .. }) => {
+                if self.host_image_decode {
+                    self.mark_host_decode_site(site)
+                } else {
+                    self.baked.non_dict_sites.insert(site);
+                    self.baked.fixed_mode = true;
+                    Ok(())
+                }
+            }
+            Some(BakedImageSite::EmptyStack) => Err(Error::Unsupported(
+                "operator \"image\": operand changes between executions of one site".to_string(),
+            )),
+        }
+    }
+
     fn record_image_site(
         &mut self,
         site: (u32, u32),
@@ -3770,7 +4525,7 @@ impl<'a> ImageScanState<'a> {
         matrix: Option<[f32; 6]>,
     ) -> Result<(), Error> {
         self.record_observation(site, hash, spec, matrix);
-        match self.baked.sites.get(&site) {
+        match self.baked.sites.get(&site).cloned() {
             None => {
                 self.baked
                     .sites
@@ -3779,15 +4534,80 @@ impl<'a> ImageScanState<'a> {
             Some(BakedImageSite::Spec {
                 matrix: existing_matrix,
             }) => {
-                if *existing_matrix != matrix {
+                if existing_matrix != matrix {
                     self.baked.fixed_mode = true;
                 }
             }
-            Some(_) => {
+            Some(BakedImageSite::NonDictionary) => {
+                self.baked
+                    .sites
+                    .insert(site, BakedImageSite::Spec { matrix });
+                self.baked.non_dict_sites.insert(site);
+                self.baked.fixed_mode = true;
+            }
+            Some(BakedImageSite::HostDecode) => {}
+            Some(BakedImageSite::EmptyStack) => {
                 return Err(Error::Unsupported(
                     "operator \"image\": operand changes between executions of one site"
                         .to_string(),
                 ));
+            }
+            Some(BakedImageSite::Dynamic { .. }) | Some(BakedImageSite::Fixed { .. }) => {}
+        }
+        Ok(())
+    }
+
+    fn handle_decoded_image_variants(
+        &mut self,
+        site: (u32, u32),
+        decoded: Vec<(u32, ImageSpec, Option<[f32; 6]>)>,
+        has_non_dict: bool,
+        has_host_fallback: bool,
+    ) -> Result<(), Error> {
+        if decoded.is_empty() {
+            if has_host_fallback || self.host_image_decode {
+                return self.mark_host_decode_site(site);
+            }
+            if has_non_dict {
+                return self.mark_non_dict_site(site);
+            }
+            return Err(Error::Unsupported(
+                "operator \"image\" requires a statically known dictionary".to_string(),
+            ));
+        }
+        let mut deduped: Vec<(u32, ImageSpec, Option<[f32; 6]>)> =
+            Vec::with_capacity(decoded.len());
+        for variant in decoded {
+            if !deduped.contains(&variant) {
+                deduped.push(variant);
+            }
+        }
+        let first_spec = deduped[0].1.clone();
+        let first_matrix = deduped[0].2;
+        let all_same = deduped
+            .iter()
+            .all(|(_, spec, matrix)| *spec == first_spec && *matrix == first_matrix);
+        for (hash, spec, matrix) in &deduped {
+            self.record_image_site(site, *hash, spec, *matrix)?;
+        }
+        if has_non_dict {
+            self.baked.non_dict_sites.insert(site);
+            self.baked.fixed_mode = true;
+        }
+        if has_host_fallback {
+            self.baked.host_fallback_sites.insert(site);
+            self.baked.fixed_mode = true;
+        }
+        if all_same && !has_host_fallback && !has_non_dict {
+            self.push_baked_image_entry(first_spec)?;
+        } else {
+            self.baked.fixed_mode = true;
+            let mut pushed_specs: Vec<ImageSpec> = Vec::new();
+            for (_, spec, _) in deduped {
+                if !pushed_specs.contains(&spec) {
+                    pushed_specs.push(spec.clone());
+                    self.push_baked_image_entry(spec)?;
+                }
             }
         }
         Ok(())
@@ -3822,11 +4642,12 @@ impl<'a> ImageScanState<'a> {
         }
         let mut decoded: Vec<(u32, ImageSpec, Option<[f32; 6]>)> = Vec::new();
         let mut has_host_fallback = false;
+        let mut has_non_dict = false;
         for alternative in flattened {
             match alternative {
                 ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => {
-                    match self.decode_image_dict_alternative(dict_id) {
-                        Ok(variant) => decoded.push(variant),
+                    match self.decode_image_dict_variants(dict_id) {
+                        Ok(variants) => decoded.extend(variants),
                         Err(_) if self.host_image_decode => has_host_fallback = true,
                         Err(error) => return Err(error),
                     }
@@ -3836,7 +4657,7 @@ impl<'a> ImageScanState<'a> {
                         has_host_fallback = true;
                     } else {
                         return Err(Error::Unsupported(
-                            "operator \"image\" requires a statically known dictionary".to_string(),
+                            "operator \"image\" requires a statically known dictionary (unbounded runtime operand cannot be baked at compile time)".to_string(),
                         ));
                     }
                 }
@@ -3845,45 +4666,12 @@ impl<'a> ImageScanState<'a> {
                     if self.host_image_decode {
                         has_host_fallback = true;
                     } else {
-                        return Err(Error::Unsupported(
-                            "operator \"image\" requires a statically known dictionary".to_string(),
-                        ));
+                        has_non_dict = true;
                     }
                 }
             }
         }
-        if decoded.is_empty() {
-            if self.host_image_decode || has_host_fallback {
-                return self.mark_host_decode_site(site);
-            }
-            return Err(Error::Unsupported(
-                "operator \"image\" requires a statically known dictionary".to_string(),
-            ));
-        }
-        let first_spec = decoded[0].1.clone();
-        let first_matrix = decoded[0].2;
-        let all_same = decoded
-            .iter()
-            .all(|(_, spec, matrix)| *spec == first_spec && *matrix == first_matrix);
-        for (hash, spec, matrix) in &decoded {
-            self.record_image_site(site, *hash, spec, *matrix)?;
-        }
-        if all_same && !has_host_fallback {
-            self.push_baked_image_entry(first_spec)?;
-        } else {
-            if has_host_fallback {
-                self.baked.host_fallback_sites.insert(site);
-            }
-            self.baked.fixed_mode = true;
-            let mut pushed_specs: Vec<ImageSpec> = Vec::new();
-            for (_, spec, _) in decoded {
-                if !pushed_specs.contains(&spec) {
-                    pushed_specs.push(spec.clone());
-                    self.push_baked_image_entry(spec)?;
-                }
-            }
-        }
-        Ok(())
+        self.handle_decoded_image_variants(site, decoded, has_non_dict, has_host_fallback)
     }
 
     fn handle_image(&mut self, proc: u32, pc: u32) -> Result<(), Error> {
@@ -3895,6 +4683,9 @@ impl<'a> ImageScanState<'a> {
             return Err(Error::Unsupported(
                 "operator \"image\" after dynamic control flow is not statically baked".to_string(),
             ));
+        }
+        if self.dynamic_image_boundary {
+            self.baked.fixed_mode = true;
         }
         if self.stack.is_empty() {
             if let Some(existing) = self.baked.sites.get(&site) {
@@ -3912,26 +4703,25 @@ impl<'a> ImageScanState<'a> {
         let value = self.pop_value();
         match value {
             ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => {
-                match self.decode_image_dict_alternative(dict_id) {
-                    Ok((hash, spec, matrix)) => {
-                        if self.host_image_decode
-                            && matches!(
-                                self.baked.sites.get(&site),
-                                Some(BakedImageSite::HostDecode)
-                            )
-                        {
-                            return Ok(());
-                        }
-                        if self.host_image_decode
-                            && matches!(
-                                self.baked.sites.get(&site),
-                                Some(BakedImageSite::NonDictionary)
-                            )
-                        {
-                            return self.mark_host_decode_site(site);
-                        }
-                        self.record_image_site(site, hash, &spec, matrix)?;
-                        self.push_baked_image_entry(spec)?;
+                if self.host_image_decode
+                    && matches!(
+                        self.baked.sites.get(&site),
+                        Some(BakedImageSite::HostDecode)
+                    )
+                {
+                    return Ok(());
+                }
+                if self.host_image_decode
+                    && matches!(
+                        self.baked.sites.get(&site),
+                        Some(BakedImageSite::NonDictionary)
+                    )
+                {
+                    return self.mark_host_decode_site(site);
+                }
+                match self.decode_image_dict_variants(dict_id) {
+                    Ok(variants) => {
+                        self.handle_decoded_image_variants(site, variants, false, false)?;
                     }
                     Err(_error) if self.host_image_decode => {
                         self.mark_host_decode_site(site)?;
@@ -3947,27 +4737,11 @@ impl<'a> ImageScanState<'a> {
                     return self.mark_host_decode_site(site);
                 }
                 return Err(Error::Unsupported(
-                    "operator \"image\" requires a statically known dictionary".to_string(),
+                    "operator \"image\" requires a statically known dictionary (unbounded runtime operand cannot be baked at compile time)".to_string(),
                 ));
             }
             _ => {
-                if let Some(existing) = self.baked.sites.get(&site) {
-                    match existing {
-                        BakedImageSite::NonDictionary | BakedImageSite::HostDecode => {}
-                        _ if self.host_image_decode => {
-                            self.mark_host_decode_site(site)?;
-                        }
-                        _ => {
-                            return Err(Error::Unsupported(
-                                "operator \"image\": operand changes between executions of one site"
-                                    .to_string(),
-                            ));
-                        }
-                    }
-                } else {
-                    self.baked.sites.insert(site, BakedImageSite::NonDictionary);
-                }
-                return Ok(());
+                self.mark_non_dict_site(site)?;
             }
         }
         Ok(())
@@ -5797,6 +6571,12 @@ impl<'a> Compiler<'a> {
                 };
                 let count_value = count.number_value();
                 let base = state.clone();
+                if count_value.is_some_and(|value| (value.max(0.0) as usize).min(10_000) == 0) {
+                    self.pop_runtime();
+                    self.pop_runtime();
+                    *state = base;
+                    return Ok(());
+                }
                 let body_len = self.body.len();
                 let locals_len = self.locals.len();
                 let pc_map_len = self.pc_map.len();
@@ -6062,6 +6842,24 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 };
                 let base = state.clone();
+                let static_iterations = match (
+                    current_slot.number_value(),
+                    step_slot.number_value(),
+                    limit_slot.number_value(),
+                ) {
+                    (Some(current), Some(step), Some(limit)) => {
+                        for_loop_iteration_count(current, step, limit)
+                    }
+                    _ => None,
+                };
+                if step_slot.number_value() == Some(0.0) || static_iterations == Some(0) {
+                    self.pop_runtime();
+                    self.pop_runtime();
+                    self.pop_runtime();
+                    self.pop_runtime();
+                    *state = base;
+                    return Ok(());
+                }
                 self.pop_runtime();
                 let current = self.alloc_local(ValType::F32);
                 let step = self.alloc_local(ValType::F32);
@@ -6120,40 +6918,23 @@ impl<'a> Compiler<'a> {
                 self.compile_proc(body, &mut loop_state)?;
                 let body_commands = self.command_sites.saturating_sub(command_sites_before);
                 if body_commands > 0 {
-                    let iterations = (|| {
-                        let current = current_slot.number_value()?;
-                        let step = step_slot.number_value()?;
-                        let limit = limit_slot.number_value()?;
-                        if step == 0.0 {
-                            return Some(0u64);
+                    match static_iterations {
+                        Some(iterations) => {
+                            let extra =
+                                body_commands.saturating_mul(iterations.saturating_sub(1) as u32);
+                            self.command_sites = self.command_sites.saturating_add(extra);
                         }
-                        let mut current = current;
-                        let mut count = 0u64;
-                        loop {
-                            let active = if step >= 0.0 {
-                                current <= limit
-                            } else {
-                                current >= limit
-                            };
-                            if !active {
-                                break;
-                            }
-                            count += 1;
-                            if count > 10_000 {
-                                return None;
-                            }
-                            current += step;
+                        None if current_slot.number_value().is_some()
+                            && step_slot.number_value().is_some()
+                            && limit_slot.number_value().is_some() =>
+                        {
+                            return Err(Error::Unsupported(
+                                "host commands inside for cannot be bounded for the JIT command queue"
+                                    .to_string(),
+                            ));
                         }
-                        Some(count)
-                    })();
-                    let Some(iterations) = iterations else {
-                        return Err(Error::Unsupported(
-                            "host commands inside for cannot be bounded for the JIT command queue"
-                                .to_string(),
-                        ));
-                    };
-                    let extra = body_commands.saturating_mul(iterations.saturating_sub(1) as u32);
-                    self.command_sites = self.command_sites.saturating_add(extra);
+                        None => {}
+                    }
                 }
                 self.body.push(Instruction::Br(0));
                 self.body.push(Instruction::End);
@@ -7777,6 +8558,20 @@ impl<'a> Compiler<'a> {
         if matches!(site, BakedImageSite::HostDecode) {
             return self.compile_host_decode_site(state);
         }
+        let guard_underflow = self.dynamic_stack && !matches!(site, BakedImageSite::EmptyStack);
+        if guard_underflow {
+            self.local_get(SP);
+            self.i32_const(4);
+            self.body.push(Instruction::I32LtU);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            if self.page_protocol() {
+                self.i32_const(EVAL_ERROR_TYPE);
+                self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                self.emit_abort_to_sample();
+            }
+            self.body.push(Instruction::Else);
+        }
         let operand_word = if matches!(site, BakedImageSite::Dynamic { .. }) {
             let word = self.alloc_local(ValType::I32);
             self.load_bits_at_sp(4);
@@ -7895,6 +8690,10 @@ impl<'a> Compiler<'a> {
                 }
             }
             BakedImageSite::HostDecode => unreachable!("handled before operand pop"),
+        }
+        if guard_underflow {
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
         }
         Ok(())
     }
