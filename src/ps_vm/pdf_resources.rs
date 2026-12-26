@@ -942,6 +942,12 @@ pub trait PdfResourceProvider {
     fn image_profile(&self, _name: &str) -> Option<VmIccProfile> {
         None
     }
+    /// Stable identity for one resource scope within a lowering invocation.
+    /// Frame caches use this to keep lowered programs scoped to the resource
+    /// dictionary that resolved their names.
+    fn scope_identity(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl PdfResourceProvider for ResourceMaps {
@@ -977,6 +983,9 @@ impl PdfResourceProvider for ResourceMaps {
     }
     fn image_profile(&self, name: &str) -> Option<VmIccProfile> {
         self.image_profiles.get(name.as_bytes()).cloned()
+    }
+    fn scope_identity(&self) -> Option<usize> {
+        Some(self as *const Self as usize)
     }
 }
 

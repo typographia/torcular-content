@@ -1277,3 +1277,186 @@ fn annotation_appearance_knockout_and_cmyk_groups_emit_group_flags() {
         assert_eq!(begin.args[0], flags);
     }
 }
+
+fn lowered_type3_source(document: &Document, page_id: ObjectId) -> String {
+    let (resources, _, _) = crate::ps_vm::pdf_resources::build_page_resources(document, page_id);
+    let content = document.get_page_content(page_id);
+    super::super::lower_full(&content, &resources, 1, None)
+        .expect("lower type3 page source")
+        .source
+}
+
+fn type3_frame_definition_count(source: &str) -> usize {
+    source
+        .lines()
+        .filter(|line| line.starts_with("__torcular_pdf_forms /f") && line.contains(" { "))
+        .count()
+}
+
+fn type3_frame_call_count(source: &str) -> usize {
+    source
+        .lines()
+        .filter(|line| line.starts_with("__torcular_pdf_forms /f") && line.contains(" get exec"))
+        .count()
+}
+
+#[test]
+fn type3_charproc_frames_reuse_across_glyphs_positions_and_sizes() {
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf 1 0 0 1 5 7 Tm (AA) Tj ET BT /F3 20 Tf 1 0 0 1 50 60 Tm (A) Tj ET",
+        &[("A", b"1 0 0 rg 0 0 10 10 re f")],
+        None,
+    );
+    let source = lowered_type3_source(&document, page_id);
+    assert_eq!(type3_frame_definition_count(&source), 1, "{source}");
+    assert_eq!(type3_frame_call_count(&source), 3, "{source}");
+    let (_content, vm) = run_page(&document, page_id);
+    let concats = commands_named(&vm, "concat");
+    assert_eq!(concats.len(), 3);
+    assert_eq!(concats[0].args[..6], [1.0, 0.0, 0.0, 1.0, 5.0, 7.0]);
+    assert_eq!(concats[1].args[..6], [1.0, 0.0, 0.0, 1.0, 15.0, 7.0]);
+    assert_eq!(concats[2].args[..6], [2.0, 0.0, 0.0, 2.0, 50.0, 60.0]);
+    assert_eq!(commands_named(&vm, "fill").len(), 3);
+    assert_eq!(commands_named(&vm, "save_state").len(), 3);
+    assert_eq!(commands_named(&vm, "restore_state").len(), 3);
+}
+
+#[test]
+fn type3_charproc_frames_are_not_shared_across_font_resources() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let mut font_ids = Vec::new();
+    for palette in [vec![255u8, 0, 0, 0, 0, 255], vec![0u8, 0, 255, 0, 255, 0]] {
+        let charproc_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"/CS cs 1 sc 0 0 10 10 re f".to_vec(),
+        ));
+        let mut charprocs = Dictionary::new();
+        charprocs.set("A", Object::Reference(charproc_id));
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "FontMatrix" => vec![
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(0.1),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ],
+            "CharProcs" => Object::Dictionary(charprocs),
+            "Encoding" => dictionary! {
+                "Differences" => Object::Array(vec![
+                    Object::Integer(65),
+                    Object::Name(b"A".to_vec().into()),
+                ]),
+            },
+            "FirstChar" => 65,
+            "LastChar" => 65,
+            "Widths" => Object::Array(vec![Object::Real(10.0)]),
+            "Resources" => dictionary! {
+                "ColorSpace" => dictionary! {
+                    "CS" => Object::Array(vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        Object::Integer(1),
+                        Object::string_literal(palette),
+                    ]),
+                },
+            },
+        });
+        font_ids.push(font_id);
+    }
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 10 Tf (A) Tj ET BT /F2 10 Tf (A) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {
+            "Font" => dictionary! {
+                "F1" => Object::Reference(font_ids[0]),
+                "F2" => Object::Reference(font_ids[1]),
+            },
+        },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let source = lowered_type3_source(&document, page_id);
+    assert_eq!(type3_frame_definition_count(&source), 2, "{source}");
+    assert_eq!(type3_frame_call_count(&source), 2, "{source}");
+    let (_content, vm) = run_page(&document, page_id);
+    let colours: Vec<[f32; 4]> = commands_named(&vm, "set_fill_color")
+        .iter()
+        .map(|command| {
+            [
+                command.args[0],
+                command.args[1],
+                command.args[2],
+                command.args[3],
+            ]
+        })
+        .collect();
+    assert!(
+        colours.contains(&[COLOR_SPACE_RGB, 0.0, 0.0, 1.0]),
+        "{colours:?}"
+    );
+    assert!(
+        colours.contains(&[COLOR_SPACE_RGB, 0.0, 1.0, 0.0]),
+        "{colours:?}"
+    );
+}
+
+#[test]
+fn type3_charproc_with_pattern_splits_frames_by_glyph_ctm() {
+    let pattern = Object::Stream(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10,
+            "Matrix" => vec![
+                Object::Real(2.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(2.0),
+                Object::Real(5.0),
+                Object::Real(6.0),
+            ],
+        },
+        b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let (document, page_id) = type3_document(
+        b"BT /F3 10 Tf 1 0 0 1 10 20 Tm (A) Tj ET BT /F3 10 Tf 1 0 0 1 30 40 Tm (A) Tj ET",
+        &[("A", b"/Pattern cs /P1 scn 0 0 10 10 re f")],
+        Some(dictionary! {
+            "Pattern" => dictionary! { "P1" => pattern },
+        }),
+    );
+    let source = lowered_type3_source(&document, page_id);
+    assert_eq!(type3_frame_definition_count(&source), 2, "{source}");
+    assert_eq!(type3_frame_call_count(&source), 2, "{source}");
+    let (_content, vm) = run_page(&document, page_id);
+    let selections: Vec<&HostCommand> = commands_named(&vm, "set_fill_pattern");
+    assert_eq!(selections.len(), 2);
+    assert_eq!(selections[0].args[1..7], [2.0, 0.0, 0.0, 2.0, 15.0, 26.0]);
+    assert_eq!(selections[1].args[1..7], [2.0, 0.0, 0.0, 2.0, 35.0, 46.0]);
+}

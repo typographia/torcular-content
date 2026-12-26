@@ -18,8 +18,12 @@ pub(crate) use api::{
     lower_full, lower_full_with_ctm, lower_full_with_ctm_and_annotations, lower_with_fonts,
     lower_with_provider, LowerOutput,
 };
+mod frame_cache;
 mod ops;
+mod text_state;
+use frame_cache::{CachedPdfFrame, FrameContext, FrameDeps, FrameOwner};
 use ops::*;
+use text_state::TextState;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -48,275 +52,6 @@ use crate::ps_vm::{
 };
 use crate::Matrix;
 use torcular_display::ImageRasterizer;
-
-#[derive(Clone)]
-struct TextState {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    e: f32,
-    f: f32,
-    line_a: f32,
-    line_b: f32,
-    line_c: f32,
-    line_d: f32,
-    line_e: f32,
-    line_f: f32,
-    leading: f32,
-    size: f32,
-    scale: f32,
-    char_spacing: f32,
-    word_spacing: f32,
-    render_mode: u8,
-    font: Option<(u32, FontMetrics)>,
-}
-
-impl Default for TextState {
-    fn default() -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            e: 0.0,
-            f: 0.0,
-            line_a: 1.0,
-            line_b: 0.0,
-            line_c: 0.0,
-            line_d: 1.0,
-            line_e: 0.0,
-            line_f: 0.0,
-            leading: 0.0,
-            size: 1.0,
-            scale: 100.0,
-            char_spacing: 0.0,
-            word_spacing: 0.0,
-            render_mode: 0,
-            font: None,
-        }
-    }
-}
-
-impl TextState {
-    fn set_matrix(&mut self, values: &[f32]) {
-        self.a = values[0];
-        self.b = values[1];
-        self.c = values[2];
-        self.d = values[3];
-        self.e = values[4];
-        self.f = values[5];
-        self.line_a = values[0];
-        self.line_b = values[1];
-        self.line_c = values[2];
-        self.line_d = values[3];
-        self.line_e = values[4];
-        self.line_f = values[5];
-    }
-
-    fn reset_matrices(&mut self) {
-        self.a = 1.0;
-        self.b = 0.0;
-        self.c = 0.0;
-        self.d = 1.0;
-        self.e = 0.0;
-        self.f = 0.0;
-        self.line_a = 1.0;
-        self.line_b = 0.0;
-        self.line_c = 0.0;
-        self.line_d = 1.0;
-        self.line_e = 0.0;
-        self.line_f = 0.0;
-    }
-
-    fn set_font(&mut self, id: u32, size: f32, metrics: FontMetrics) {
-        self.size = size;
-        self.font = Some((id, metrics));
-    }
-
-    fn set_render_mode(&mut self, value: f32) {
-        if (0.0..=7.0).contains(&value) {
-            self.render_mode = value as u8;
-        }
-    }
-
-    fn set_char_spacing(&mut self, value: f32) {
-        self.char_spacing = value;
-    }
-
-    fn set_word_spacing(&mut self, value: f32) {
-        self.word_spacing = value;
-    }
-
-    fn set_scale(&mut self, value: f32) {
-        self.scale = value;
-    }
-
-    fn set_leading(&mut self, value: f32) {
-        self.leading = value;
-    }
-
-    fn next_line(&mut self) {
-        let leading = self.leading;
-        self.translate(0.0, -leading);
-    }
-
-    fn adjust_tj(&mut self, adjustment: f32) {
-        let tx = -adjustment / 1000.0 * self.size * self.scale / 100.0;
-        self.e += tx * self.a;
-        self.f += tx * self.b;
-    }
-
-    fn set_quote_spacing(&mut self, word: f32, character: f32) {
-        self.word_spacing = word;
-        self.char_spacing = character;
-    }
-
-    fn font_id(&self) -> Option<u32> {
-        self.font.as_ref().map(|(id, _)| *id)
-    }
-
-    fn split_codes(&self, bytes: &[u8]) -> Vec<u32> {
-        match self.font.as_ref() {
-            Some((_, metrics)) => metrics.split_codes(bytes).collect(),
-            None => bytes.iter().map(|byte| u32::from(*byte)).collect(),
-        }
-    }
-
-    fn code_bytes(&self) -> u8 {
-        self.font
-            .as_ref()
-            .map_or(1, |(_, metrics)| metrics.code_bytes())
-    }
-
-    fn render_mode(&self) -> u8 {
-        self.render_mode
-    }
-
-    fn width_for_code(&self, code: u32) -> f32 {
-        self.font
-            .as_ref()
-            .map_or(0.0, |(_, metrics)| metrics.width_for_code(code))
-    }
-
-    fn advance_type3_code(&mut self, code: u32, width: f32) {
-        let code_bytes = self.code_bytes();
-        self.advance_one(code, code_bytes, false, width);
-    }
-
-    fn type3_matrix(&self, fm: [f32; 6]) -> Matrix {
-        let size = f64::from(self.size);
-        let glyph_to_text = Matrix::new(
-            f64::from(fm[0]) * size,
-            f64::from(fm[1]) * size,
-            f64::from(fm[2]) * size,
-            f64::from(fm[3]) * size,
-            f64::from(fm[4]) / 1000.0 * size,
-            f64::from(fm[5]) / 1000.0 * size,
-        );
-        let pen = Matrix::new(f64::from(self.scale) / 100.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-        let text_matrix = Matrix::new(
-            f64::from(self.a),
-            f64::from(self.b),
-            f64::from(self.c),
-            f64::from(self.d),
-            f64::from(self.e),
-            f64::from(self.f),
-        );
-        glyph_to_text.then(pen).then(text_matrix)
-    }
-
-    fn enter_type3(&mut self) {
-        self.reset_matrices();
-        self.font = None;
-    }
-
-    fn write_matrix(&self, out: &mut String) {
-        write_numbers(out, &[self.a, self.b, self.c, self.d, self.e, self.f]);
-        out.push_str("settextmatrix\n");
-    }
-
-    fn translate(&mut self, tx: f32, ty: f32) {
-        let e = tx * self.line_a + ty * self.line_c + self.line_e;
-        let f = tx * self.line_b + ty * self.line_d + self.line_f;
-        self.line_e = e;
-        self.line_f = f;
-        self.e = e;
-        self.f = f;
-        self.a = self.line_a;
-        self.b = self.line_b;
-        self.c = self.line_c;
-        self.d = self.line_d;
-    }
-
-    fn advance_one(&mut self, code: u32, code_bytes: u8, vertical: bool, width: f32) {
-        let word = if code_bytes == 1 && code == 0x20 {
-            self.word_spacing
-        } else {
-            0.0
-        };
-        let advance = if vertical {
-            width * self.size + self.char_spacing + word
-        } else {
-            (width * self.size + self.char_spacing + word) * self.scale / 100.0
-        };
-        if vertical {
-            self.e += advance * self.c;
-            self.f += advance * self.d;
-        } else {
-            self.e += advance * self.a;
-            self.f += advance * self.b;
-        }
-    }
-
-    fn advance(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let Some((_, metrics)) = &self.font else {
-            return Err("pdf text uses show before a resolved Tf".to_string());
-        };
-        let code_bytes = metrics.code_bytes();
-        let vertical = metrics.is_vertical();
-        let size = self.size;
-        let scale = self.scale;
-        let char_spacing = self.char_spacing;
-        let word_spacing = self.word_spacing;
-        let [a, b, c, d] = [self.a, self.b, self.c, self.d];
-        let mut e = self.e;
-        let mut f = self.f;
-        for code in metrics.split_codes(bytes) {
-            let width = metrics.width_for_code(code);
-            let word = if code_bytes == 1 && code == 0x20 {
-                word_spacing
-            } else {
-                0.0
-            };
-            let advance = if vertical {
-                width * size + char_spacing + word
-            } else {
-                (width * size + char_spacing + word) * scale / 100.0
-            };
-            if vertical {
-                e += advance * c;
-                f += advance * d;
-            } else {
-                e += advance * a;
-                f += advance * b;
-            }
-        }
-        self.e = e;
-        self.f = f;
-        Ok(())
-    }
-
-    fn show_simple(&mut self, bytes: &[u8], out: &mut String) -> Result<(), String> {
-        if self.font.is_none() {
-            return Err("pdf text uses show before a resolved Tf".to_string());
-        }
-        self.write_matrix(out);
-        ps_string(bytes, out);
-        out.push_str(" show\n");
-        self.advance(bytes)
-    }
-}
 
 fn lower_text_operation<P>(
     operation: &Operation,
@@ -389,22 +124,26 @@ where
             state.text.write_matrix(out);
         }
         "Td" => {
+            state.mark_text_state_dep();
             let values = exact(operator, &operation.operands, 2)?;
             state.text.translate(values[0], values[1]);
             state.text.write_matrix(out);
         }
         "TD" => {
+            state.mark_text_state_dep();
             let values = exact(operator, &operation.operands, 2)?;
             state.text.set_leading(-values[1]);
             state.text.translate(values[0], values[1]);
             state.text.write_matrix(out);
         }
         "T*" => {
+            state.mark_text_state_dep();
             exact(operator, &operation.operands, 0)?;
             state.text.next_line();
             state.text.write_matrix(out);
         }
         "Tj" => {
+            state.mark_text_state_dep();
             let [value] = operation.operands.as_slice() else {
                 return Err("pdf operator \"Tj\" expects one string".to_string());
             };
@@ -412,6 +151,7 @@ where
             state.show_bytes(&bytes, provider, page_maps, out, inline)?;
         }
         "TJ" => {
+            state.mark_text_state_dep();
             let [Object::Array(items)] = operation.operands.as_slice() else {
                 return Err("pdf operator \"TJ\" expects an array".to_string());
             };
@@ -434,6 +174,7 @@ where
             }
         }
         "'" => {
+            state.mark_text_state_dep();
             let [value] = operation.operands.as_slice() else {
                 return Err("pdf operator \"'\" expects one string".to_string());
             };
@@ -442,6 +183,7 @@ where
             state.show_bytes(&bytes, provider, page_maps, out, inline)?;
         }
         "\"" => {
+            state.mark_text_state_dep();
             let [word, character, value] = operation.operands.as_slice() else {
                 return Err("pdf operator '\"' expects aw ac string".to_string());
             };
@@ -497,6 +239,9 @@ struct LowerState {
     next_soft_mask_id: u32,
     form_frames: Vec<(u32, String)>,
     next_form_frame: u32,
+    form_frame_cache: Vec<CachedPdfFrame>,
+    type3_frame_cache: Vec<CachedPdfFrame>,
+    frame_deps: Vec<FrameDeps>,
     form_depth: u8,
     type3_depth: u8,
     pattern_depth: u8,
@@ -527,6 +272,9 @@ impl Default for LowerState {
             next_soft_mask_id: 1,
             form_frames: Vec::new(),
             next_form_frame: 1,
+            form_frame_cache: Vec::new(),
+            type3_frame_cache: Vec::new(),
+            frame_deps: Vec::new(),
             form_depth: 0,
             type3_depth: 0,
             pattern_depth: 0,
@@ -745,14 +493,51 @@ impl LowerState {
         let Some(data) = font.charproc(code) else {
             return Ok(());
         };
+        // Emit the glyph placement wrapper at the call site so the CharProc
+        // frame body is shared across positions and font sizes.
+        self.mark_text_state_dep();
         let delta = self.text.type3_matrix(font.font_matrix);
         self.push_gstate(out, true);
         self.apply_matrix(delta, out);
         self.stream_ctm = self.ctm;
         self.text.enter_type3();
         self.type3_depth += 1;
+        let inline_scope = if font.resources.is_some() {
+            inline.is_some() && font.raw_resources.is_some()
+        } else {
+            inline.is_some()
+        };
+        let context = self.frame_context(inline_scope);
+        let scope = if font.resources.is_some() {
+            None
+        } else {
+            provider.scope_identity()
+        };
+        let owner = FrameOwner::Type3 {
+            font: font as *const PdfType3Font as usize,
+            code,
+            scope,
+        };
+        if let Some((frame_id, deps)) = self.lookup_type3_frame(owner, context) {
+            self.propagate_cached_deps(deps, true);
+            let _ = writeln!(out, "__torcular_pdf_forms /f{frame_id} get exec");
+            self.type3_depth -= 1;
+            self.restore_barrier_gstate();
+            return Ok(());
+        }
+        let frame_id = match self.alloc_form_frame() {
+            Ok(id) => id,
+            Err(error) => {
+                self.type3_depth -= 1;
+                self.restore_barrier_gstate();
+                return Err(error);
+            }
+        };
+        let seed = self.capture_seed(self.stream_ctm);
+        self.frame_deps.push(FrameDeps::default());
+        let mut body = String::new();
+        let child_inline;
         let result = if let Some(resources) = &font.resources {
-            let child_inline;
             let scope = if let (Some(parent), Some(raw)) = (inline, font.raw_resources.as_ref()) {
                 child_inline = InlineRaster {
                     document: parent.document,
@@ -763,13 +548,24 @@ impl LowerState {
             } else {
                 None
             };
-            lower_operations(data, resources, page_maps, self, out, scope)
+            lower_operations(data, resources, page_maps, self, &mut body, scope)
         } else {
-            lower_operations(data, provider, page_maps, self, out, inline)
+            lower_operations(data, provider, page_maps, self, &mut body, inline)
         };
+        let deps = self.frame_deps.pop().unwrap_or_default();
         self.type3_depth -= 1;
-        self.end_isolated_gstate(out);
-        result
+        self.end_isolated_gstate(&mut body);
+        result?;
+        self.form_frames.push((frame_id, body));
+        self.record_type3_frame_cache(CachedPdfFrame {
+            owner,
+            context,
+            deps,
+            seed,
+            frame_id,
+        });
+        let _ = writeln!(out, "__torcular_pdf_forms /f{frame_id} get exec");
+        Ok(())
     }
 
     fn new_for_page(ctm: Matrix, next_image_id: u32) -> Self {
@@ -1058,12 +854,18 @@ where
         }
         "sc" | "scn" | "SC" | "SCN" => {
             let stroke = operator.starts_with('S');
+            if stroke {
+                state.mark_stroke_space_dep();
+            } else {
+                state.mark_fill_space_dep();
+            }
             let space = if stroke {
                 state.stroke_space.clone()
             } else {
                 state.fill_space.clone()
             };
             if let PdfColorSpace::Pattern { base } = &space {
+                state.mark_stream_ctm_dep();
                 if matches!(operator, "sc" | "SC") {
                     return Err(format!(
                         "pdf operator {operator:?} cannot select a pattern; use scn/SCN"
@@ -1217,6 +1019,7 @@ where
             }
             if gstate.soft_mask_specified {
                 if let Some(mask) = &gstate.soft_mask {
+                    state.mark_stream_ctm_dep();
                     let (
                         vm_mask,
                         fonts,
@@ -1474,7 +1277,16 @@ fn lower_form(
     if state.form_depth >= MAX_FORM_FRAME_DEPTH {
         return Err("pdf Form XObject nesting is too deep".to_string());
     }
+    let inline_scope = inline.is_some() && form.raw_resources.is_some();
+    let context = state.frame_context(inline_scope);
+    let owner = FrameOwner::Form(form as *const PdfForm as usize);
+    if let Some((frame_id, deps)) = state.lookup_form_frame(owner, context) {
+        state.propagate_cached_deps(deps, false);
+        let _ = writeln!(out, "__torcular_pdf_forms /f{frame_id} get exec");
+        return Ok(());
+    }
     let frame_id = state.alloc_form_frame()?;
+    let seed = state.capture_seed(state.ctm);
     let mask_group = form.group.is_none()
         && state.active_soft_mask.is_some()
         && state.soft_mask_depth == 0
@@ -1521,6 +1333,7 @@ fn lower_form(
     } else {
         None
     };
+    state.frame_deps.push(FrameDeps::default());
     let result = lower_operations(
         &form.content,
         &form.resources,
@@ -1529,6 +1342,7 @@ fn lower_form(
         &mut body,
         inline,
     );
+    let deps = state.frame_deps.pop().unwrap_or_default();
     if has_group {
         body.push_str("endgroup\n");
     }
@@ -1536,6 +1350,13 @@ fn lower_form(
     state.form_depth -= 1;
     result?;
     state.form_frames.push((frame_id, body));
+    state.record_form_frame_cache(CachedPdfFrame {
+        owner,
+        context,
+        deps,
+        seed,
+        frame_id,
+    });
     let _ = writeln!(out, "__torcular_pdf_forms /f{frame_id} get exec");
     Ok(())
 }
@@ -1632,6 +1453,7 @@ pub(super) fn lower_tiling_pattern(
     state.next_soft_mask_id = state.next_soft_mask_id.max(next_soft_mask_id);
     state.next_image_id = state.next_image_id.max(next_image_id);
     state.record_pattern(pattern.id, &tile)?;
+    state.mark_stream_ctm_dep();
     let combined = Matrix::new(
         f64::from(pattern.matrix[0]),
         f64::from(pattern.matrix[1]),
@@ -1807,6 +1629,7 @@ impl LowerState {
         ),
         String,
     > {
+        self.mark_stream_ctm_dep();
         let provider: &ResourceMaps = if mask.page_fallback {
             page_maps.ok_or_else(|| {
                 "soft mask form without /Resources requires page resources".to_string()

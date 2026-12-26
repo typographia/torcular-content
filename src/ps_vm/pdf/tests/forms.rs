@@ -673,3 +673,384 @@ fn form_without_resources_inherits_caller_scope() {
     assert_eq!(count_images(&vm_list.ops), count_images(&legacy_list.ops));
     assert_eq!(count_images(&vm_list.ops), 1);
 }
+
+fn frame_definition_count(source: &str) -> usize {
+    source
+        .lines()
+        .filter(|line| line.starts_with("__torcular_pdf_forms /f") && line.contains(" { "))
+        .count()
+}
+
+fn frame_call_count(source: &str, frame: &str) -> usize {
+    source
+        .lines()
+        .filter(|line| line.starts_with("__torcular_pdf_forms /f") && line.contains(" get exec"))
+        .filter(|line| line.contains(&format!("/{frame} ")))
+        .count()
+}
+
+fn lowered_source(document: &Document, page_id: ObjectId) -> String {
+    let (resources, _, _) = crate::ps_vm::pdf_resources::build_page_resources(document, page_id);
+    let content = document.get_page_content(page_id);
+    super::super::lower_full(&content, &resources, 1, None)
+        .expect("lower page source")
+        .source
+}
+
+fn run_vm_page_with_vm(document: &Document, page_id: ObjectId) -> (PageContent, Vm<()>) {
+    let content = pdf_page_content(
+        document,
+        page_id,
+        ContextRegisters::default(),
+        VmMode::PostScript,
+    )
+    .expect("lower form page");
+    let bytes = content.encode().expect("encode form page");
+    let decoded = PageContent::decode(&bytes).expect("decode form page");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore form page");
+    assert_eq!(vm.run().expect("run form page"), RunOutcome::Completed);
+    (decoded, vm)
+}
+
+#[test]
+fn repeated_form_calls_share_frame_across_call_site_ctms_and_pages() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 2.into(), 3.into()],
+        },
+        b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let content = b"q 1 0 0 1 10 0 cm /Fm1 Do Q q 1 0 0 1 0 20 cm /Fm1 Do Q".to_vec();
+    let mut page_ids = Vec::new();
+    for _ in 0..2 {
+        let content_id = document.add_object(Stream::new(dictionary! {}, content.clone()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Contents" => content_id,
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+            },
+        });
+        page_ids.push(page_id);
+    }
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids.iter().map(|id| Object::Reference(*id)).collect::<Vec<_>>(),
+            "Count" => page_ids.len() as i64,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    for page_id in &page_ids {
+        let source = lowered_source(&document, *page_id);
+        assert_eq!(frame_definition_count(&source), 1, "{source}");
+        assert_eq!(frame_call_count(&source, "f1"), 2, "{source}");
+        let content = run_vm_page(&document, *page_id);
+        let vm_list = display_list_from_page_content(&content).expect("vm form display list");
+        let (_, legacy_list) = legacy_page(&document, *page_id);
+        assert_eq!(
+            format!("{:?}", vm_list.ops),
+            format!("{:?}", legacy_list.ops),
+            "repeated form display list differs"
+        );
+    }
+}
+
+#[test]
+fn form_with_ctm_dependent_pattern_gets_distinct_frames() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "Pattern",
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10,
+            "Matrix" => vec![
+                2.into(),
+                0.into(),
+                0.into(),
+                2.into(),
+                5.into(),
+                6.into()
+            ],
+        },
+        b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 20.into(), 30.into()],
+            "Resources" => dictionary! {
+                "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+            },
+        },
+        b"/Pattern cs /P1 scn 0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 1 0 0 1 10 0 cm /Fm1 Do Q q 1 0 0 1 0 50 cm /Fm1 Do Q".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let source = lowered_source(&document, page_id);
+    assert_eq!(frame_definition_count(&source), 2, "{source}");
+    assert_eq!(frame_call_count(&source, "f1"), 1, "{source}");
+    assert_eq!(frame_call_count(&source, "f2"), 1, "{source}");
+    let (_content, vm) = run_vm_page_with_vm(&document, page_id);
+    let selections: Vec<&crate::ps_vm::HostCommand> = vm
+        .host_commands()
+        .iter()
+        .filter(|command| command.opcode_name() == Some("set_fill_pattern"))
+        .collect();
+    assert_eq!(selections.len(), 2);
+    assert_eq!(selections[0].args[1..7], [2.0, 0.0, 0.0, 2.0, 35.0, 36.0]);
+    assert_eq!(selections[1].args[1..7], [2.0, 0.0, 0.0, 2.0, 25.0, 86.0]);
+}
+
+#[test]
+fn same_content_forms_with_distinct_resources_do_not_share_frames() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let content = b"/CS cs 1 sc 0 0 10 10 re f".to_vec();
+    let first_resources = dictionary! {
+        "ColorSpace" => dictionary! {
+            "CS" => Object::Array(vec![
+                Object::Name("Indexed".into()),
+                Object::Name("DeviceRGB".into()),
+                Object::Integer(1),
+                Object::string_literal(vec![255, 0, 0, 0, 0, 255]),
+            ]),
+        },
+    };
+    let second_resources = dictionary! {
+        "ColorSpace" => dictionary! {
+            "CS" => Object::Array(vec![
+                Object::Name("Indexed".into()),
+                Object::Name("DeviceRGB".into()),
+                Object::Integer(1),
+                Object::string_literal(vec![0, 0, 255, 0, 255, 0]),
+            ]),
+        },
+    };
+    let first_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Resources" => first_resources,
+        },
+        content.clone(),
+    ));
+    let second_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Resources" => second_resources,
+        },
+        content,
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/F1 Do /F2 Do".to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {
+            "XObject" => dictionary! {
+                "F1" => Object::Reference(first_id),
+                "F2" => Object::Reference(second_id),
+            },
+        },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let source = lowered_source(&document, page_id);
+    assert_eq!(frame_definition_count(&source), 2, "{source}");
+    assert_eq!(frame_call_count(&source, "f1"), 1, "{source}");
+    assert_eq!(frame_call_count(&source, "f2"), 1, "{source}");
+    let (_content, vm) = run_vm_page_with_vm(&document, page_id);
+    let colours: Vec<&crate::ps_vm::HostCommand> = vm
+        .host_commands()
+        .iter()
+        .filter(|command| command.opcode_name() == Some("set_fill_color"))
+        .collect();
+    assert_eq!(colours.len(), 2);
+    assert_eq!(
+        colours[0].args[..4],
+        [crate::ps_vm::COLOR_SPACE_RGB, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        colours[1].args[..4],
+        [crate::ps_vm::COLOR_SPACE_RGB, 0.0, 1.0, 0.0]
+    );
+}
+
+#[test]
+fn cached_form_frames_preserve_save_restore_state() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.0f32.into(), 0.0f32.into(), 10.0f32.into(), 10.0f32.into()],
+        },
+        b"q 0 0 1 rg 7 w 0 0 10 10 re f Q 0 0 1 rg 0 0 2 2 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"0 1 0 RG 1 0 0 rg /Fm1 Do 0 0 5 5 re f /Fm1 Do 0 0 6 6 re f".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        },
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let source = lowered_source(&document, page_id);
+    assert_eq!(frame_definition_count(&source), 1, "{source}");
+    assert_eq!(frame_call_count(&source, "f1"), 2, "{source}");
+    let content = run_vm_page(&document, page_id);
+    let vm_list = display_list_from_page_content(&content).expect("cached form display list");
+    let (_, legacy_list) = legacy_page(&document, page_id);
+    assert_eq!(
+        format!("{:?}", vm_list.ops),
+        format!("{:?}", legacy_list.ops),
+        "cached form save/restore differs"
+    );
+}
+
+#[test]
+fn frame_caches_are_bounded_and_evict_old_entries() {
+    use super::super::frame_cache::{
+        CachedPdfFrame, FrameContext, FrameDeps, FrameOwner, FORM_FRAME_CACHE_CAPACITY,
+        TYPE3_FRAME_CACHE_CAPACITY,
+    };
+    use super::super::LowerState;
+
+    let mut state = LowerState::default();
+    let context = FrameContext {
+        active_soft_mask: false,
+        form_depth: 0,
+        type3_depth: 0,
+        pattern_depth: 0,
+        soft_mask_depth: 0,
+        inline_scope: false,
+    };
+    for index in 0..FORM_FRAME_CACHE_CAPACITY + 3 {
+        let owner = FrameOwner::Form(index);
+        let seed = state.capture_seed(crate::Matrix::IDENTITY);
+        state.record_form_frame_cache(CachedPdfFrame {
+            owner,
+            context,
+            deps: FrameDeps::default(),
+            seed,
+            frame_id: index as u32 + 1,
+        });
+    }
+    assert_eq!(state.form_frame_cache.len(), FORM_FRAME_CACHE_CAPACITY);
+    assert!(state
+        .lookup_form_frame(FrameOwner::Form(0), context)
+        .is_none());
+    assert!(state
+        .lookup_form_frame(FrameOwner::Form(FORM_FRAME_CACHE_CAPACITY + 2), context)
+        .is_some());
+
+    for index in 0..TYPE3_FRAME_CACHE_CAPACITY + 3 {
+        let owner = FrameOwner::Type3 {
+            font: 1,
+            code: index as u32,
+            scope: None,
+        };
+        let seed = state.capture_seed(crate::Matrix::IDENTITY);
+        state.record_type3_frame_cache(CachedPdfFrame {
+            owner,
+            context,
+            deps: FrameDeps::default(),
+            seed,
+            frame_id: index as u32 + 1,
+        });
+    }
+    assert_eq!(state.type3_frame_cache.len(), TYPE3_FRAME_CACHE_CAPACITY);
+    assert!(state
+        .lookup_type3_frame(
+            FrameOwner::Type3 {
+                font: 1,
+                code: 0,
+                scope: None,
+            },
+            context
+        )
+        .is_none());
+}
