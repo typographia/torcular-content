@@ -2685,6 +2685,144 @@ mod tests {
         out
     }
 
+    #[test]
+    fn script_updates_paint_controls_draws_and_one_repeated_instance() {
+        const UPDATED_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0" y="0" w="400pt" h="400pt"/>
+            <medium short="400pt" long="400pt"/>
+          </pageArea>
+        </pageSet>
+        <subform name="body" x="0" y="0" w="400pt" h="400pt">
+          <draw name="Label" x="10pt" y="10pt" w="180pt" h="18pt">
+            <font typeface="Helvetica"/>
+            <value><text>old label</text></value>
+          </draw>
+          <field name="Check" x="10pt" y="35pt" w="40pt" h="16pt">
+            <ui><checkButton><border><edge stroke="lowered"/></border></checkButton></ui>
+            <value><integer>0</integer></value>
+            <items><integer>1</integer><integer>0</integer></items>
+          </field>
+          <field name="List" x="10pt" y="60pt" w="80pt" h="45pt">
+            <ui><choiceList open="always"><border><edge stroke="lowered"/></border></choiceList></ui>
+            <value><text>a</text></value>
+            <items><text>a</text><text>b</text></items>
+          </field>
+          <subform name="Items" layout="tb" x="10pt" y="115pt" w="180pt">
+            <occur initial="2" max="-1"/>
+            <field name="V" x="0pt" y="0pt" w="100pt" h="16pt">
+              <ui><textEdit/></ui><font typeface="Helvetica"/>
+              <value><text>old</text></value>
+            </field>
+          </subform>
+        </subform>
+      </subform>
+    </template>"#;
+        let (document, page_id) = document_with_template(
+            UPDATED_TEMPLATE,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let updates = [
+            XfaFieldValue {
+                path: "form1.body.Label".to_string(),
+                value: "scripted label".to_string(),
+            },
+            XfaFieldValue {
+                path: "form1.body.Check".to_string(),
+                value: "1".to_string(),
+            },
+            XfaFieldValue {
+                path: "form1.body.List".to_string(),
+                value: "b".to_string(),
+            },
+            XfaFieldValue {
+                path: "form1.body.Items[1].V".to_string(),
+                value: "second".to_string(),
+            },
+        ];
+        let render = layout_xfa_page_with_updates(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+            &updates,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let texts: Vec<String> = render
+            .layout
+            .text_items()
+            .iter()
+            .map(|item| item.text.clone())
+            .collect();
+        assert!(texts.contains(&"scripted label".to_string()), "{texts:?}");
+        assert!(texts.contains(&"b".to_string()), "{texts:?}");
+        assert!(texts.contains(&"old".to_string()), "{texts:?}");
+        assert!(texts.contains(&"second".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"old label".to_string()), "{texts:?}");
+        assert!(!render.display_list.ops.is_empty());
+    }
+
+    #[test]
+    fn script_updates_do_not_leak_between_same_named_fields() {
+        const COLLIDING_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0" y="0" w="400pt" h="400pt"/>
+            <medium short="400pt" long="400pt"/>
+          </pageArea>
+        </pageSet>
+        <subform name="body" x="0" y="0" w="400pt" h="400pt">
+          <subform name="Left" x="10pt" y="20pt" w="180pt" h="20pt">
+            <field name="A" x="0pt" y="0pt" w="100pt" h="16pt">
+              <ui><textEdit/></ui><font typeface="Helvetica"/>
+              <value><text>left-old</text></value>
+            </field>
+          </subform>
+          <subform name="Right" x="10pt" y="50pt" w="180pt" h="20pt">
+            <field name="A" x="0pt" y="0pt" w="100pt" h="16pt">
+              <ui><textEdit/></ui><font typeface="Helvetica"/>
+              <value><text>right-old</text></value>
+            </field>
+          </subform>
+        </subform>
+      </subform>
+    </template>"#;
+        let (document, page_id) = document_with_template(
+            COLLIDING_TEMPLATE,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let updates = [XfaFieldValue {
+            path: "form1.body.Right.A".to_string(),
+            value: "right-scripted".to_string(),
+        }];
+        let render = layout_xfa_page_with_updates(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+            &updates,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let texts: Vec<String> = render
+            .layout
+            .text_items()
+            .iter()
+            .map(|item| item.text.clone())
+            .collect();
+        assert!(texts.contains(&"left-old".to_string()), "{texts:?}");
+        assert!(texts.contains(&"right-scripted".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"right-old".to_string()), "{texts:?}");
+    }
+
     fn document_with_form_packet(template: &str, form_xml: &str) -> (Document, ObjectId) {
         let mut document = Document::new();
         let pages_id = document.new_object_id();
