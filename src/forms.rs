@@ -84,6 +84,8 @@ pub struct FormWidget {
     pub border_color: Option<[f32; 3]>,
     pub border_width: Option<f32>,
     pub border_style: Option<String>,
+    /// Normalized `/MK /R` widget rotation (0, 90, 180, 270).
+    pub rotation: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -623,6 +625,7 @@ fn walk_field(
             border_color: colours.2,
             border_width,
             border_style,
+            rotation: crate::forms_support::widget_rotation(document, widget),
             }
         })
         .collect::<Vec<_>>();
@@ -1530,6 +1533,7 @@ mod tests {
             "Rect" => vec![10.into(), 20.into(), 110.into(), 40.into()],
             "MK" => dictionary! {
                 "C" => vec![Object::Real(0.0), Object::Real(1.0), Object::Real(0.0)],
+                "R" => Object::Integer(450),
             },
             "BS" => dictionary! {
                 "W" => Object::Real(1.5),
@@ -1607,6 +1611,7 @@ mod tests {
         assert_eq!(child.widgets[0].text_color, Some([0.0, 1.0, 0.0]));
         assert_eq!(child.widgets[0].border_width, Some(1.5));
         assert_eq!(child.widgets[0].border_style.as_deref(), Some("dashed"));
+        assert_eq!(child.widgets[0].rotation, Some(90));
         assert_eq!(child.alignment, Some(2));
         assert_eq!(child.max_len, Some(7));
         assert_eq!(child.value.as_deref(), Some("parent value"));

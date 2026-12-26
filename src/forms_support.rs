@@ -173,6 +173,16 @@ pub(crate) fn field_colours(
     (text, fill, border)
 }
 
+/// Normalized `/MK /R` widget rotation (0, 90, 180, 270).
+pub(crate) fn widget_rotation(document: &Document, widget: &Dictionary) -> Option<i64> {
+    let mk = widget.get_deref(b"MK", document).ok()?.as_dict().ok()?;
+    let rotation = mk.get_deref(b"R", document).ok()?.as_i64().ok()?;
+    if rotation % 90 != 0 {
+        return None;
+    }
+    Some(((rotation % 360) + 360) % 360)
+}
+
 /// `(text, fill, border)` colours on one widget dictionary.
 pub(crate) fn widget_colours(
     document: &Document,
