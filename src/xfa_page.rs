@@ -27,7 +27,7 @@ use torcular_xfa::layout::{
     self, TextMeasure, XfaBox, XfaFont, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
     XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
 };
-use torcular_xfa::{FormModel, XfaError, XfaFieldValue, XfaForm};
+use torcular_xfa::{FormModel, XfaError, XfaFieldValue, XfaForm, XfaInstanceUpdate};
 
 use crate::font::Font;
 use crate::substitute::{FontSearch, SubstituteFont};
@@ -431,13 +431,35 @@ pub fn paint_xfa_page_with_updates(
     search: &FontSearch,
     updates: &[XfaFieldValue],
 ) -> XfaPaintOutcome {
+    paint_xfa_page_with_updates_and_instances(
+        interpreter,
+        document,
+        page_id,
+        page_number,
+        search,
+        updates,
+        &[],
+    )
+}
+
+/// Paints an XFA fallback page with runtime field values and repeated-subform
+/// instance counts (for example from `XfaForm::run_scripts`).
+pub fn paint_xfa_page_with_updates_and_instances(
+    interpreter: &mut Interpreter,
+    document: &Document,
+    page_id: ObjectId,
+    page_number: u32,
+    search: &FontSearch,
+    updates: &[XfaFieldValue],
+    instances: &[XfaInstanceUpdate],
+) -> XfaPaintOutcome {
     if !page_is_xfa_fallback(document, page_id) {
         return XfaPaintOutcome::NotXfa;
     }
-    let Ok(Some(form)) = XfaForm::from_document(document) else {
+    let Ok(Some(mut form)) = XfaForm::from_document(document) else {
         return XfaPaintOutcome::NotXfa;
     };
-    let form = form.with_updates(updates);
+    form = form.with_updates(updates).with_instance_updates(instances);
     paint_form_with_options(interpreter, &form, page_number, search, false, true, true)
 }
 
@@ -520,6 +542,7 @@ pub fn layout_xfa_page_with_datasets(
         paint_glyphs,
         bind_datasets,
         None,
+        None,
     )
 }
 
@@ -535,6 +558,31 @@ pub fn layout_xfa_page_with_updates(
     paint_glyphs: bool,
     updates: &[XfaFieldValue],
 ) -> Result<Option<XfaPageRender>, XfaError> {
+    layout_xfa_page_with_updates_and_instances(
+        document,
+        page_id,
+        page_index,
+        page_box,
+        search,
+        paint_glyphs,
+        updates,
+        &[],
+    )
+}
+
+/// Like [layout_xfa_page_with_updates], also applying runtime repeated-subform
+/// instance counts from the script outcome.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_xfa_page_with_updates_and_instances(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+    page_box: &PageBox,
+    search: &FontSearch,
+    paint_glyphs: bool,
+    updates: &[XfaFieldValue],
+    instances: &[XfaInstanceUpdate],
+) -> Result<Option<XfaPageRender>, XfaError> {
     layout_xfa_page_with_values(
         document,
         page_id,
@@ -544,6 +592,7 @@ pub fn layout_xfa_page_with_updates(
         paint_glyphs,
         false,
         Some(updates),
+        Some(instances),
     )
 }
 
@@ -557,6 +606,7 @@ fn layout_xfa_page_with_values(
     paint_glyphs: bool,
     bind_datasets: bool,
     updates: Option<&[XfaFieldValue]>,
+    instances: Option<&[XfaInstanceUpdate]>,
 ) -> Result<Option<XfaPageRender>, XfaError> {
     if !page_is_xfa_fallback(document, page_id) {
         return Ok(None);
@@ -564,16 +614,17 @@ fn layout_xfa_page_with_values(
     let mut interpreter =
         Interpreter::for_page_with_search(document, page_id, page_index, page_box.clone(), search);
     interpreter.set_paint_glyphs(paint_glyphs);
-    let outcome = match updates {
-        Some(updates) => paint_xfa_page_with_updates(
+    let outcome = match (updates, instances) {
+        (Some(updates), Some(instances)) => paint_xfa_page_with_updates_and_instances(
             &mut interpreter,
             document,
             page_id,
             page_index,
             search,
             updates,
+            instances,
         ),
-        None => paint_xfa_page_with_datasets(
+        _ => paint_xfa_page_with_datasets(
             &mut interpreter,
             document,
             page_id,
@@ -2765,6 +2816,56 @@ mod tests {
         assert!(texts.contains(&"second".to_string()), "{texts:?}");
         assert!(!texts.contains(&"old label".to_string()), "{texts:?}");
         assert!(!render.display_list.ops.is_empty());
+    }
+
+    #[test]
+    fn runtime_instance_updates_change_repeated_subform_count() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0" y="0" w="400pt" h="400pt"/>
+            <medium short="400pt" long="400pt"/>
+          </pageArea>
+        </pageSet>
+        <subform name="body" x="0" y="0" w="400pt" h="400pt">
+          <subform name="Items" layout="tb" x="10pt" y="20pt" w="180pt">
+            <occur max="-1"/>
+            <field name="V" x="0pt" y="0pt" w="100pt" h="16pt">
+              <ui><textEdit/></ui><font typeface="Helvetica"/>
+              <value><text>row</text></value>
+            </field>
+          </subform>
+        </subform>
+      </subform>
+    </template>"#;
+        let (document, page_id) = document_with_template(
+            TEMPLATE,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let instances = [XfaInstanceUpdate {
+            path: "form1.body.Items".to_string(),
+            count: 3,
+        }];
+        let render = layout_xfa_page_with_updates_and_instances(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+            &[],
+            &instances,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let rows = render
+            .layout
+            .text_items()
+            .iter()
+            .filter(|item| item.text == "row")
+            .count();
+        assert_eq!(rows, 3);
     }
 
     #[test]
