@@ -1031,3 +1031,112 @@ fn a_chained_icc_alternate_is_refused() {
     );
     assert!(matches!(space, Some(PdfColorSpace::Cmyk { icc: None })));
 }
+
+/// Repeated ICC RGB image samples go through the transform's bounded cache;
+/// rendered pixels must still equal the per-pixel transform result.
+#[test]
+fn repeated_icc_rgb_image_colours_match_the_transform() {
+    let profile = rgb_lut_profile();
+    let transform =
+        torcular_display::cmyk_icc::RgbLutTransform::parse(&profile).expect("parse rgb lut");
+    let colours = [[255u8, 0, 0], [128, 0, 0], [255, 0, 0], [128, 0, 0]];
+    let mut samples = Vec::new();
+    for colour in colours {
+        samples.extend_from_slice(&colour);
+    }
+    let mut doc = Document::new();
+    let profile_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, profile));
+    let image_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => colours.len() as i64,
+            "Height" => 1,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => icc_based_space(profile_id),
+        },
+        samples,
+    ));
+    let (doc, page_id) = page_with_resources(
+        doc,
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        },
+        b"q 200 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+    );
+    let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+    interpreter.run_page(&doc, page_id).unwrap();
+    let (_layout, list) = interpreter.finish_page();
+    let (intent, bpc) = list
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawOp::Image {
+                intent, bpc, image, ..
+            } => {
+                assert!(matches!(
+                    image.icc.as_deref(),
+                    Some(IccProfile::Rgb(torcular_display::RgbProfile::Lut(_)))
+                ));
+                Some((*intent, *bpc))
+            }
+            _ => None,
+        })
+        .expect("image op");
+    let policy = Bpc::from(bpc);
+    for (index, colour) in colours.iter().enumerate() {
+        let want = transform.apply_with_policy(*colour, intent, policy);
+        let pixel = rendered_pixel_at(&list, 200.0, 200.0, index * 50 + 25, 150);
+        assert_eq!(&pixel[..3], &want, "image pixel {index}");
+    }
+}
+
+/// An isolated ICC CMYK group combines repeated marks through its profile;
+/// the rendered pixel must equal the (cached) transform result.
+#[test]
+fn repeated_icc_group_marks_match_the_transform() {
+    let Ok(profile) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+    else {
+        return;
+    };
+    let transform =
+        torcular_display::cmyk_icc::CmykIccTransform::parse(&profile).expect("parse default_cmyk");
+    let mut doc = Document::new();
+    let group_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile.clone()));
+    let fill_id = doc.add_object(Stream::new(dictionary! { "N" => 4 }, profile));
+    let (mut doc, page_id) = page_with_resources(
+        doc,
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => icc_based_space(fill_id),
+            },
+        },
+        b"/CS1 cs 0 1 0 0 scn 0 0 100 100 re f 0 0 100 100 re f".to_vec(),
+    );
+    if let Some(Object::Dictionary(page)) = doc.objects.get_mut(&page_id) {
+        page.set(
+            "Group",
+            dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "CS" => vec![
+                    Object::Name(b"ICCBased".to_vec().into()),
+                    Object::Reference(group_id),
+                ],
+            },
+        );
+    }
+    let mut interpreter = Interpreter::for_page(&doc, page_id, 1, PageBox::default());
+    interpreter.run_page(&doc, page_id).unwrap();
+    let (_layout, list) = interpreter.finish_page();
+    assert!(
+        matches!(list.ops.as_slice(), [DrawOp::CmykGroup { .. }]),
+        "{:?}",
+        list.ops
+    );
+    let want = transform.apply_with_intent([0, 255, 0, 0], 0);
+    let pixel = rendered_pixel_at(&list, 200.0, 200.0, 50, 150);
+    assert_eq!(&pixel[..3], &want, "{pixel:?}");
+    let again = rendered_pixel_at(&list, 200.0, 200.0, 50, 150);
+    assert_eq!(again, pixel, "repeated render keeps the cached result");
+}
