@@ -1,8 +1,48 @@
 //! Field support helpers: choice indices, widget predicates and style colours.
 
-//! Field support helpers: choice index validation and style colours.
+use std::collections::BTreeMap;
 
-use torcular_syntax::{Dictionary, Document, Object};
+use torcular_syntax::{Dictionary, Document, Object, ObjectId};
+
+/// Page lookup for widgets: page object ids and annotation object ids.
+#[derive(Default)]
+pub(crate) struct FormPages {
+    by_id: BTreeMap<ObjectId, u32>,
+    annots: BTreeMap<ObjectId, u32>,
+}
+
+impl FormPages {
+    pub(crate) fn collect(document: &Document) -> Self {
+        let mut pages = Self::default();
+        for (number, id) in document.get_pages() {
+            pages.by_id.insert(id, number);
+            let Ok(page) = document.get_dictionary(id) else {
+                continue;
+            };
+            let Ok(annots) = page
+                .get_deref(b"Annots", document)
+                .and_then(Object::as_array)
+            else {
+                continue;
+            };
+            for annot in annots {
+                if let Object::Reference(id) = annot {
+                    pages.annots.entry(*id).or_insert(number);
+                }
+            }
+        }
+        pages
+    }
+
+    pub(crate) fn widget_page(&self, dict: &Dictionary, id: Option<ObjectId>) -> Option<u32> {
+        if let Ok(Object::Reference(page)) = dict.get(b"P") {
+            if let Some(number) = self.by_id.get(page) {
+                return Some(*number);
+            }
+        }
+        id.and_then(|id| self.annots.get(&id).copied())
+    }
+}
 
 pub(crate) fn string_value(object: Option<&Object>) -> Option<String> {
     match object? {

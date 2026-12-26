@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use torcular_layout::Rect;
 use torcular_syntax::{Dictionary, Document, Object, ObjectId};
 
-use crate::forms_support::string_value;
+use crate::forms_support::{FormPages, string_value};
 use crate::metadata::decode_pdf_string;
 use crate::to_micro;
 
@@ -82,6 +82,8 @@ pub struct FormWidget {
     pub text_color: Option<[f32; 3]>,
     pub fill_color: Option<[f32; 3]>,
     pub border_color: Option<[f32; 3]>,
+    pub border_width: Option<f32>,
+    pub border_style: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -444,47 +446,6 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Page lookup for widgets: page object ids and annotation object ids.
-#[derive(Default)]
-struct FormPages {
-    by_id: BTreeMap<ObjectId, u32>,
-    annots: BTreeMap<ObjectId, u32>,
-}
-
-impl FormPages {
-    fn collect(document: &Document) -> Self {
-        let mut pages = Self::default();
-        for (number, id) in document.get_pages() {
-            pages.by_id.insert(id, number);
-            let Ok(page) = document.get_dictionary(id) else {
-                continue;
-            };
-            let Ok(annots) = page
-                .get_deref(b"Annots", document)
-                .and_then(Object::as_array)
-            else {
-                continue;
-            };
-            for annot in annots {
-                if let Object::Reference(id) = annot {
-                    pages.annots.entry(*id).or_insert(number);
-                }
-            }
-        }
-        pages
-    }
-
-    fn widget_page(&self, dict: &Dictionary, id: Option<ObjectId>) -> Option<u32> {
-        if let Ok(Object::Reference(page)) = dict.get(b"P") {
-            if let Some(number) = self.by_id.get(page) {
-                return Some(*number);
-            }
-        }
-        id.and_then(|id| self.annots.get(&id).copied())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn walk_field(
     document: &Document,
     object: &Object,
@@ -628,7 +589,11 @@ fn walk_field(
     }
     let widgets = widget_dicts
         .iter()
-        .map(|(id, widget)| FormWidget {
+        .map(|(id, widget)| {
+            let colours = crate::forms_support::widget_colours(document, widget);
+            let (border_width, border_style, _, _) =
+                crate::annotations::extracted_border(document, widget);
+            FormWidget {
             rect: field_rect(document, widget),
             page: pages.widget_page(widget, *id),
             on_state: widget
@@ -653,9 +618,12 @@ fn walk_field(
                 .ok()
                 .and_then(|object| object.as_i64().ok())
                 .and_then(|flags| u32::try_from(flags.max(0)).ok()),
-            text_color: crate::forms_support::widget_colours(document, widget).0,
-            fill_color: crate::forms_support::widget_colours(document, widget).1,
-            border_color: crate::forms_support::widget_colours(document, widget).2,
+            text_color: colours.0,
+            fill_color: colours.1,
+            border_color: colours.2,
+            border_width,
+            border_style,
+            }
         })
         .collect::<Vec<_>>();
     let rect = rect.or_else(|| widgets.first().and_then(|widget| widget.rect));
@@ -1563,6 +1531,10 @@ mod tests {
             "MK" => dictionary! {
                 "C" => vec![Object::Real(0.0), Object::Real(1.0), Object::Real(0.0)],
             },
+            "BS" => dictionary! {
+                "W" => Object::Real(1.5),
+                "S" => "D",
+            },
         });
         let local_id = document.add_object(dictionary! {
             "T" => Object::string_literal(b"local".to_vec()),
@@ -1633,6 +1605,8 @@ mod tests {
         assert_eq!(child.fill_color, Some([0.25, 0.5, 0.75]));
         assert_eq!(child.border_color, Some([1.0, 0.0, 0.0]));
         assert_eq!(child.widgets[0].text_color, Some([0.0, 1.0, 0.0]));
+        assert_eq!(child.widgets[0].border_width, Some(1.5));
+        assert_eq!(child.widgets[0].border_style.as_deref(), Some("dashed"));
         assert_eq!(child.alignment, Some(2));
         assert_eq!(child.max_len, Some(7));
         assert_eq!(child.value.as_deref(), Some("parent value"));
