@@ -899,6 +899,50 @@ fn non_device_ccitt_group3_image_decodes_eol_and_bare_rows() {
 }
 
 #[test]
+fn non_device_ccitt_group3_mixed_image_decodes_2d_rows() {
+    let data = vec![0x00, 0x1c, 0xc0, 0x05, 0x00, 0x11, 0x35, 0x14];
+    let expected = vec![
+        0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,
+        0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,
+        255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0,
+    ];
+    let (document, page_id) = page_document(
+        |document| {
+            let image = image_resource_entry(
+                document,
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 8,
+                    "Height" => 3,
+                    "BitsPerComponent" => 1,
+                    "ColorSpace" => vec![
+                        Object::Name("Indexed".into()),
+                        Object::Name("DeviceRGB".into()),
+                        1.into(),
+                        Object::string_literal(vec![255, 0, 0, 0, 0, 255]),
+                    ],
+                    "Filter" => "CCITTFaxDecode",
+                    "DecodeParms" => dictionary! {
+                        "K" => 1,
+                        "Columns" => 8,
+                        "BlackIs1" => false,
+                    },
+                },
+                data,
+            );
+            dictionary! { "XObject" => dictionary! { "Im1" => image } }
+        },
+        b"/Im1 Do",
+    );
+    let (resources, _, images) = build_page_resources(&document, page_id);
+    let spec = image_spec_by_name(&resources, &images, b"Im1");
+    assert_eq!((spec.width, spec.height, spec.components), (8, 3, 3));
+    assert_eq!(spec.filter, ImageFilter::Raw);
+    assert_eq!(spec.data, expected);
+}
+
+#[test]
 fn non_device_jbig2_image_decodes_bits_into_indexed_palette() {
     let data = include_bytes!(
         "../../../../../torcular-render/tests/fixtures/jbig2-generic-template0.jbig2"

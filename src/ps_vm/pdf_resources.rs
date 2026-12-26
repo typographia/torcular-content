@@ -21,6 +21,7 @@ use super::{
 };
 
 mod annotations;
+mod ccitt;
 mod commands;
 mod fonts;
 mod geometry;
@@ -77,8 +78,9 @@ impl ExtGState {
 
 pub use gstate::parse_ext_gstate;
 use image::image_spec;
+pub(crate) use ccitt::CcittParams;
 pub(crate) use image::{
-    decode_image_request, rasterized_image_spec, CcittParams, ImageDecodeRequest, ImageMaskSpec,
+    decode_image_request, rasterized_image_spec, ImageDecodeRequest, ImageMaskSpec,
     MaskStencilSpec, SoftMaskSpec,
 };
 pub use image::{inline_image_spec, rasterizer_inline_image};
