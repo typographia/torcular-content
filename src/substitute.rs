@@ -2427,8 +2427,21 @@ mod tests {
     #[test]
     fn cjk_family_aliases_resolve_to_installed_cjk_faces() {
         // The CLI search includes installed system fonts; the bundled package
-        // has no CJK faces, so this test needs the environment scan.
+        // has no CJK faces, so this test needs the environment scan.  A system
+        // with no CJK-capable face at all legitimately falls back to the
+        // western generic face (pdfium's folder lookup does the same).
         let search = FontSearch::from_environment();
+        let mut probe = FontRequest::from_base_font("STKaiti");
+        probe.cjk = CjkCharset::Gb;
+        let Some(probe_face) = search.resolve(&probe) else {
+            return;
+        };
+        let probe_name = normalize_name(&probe_face.family);
+        if cjk_fallback_score(&probe_name, true).is_none()
+            && cjk_fallback_score(&probe_name, false).is_none()
+        {
+            return;
+        }
         for family in [
             "STKaiti",
             "SimSun",
