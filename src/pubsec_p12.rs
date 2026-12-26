@@ -62,7 +62,7 @@ const OID_X509_CERTIFICATE: &str = "1.2.840.113549.1.9.22.1";
 const MAX_BAG_DEPTH: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HashAlg {
+pub(super) enum HashAlg {
     Md5,
     Sha1,
     Sha224,
@@ -72,7 +72,7 @@ enum HashAlg {
 }
 
 impl HashAlg {
-    fn from_oid(oid: &str) -> Option<Self> {
+    pub(super) fn from_oid(oid: &str) -> Option<Self> {
         match oid {
             OID_SHA1 => Some(Self::Sha1),
             OID_SHA224 => Some(Self::Sha224),
@@ -83,7 +83,7 @@ impl HashAlg {
         }
     }
 
-    fn from_hmac_oid(oid: &str) -> Option<Self> {
+    pub(super) fn from_hmac_oid(oid: &str) -> Option<Self> {
         match oid {
             OID_HMAC_SHA1 => Some(Self::Sha1),
             OID_HMAC_SHA224 => Some(Self::Sha224),
@@ -1215,7 +1215,7 @@ fn pkcs12_kdf(
     Ok(out)
 }
 
-fn pbkdf2(
+pub(super) fn pbkdf2(
     prf: HashAlg,
     password: &[u8],
     salt: &[u8],
@@ -1324,6 +1324,60 @@ where
     }
     unpad(&mut out, block_size)?;
     Ok(out)
+}
+
+pub(super) fn decrypt_blocks_raw<C>(
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    block_size: usize,
+) -> Result<Vec<u8>, String>
+where
+    C: BlockDecrypt + KeyInit,
+{
+    use des::cipher::Block;
+    if iv.len() != block_size || !data.len().is_multiple_of(block_size) {
+        return Err(format!(
+            "ciphertext is not aligned to a {block_size}-byte block"
+        ));
+    }
+    let cipher = C::new_from_slice(key)
+        .map_err(|_| format!("invalid key length {} for cipher", key.len()))?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut previous = iv.to_vec();
+    for chunk in data.chunks_exact(block_size) {
+        let mut block = Block::<C>::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for (index, byte) in block.iter().enumerate() {
+            out.push(byte ^ previous[index]);
+        }
+        previous.copy_from_slice(chunk);
+    }
+    Ok(out)
+}
+
+pub(super) fn decrypt_aes_cbc_raw(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    match key.len() {
+        16 => decrypt_blocks_raw::<aes::Aes128>(key, iv, data, 16),
+        24 => decrypt_blocks_raw::<aes::Aes192>(key, iv, data, 16),
+        32 => decrypt_blocks_raw::<aes::Aes256>(key, iv, data, 16),
+        other => Err(format!(
+            "AES-CBC key is {other} bytes, expected 16, 24 or 32"
+        )),
+    }
+}
+
+pub(super) fn decrypt_3des_cbc_raw(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let key = match key.len() {
+        16 => expand_2des_key(key),
+        24 => key.to_vec(),
+        other => {
+            return Err(format!(
+                "DES-EDE3-CBC key is {other} bytes, expected 16 or 24"
+            ));
+        }
+    };
+    decrypt_blocks_raw::<des::TdesEde3>(&key, iv, data, 8)
 }
 
 pub(super) fn decrypt_aes_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {

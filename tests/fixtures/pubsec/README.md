@@ -43,3 +43,38 @@ OpenSSL (`ecparam -name secp521r1`, self-signed `CN=p521-test`, `cms -encrypt
 -binary` over `p521-eckey-ok` with default AES-256 wrap/SHA-1 KDF).  They
 exercise P-521 ECDH key agreement, curve OID 1.3.132.0.35 and the parses for
 PKCS#8/PKCS#1/SEC1 keys in `crates/torcular-content/src/pubsec_crypto_tests.rs`.
+
+## KEKRecipientInfo and PasswordRecipientInfo fixtures
+
+- recipient-kek-aes256.key: raw 32-byte KEK
+  `00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff`.
+- recipient-kek-aes256.cms: OpenSSL 3.5 CMS EnvelopedData
+  (`openssl cms -encrypt -binary -aes-128-cbc -aes256-wrap -secretkeyid 0001
+  -secretkey <hex>`), KEKRecipientInfo with id-aes256-wrap, payload
+  `kek-aes256 ok`.
+- recipient-kek-aes128-pad.cms: constructed CMS with KEKRecipientInfo
+  id-aes128-wrap-pad, KEK `a1a2a3a4a5a6a7a8b1b2b3b4b5b6b7b8`, payload
+  `kek-aes128-pad ok`.
+- recipient-kek-aes256-two-kekri.cms: constructed CMS with two
+  KEKRecipientInfo entries (`kekid` 0001 wrapped under a wrong KEK, 0002 under
+  recipient-kek-aes256.key), payload `kek-two-recipients ok`.
+- pubsec_s5_kek.pdf: tiny S5 AESV2 PDF whose /Recipients blob is a
+  KEKRecipientInfo wrapped with recipient-kek-aes256.key; plaintext
+  `Hello PubSec KEK`.
+- pubsec_s5_pwri.pdf: tiny S5 AESV2 PDF whose /Recipients blob is a
+  PasswordRecipientInfo (PBKDF2-HMAC-SHA256, 4096 iterations, keyLength 32,
+  AES256 wrap, password `recipient-secret`); plaintext `Hello PubSec PWRI`.
+- recipient-pwri-pbkdf2-sha256-aes256.cms: constructed CMS with
+  PasswordRecipientInfo (PBKDF2-HMAC-SHA256, 4096 iterations, keyLength 32,
+  AES256 wrap, password `recipient-secret`), payload `pwri secret ok`.
+- recipient-pwri-sha1-aes128.cms: constructed CMS with PasswordRecipientInfo
+  (PBKDF2 default SHA-1 PRF, 1025 iterations, no keyLength, AES128 wrap,
+  password `pwri-sha1-secret`), payload `pwri sha1 ok`.
+- recipient-pwri-sha512-aes128-pad.cms: constructed CMS with
+  PasswordRecipientInfo (PBKDF2-HMAC-SHA512, 2049 iterations, no keyLength,
+  AES128 wrap-pad, password `pwri-sha512-secret`), payload
+  `pwri sha512 pad ok`.
+- recipient-pwri-openssl-kek.cms: OpenSSL 3.5 `cms -encrypt -aes-128-cbc
+  -pwri_password openssl-pwri-secret` CMS using id-alg-PWRI-KEK (PBKDF2
+  default SHA-1, 2048 iterations, RFC 3211 double CBC), payload
+  `openssl pwri ok`.

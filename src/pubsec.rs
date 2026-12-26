@@ -30,6 +30,12 @@ mod cms_extra;
 mod crypto_tests;
 #[path = "pubsec_p12.rs"]
 mod p12;
+#[path = "pubsec_recipients.rs"]
+mod recipients;
+pub use recipients::{
+    unlock_pubsec_with_kek, unlock_pubsec_with_password_recipient, unwrap_enveloped_with_kek,
+    unwrap_enveloped_with_kek_id, unwrap_enveloped_with_password_recipient,
+};
 
 /// id-envelopedData
 const ID_ENVELOPED_DATA: &str = "1.2.840.113549.1.7.3";
@@ -394,31 +400,11 @@ impl PubSecRecipient {
     /// Unwrap the file key of a PDF from its /Recipients blobs using this
     /// recipient.
     pub fn unlock(&self, file: &torcular_syntax::PdfFile) -> Result<Vec<u8>, String> {
-        let blobs = file
-            .pubsec_recipients()
-            .map_err(|error| error.to_string())?;
-        if blobs.is_empty() {
-            return Err("Adobe.PubSec document has no /Recipients entries".to_string());
-        }
-        let mut matched_errors = Vec::new();
-        for blob in blobs {
-            let content = match self.unwrap(&blob) {
-                Ok(content) => content,
-                Err(error) if error.starts_with("no recipientInfo matches") => continue,
-                Err(error) => {
-                    matched_errors.push(error);
-                    continue;
-                }
-            };
-            return match content.decrypt_payload()? {
-                Some(key) => Ok(key),
-                None => Ok(content.key),
-            };
-        }
-        if let Some(error) = matched_errors.into_iter().next() {
-            return Err(error);
-        }
-        Err("no /Recipients entry matches the supplied key".to_string())
+        recipients::unlock_pubsec_with_blobs(
+            file,
+            |cms| self.unwrap(cms),
+            "no /Recipients entry matches the supplied key",
+        )
     }
 
     pub fn certificate(&self) -> &Certificate {
