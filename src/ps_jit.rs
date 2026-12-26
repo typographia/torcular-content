@@ -11,15 +11,24 @@
 //! and the wasm ABI.  The caller keeps the old interpreter as the ground
 //! truth for every rejected program.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use crate::ps_ir::{InstKind, OpCode, SourceSpan};
 use crate::ps_vm::{
     CodespaceRange, ContextRegister, ContextRegisters, FontMetrics, HostCommandOpcode,
-    HostRegister, ImageSpec, JitPageState, PageContent, VmMode, COLOR_SPACE_CMYK, COLOR_SPACE_GRAY,
-    COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT, HOST_REGISTER_COUNT, MAX_SHOW_TEXT_CODE,
+    HostRegister, ImageSpec, JitPageState, PageContent, PsDict, VmMode, COLOR_SPACE_CMYK,
+    COLOR_SPACE_GRAY, COLOR_SPACE_RGB, CONTEXT_REGISTER_COUNT, HOST_REGISTER_COUNT,
+    MAX_SHOW_TEXT_CODE,
+};
+
+mod host;
+pub use host::{
+    JitFileOp, PsJitHost, HOST_FILE_ERROR_ACCESS, HOST_FILE_ERROR_LIMIT, HOST_FILE_ERROR_PROTOCOL,
+    HOST_FILE_ERROR_RANGE, HOST_FILE_ERROR_TYPE, HOST_FILE_ERROR_UNDEFINED, HOST_FILE_OP_IMPORT,
+    HOST_FILE_READ_EOF, HOST_IMAGE_DECODE_IMPORT, HOST_IMAGE_RESULT_BYTES,
+    HOST_IMAGE_RESULT_DECLINED, HOST_IMAGE_RESULT_OK, HOST_IMAGE_RESULT_PROTOCOL,
 };
 
 use wasm_encoder::{
@@ -68,8 +77,11 @@ pub const STATE_COMMAND_COUNT_OFFSET: u32 =
 pub const STATE_COMMAND_BASE_OFFSET: u32 = STATE_COMMAND_COUNT_OFFSET + 4;
 /// Bytes per queued host command: opcode/argument-count word + eight f32 args.
 pub const HOST_COMMAND_BYTES: u32 = 40;
+/// Bytes reserved at the top of the state region for instrumentation:
+/// period/count/ring-count words plus the fixed PC-map ring.
+const SAMPLE_AREA_BYTES: u32 = 16 + 256 * 4;
 /// Instrumented-sampling area at the top of the state region.
-pub const STATE_SAMPLE_BASE_OFFSET: u32 = STATE_REGION_BYTES - 2048;
+pub const STATE_SAMPLE_BASE_OFFSET: u32 = STATE_REGION_BYTES - SAMPLE_AREA_BYTES;
 /// Runtime sampling period (`u32`, 0 = off) for instrumented modules.
 pub const SAMPLE_PERIOD_OFFSET: u32 = STATE_SAMPLE_BASE_OFFSET;
 /// Executed-instruction counter (`u32`) for instrumented modules.
@@ -79,6 +91,7 @@ pub const SAMPLE_RING_COUNT_OFFSET: u32 = SAMPLE_COUNT_OFFSET + 4;
 /// Ring of PC-map indices (`u32` each).
 pub const SAMPLE_RING_OFFSET: u32 = SAMPLE_RING_COUNT_OFFSET + 4;
 pub const SAMPLE_RING_CAPACITY: u32 = 256;
+const _: () = assert!(SAMPLE_RING_OFFSET + SAMPLE_RING_CAPACITY * 4 <= STATE_REGION_BYTES);
 /// Maximum queued JIT host commands (the VM queue is much larger).
 pub const JIT_HOST_COMMAND_CAPACITY: u32 =
     (STATE_SAMPLE_BASE_OFFSET - STATE_COMMAND_BASE_OFFSET) / HOST_COMMAND_BYTES;
@@ -311,6 +324,16 @@ pub const EVAL_ERROR_RECURSION_DEPTH: i32 = 2;
 pub const EVAL_ERROR_TYPE: i32 = 3;
 /// `eval` result for a PostScript-mode undefined dynamic name.
 pub const EVAL_ERROR_UNDEFINED: i32 = 4;
+/// `eval` result for a failed runtime image decode through the host hook.
+pub const EVAL_ERROR_IMAGE_DECODE: i32 = 5;
+/// `eval` result for a PostScript file-table invalidaccess error.
+pub const EVAL_ERROR_INVALID_ACCESS: i32 = 6;
+/// `eval` result for a PostScript file-table rangecheck error.
+pub const EVAL_ERROR_RANGE: i32 = 7;
+/// `eval` result for a PostScript file-table limitcheck error.
+pub const EVAL_ERROR_LIMIT: i32 = 8;
+/// `eval` result for a malformed or bounded host import request.
+pub const EVAL_ERROR_HOST_PROTOCOL: i32 = 9;
 const NAME_LEN_TABLE: u32 = 1024;
 const HEAP_OBJECT_BASE: u32 = 32 * 1024;
 const MAX_NAME_IDS: u32 = (HEAP_OBJECT_BASE - NAME_LEN_TABLE) / 8;
@@ -327,8 +350,14 @@ const MAX_SAVES: u32 = 32;
 const H_SAVE_FRAMES: u32 = H_SAVE_DEPTH + 4;
 const H_UNDO_HEAD: u32 = H_SAVE_FRAMES + MAX_SAVES * 16;
 const H_SAVE_NEXT: u32 = H_UNDO_HEAD + 4;
-const H_HEADER_END: u32 = H_SAVE_NEXT + 4;
+/// Reserved heap-header block where the optional host image decoder writes
+/// `[image_id: u32, matrix: [f32; 6]]`.
+const H_HOST_IMAGE_RESULT: u32 = H_SAVE_NEXT + 4;
+const H_HEADER_END: u32 = H_HOST_IMAGE_RESULT + HOST_IMAGE_RESULT_BYTES;
 const _: () = assert!(H_HEADER_END <= NAME_LEN_TABLE);
+/// Sentinel dictionary key carrying the numeric handle id in a JIT file
+/// handle.  It is outside every valid program name id.
+const FILE_HANDLE_KEY_ID: u32 = 0x7fff_fffe;
 const _: () = assert!(NAME_RANK_TABLE + MAX_NAME_IDS * 4 <= HEAP_OBJECT_BASE);
 
 const SAVE_FRAME_BYTES: u32 = 16;
@@ -369,6 +398,11 @@ pub struct CompileOptions {
     pub memory: MemoryMode,
     pub instrument: bool,
     pub mode: VmMode,
+    /// Emit `env.__torcular_ps_image_decode` when a runtime image dictionary
+    /// cannot be baked and the host supplies a decoder.
+    pub host_image_decode: bool,
+    /// Emit `env.__torcular_ps_file_op` for PostScript file operators.
+    pub host_file_table: bool,
 }
 
 impl CompileOptions {
@@ -378,6 +412,8 @@ impl CompileOptions {
             memory,
             instrument: false,
             mode: VmMode::Type4,
+            host_image_decode: false,
+            host_file_table: false,
         }
     }
 
@@ -387,12 +423,26 @@ impl CompileOptions {
             memory,
             instrument: false,
             mode: VmMode::PostScript,
+            host_image_decode: false,
+            host_file_table: false,
         }
     }
 
     #[must_use]
     pub const fn instrumented(mut self) -> Self {
         self.instrument = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_host_image_decode(mut self) -> Self {
+        self.host_image_decode = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_host_file_table(mut self) -> Self {
+        self.host_file_table = true;
         self
     }
 }
@@ -591,6 +641,9 @@ pub struct Compiled {
     /// dictionaries.  Register these with the host before executing the
     /// module; `ShowImage` commands reference these ids.
     pub images: Vec<(u32, ImageSpec)>,
+    /// Program name table indexed by JIT name id, for hosts decoding a
+    /// runtime dictionary through the optional image hook.
+    pub names: Vec<String>,
 }
 
 /// One entry of the JIT PC map.
@@ -787,6 +840,8 @@ pub fn compile_ir_for_mode_with_fonts(
             memory,
             instrument: false,
             mode,
+            host_image_decode: false,
+            host_file_table: false,
         },
         fonts,
     )
@@ -818,6 +873,8 @@ pub fn compile_ir_with_options(
             memory,
             instrument,
             mode: VmMode::Type4,
+            host_image_decode: false,
+            host_file_table: false,
         },
     )
 }
@@ -842,6 +899,21 @@ pub fn compile_ir_with_compile_options_and_fonts(
     options: CompileOptions,
     fonts: &[(u32, FontMetrics)],
 ) -> Result<Compiled, Error> {
+    compile_ir_with_compile_options_fonts_and_decoder(
+        program, inputs, outputs, options, fonts, None,
+    )
+}
+
+/// Emit a module with explicit options, baked fonts and an optional
+/// host image-decoder hook used while baking image dictionaries.
+pub fn compile_ir_with_compile_options_fonts_and_decoder(
+    program: &PsProgram,
+    inputs: usize,
+    outputs: usize,
+    options: CompileOptions,
+    fonts: &[(u32, FontMetrics)],
+    image_decoder: Option<Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>>,
+) -> Result<Compiled, Error> {
     let memory = options.memory;
     if inputs == 0 || inputs > 32 {
         return Err(Error::BadArity(format!(
@@ -853,14 +925,33 @@ pub fn compile_ir_with_compile_options_and_fonts(
             "outputs must be 1..=32, got {outputs}"
         )));
     }
-    if options.mode == VmMode::PostScript {
+    let has_file_operators =
+        options.mode == VmMode::PostScript && postscript_file_operator(program).is_some();
+    if has_file_operators && !options.host_file_table {
         if let Some(operator) = postscript_file_operator(program) {
             return Err(Error::Unsupported(format!(
                 "operator \"{operator}\" requires the VM file-table host interface"
             )));
         }
     }
-    let baked_images = bake_image_sites(program, options.mode, inputs)?;
+    let baked_images = bake_image_sites(
+        program,
+        options.mode,
+        inputs,
+        options.host_image_decode,
+        image_decoder,
+    )?;
+    let uses_host_image_import = baked_images.needs_host_image_import();
+    let file_names = options.mode == VmMode::PostScript
+        && options.host_file_table
+        && program_has_file_operator_name(program);
+    let uses_host_file_import = options.mode == VmMode::PostScript
+        && options.host_file_table
+        && (has_file_operators || file_names);
+    let extra_imports = u32::from(uses_host_image_import) + u32::from(uses_host_file_import);
+    let host_image_import = uses_host_image_import.then_some(7u32);
+    let host_file_import =
+        uses_host_file_import.then_some(7u32 + u32::from(uses_host_image_import));
     let uses_show = program_uses_show(program);
     let uses_setfont = program_uses_setfont(program);
     let baked = if uses_show || uses_setfont {
@@ -869,7 +960,15 @@ pub fn compile_ir_with_compile_options_and_fonts(
         BakedFonts::default()
     };
 
-    let mut compiler = Compiler::new(program, inputs, outputs, options, &baked, &baked_images);
+    let mut compiler = Compiler::new(
+        program,
+        inputs,
+        outputs,
+        options,
+        &baked,
+        &baked_images,
+        (extra_imports, host_image_import, host_file_import),
+    );
     let mut state = vec![Slot::Number(None); inputs];
 
     compiler.emit_program();
@@ -913,7 +1012,29 @@ pub fn compile_ir_with_compile_options_and_fonts(
         memory,
         pc_map,
         images: baked_images.images,
+        names: program_name_table(program),
     })
+}
+
+fn program_name_table(program: &PsProgram) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut name_id = 0u32;
+    while let Some(name) = program.name(name_id) {
+        names.push(name.to_string());
+        name_id += 1;
+    }
+    names
+}
+
+fn program_has_file_operator_name(program: &PsProgram) -> bool {
+    let mut name_id = 0u32;
+    while let Some(name) = program.name(name_id) {
+        if is_postscript_file_operator(name) {
+            return true;
+        }
+        name_id += 1;
+    }
+    false
 }
 
 /// Compiles a JIT-target [`PageContent`] with precompiled wasm bytes.
@@ -1000,7 +1121,7 @@ pub fn compile_page_content_from_content(
     memory: MemoryMode,
 ) -> Result<PageContent, Error> {
     let mut compiled = compile_page_content_with_mode_and_fonts(
-        Arc::clone(content.program()),
+        content.shared_program(),
         inputs,
         outputs,
         memory,
@@ -1034,6 +1155,7 @@ pub fn restore_page_content(content: &PageContent) -> Result<Compiled, Error> {
             memory,
             pc_map: Vec::new(),
             images: content.images().to_vec(),
+            names: program_name_table(content.program()),
         });
     }
     let mut compiled = compile_ir_for_mode_with_fonts(
@@ -1122,6 +1244,11 @@ fn op_uses_host_state(op: OpCode) -> bool {
             | OpCode::SetStrokeShading
             | OpCode::ShowShading
             | OpCode::EndText
+            | OpCode::SetFillProfile
+            | OpCode::SetStrokeProfile
+            | OpCode::SetRenderIntent
+            | OpCode::SetBlackPoint
+            | OpCode::BeginGroupMeta
             | OpCode::Concat
             | OpCode::CurrentMatrix
     )
@@ -1592,8 +1719,16 @@ enum BakedImageSite {
         image_id: u32,
         matrix: Option<[f32; 6]>,
     },
-    /// Runtime dictionary dispatch over pre-baked alternatives.
-    Dynamic { variants: Vec<DynamicImageVariant> },
+    /// Runtime dictionary dispatch over pre-baked alternatives.  When
+    /// `host_fallback` is set, a runtime dictionary whose hash has no baked
+    /// variant is sent to the optional host image decoder.
+    Dynamic {
+        variants: Vec<DynamicImageVariant>,
+        host_fallback: bool,
+    },
+    /// A runtime image site delegated to the optional host image decoder.
+    /// Non-dictionary operands keep the VM's no-op/type-error split.
+    HostDecode,
     /// A statically known non-dictionary operand: a no-op in Type 4 and a
     /// runtime type error in PostScript mode.
     NonDictionary,
@@ -1606,10 +1741,25 @@ struct BakedImages {
     sites: BTreeMap<(u32, u32), BakedImageSite>,
     images: Vec<(u32, ImageSpec)>,
     observations: BTreeMap<(u32, u32), Vec<ImageSiteObservation>>,
+    host_fallback_sites: BTreeSet<(u32, u32)>,
     fixed_mode: bool,
 }
 
 impl BakedImages {
+    fn needs_host_image_import(&self) -> bool {
+        !self.host_fallback_sites.is_empty()
+            || self.sites.values().any(|site| {
+                matches!(
+                    site,
+                    BakedImageSite::HostDecode
+                        | BakedImageSite::Dynamic {
+                            host_fallback: true,
+                            ..
+                        }
+                )
+            })
+    }
+
     fn normalize_fixed_sites(&mut self) -> Result<(), Error> {
         let mut specs: Vec<ImageSpec> = Vec::new();
         let mut site_variants: BTreeMap<(u32, u32), Vec<DynamicImageVariant>> = BTreeMap::new();
@@ -1665,13 +1815,17 @@ impl BakedImages {
                                 .to_string(),
                         ));
                     };
-                    let replacement = if variants.len() == 1 {
+                    let host_fallback = self.host_fallback_sites.contains(&site);
+                    let replacement = if variants.len() == 1 && !host_fallback {
                         BakedImageSite::Fixed {
                             image_id: variants[0].image_id,
                             matrix: variants[0].matrix,
                         }
                     } else {
-                        BakedImageSite::Dynamic { variants }
+                        BakedImageSite::Dynamic {
+                            variants,
+                            host_fallback,
+                        }
                     };
                     self.sites.insert(site, replacement);
                 }
@@ -1780,6 +1934,7 @@ fn decode_static_image_dictionary(
     program: &PsProgram,
     arena: &ImageArena,
     dict_id: usize,
+    decoder: Option<&dyn Fn(&PsDict) -> Option<ImageSpec>>,
 ) -> Result<(ImageSpec, Option<[f32; 6]>), String> {
     let entries = arena
         .dicts
@@ -1828,6 +1983,11 @@ fn decode_static_image_dictionary(
             .ok_or_else(|| "image dictionary value is not a static value".to_string())?;
         dict.insert(key.to_string(), value);
     }
+    if let Some(decoder) = decoder {
+        if let Some(spec) = decoder(&dict) {
+            return Ok((spec, matrix));
+        }
+    }
     let tokens = vec![Token::Op("image".to_string())];
     let image_program = crate::ps_ir::compile_arc(&tokens);
     let mut vm = crate::ps_vm::Vm::<()>::default();
@@ -1852,6 +2012,7 @@ fn baked_site_compatible(left: &BakedImageSite, right: &BakedImageSite) -> bool 
         }
         (BakedImageSite::NonDictionary, BakedImageSite::NonDictionary) => true,
         (BakedImageSite::EmptyStack, BakedImageSite::EmptyStack) => true,
+        (BakedImageSite::HostDecode, BakedImageSite::HostDecode) => true,
         _ => false,
     }
 }
@@ -1872,6 +2033,8 @@ struct ImageScanState<'a> {
     exit_requested: bool,
     stop_at_image_capacity: bool,
     saves: Vec<ScanSaveFrame>,
+    host_image_decode: bool,
+    host_decoder: Option<Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1886,7 +2049,13 @@ const MAX_IMAGE_SCAN_RECURSION: usize = 64;
 const MAX_IMAGE_SCAN_SIMULATED_LOOPS: usize = 256;
 
 impl<'a> ImageScanState<'a> {
-    fn new(program: &'a PsProgram, mode: VmMode, inputs: usize) -> Self {
+    fn new(
+        program: &'a PsProgram,
+        mode: VmMode,
+        inputs: usize,
+        host_image_decode: bool,
+        host_decoder: Option<Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>>,
+    ) -> Self {
         let mut arena = ImageArena::default();
         let user_dict = arena.add_dict(Vec::new());
         Self {
@@ -1904,6 +2073,8 @@ impl<'a> ImageScanState<'a> {
             exit_requested: false,
             stop_at_image_capacity: false,
             saves: Vec::new(),
+            host_image_decode,
+            host_decoder,
         }
     }
 
@@ -2151,12 +2322,21 @@ impl<'a> ImageScanState<'a> {
     }
 
     fn merge_branch_sites(&mut self, branch: &Self) -> Result<(), Error> {
+        for site in &branch.baked.host_fallback_sites {
+            self.baked.host_fallback_sites.insert(*site);
+        }
         for (site, entry) in &branch.baked.sites {
             if let Some(existing) = self.baked.sites.get(site) {
                 if !baked_site_compatible(existing, entry) {
                     if matches!(existing, BakedImageSite::Spec { .. })
                         && matches!(entry, BakedImageSite::Spec { .. })
                     {
+                        self.baked.fixed_mode = true;
+                    } else if matches!(existing, BakedImageSite::HostDecode)
+                        || matches!(entry, BakedImageSite::HostDecode)
+                    {
+                        self.baked.sites.insert(*site, BakedImageSite::HostDecode);
+                        self.baked.host_fallback_sites.insert(*site);
                         self.baked.fixed_mode = true;
                     } else {
                         return Err(Error::Unsupported(
@@ -3536,26 +3716,50 @@ impl<'a> ImageScanState<'a> {
         Ok(())
     }
 
+    fn decode_error(&self, detail: String) -> Error {
+        Error::Unsupported(format!(
+            "operator \"image\": {detail} (the wasm JIT bakes image specs at compile time and has no host image decoder/rasterizer import; the VM set_image_decoder hook is not available to compiled modules)"
+        ))
+    }
+
     fn decode_image_dict_alternative(
         &self,
         dict_id: usize,
     ) -> Result<(u32, ImageSpec, Option<[f32; 6]>), Error> {
-        let (spec, matrix) = decode_static_image_dictionary(self.program, &self.arena, dict_id)
-            .map_err(|detail| {
-                Error::Unsupported(format!(
-                    "operator \"image\": {detail} (the wasm JIT bakes image specs at compile time and has no host image decoder/rasterizer import; the VM set_image_decoder hook is not available to compiled modules)"
-                ))
-            })?;
+        let (spec, matrix) = decode_static_image_dictionary(
+            self.program,
+            &self.arena,
+            dict_id,
+            self.host_decoder.as_deref(),
+        )
+        .map_err(|detail| self.decode_error(detail))?;
         let hash = image_abs_value_hash(
             &self.arena,
             &ImageAbsValue::Static(StaticImageValue::Dict(dict_id)),
         )
         .ok_or_else(|| {
-            Error::Unsupported(
-                "operator \"image\": image dictionary is not statically hashable".to_string(),
-            )
+            self.decode_error("image dictionary is not statically hashable".to_string())
         })?;
         Ok((hash, spec, matrix))
+    }
+
+    fn mark_host_decode_site(&mut self, site: (u32, u32)) -> Result<(), Error> {
+        match self.baked.sites.get(&site) {
+            None | Some(BakedImageSite::NonDictionary) | Some(BakedImageSite::HostDecode) => {
+                self.baked.sites.insert(site, BakedImageSite::HostDecode);
+                self.baked.host_fallback_sites.insert(site);
+                self.baked.fixed_mode = true;
+                Ok(())
+            }
+            Some(BakedImageSite::EmptyStack) => Err(Error::Unsupported(
+                "operator \"image\": operand changes between executions of one site".to_string(),
+            )),
+            Some(_) => {
+                self.baked.host_fallback_sites.insert(site);
+                self.baked.fixed_mode = true;
+                Ok(())
+            }
+        }
     }
 
     fn record_image_site(
@@ -3608,14 +3812,53 @@ impl<'a> ImageScanState<'a> {
                 "operator \"image\" requires a statically known dictionary".to_string(),
             ));
         }
-        let mut decoded = Vec::with_capacity(flattened.len());
+        if self.host_image_decode
+            && matches!(
+                self.baked.sites.get(&site),
+                Some(BakedImageSite::HostDecode)
+            )
+        {
+            return Ok(());
+        }
+        let mut decoded: Vec<(u32, ImageSpec, Option<[f32; 6]>)> = Vec::new();
+        let mut has_host_fallback = false;
         for alternative in flattened {
-            let ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) = alternative else {
-                return Err(Error::Unsupported(
-                    "operator \"image\" requires a statically known dictionary".to_string(),
-                ));
-            };
-            decoded.push(self.decode_image_dict_alternative(dict_id)?);
+            match alternative {
+                ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => {
+                    match self.decode_image_dict_alternative(dict_id) {
+                        Ok(variant) => decoded.push(variant),
+                        Err(_) if self.host_image_decode => has_host_fallback = true,
+                        Err(error) => return Err(error),
+                    }
+                }
+                ImageAbsValue::Static(StaticImageValue::Unknown) => {
+                    if self.host_image_decode {
+                        has_host_fallback = true;
+                    } else {
+                        return Err(Error::Unsupported(
+                            "operator \"image\" requires a statically known dictionary".to_string(),
+                        ));
+                    }
+                }
+                ImageAbsValue::Choice(_) => unreachable!("choices are flattened above"),
+                _ => {
+                    if self.host_image_decode {
+                        has_host_fallback = true;
+                    } else {
+                        return Err(Error::Unsupported(
+                            "operator \"image\" requires a statically known dictionary".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        if decoded.is_empty() {
+            if self.host_image_decode || has_host_fallback {
+                return self.mark_host_decode_site(site);
+            }
+            return Err(Error::Unsupported(
+                "operator \"image\" requires a statically known dictionary".to_string(),
+            ));
         }
         let first_spec = decoded[0].1.clone();
         let first_matrix = decoded[0].2;
@@ -3625,9 +3868,12 @@ impl<'a> ImageScanState<'a> {
         for (hash, spec, matrix) in &decoded {
             self.record_image_site(site, *hash, spec, *matrix)?;
         }
-        if all_same {
+        if all_same && !has_host_fallback {
             self.push_baked_image_entry(first_spec)?;
         } else {
+            if has_host_fallback {
+                self.baked.host_fallback_sites.insert(site);
+            }
             self.baked.fixed_mode = true;
             let mut pushed_specs: Vec<ImageSpec> = Vec::new();
             for (_, spec, _) in decoded {
@@ -3641,12 +3887,15 @@ impl<'a> ImageScanState<'a> {
     }
 
     fn handle_image(&mut self, proc: u32, pc: u32) -> Result<(), Error> {
+        let site = (proc, pc);
         if !self.ordered {
+            if self.host_image_decode {
+                return self.mark_host_decode_site(site);
+            }
             return Err(Error::Unsupported(
                 "operator \"image\" after dynamic control flow is not statically baked".to_string(),
             ));
         }
-        let site = (proc, pc);
         if self.stack.is_empty() {
             if let Some(existing) = self.baked.sites.get(&site) {
                 if !matches!(existing, BakedImageSite::EmptyStack) {
@@ -3661,33 +3910,66 @@ impl<'a> ImageScanState<'a> {
             return Ok(());
         }
         let value = self.pop_value();
-        let dict_id = match value {
-            ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => dict_id,
+        match value {
+            ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => {
+                match self.decode_image_dict_alternative(dict_id) {
+                    Ok((hash, spec, matrix)) => {
+                        if self.host_image_decode
+                            && matches!(
+                                self.baked.sites.get(&site),
+                                Some(BakedImageSite::HostDecode)
+                            )
+                        {
+                            return Ok(());
+                        }
+                        if self.host_image_decode
+                            && matches!(
+                                self.baked.sites.get(&site),
+                                Some(BakedImageSite::NonDictionary)
+                            )
+                        {
+                            return self.mark_host_decode_site(site);
+                        }
+                        self.record_image_site(site, hash, &spec, matrix)?;
+                        self.push_baked_image_entry(spec)?;
+                    }
+                    Err(_error) if self.host_image_decode => {
+                        self.mark_host_decode_site(site)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             ImageAbsValue::Choice(alternatives) => {
                 return self.handle_image_choice(site, alternatives);
             }
             ImageAbsValue::Static(StaticImageValue::Unknown) => {
+                if self.host_image_decode {
+                    return self.mark_host_decode_site(site);
+                }
                 return Err(Error::Unsupported(
                     "operator \"image\" requires a statically known dictionary".to_string(),
                 ));
             }
             _ => {
                 if let Some(existing) = self.baked.sites.get(&site) {
-                    if !matches!(existing, BakedImageSite::NonDictionary) {
-                        return Err(Error::Unsupported(
-                            "operator \"image\": operand changes between executions of one site"
-                                .to_string(),
-                        ));
+                    match existing {
+                        BakedImageSite::NonDictionary | BakedImageSite::HostDecode => {}
+                        _ if self.host_image_decode => {
+                            self.mark_host_decode_site(site)?;
+                        }
+                        _ => {
+                            return Err(Error::Unsupported(
+                                "operator \"image\": operand changes between executions of one site"
+                                    .to_string(),
+                            ));
+                        }
                     }
                 } else {
                     self.baked.sites.insert(site, BakedImageSite::NonDictionary);
                 }
                 return Ok(());
             }
-        };
-        let (hash, spec, matrix) = self.decode_image_dict_alternative(dict_id)?;
-        self.record_image_site(site, hash, &spec, matrix)?;
-        self.push_baked_image_entry(spec)?;
+        }
         Ok(())
     }
 
@@ -3863,11 +4145,13 @@ fn bake_image_sites(
     program: &PsProgram,
     mode: VmMode,
     inputs: usize,
+    host_image_decode: bool,
+    host_decoder: Option<Arc<dyn Fn(&PsDict) -> Option<ImageSpec>>>,
 ) -> Result<BakedImages, Error> {
     if !program_uses_image_operator(program) {
         return Ok(BakedImages::default());
     }
-    let mut scanner = ImageScanState::new(program, mode, inputs);
+    let mut scanner = ImageScanState::new(program, mode, inputs, host_image_decode, host_decoder);
     scanner.scan_proc(program.entry())?;
     scanner.finish_baked()
 }
@@ -3953,7 +4237,12 @@ fn program_uses_page_state(program: &PsProgram) -> bool {
                     | OpCode::SetFillShading
                     | OpCode::SetStrokeShading
                     | OpCode::ShowShading
-                    | OpCode::EndText => return true,
+                    | OpCode::EndText
+                    | OpCode::SetFillProfile
+                    | OpCode::SetStrokeProfile
+                    | OpCode::SetRenderIntent
+                    | OpCode::SetBlackPoint
+                    | OpCode::BeginGroupMeta => return true,
                     _ => {}
                 }
             }
@@ -3991,6 +4280,11 @@ fn op_uses_page_state_op(op: OpCode) -> bool {
             | OpCode::SetStrokeShading
             | OpCode::ShowShading
             | OpCode::EndText
+            | OpCode::SetFillProfile
+            | OpCode::SetStrokeProfile
+            | OpCode::SetRenderIntent
+            | OpCode::SetBlackPoint
+            | OpCode::BeginGroupMeta
     )
 }
 
@@ -4191,6 +4485,14 @@ struct Compiler<'a> {
     dynamic_dispatch: bool,
     /// True while emitting an internal procedure helper function.
     is_proc_helper: bool,
+    /// Number of optional host imports before `eval` (shifts helper indices).
+    extra_imports: u32,
+    /// Absolute function index of the optional image-decoder import.
+    host_image_import: Option<u32>,
+    /// Absolute function index of the optional file-table import.
+    host_file_import: Option<u32>,
+    /// True when the host file-table import is available to compiled modules.
+    has_host_file_table: bool,
     pc_map: Vec<PcMapEntry>,
 }
 
@@ -4202,10 +4504,14 @@ impl<'a> Compiler<'a> {
         options: CompileOptions,
         fonts: &'a BakedFonts,
         baked_images: &'a BakedImages,
+        host_imports: (u32, Option<u32>, Option<u32>),
     ) -> Self {
         let memory = options.memory;
         let mode = options.mode;
         let page_protocol = mode != VmMode::Type4;
+        let uses_file_ops = mode == VmMode::PostScript
+            && options.host_file_table
+            && program_has_file_operator_name(program);
         let locals = vec![
             ValType::I32, // IP
             ValType::I32, // OP
@@ -4236,7 +4542,9 @@ impl<'a> Compiler<'a> {
             sample_target: None,
             page_state: program_uses_page_state(program)
                 || (page_protocol && program_uses_state_commands(program)),
-            heap_state: program_uses_heap(program),
+            heap_state: program_uses_heap(program)
+                || uses_file_ops
+                || baked_images.needs_host_image_import(),
             stack_limit: if program_uses_host_state(program) {
                 STACK_LIMIT_BYTES
             } else {
@@ -4247,6 +4555,10 @@ impl<'a> Compiler<'a> {
             command_sites: 0,
             dynamic_dispatch: false,
             is_proc_helper: false,
+            extra_imports: host_imports.0,
+            host_image_import: host_imports.1,
+            host_file_import: host_imports.2,
+            has_host_file_table: options.host_file_table,
             pc_map: Vec::new(),
         }
     }
@@ -4261,7 +4573,7 @@ impl<'a> Compiler<'a> {
         index
     }
 
-    fn compile_proc_helper(&self, proc_id: u32) -> Option<ProcHelper> {
+    fn child_compiler(&self) -> Compiler<'a> {
         let mut child = Compiler::new(
             self.program,
             0,
@@ -4270,10 +4582,23 @@ impl<'a> Compiler<'a> {
                 memory: self.memory,
                 instrument: false,
                 mode: self.mode,
+                host_image_decode: self.host_image_import.is_some(),
+                host_file_table: self.has_host_file_table,
             },
             self.fonts,
             self.baked_images,
+            (
+                self.extra_imports,
+                self.host_image_import,
+                self.host_file_import,
+            ),
         );
+        child.has_host_file_table = self.has_host_file_table;
+        child
+    }
+
+    fn compile_proc_helper(&self, proc_id: u32) -> Option<ProcHelper> {
+        let mut child = self.child_compiler();
         child.dynamic_stack = true;
         child.is_proc_helper = true;
         let mut state = Vec::new();
@@ -4296,22 +4621,39 @@ impl<'a> Compiler<'a> {
 
     fn compile_op_helper(&self, name_id: u32, name: &str) -> Option<OpHelper> {
         let op = OpCode::from_name(name)?;
-        let mut child = Compiler::new(
-            self.program,
-            0,
-            0,
-            CompileOptions {
-                memory: self.memory,
-                instrument: false,
-                mode: self.mode,
-            },
-            self.fonts,
-            self.baked_images,
-        );
+        let mut child = self.child_compiler();
         child.dynamic_stack = true;
         child.is_proc_helper = true;
         let mut state = Vec::new();
         if child.compile_op(op.name(), &mut state).is_err() {
+            return None;
+        }
+        let mut body = Vec::with_capacity(child.body.len() + 3);
+        body.push(Instruction::LocalGet(1));
+        body.push(Instruction::LocalSet(SP));
+        body.extend(child.body);
+        body.push(Instruction::LocalGet(SP));
+        body.push(Instruction::End);
+        let locals = child.locals.into_iter().map(|ty| (1u32, ty)).collect();
+        Some(OpHelper {
+            name_id,
+            locals,
+            body,
+        })
+    }
+
+    fn compile_file_op_helper(&self, name_id: u32, name: &str) -> Option<OpHelper> {
+        if self.mode != VmMode::PostScript
+            || !self.has_host_file_table
+            || !is_postscript_file_operator(name)
+        {
+            return None;
+        }
+        let mut child = self.child_compiler();
+        child.dynamic_stack = true;
+        child.is_proc_helper = true;
+        let mut state = Vec::new();
+        if child.compile_file_operator(name, &mut state).is_err() {
             return None;
         }
         let mut body = Vec::with_capacity(child.body.len() + 3);
@@ -4383,6 +4725,20 @@ impl<'a> Compiler<'a> {
         types
             .ty()
             .function([ValType::I32, ValType::I32], [ValType::F32]);
+        if self.host_file_import.is_some() {
+            // 13: optional host file op (scratch, op, a, b, out_ptr, out_cap) -> i32
+            types.ty().function(
+                [
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                [ValType::I32],
+            );
+        }
 
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -4395,6 +4751,25 @@ impl<'a> Compiler<'a> {
             ("pow", 2),
         ] {
             imports.import("env", name, wasm_encoder::EntityType::Function(ty));
+        }
+        if self.host_image_import.is_some() {
+            debug_assert_eq!(self.host_image_import, Some(7));
+            imports.import(
+                "env",
+                HOST_IMAGE_DECODE_IMPORT,
+                wasm_encoder::EntityType::Function(6),
+            );
+        }
+        if self.host_file_import.is_some() {
+            debug_assert_eq!(
+                self.host_file_import,
+                Some(7 + u32::from(self.host_image_import.is_some()))
+            );
+            imports.import(
+                "env",
+                HOST_FILE_OP_IMPORT,
+                wasm_encoder::EntityType::Function(13),
+            );
         }
         if self.memory == MemoryMode::Imported {
             imports.import(
@@ -4425,7 +4800,7 @@ impl<'a> Compiler<'a> {
             )));
         }
         let proc_targets: Vec<u32> = proc_helpers.iter().map(|helper| helper.proc).collect();
-        let first_proc_func = Helper::CallProc.index() + 1;
+        let first_proc_func = Helper::CallProc.index() + 1 + self.extra_imports;
         let mut op_helpers = Vec::new();
         let mut name_id = 0u32;
         while let Some(name) = self.program.name(name_id) {
@@ -4437,6 +4812,13 @@ impl<'a> Compiler<'a> {
                         "operator \"setfont\" (dynamic font definitions cannot be baked)"
                             .to_string(),
                     ));
+                }
+            } else if self.mode == VmMode::PostScript
+                && self.has_host_file_table
+                && is_postscript_file_operator(name)
+            {
+                if let Some(helper) = self.compile_file_op_helper(name_id, name) {
+                    op_helpers.push(helper);
                 }
             }
             name_id += 1;
@@ -4453,6 +4835,7 @@ impl<'a> Compiler<'a> {
             &op_targets,
             self.page_protocol(),
             self.fonts,
+            self.extra_imports,
         );
         let mut functions = FunctionSection::new();
         functions.function(0);
@@ -4507,7 +4890,7 @@ impl<'a> Compiler<'a> {
 
         let mut exports = ExportSection::new();
         exports.export("memory", ExportKind::Memory, 0);
-        exports.export("eval", ExportKind::Func, EVAL_FUNC);
+        exports.export("eval", ExportKind::Func, EVAL_FUNC + self.extra_imports);
 
         let locals = self.locals.iter().map(|ty| (1u32, *ty)).collect::<Vec<_>>();
         let mut function = Function::new(locals);
@@ -4701,8 +5084,9 @@ impl<'a> Compiler<'a> {
         self.local_get(SP);
         self.local_get(OP);
         self.i32_const(self.outputs as i32);
-        self.body
-            .push(Instruction::Call(Helper::SelectOutputs.index()));
+        self.body.push(Instruction::Call(
+            Helper::SelectOutputs.index() + self.extra_imports,
+        ));
         self.local_get(OP);
         self.i32_const(self.outputs as i32 * 4);
         self.body.push(Instruction::I32Add);
@@ -4784,6 +5168,18 @@ impl<'a> Compiler<'a> {
                     }
                     if self.program.name(id) == Some("image") {
                         self.compile_baked_image(proc, pc as u32, state)?;
+                    } else if let Some(name) = self.program.name(id) {
+                        if self.mode == VmMode::PostScript
+                            && self.has_host_file_table
+                            && is_postscript_file_operator(name)
+                        {
+                            self.compile_file_operator(name, state)?;
+                            self.dynamic_stack = true;
+                            state.clear();
+                        } else {
+                            self.emit_dynamic_name_id(id);
+                            state.clear();
+                        }
                     } else {
                         self.emit_dynamic_name_id(id);
                         state.clear();
@@ -6260,6 +6656,42 @@ impl<'a> Compiler<'a> {
                 self.pop_runtime();
                 self.emit_store_host_local(HostRegister::TextRenderMode, TMP_F32);
             }
+            "setfillprofile" | "setstrokeprofile" => {
+                self.pop_number(state, operator)?;
+                self.load_number_at_sp(4);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Max);
+                self.body.push(Instruction::F32Trunc);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                let register = if operator == "setfillprofile" {
+                    HostRegister::FillProfile
+                } else {
+                    HostRegister::StrokeProfile
+                };
+                self.emit_store_host_local(register, TMP_F32);
+            }
+            "setrenderintent" | "setblackpoint" => {
+                self.pop_number(state, operator)?;
+                self.load_number_at_sp(4);
+                self.f32_const(0.0);
+                self.body.push(Instruction::F32Max);
+                self.f32_const(if operator == "setrenderintent" {
+                    3.0
+                } else {
+                    2.0
+                });
+                self.body.push(Instruction::F32Min);
+                self.body.push(Instruction::F32Trunc);
+                self.local_set_f32(TMP_F32);
+                self.pop_runtime();
+                let register = if operator == "setrenderintent" {
+                    HostRegister::RenderIntent
+                } else {
+                    HostRegister::BlackPoint
+                };
+                self.emit_store_host_local(register, TMP_F32);
+            }
             "setblendmode" => {
                 if !self.dynamic_stack {
                     state.pop().ok_or_else(|| self.underflow(operator))?;
@@ -6279,9 +6711,16 @@ impl<'a> Compiler<'a> {
                 };
                 self.emit_command_from_locals(opcode, &[]);
             }
-            "begingroup" => {
-                self.pop_number(state, operator)?;
-                self.load_number_at_sp(4);
+            "begingroup" | "begingroupmeta" => {
+                let has_profile = operator == "begingroupmeta";
+                for _ in 0..if has_profile { 2 } else { 1 } {
+                    self.pop_number(state, operator)?;
+                }
+                if has_profile {
+                    self.load_number_at_sp(8);
+                } else {
+                    self.load_number_at_sp(4);
+                }
                 self.f32_const(0.0);
                 self.body.push(Instruction::F32Max);
                 self.body.push(Instruction::F32Trunc);
@@ -6289,9 +6728,36 @@ impl<'a> Compiler<'a> {
                 self.i32_const(0xff);
                 self.body.push(Instruction::I32And);
                 self.body.push(Instruction::F32ConvertI32U);
-                self.local_set_f32(TMP_F32);
-                self.pop_runtime();
-                self.emit_command(HostCommandOpcode::BeginGroup, &[CommandArg::Local(TMP_F32)]);
+                let flags = self.alloc_local(ValType::F32);
+                self.local_set(flags);
+                let profile = if has_profile {
+                    self.load_number_at_sp(4);
+                    self.f32_const(0.0);
+                    self.body.push(Instruction::F32Max);
+                    self.body.push(Instruction::F32Trunc);
+                    let profile = self.alloc_local(ValType::F32);
+                    self.local_set(profile);
+                    profile
+                } else {
+                    let profile = self.alloc_local(ValType::F32);
+                    self.f32_const(0.0);
+                    self.local_set(profile);
+                    profile
+                };
+                for _ in 0..if has_profile { 2 } else { 1 } {
+                    self.pop_runtime();
+                }
+                let intent = self.emit_load_host_local(HostRegister::RenderIntent);
+                let black_point = self.emit_load_host_local(HostRegister::BlackPoint);
+                self.emit_command(
+                    HostCommandOpcode::BeginGroup,
+                    &[
+                        CommandArg::Local(flags),
+                        CommandArg::Local(profile),
+                        CommandArg::Local(intent),
+                        CommandArg::Local(black_point),
+                    ],
+                );
             }
             "endgroup" => {
                 self.emit_command_from_locals(HostCommandOpcode::EndGroup, &[]);
@@ -6756,6 +7222,14 @@ impl<'a> Compiler<'a> {
             }
             "save" => {
                 self.emit_call_helper(Helper::Save);
+                if self.host_file_import.is_some() {
+                    let save_id = self.alloc_local(ValType::I32);
+                    self.local_set(save_id);
+                    let result =
+                        self.emit_file_call(JitFileOp::SaveFileState, Some(save_id), None)?;
+                    self.emit_file_error_check(result);
+                    self.local_get(save_id);
+                }
                 self.emit_push_result_tagged(TAG_SAVE_BASE);
                 if !self.dynamic_stack {
                     state.push(Slot::Save);
@@ -6794,7 +7268,20 @@ impl<'a> Compiler<'a> {
                 self.pop_runtime();
                 self.local_get(id);
                 self.emit_call_helper(Helper::Restore);
-                self.body.push(Instruction::Drop);
+                let restored = self.alloc_local(ValType::I32);
+                self.local_set(restored);
+                if self.host_file_import.is_some() {
+                    self.local_get(restored);
+                    self.i32_const(0);
+                    self.body.push(Instruction::I32Eq);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.nesting += 1;
+                    let result =
+                        self.emit_file_call(JitFileOp::RestoreFileState, Some(id), None)?;
+                    self.emit_file_error_check(result);
+                    self.body.push(Instruction::End);
+                    self.nesting -= 1;
+                }
                 if self.dynamic_stack {
                     state.clear();
                 }
@@ -6952,7 +7439,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_call_helper(&mut self, helper: Helper) {
-        self.body.push(Instruction::Call(helper.index()));
+        self.body
+            .push(Instruction::Call(helper.index() + self.extra_imports));
     }
 
     fn emit_abort_to_sample(&mut self) {
@@ -7286,6 +7774,9 @@ impl<'a> Compiler<'a> {
                     "operator \"image\" requires a statically known dictionary".to_string(),
                 )
             })?;
+        if matches!(site, BakedImageSite::HostDecode) {
+            return self.compile_host_decode_site(state);
+        }
         let operand_word = if matches!(site, BakedImageSite::Dynamic { .. }) {
             let word = self.alloc_local(ValType::I32);
             self.load_bits_at_sp(4);
@@ -7316,7 +7807,10 @@ impl<'a> Compiler<'a> {
             BakedImageSite::Fixed { image_id, matrix } => {
                 self.emit_show_image_command(CommandArg::Const(image_id as f32), matrix, None);
             }
-            BakedImageSite::Dynamic { variants } => {
+            BakedImageSite::Dynamic {
+                variants,
+                host_fallback,
+            } => {
                 let Some(word) = operand_word else {
                     return Err(Error::Unsupported(
                         "operator \"image\": dynamic image site has no operand".to_string(),
@@ -7370,7 +7864,11 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::I32Eqz);
                 self.body.push(Instruction::If(BlockType::Empty));
                 self.nesting += 1;
-                self.emit_image_mismatch_error(self.page_protocol());
+                if host_fallback {
+                    self.emit_host_image_call(word)?;
+                } else {
+                    self.emit_image_mismatch_error(self.page_protocol());
+                }
                 self.body.push(Instruction::Else);
                 let image_id_f32 = self.alloc_local(ValType::F32);
                 self.local_get(image_id);
@@ -7396,7 +7894,421 @@ impl<'a> Compiler<'a> {
                     self.emit_abort_to_sample();
                 }
             }
+            BakedImageSite::HostDecode => unreachable!("handled before operand pop"),
         }
+        Ok(())
+    }
+
+    fn pop_runtime_slots(&mut self, slots: u32) {
+        if slots == 0 {
+            return;
+        }
+        self.local_get(SP);
+        self.i32_const((slots * 4) as i32);
+        self.body.push(Instruction::I32Sub);
+        self.local_set(SP);
+    }
+
+    fn pop_any_ops(
+        &mut self,
+        state: &mut StackState,
+        operator: &str,
+        count: usize,
+    ) -> Result<(), Error> {
+        for _ in 0..count {
+            self.pop_any_op(state, operator)?;
+        }
+        Ok(())
+    }
+
+    fn emit_load_sp_word(&mut self, offset: u32) -> u32 {
+        let local = self.alloc_local(ValType::I32);
+        self.load_bits_at_sp(offset);
+        self.local_set(local);
+        local
+    }
+
+    fn emit_file_call(
+        &mut self,
+        op: JitFileOp,
+        a: Option<u32>,
+        b: Option<u32>,
+    ) -> Result<u32, Error> {
+        let import = self.host_file_import.ok_or_else(|| {
+            Error::Unsupported("operator requires the host file-table import".to_string())
+        })?;
+        self.local_get(SCRATCH);
+        self.i32_const(op.as_u32() as i32);
+        if let Some(local) = a {
+            self.local_get(local);
+        } else {
+            self.i32_const(0);
+        }
+        if let Some(local) = b {
+            self.local_get(local);
+        } else {
+            self.i32_const(0);
+        }
+        self.i32_const(0);
+        self.i32_const(0);
+        self.body.push(Instruction::Call(import));
+        let result = self.alloc_local(ValType::I32);
+        self.local_set(result);
+        Ok(result)
+    }
+
+    fn emit_file_error_check(&mut self, result: u32) {
+        let code = self.alloc_local(ValType::I32);
+        self.local_get(result);
+        self.i32_const(0);
+        self.body.push(Instruction::I32LtS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(EVAL_ERROR_HOST_PROTOCOL);
+        self.local_set(code);
+        for (host_code, eval_code) in [
+            (HOST_FILE_ERROR_TYPE, EVAL_ERROR_TYPE),
+            (HOST_FILE_ERROR_UNDEFINED, EVAL_ERROR_UNDEFINED),
+            (HOST_FILE_ERROR_ACCESS, EVAL_ERROR_INVALID_ACCESS),
+            (HOST_FILE_ERROR_RANGE, EVAL_ERROR_RANGE),
+            (HOST_FILE_ERROR_LIMIT, EVAL_ERROR_LIMIT),
+            (HOST_FILE_ERROR_PROTOCOL, EVAL_ERROR_HOST_PROTOCOL),
+        ] {
+            self.local_get(result);
+            self.i32_const(host_code);
+            self.body.push(Instruction::I32Eq);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.i32_const(eval_code);
+            self.local_set(code);
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
+        }
+        self.local_get(code);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.emit_abort_to_sample();
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
+    fn emit_push_file_handle(&mut self, id_local: u32) {
+        let rel = self.alloc_local(ValType::I32);
+        self.emit_call_helper(Helper::NewDict);
+        self.local_set(rel);
+        self.local_get(rel);
+        self.i32_const(FILE_HANDLE_KEY_ID as i32);
+        self.local_get(id_local);
+        self.body.push(Instruction::F32ConvertI32S);
+        self.body.push(Instruction::I32ReinterpretF32);
+        self.emit_call_helper(Helper::DictUpsert);
+        self.local_get(rel);
+        self.i32_const(TAG_DICT_BASE as i32);
+        self.body.push(Instruction::I32Or);
+        self.emit_push_i32_word();
+    }
+
+    fn emit_push_positive_handle(&mut self, result: u32) {
+        self.local_get(result);
+        self.i32_const(0);
+        self.body.push(Instruction::I32LeS);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(EVAL_ERROR_HOST_PROTOCOL);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.emit_abort_to_sample();
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.emit_push_file_handle(result);
+    }
+
+    fn compile_read_result(&mut self, result: u32) {
+        self.local_get(result);
+        self.i32_const(HOST_FILE_READ_EOF);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.push_bool_word(false);
+        self.body.push(Instruction::Else);
+        self.emit_file_error_check(result);
+        self.local_get(result);
+        self.body.push(Instruction::F32ConvertI32S);
+        self.store_at_sp(0);
+        self.add_sp(4);
+        self.push_bool_word(true);
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
+    fn compile_string_read_result(&mut self, result: u32, target: u32) {
+        self.emit_file_error_check(result);
+        let len = self.alloc_local(ValType::I32);
+        let flag = self.alloc_local(ValType::I32);
+        self.local_get(result);
+        self.i32_const(1);
+        self.body.push(Instruction::I32ShrU);
+        self.local_set(len);
+        self.local_get(result);
+        self.i32_const(1);
+        self.body.push(Instruction::I32And);
+        self.local_set(flag);
+        self.local_get(target);
+        self.local_get(len);
+        self.emit_call_helper(Helper::StringPrefix);
+        let string_word = self.alloc_local(ValType::I32);
+        self.local_set(string_word);
+        self.local_get(string_word);
+        self.emit_push_i32_word();
+        self.local_get(flag);
+        self.i32_condition_to_bool_word();
+        self.emit_push_i32_word();
+    }
+
+    fn compile_file_operator(
+        &mut self,
+        operator: &str,
+        state: &mut StackState,
+    ) -> Result<(), Error> {
+        match operator {
+            "file" => {
+                self.pop_any_ops(state, operator, 2)?;
+                let name = self.emit_load_sp_word(8);
+                let access = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(2);
+                let result = self.emit_file_call(JitFileOp::File, Some(name), Some(access))?;
+                self.emit_file_error_check(result);
+                self.emit_push_positive_handle(result);
+            }
+            "closefile" => {
+                self.pop_any_ops(state, operator, 1)?;
+                let handle = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(1);
+                let result = self.emit_file_call(JitFileOp::CloseFile, Some(handle), None)?;
+                self.emit_file_error_check(result);
+            }
+            "read" => {
+                self.pop_any_ops(state, operator, 1)?;
+                let handle = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(1);
+                let result = self.emit_file_call(JitFileOp::Read, Some(handle), None)?;
+                self.compile_read_result(result);
+            }
+            "readstring" | "readline" | "readhexstring" => {
+                self.pop_any_ops(state, operator, 2)?;
+                let handle = self.emit_load_sp_word(8);
+                let target = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(2);
+                let op = match operator {
+                    "readstring" => JitFileOp::ReadString,
+                    "readline" => JitFileOp::ReadLine,
+                    _ => JitFileOp::ReadHexString,
+                };
+                let result = self.emit_file_call(op, Some(handle), Some(target))?;
+                self.compile_string_read_result(result, target);
+            }
+            "write" => {
+                self.pop_any_ops(state, operator, 2)?;
+                let handle = self.emit_load_sp_word(8);
+                let value = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(2);
+                let result = self.emit_file_call(JitFileOp::Write, Some(handle), Some(value))?;
+                self.emit_file_error_check(result);
+            }
+            "writestring" | "writehexstring" => {
+                self.pop_any_ops(state, operator, 2)?;
+                let handle = self.emit_load_sp_word(8);
+                let value = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(2);
+                let op = if operator == "writestring" {
+                    JitFileOp::WriteString
+                } else {
+                    JitFileOp::WriteHexString
+                };
+                let result = self.emit_file_call(op, Some(handle), Some(value))?;
+                self.emit_file_error_check(result);
+            }
+            "flushfile" => {
+                self.pop_any_ops(state, operator, 1)?;
+                let handle = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(1);
+                let result = self.emit_file_call(JitFileOp::FlushFile, Some(handle), None)?;
+                self.emit_file_error_check(result);
+            }
+            "fileposition" => {
+                self.pop_any_ops(state, operator, 1)?;
+                let handle = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(1);
+                let result = self.emit_file_call(JitFileOp::FilePosition, Some(handle), None)?;
+                self.emit_file_error_check(result);
+                self.local_get(result);
+                self.body.push(Instruction::F32ConvertI32U);
+                self.store_at_sp(0);
+                self.add_sp(4);
+            }
+            "setfileposition" => {
+                self.pop_any_ops(state, operator, 2)?;
+                let handle = self.emit_load_sp_word(8);
+                let value = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(2);
+                let result =
+                    self.emit_file_call(JitFileOp::SetFilePosition, Some(handle), Some(value))?;
+                self.emit_file_error_check(result);
+            }
+            "status" => {
+                self.pop_any_ops(state, operator, 1)?;
+                let value = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(1);
+                let result = self.emit_file_call(JitFileOp::Status, Some(value), None)?;
+                self.emit_file_error_check(result);
+                self.local_get(result);
+                self.i32_condition_to_bool_word();
+                self.emit_push_i32_word();
+            }
+            "currentfile" => {
+                let result = self.emit_file_call(JitFileOp::CurrentFile, None, None)?;
+                self.emit_file_error_check(result);
+                self.emit_push_positive_handle(result);
+            }
+            "deletefile" => {
+                self.pop_any_ops(state, operator, 1)?;
+                let name = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(1);
+                let result = self.emit_file_call(JitFileOp::DeleteFile, Some(name), None)?;
+                self.emit_file_error_check(result);
+            }
+            "renamefile" => {
+                self.pop_any_ops(state, operator, 2)?;
+                let old = self.emit_load_sp_word(8);
+                let new = self.emit_load_sp_word(4);
+                self.pop_runtime_slots(2);
+                let result = self.emit_file_call(JitFileOp::RenameFile, Some(old), Some(new))?;
+                self.emit_file_error_check(result);
+            }
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "operator {operator:?} is not a PostScript file operator"
+                )))
+            }
+        }
+        self.dynamic_stack = true;
+        state.clear();
+        Ok(())
+    }
+
+    fn emit_host_image_call(&mut self, word: u32) -> Result<(), Error> {
+        let import = self.host_image_import.ok_or_else(|| {
+            Error::Unsupported(
+                "operator \"image\" requires the host image decoder import".to_string(),
+            )
+        })?;
+        let out_addr = self.alloc_local(ValType::I32);
+        self.local_get(SCRATCH);
+        self.i32_const((HEAP_OFFSET + H_HOST_IMAGE_RESULT) as i32);
+        self.body.push(Instruction::I32Add);
+        self.local_set(out_addr);
+        self.local_get(SCRATCH);
+        self.local_get(word);
+        self.local_get(out_addr);
+        self.body.push(Instruction::Call(import));
+        let status = self.alloc_local(ValType::I32);
+        self.local_set(status);
+        self.local_get(status);
+        self.i32_const(HOST_IMAGE_RESULT_OK);
+        self.body.push(Instruction::I32Ne);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.local_get(status);
+        self.i32_const(HOST_IMAGE_RESULT_DECLINED);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(EVAL_ERROR_IMAGE_DECODE);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.body.push(Instruction::Else);
+        self.i32_const(EVAL_ERROR_HOST_PROTOCOL);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.emit_abort_to_sample();
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        let id = self.alloc_local(ValType::I32);
+        self.local_get(out_addr);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.local_set(id);
+        let id_f32 = self.alloc_local(ValType::F32);
+        self.local_get(id);
+        self.body.push(Instruction::F32ConvertI32U);
+        self.local_set(id_f32);
+        let mut matrix = [0u32; 6];
+        for (index, local) in matrix.iter_mut().enumerate() {
+            let value = self.alloc_local(ValType::F32);
+            self.local_get(out_addr);
+            self.body
+                .push(Instruction::F32Load(mem_arg_off(4 + index as u32 * 4)));
+            self.local_set(value);
+            *local = value;
+        }
+        self.emit_show_image_command(CommandArg::Local(id_f32), None, Some(matrix));
+        Ok(())
+    }
+
+    fn compile_host_decode_site(&mut self, state: &mut StackState) -> Result<(), Error> {
+        if !self.dynamic_stack && state.pop().is_none() {
+            if self.page_protocol() {
+                self.i32_const(EVAL_ERROR_TYPE);
+                self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                self.emit_abort_to_sample();
+            }
+            return Ok(());
+        }
+        let word = self.alloc_local(ValType::I32);
+        let is_dict = self.alloc_local(ValType::I32);
+        self.local_get(SP);
+        self.i32_const(4);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.load_bits_at_sp(4);
+        self.local_set(word);
+        self.pop_runtime_slots(1);
+        self.local_get(word);
+        self.i32_const(TAG_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_BASE as i32);
+        self.body.push(Instruction::I32Eq);
+        self.local_get(word);
+        self.i32_const(TAG_TYPE_SHIFT as i32);
+        self.body.push(Instruction::I32ShrU);
+        self.i32_const(TAG_TYPE_MASK as i32);
+        self.body.push(Instruction::I32And);
+        self.i32_const(TAG_DICT as i32);
+        self.body.push(Instruction::I32Eq);
+        self.body.push(Instruction::I32And);
+        self.local_set(is_dict);
+        self.local_get(is_dict);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.emit_host_image_call(word)?;
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        self.body.push(Instruction::Else);
+        if self.page_protocol() {
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+        if self.dynamic_stack {
+            state.clear();
+        }
+        self.dynamic_stack = true;
         Ok(())
     }
 
@@ -8488,6 +9400,15 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Store(mem_arg()));
     }
 
+    fn emit_load_host_local(&mut self, register: HostRegister) -> u32 {
+        let offset = STATE_HOST_OFFSET + register.index() as u32 * 4;
+        self.emit_state_addr(offset);
+        self.body.push(Instruction::F32Load(mem_arg()));
+        let local = self.alloc_local(ValType::F32);
+        self.local_set(local);
+        local
+    }
+
     fn emit_mark_text_present(&mut self, mask: u32) {
         self.emit_state_addr(STATE_TEXT_PRESENCE_OFFSET);
         self.emit_state_addr(STATE_TEXT_PRESENCE_OFFSET);
@@ -9556,6 +10477,7 @@ enum Helper {
     BlendMode,
     ImageHash,
     UnboxNumber,
+    StringPrefix,
     CallProc,
 }
 
@@ -9588,7 +10510,8 @@ impl Helper {
             | Self::Def
             | Self::RightArray
             | Self::RightDict
-            | Self::ImageHash => 5,
+            | Self::ImageHash
+            | Self::StringPrefix => 5,
             Self::DictSet
             | Self::CallProc
             | Self::LoopProc
@@ -9942,6 +10865,7 @@ fn build_helpers(
     op_targets: &[(u32, u32)],
     page_protocol: bool,
     fonts: &BakedFonts,
+    helper_extra: u32,
 ) -> Vec<(Helper, Hb)> {
     use Helper::*;
     let mut out: Vec<(Helper, Hb)> = Vec::new();
@@ -12161,6 +13085,82 @@ fn build_helpers(
         out.push((UnboxNumber, h));
     }
 
+    // StringPrefix(word, len) -> tagged string word.  Copies the first `len`
+    // bytes of a JIT heap string into a fresh string object.
+    {
+        let mut h = Hb::new(2);
+        let src = h.local(ValType::I32);
+        let dst = h.local(ValType::I32);
+        let count = h.local(ValType::I32);
+        let limit = h.local(ValType::I32);
+        let index = h.local(ValType::I32);
+        let byte = h.local(ValType::I32);
+        h.is_type(0, TAG_STRING);
+        h.eqz();
+        h.if_empty();
+        h.i32c(NULL_WORD as i32);
+        h.return_();
+        h.end();
+        h.payload_of(0);
+        h.set(src);
+        h.get(1);
+        h.i32c(0);
+        h.lt_s();
+        h.if_empty();
+        h.i32c(0);
+        h.set(1);
+        h.end();
+        h.get(src);
+        h.set(limit);
+        h.rel(limit);
+        h.load(4);
+        h.set(limit);
+        h.get(1);
+        h.get(limit);
+        h.gt_u();
+        h.if_empty();
+        h.get(limit);
+        h.set(1);
+        h.end();
+        h.get(1);
+        h.set(count);
+        h.get(count);
+        h.call(NewString);
+        h.set(dst);
+        h.i32c(0);
+        h.set(index);
+        h.block();
+        h.loop_();
+        h.get(index);
+        h.get(count);
+        h.ge_u();
+        h.br_if(1);
+        h.rel(src);
+        h.get(index);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.load(8);
+        h.set(byte);
+        h.rel(dst);
+        h.get(index);
+        h.i32c(4);
+        h.mul();
+        h.add();
+        h.get(byte);
+        h.store(8);
+        h.get(index);
+        h.i32c(1);
+        h.add();
+        h.set(index);
+        h.br(0);
+        h.end();
+        h.end();
+        h.get(dst);
+        h.i32c(TAG_STRING_BASE as i32);
+        h.or();
+        out.push((StringPrefix, h));
+    }
     // CallProc(scratch, sp, proc_id) -> sp.  Dispatches to compiled procedure
     // helper functions with a bounded recursion depth.
     {
@@ -12179,7 +13179,7 @@ fn build_helpers(
         h.i32c(1);
         h.add();
         h.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
-        let first_proc = Helper::CallProc.index() + 1;
+        let first_proc = Helper::CallProc.index() + 1 + helper_extra;
         for (ordinal, proc_id) in proc_targets.iter().enumerate() {
             h.get(2);
             h.i32c(*proc_id as i32);
@@ -12205,6 +13205,19 @@ fn build_helpers(
         h.body.push(Instruction::GlobalSet(EXEC_DEPTH_GLOBAL));
         h.get(1);
         out.push((CallProc, h));
+    }
+
+    if helper_extra != 0 {
+        let last_helper = Helper::CallProc.index();
+        for (_, hb) in &mut out {
+            for instruction in &mut hb.body {
+                if let Instruction::Call(target) = instruction {
+                    if *target >= 8 && *target <= last_helper {
+                        *target += helper_extra;
+                    }
+                }
+            }
+        }
     }
 
     out
