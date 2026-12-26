@@ -648,6 +648,10 @@ impl FontRequest {
             "AR PL UMing",
             "SimSun",
             "NSimSun",
+            "Songti SC",
+            "Songti TC",
+            "STSong",
+            "Kaiti SC",
         ];
         const CJK_SANS: &[&str] = &[
             "Noto Sans CJK SC",
@@ -656,15 +660,26 @@ impl FontRequest {
             "WenQuanYi Zen Hei",
             "SimHei",
             "Microsoft YaHei",
+            "PingFang SC",
+            "PingFang TC",
+            "Heiti SC",
+            "Hiragino Sans GB",
         ];
         if self.cjk != CjkCharset::None {
             let mut serif: Vec<&str> = Vec::new();
             let mut sans: Vec<&str> = Vec::new();
             if is_japanese_family(&key) {
-                serif.extend_from_slice(&["Noto Serif CJK JP", "Source Han Serif JP", "Yu Mincho"]);
+                serif.extend_from_slice(&[
+                    "Noto Serif CJK JP",
+                    "Source Han Serif JP",
+                    "Hiragino Mincho ProN",
+                    "Yu Mincho",
+                ]);
                 sans.extend_from_slice(&[
                     "Noto Sans CJK JP",
                     "Source Han Sans JP",
+                    "Hiragino Sans",
+                    "Hiragino Kaku Gothic ProN",
                     "Yu Gothic",
                     "Meiryo",
                 ]);
@@ -2081,6 +2096,16 @@ fn cjk_fallback_score(normalized_face: &str, prefer_serif: bool) -> Option<u8> {
         "ukai",
         "uming",
         "arpl",
+        "pingfang",
+        "songti",
+        "heiti",
+        "hiragino",
+        "kaiti",
+        "stsong",
+        "stkaiti",
+        "yumincho",
+        "yugothic",
+        "meiryo",
     ] {
         if normalized_face.contains(marker) {
             return Some(2);
@@ -2380,6 +2405,23 @@ mod tests {
             takao < noto,
             "pdfium's Linux faces come first: {candidates:?}"
         );
+    }
+
+    #[test]
+    fn macos_cjk_family_names_score_as_cjk_fallbacks() {
+        for face in [
+            "PingFang SC",
+            "Songti SC",
+            "Heiti SC",
+            "Hiragino Sans GB",
+            "Hiragino Mincho ProN",
+            "Kaiti SC",
+        ] {
+            assert!(
+                cjk_fallback_score(&normalize_name(face), true).is_some(),
+                "{face} should rank as a CJK fallback"
+            );
+        }
     }
 
     #[test]
