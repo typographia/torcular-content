@@ -27,7 +27,7 @@ use torcular_xfa::layout::{
     self, TextMeasure, XfaBox, XfaFont, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
     XfaLayoutPage, XfaTextRun, ASCENT_FACTOR,
 };
-use torcular_xfa::{FormModel, XfaError, XfaForm};
+use torcular_xfa::{FormModel, XfaError, XfaFieldValue, XfaForm};
 
 use crate::font::Font;
 use crate::substitute::{FontSearch, SubstituteFont};
@@ -410,15 +410,55 @@ pub fn paint_xfa_page_with_options(
     let Ok(Some(form)) = XfaForm::from_document(document) else {
         return XfaPaintOutcome::NotXfa;
     };
+    paint_form_with_options(
+        interpreter,
+        &form,
+        page_number,
+        search,
+        bind_datasets,
+        include_page_area_furniture,
+        wrap_fixed,
+    )
+}
+
+/// Paints an XFA fallback page with runtime field values (e.g. updates
+/// produced by [`XfaForm::run_scripts`]) overlaid on the template/datasets.
+pub fn paint_xfa_page_with_updates(
+    interpreter: &mut Interpreter,
+    document: &Document,
+    page_id: ObjectId,
+    page_number: u32,
+    search: &FontSearch,
+    updates: &[XfaFieldValue],
+) -> XfaPaintOutcome {
+    if !page_is_xfa_fallback(document, page_id) {
+        return XfaPaintOutcome::NotXfa;
+    }
+    let Ok(Some(form)) = XfaForm::from_document(document) else {
+        return XfaPaintOutcome::NotXfa;
+    };
+    let form = form.with_updates(updates);
+    paint_form_with_options(interpreter, &form, page_number, search, false, true, true)
+}
+
+fn paint_form_with_options(
+    interpreter: &mut Interpreter,
+    form: &XfaForm,
+    page_number: u32,
+    search: &FontSearch,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+    wrap_fixed: bool,
+) -> XfaPaintOutcome {
     // The XFA page set decides how many logical pages the template has; the
     // PDF page tree of a dynamic XFA document only carries one placeholder
     // page, so it cannot be the page count.  `page_number` is the XFA page
     // to lay out (the CLI maps a virtual `--page N` onto the placeholder
     // page's object, keeping this number as the XFA page).
-    let page_count = layout::page_count(&form).unwrap_or(1).max(1);
+    let page_count = layout::page_count(form).unwrap_or(1).max(1);
     let page_number = page_number.clamp(1, page_count);
     let (page, fonts) = match layout_page_with_fonts(
-        &form,
+        form,
         page_number,
         page_count,
         search,
@@ -471,20 +511,78 @@ pub fn layout_xfa_page_with_datasets(
     paint_glyphs: bool,
     bind_datasets: bool,
 ) -> Result<Option<XfaPageRender>, XfaError> {
+    layout_xfa_page_with_values(
+        document,
+        page_id,
+        page_index,
+        page_box,
+        search,
+        paint_glyphs,
+        bind_datasets,
+        None,
+    )
+}
+
+/// Like [layout_xfa_page], with runtime field updates overlaid (for example
+/// the updates returned by [`torcular_xfa::XfaForm::run_scripts`]).
+#[allow(clippy::too_many_arguments)]
+pub fn layout_xfa_page_with_updates(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+    page_box: &PageBox,
+    search: &FontSearch,
+    paint_glyphs: bool,
+    updates: &[XfaFieldValue],
+) -> Result<Option<XfaPageRender>, XfaError> {
+    layout_xfa_page_with_values(
+        document,
+        page_id,
+        page_index,
+        page_box,
+        search,
+        paint_glyphs,
+        false,
+        Some(updates),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_xfa_page_with_values(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+    page_box: &PageBox,
+    search: &FontSearch,
+    paint_glyphs: bool,
+    bind_datasets: bool,
+    updates: Option<&[XfaFieldValue]>,
+) -> Result<Option<XfaPageRender>, XfaError> {
     if !page_is_xfa_fallback(document, page_id) {
         return Ok(None);
     }
     let mut interpreter =
         Interpreter::for_page_with_search(document, page_id, page_index, page_box.clone(), search);
     interpreter.set_paint_glyphs(paint_glyphs);
-    let warnings = match paint_xfa_page_with_datasets(
-        &mut interpreter,
-        document,
-        page_id,
-        page_index,
-        search,
-        bind_datasets,
-    ) {
+    let outcome = match updates {
+        Some(updates) => paint_xfa_page_with_updates(
+            &mut interpreter,
+            document,
+            page_id,
+            page_index,
+            search,
+            updates,
+        ),
+        None => paint_xfa_page_with_datasets(
+            &mut interpreter,
+            document,
+            page_id,
+            page_index,
+            search,
+            bind_datasets,
+        ),
+    };
+    let warnings = match outcome {
         XfaPaintOutcome::Painted { warnings } => warnings,
         XfaPaintOutcome::NotXfa => return Ok(None),
         XfaPaintOutcome::Failed(message) => {
@@ -1186,6 +1284,34 @@ mod tests {
             .collect();
         assert_eq!(value, "abcdefg", "values: {texts:?}");
         assert!(!page.display_list.ops.is_empty());
+    }
+
+    #[test]
+    fn runtime_script_updates_replace_the_rendered_value() {
+        let (document, page_id) = document(b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let updates = [XfaFieldValue {
+            path: "form1.TextField1".to_string(),
+            value: "scripted".to_string(),
+        }];
+        let page = layout_xfa_page_with_updates(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+            &updates,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let items = page.layout.text_items();
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        let value: String = texts
+            .iter()
+            .copied()
+            .filter(|text| *text != "Text Field")
+            .collect();
+        assert_eq!(value, "scripted", "values: {texts:?}");
     }
 
     const JUSTIFY_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
