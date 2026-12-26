@@ -5,17 +5,21 @@
 //! unencrypted key/certificate bags and PFX MAC verification.
 
 use aes::cipher::{BlockDecrypt, KeyInit};
-use der::asn1::BmpString;
-use der::Decode;
+use cms::cert::CertificateChoices;
+use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
+use der::asn1::{BmpString, OctetString, SetOfVec};
+use der::{Any, Decode, Encode, EncodingRules, SliceReader};
 use md5::Md5;
-use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
-use rsa::pkcs8::DecodePrivateKey;
-use rsa::{PrivateKey, PublicKey};
+use rsa::pkcs1::DecodeRsaPublicKey;
+use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
+use rsa::signature::Verifier;
 use sha1::Sha1;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use x509_cert::certificate::Certificate;
 
 const OID_DATA: &str = "1.2.840.113549.1.7.1";
+const OID_SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
+const OID_ENVELOPED_DATA: &str = "1.2.840.113549.1.7.3";
 const OID_ENCRYPTED_DATA: &str = "1.2.840.113549.1.7.6";
 
 const OID_PBES1_MD5_DES: &str = "1.2.840.113549.1.5.3";
@@ -343,11 +347,13 @@ fn parse_content_info(tlv: Tlv<'_>) -> Result<(&str, Tlv<'_>), String> {
     reader.finish()?;
     let oid = match oid.as_str() {
         OID_DATA => OID_DATA,
+        OID_SIGNED_DATA => OID_SIGNED_DATA,
+        OID_ENVELOPED_DATA => OID_ENVELOPED_DATA,
         OID_ENCRYPTED_DATA => OID_ENCRYPTED_DATA,
         _ => {
             return Err(format!(
                 "unsupported PKCS#12 ContentInfo content type {oid}"
-            ))
+            ));
         }
     };
     let mut content_reader = TlvReader::new(content_wrapper.value);
@@ -359,7 +365,7 @@ fn parse_content_info(tlv: Tlv<'_>) -> Result<(&str, Tlv<'_>), String> {
 pub(super) fn parse_pkcs12(
     bundle: &[u8],
     password: Option<&str>,
-) -> Result<(Certificate, PrivateKey), String> {
+) -> Result<(Certificate, super::RecipientKey), String> {
     let mut top = TlvReader::new(bundle);
     let outer = top.read()?;
     top.finish()?;
@@ -381,17 +387,42 @@ pub(super) fn parse_pkcs12(
     fields.finish()?;
 
     let (auth_type, auth_content) = parse_content_info(auth_safe_tlv)?;
-    if auth_type != OID_DATA {
-        return Err(format!(
-            "unsupported PKCS#12 authSafe content type {auth_type}"
-        ));
-    }
-    let authenticated_safe = parse_octets(auth_content, "authSafe content")?;
-    if let Some(mac_tlv) = mac_data {
-        verify_mac(mac_tlv, authenticated_safe, password)?;
-    }
+    let authenticated_safe = match auth_type {
+        OID_DATA => {
+            let data = parse_octets(auth_content, "authSafe content")?.to_vec();
+            if let Some(mac_tlv) = mac_data {
+                verify_mac(mac_tlv, &data, password)?;
+            }
+            data
+        }
+        OID_ENCRYPTED_DATA => {
+            let data = decrypt_encrypted_data(auth_content, password)?;
+            if let Some(mac_tlv) = mac_data {
+                verify_mac(mac_tlv, &data, password)?;
+            }
+            data
+        }
+        OID_SIGNED_DATA => {
+            let data = extract_signed_auth_safe(auth_content)?;
+            if let Some(mac_tlv) = mac_data {
+                verify_mac(mac_tlv, &data, password)?;
+            }
+            data
+        }
+        OID_ENVELOPED_DATA => {
+            return Err(
+                "unsupported PKCS#12 authSafe content type id-envelopedData (1.2.840.113549.1.7.3): encrypted authSafe requires an external recipient private key"
+                    .to_string(),
+            )
+        }
+        other => {
+            return Err(format!(
+                "unsupported PKCS#12 authSafe content type {other}"
+            ))
+        }
+    };
 
-    let mut safe_outer = TlvReader::new(authenticated_safe);
+    let mut safe_outer = TlvReader::new(&authenticated_safe);
     let authenticated_safe_tlv = safe_outer.read_tagged(0x30, "AuthenticatedSafe")?;
     safe_outer.finish()?;
     let mut authenticated_safe_reader = TlvReader::new(authenticated_safe_tlv.value);
@@ -413,6 +444,215 @@ pub(super) fn parse_pkcs12(
         }
     }
     choose_recipient(certificates, keys)
+}
+
+fn signed_econtent_bytes(any: &Any) -> Result<Vec<u8>, String> {
+    if let Ok(value) = any.decode_as::<OctetString>() {
+        return Ok(value.as_bytes().to_vec());
+    }
+    let encoded = any.to_der().map_err(|error| error.to_string())?;
+    let mut reader = SliceReader::new_with_encoding_rules(&encoded, EncodingRules::Ber)
+        .map_err(|error| error.to_string())?;
+    let inner = Any::decode(&mut reader).map_err(|error| error.to_string())?;
+    if let Ok(value) = inner.decode_as::<OctetString>() {
+        return Ok(value.as_bytes().to_vec());
+    }
+    let mut reader = SliceReader::new_with_encoding_rules(any.value(), EncodingRules::Ber)
+        .map_err(|error| error.to_string())?;
+    let inner = Any::decode(&mut reader).map_err(|error| error.to_string())?;
+    let value = inner.decode_as::<OctetString>().map_err(|error| {
+        format!("signed PKCS#12 authSafe eContent is not an OCTET STRING: {error}")
+    })?;
+    Ok(value.as_bytes().to_vec())
+}
+
+fn certificate_ski(certificate: &Certificate) -> Option<Vec<u8>> {
+    use const_oid::AssociatedOid as _;
+    let extensions = certificate.tbs_certificate().extensions()?;
+    for extension in extensions {
+        if extension.extn_id != x509_cert::ext::pkix::SubjectKeyIdentifier::OID {
+            continue;
+        }
+        let ski =
+            x509_cert::ext::pkix::SubjectKeyIdentifier::from_der(extension.extn_value.as_bytes())
+                .ok()?;
+        return Some(ski.0.as_bytes().to_vec());
+    }
+    None
+}
+
+fn find_signed_certificate<'a>(
+    signed_data: &'a SignedData,
+    signer: &SignerInfo,
+) -> Option<&'a Certificate> {
+    let certificates = signed_data.certificates.as_ref()?;
+    for choice in certificates.0.iter() {
+        let CertificateChoices::Certificate(certificate) = choice else {
+            continue;
+        };
+        let matches = match &signer.sid {
+            SignerIdentifier::IssuerAndSerialNumber(id) => {
+                certificate.tbs_certificate().issuer() == &id.issuer
+                    && certificate.tbs_certificate().serial_number() == &id.serial_number
+            }
+            SignerIdentifier::SubjectKeyIdentifier(ski) => {
+                certificate_ski(certificate).is_some_and(|value| value == ski.0.as_bytes())
+            }
+        };
+        if matches {
+            return Some(certificate);
+        }
+    }
+    None
+}
+
+fn signed_attr_message_digest(
+    attributes: &SetOfVec<x509_cert::attr::Attribute>,
+) -> Option<Vec<u8>> {
+    let attribute = attributes
+        .iter()
+        .find(|attribute| attribute.oid == const_oid::db::rfc5911::ID_MESSAGE_DIGEST)?;
+    let value = attribute.values.iter().next()?;
+    let digest: OctetString = value.decode_as().ok()?;
+    Some(digest.as_bytes().to_vec())
+}
+
+fn rsa_signature_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "1.2.840.113549.1.1.1"
+            | "1.2.840.113549.1.1.5"
+            | "1.2.840.113549.1.1.14"
+            | "1.2.840.113549.1.1.11"
+            | "1.2.840.113549.1.1.12"
+            | "1.2.840.113549.1.1.13"
+    )
+}
+
+fn ecdsa_signature_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "1.2.840.10045.4.1"
+            | "1.2.840.10045.4.3.1"
+            | "1.2.840.10045.4.3.2"
+            | "1.2.840.10045.4.3.3"
+            | "1.2.840.10045.4.3.4"
+    )
+}
+
+fn verify_signed_auth_safe_signature(
+    certificate: &Certificate,
+    signer: &SignerInfo,
+    message: &[u8],
+    digest_alg: HashAlg,
+) -> Result<(), String> {
+    let signature_oid = signer.signature_algorithm.oid.to_string();
+    let spki = certificate.tbs_certificate().subject_public_key_info();
+    if rsa_signature_oid(&signature_oid) {
+        let key = rsa::PublicKey::from_pkcs1_der(spki.subject_public_key.raw_bytes())
+            .map_err(|_| "signed PKCS#12 authSafe signer key is not RSA".to_string())?;
+        let signature = RsaSignature::try_from(signer.signature.as_bytes())
+            .map_err(|error| format!("signed PKCS#12 authSafe RSA signature encoding: {error}"))?;
+        let verified = match digest_alg {
+            HashAlg::Md5 => {
+                return Err("unsupported PKCS#12 signed authSafe digest algorithm MD5".to_string());
+            }
+            HashAlg::Sha1 => VerifyingKey::<Sha1>::new(key).verify(message, &signature),
+            HashAlg::Sha224 => VerifyingKey::<Sha224>::new(key).verify(message, &signature),
+            HashAlg::Sha256 => VerifyingKey::<Sha256>::new(key).verify(message, &signature),
+            HashAlg::Sha384 => VerifyingKey::<Sha384>::new(key).verify(message, &signature),
+            HashAlg::Sha512 => VerifyingKey::<Sha512>::new(key).verify(message, &signature),
+        };
+        if verified.is_err() {
+            return Err("signed PKCS#12 authSafe signature does not verify".to_string());
+        }
+        return Ok(());
+    }
+    if ecdsa_signature_oid(&signature_oid) {
+        let digest = match digest_alg {
+            HashAlg::Md5 => {
+                return Err("unsupported PKCS#12 signed authSafe digest algorithm MD5".to_string());
+            }
+            _ => digest_alg.digest(message),
+        };
+        let spki_der = spki.to_der().map_err(|error| error.to_string())?;
+        use p256::ecdsa::signature::hazmat::PrehashVerifier;
+        use p256::pkcs8::DecodePublicKey as _;
+        if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der) {
+            if let Ok(signature) = p256::ecdsa::Signature::from_der(signer.signature.as_bytes()) {
+                return key.verify_prehash(&digest, &signature).map_err(|_| {
+                    "signed PKCS#12 authSafe ECDSA signature does not verify".to_string()
+                });
+            }
+        }
+        if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki_der) {
+            if let Ok(signature) = p384::ecdsa::Signature::from_der(signer.signature.as_bytes()) {
+                return key.verify_prehash(&digest, &signature).map_err(|_| {
+                    "signed PKCS#12 authSafe ECDSA signature does not verify".to_string()
+                });
+            }
+        }
+        return Err(
+            "signed PKCS#12 authSafe ECDSA curve or signature encoding is unsupported".to_string(),
+        );
+    }
+    Err(format!(
+        "unsupported PKCS#12 signed authSafe signature algorithm {signature_oid}"
+    ))
+}
+
+#[cold]
+fn unsupported_signed_digest_error(oid: &str) -> String {
+    format!("unsupported PKCS#12 signed authSafe digest algorithm {oid}")
+}
+
+#[cold]
+fn signed_attributes_der_error(error: der::Error) -> String {
+    format!("signed PKCS#12 authSafe attributes DER: {error}")
+}
+
+fn extract_signed_auth_safe(content: Tlv<'_>) -> Result<Vec<u8>, String> {
+    let mut reader = SliceReader::new_with_encoding_rules(content.raw, EncodingRules::Ber)
+        .map_err(|error| format!("PKCS#12 signed authSafe parse: {error}"))?;
+    let signed = SignedData::decode(&mut reader)
+        .map_err(|error| format!("PKCS#12 signed authSafe parse: {error}"))?;
+    if signed.encap_content_info.econtent_type.to_string() != OID_DATA {
+        return Err(format!(
+            "unsupported PKCS#12 signed authSafe eContentType {}",
+            signed.encap_content_info.econtent_type
+        ));
+    }
+    let econtent = signed
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or("signed PKCS#12 authSafe has no encapsulated content")?;
+    let econtent = signed_econtent_bytes(econtent)?;
+    if signed.signer_infos.0.is_empty() {
+        return Err("signed PKCS#12 authSafe has no SignerInfo".to_string());
+    }
+    for signer in signed.signer_infos.0.iter() {
+        let digest_oid = signer.digest_alg.oid.to_string();
+        let digest_alg = HashAlg::from_oid(&digest_oid)
+            .ok_or_else(|| unsupported_signed_digest_error(&digest_oid))?;
+        let content_digest = digest_alg.digest(&econtent);
+        let message = if let Some(attributes) = signer.signed_attrs.as_ref() {
+            let expected = signed_attr_message_digest(attributes)
+                .ok_or("signed PKCS#12 authSafe attributes have no messageDigest")?;
+            if !constant_time_eq(&expected, &content_digest) {
+                return Err(
+                    "signed PKCS#12 authSafe messageDigest does not match eContent".to_string(),
+                );
+            }
+            attributes.to_der().map_err(signed_attributes_der_error)?
+        } else {
+            econtent.clone()
+        };
+        let certificate = find_signed_certificate(&signed, signer)
+            .ok_or("signed PKCS#12 authSafe signer certificate not found")?;
+        verify_signed_auth_safe_signature(certificate, signer, &message, digest_alg)?;
+    }
+    Ok(econtent)
 }
 
 fn verify_mac(
@@ -458,7 +698,7 @@ fn parse_safe_contents(
     der: &[u8],
     password: Option<&str>,
     certificates: &mut Vec<Certificate>,
-    keys: &mut Vec<PrivateKey>,
+    keys: &mut Vec<super::RecipientKey>,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_BAG_DEPTH {
@@ -547,11 +787,9 @@ fn parse_cert_bag(tlv: Tlv<'_>) -> Result<Option<Certificate>, String> {
     Ok(Some(certificate))
 }
 
-fn parse_private_key(der: &[u8]) -> Result<PrivateKey, String> {
-    PrivateKey::from_pkcs8_der(der).or_else(|pkcs8_error| {
-        PrivateKey::from_pkcs1_der(der).map_err(|_| {
-            format!("PKCS#12 private key is not a supported RSA PKCS#8/PKCS#1 key: {pkcs8_error}")
-        })
+fn parse_private_key(der: &[u8]) -> Result<super::RecipientKey, String> {
+    super::parse_recipient_key_der(der).map_err(|error| {
+        format!("PKCS#12 private key is not a supported RSA or EC private key: {error}")
     })
 }
 
@@ -859,7 +1097,7 @@ fn parse_rc2_cbc_parameter(params: Tlv<'_>) -> Result<(&[u8], usize), String> {
             other => {
                 return Err(format!(
                     "unsupported RC2 parameter version {other} in PBES2"
-                ))
+                ));
             }
         };
         let iv_tlv = reader.read_tagged(0x04, "RC2 IV")?;
@@ -875,6 +1113,20 @@ fn parse_rc2_cbc_parameter(params: Tlv<'_>) -> Result<(&[u8], usize), String> {
         return Err("PBES2 RC2-CBC IV must be 8 bytes".to_string());
     }
     Ok((iv_tlv.value, bits))
+}
+
+pub(super) fn parse_cms_rc2_parameters(der: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let mut outer = TlvReader::new(der);
+    let tlv = outer.read()?;
+    outer.finish()?;
+    if tlv.tag == 0x04 {
+        if tlv.value.len() != 8 {
+            return Err("RC2-CBC IV must be 8 bytes".to_string());
+        }
+        return Ok((tlv.value.to_vec(), 128));
+    }
+    let (iv, bits) = parse_rc2_cbc_parameter(tlv)?;
+    Ok((iv.to_vec(), bits))
 }
 
 fn pkcs12_kdf(
@@ -1047,7 +1299,7 @@ where
     Ok(out)
 }
 
-fn decrypt_aes_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn decrypt_aes_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     match key.len() {
         16 => decrypt_cbc::<aes::Aes128>(key, iv, data, 16),
         24 => decrypt_cbc::<aes::Aes192>(key, iv, data, 16),
@@ -1058,14 +1310,14 @@ fn decrypt_aes_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String
     }
 }
 
-fn decrypt_3des_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn decrypt_3des_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     let key = match key.len() {
         16 => expand_2des_key(key),
         24 => key.to_vec(),
         other => {
             return Err(format!(
                 "DES-EDE3-CBC key is {other} bytes, expected 16 or 24"
-            ))
+            ));
         }
     };
     decrypt_cbc::<des::TdesEde3>(&key, iv, data, 8)
@@ -1078,11 +1330,11 @@ fn expand_2des_key(key: &[u8]) -> Vec<u8> {
     expanded
 }
 
-fn decrypt_des_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn decrypt_des_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     decrypt_cbc::<des::Des>(key, iv, data, 8)
 }
 
-fn rc4(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn rc4(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     if key.is_empty() {
         return Err("RC4 key is empty".to_string());
     }
@@ -1213,7 +1465,7 @@ fn rc2_decrypt_block(block: &[u8; 8], schedule: &[u16; 64]) -> [u8; 8] {
     out
 }
 
-fn decrypt_rc2_cbc(
+pub(super) fn decrypt_rc2_cbc(
     key: &[u8],
     iv: &[u8],
     data: &[u8],
@@ -1239,10 +1491,272 @@ fn decrypt_rc2_cbc(
     Ok(out)
 }
 
+fn pbe_oid_supported(oid: &str) -> bool {
+    matches!(
+        oid,
+        OID_P12_SHA_RC4_128
+            | OID_P12_SHA_RC4_40
+            | OID_P12_SHA_3DES
+            | OID_P12_SHA_2DES
+            | OID_P12_SHA_RC2_128
+            | OID_P12_SHA_RC2_40
+            | OID_PBES1_MD5_DES
+            | OID_PBES1_MD5_RC2
+            | OID_PBES1_SHA1_DES
+            | OID_PBES1_SHA1_RC2
+            | OID_PBES2
+    )
+}
+
+fn map_encrypted_pem_error(error: String) -> String {
+    if let Some(oid) = error.strip_prefix("unsupported PKCS#12 PBE algorithm ") {
+        return format!("unsupported encrypted PEM PBE algorithm {oid}");
+    }
+    if error.starts_with("unsupported") || error.starts_with("PBES2") || error.starts_with("PBKDF2")
+    {
+        return error;
+    }
+    if error.contains("incorrect password")
+        || error.contains("decryption failed")
+        || error.contains("padding")
+        || error.contains("ciphertext")
+        || error.contains("aligned")
+        || error.contains("block")
+        || error.contains("key is")
+    {
+        return "encrypted PEM private key decryption failed: incorrect password or corrupted data"
+            .to_string();
+    }
+    error
+}
+
+pub(super) fn decrypt_encrypted_private_key_info_der(
+    der: &[u8],
+    password: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut top = TlvReader::new(der);
+    let outer = top.read()?;
+    top.finish()?;
+    let encrypted = parse_encrypted_private_key_info(outer)?;
+    if !pbe_oid_supported(&encrypted.algorithm.oid) {
+        return match decrypt_pbe(&encrypted.algorithm, password, encrypted.data) {
+            Err(error) => Err(map_encrypted_pem_error(error)),
+            Ok(_) => Err(format!(
+                "unsupported encrypted PEM PBE algorithm {}",
+                encrypted.algorithm.oid
+            )),
+        };
+    }
+    if password.is_none() {
+        return Err("encrypted PEM private key requires a password".to_string());
+    }
+    decrypt_pbe(&encrypted.algorithm, password, encrypted.data).map_err(map_encrypted_pem_error)
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    let text = text.trim();
+    if text.is_empty() || !text.len().is_multiple_of(2) {
+        return Err("legacy PEM DEK-Info IV is not valid hex".to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for index in (0..bytes.len()).step_by(2) {
+        let pair = std::str::from_utf8(&bytes[index..index + 2])
+            .map_err(|_| "legacy PEM DEK-Info IV is not valid hex".to_string())?;
+        out.push(
+            u8::from_str_radix(pair, 16)
+                .map_err(|_| "legacy PEM DEK-Info IV is not valid hex".to_string())?,
+        );
+    }
+    Ok(out)
+}
+
+fn evp_bytes_to_key_md5(password: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key_len);
+    let mut previous = Vec::new();
+    while out.len() < key_len {
+        let mut hasher = Md5::new();
+        hasher.update(&previous);
+        hasher.update(password);
+        hasher.update(salt);
+        previous = hasher.finalize().to_vec();
+        out.extend_from_slice(&previous);
+    }
+    out.truncate(key_len);
+    out
+}
+
+pub(super) fn decrypt_legacy_pem_der(
+    cipher_name: &str,
+    iv_hex: &str,
+    data: &[u8],
+    password: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let cipher = cipher_name.trim().to_ascii_uppercase();
+    let (key_len, block_size) = match cipher.as_str() {
+        "AES-128-CBC" | "AES128-CBC" => (16, 16),
+        "AES-192-CBC" | "AES192-CBC" => (24, 16),
+        "AES-256-CBC" | "AES256-CBC" => (32, 16),
+        "DES-EDE3-CBC" | "DES3-CBC" | "DES-EDE3" => (24, 8),
+        "DES-CBC" => (8, 8),
+        "RC2-CBC" => (16, 8),
+        other => return Err(format!("unsupported legacy PEM cipher {other} in DEK-Info")),
+    };
+    let iv = decode_hex(iv_hex)?;
+    if iv.len() != block_size {
+        return Err(format!(
+            "legacy PEM DEK-Info IV for {cipher} is {} bytes, expected {block_size}",
+            iv.len()
+        ));
+    }
+    let password =
+        password.ok_or_else(|| "encrypted PEM private key requires a password".to_string())?;
+    let key = evp_bytes_to_key_md5(password.as_bytes(), &iv[..8], key_len);
+    let result = match cipher.as_str() {
+        "AES-128-CBC" | "AES128-CBC" | "AES-192-CBC" | "AES192-CBC" | "AES-256-CBC"
+        | "AES256-CBC" => decrypt_aes_cbc(&key, &iv, data),
+        "DES-EDE3-CBC" | "DES3-CBC" | "DES-EDE3" => decrypt_3des_cbc(&key, &iv, data),
+        "DES-CBC" => decrypt_des_cbc(&key, &iv, data),
+        "RC2-CBC" => decrypt_rc2_cbc(&key, &iv, data, 128),
+        _ => unreachable!(),
+    };
+    result.map_err(map_encrypted_pem_error)
+}
+
+fn aes_decrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), String> {
+    use aes::cipher::BlockDecrypt;
+    match key.len() {
+        16 => {
+            let cipher = aes::Aes128::new_from_slice(key)
+                .map_err(|_| "invalid AES-128 key length".to_string())?;
+            cipher.decrypt_block(block.into());
+        }
+        24 => {
+            let cipher = aes::Aes192::new_from_slice(key)
+                .map_err(|_| "invalid AES-192 key length".to_string())?;
+            cipher.decrypt_block(block.into());
+        }
+        32 => {
+            let cipher = aes::Aes256::new_from_slice(key)
+                .map_err(|_| "invalid AES-256 key length".to_string())?;
+            cipher.decrypt_block(block.into());
+        }
+        other => {
+            return Err(format!(
+                "AES key wrap key is {other} bytes, expected 16, 24 or 32"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn aes_key_unwrap(kek: &[u8], wrapped: &[u8], pad: bool) -> Result<Vec<u8>, String> {
+    if wrapped.len() < 16 || !wrapped.len().is_multiple_of(8) {
+        return Err("AES key wrap ciphertext is not a valid wrapped-key length".to_string());
+    }
+    let n = wrapped.len() / 8 - 1;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&wrapped[..8]);
+    let mut r: Vec<[u8; 8]> = wrapped[8..]
+        .chunks_exact(8)
+        .map(|chunk| {
+            let mut block = [0u8; 8];
+            block.copy_from_slice(chunk);
+            block
+        })
+        .collect();
+    for j in (0..6).rev() {
+        for i in (1..=n).rev() {
+            let t = (n * j + i) as u64;
+            let a_value = u64::from_be_bytes(a) ^ t;
+            let mut block = [0u8; 16];
+            block[..8].copy_from_slice(&a_value.to_be_bytes());
+            block[8..].copy_from_slice(&r[i - 1]);
+            aes_decrypt_block(kek, &mut block)?;
+            a.copy_from_slice(&block[..8]);
+            r[i - 1].copy_from_slice(&block[8..]);
+        }
+    }
+    let mut plain = Vec::with_capacity(wrapped.len() - 8);
+    for block in &r {
+        plain.extend_from_slice(block);
+    }
+    if pad {
+        if a[..4] != [0xa6, 0x59, 0x59, 0xa6] {
+            return Err("AES key wrap with padding integrity check failed".to_string());
+        }
+        let mli = u32::from_be_bytes([a[4], a[5], a[6], a[7]]) as usize;
+        if mli == 0 || mli > plain.len() || mli + 7 < plain.len() {
+            return Err("AES key wrap with padding has an invalid message length".to_string());
+        }
+        if plain[mli..].iter().any(|byte| *byte != 0) {
+            return Err("AES key wrap with padding has non-zero padding".to_string());
+        }
+        plain.truncate(mli);
+    } else if a != [0xa6; 8] {
+        return Err("AES key unwrap integrity check failed".to_string());
+    }
+    Ok(plain)
+}
+
+fn decrypt_cbc_raw<C>(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String>
+where
+    C: BlockDecrypt + KeyInit,
+{
+    use des::cipher::Block;
+    if iv.len() != 8 || !data.len().is_multiple_of(8) {
+        return Err("key wrap ciphertext is not 8-byte block aligned".to_string());
+    }
+    let cipher = C::new_from_slice(key)
+        .map_err(|_| format!("invalid key length {} for key wrap", key.len()))?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut previous = iv.to_vec();
+    for chunk in data.chunks_exact(8) {
+        let mut block = Block::<C>::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for (index, byte) in block.iter().enumerate() {
+            out.push(byte ^ previous[index]);
+        }
+        previous.copy_from_slice(chunk);
+    }
+    Ok(out)
+}
+
+pub(super) fn cms3des_key_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, String> {
+    if wrapped.len() != 40 {
+        return Err("CMS3DESwrap ciphertext must be 40 bytes".to_string());
+    }
+    let kek = match kek.len() {
+        16 => expand_2des_key(kek),
+        24 => kek.to_vec(),
+        other => {
+            return Err(format!(
+                "CMS3DESwrap KEK is {other} bytes, expected 16 or 24"
+            ));
+        }
+    };
+    let iv = [0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05];
+    let temp3 = decrypt_cbc_raw::<des::TdesEde3>(&kek, &iv, wrapped)?;
+    let temp2: Vec<u8> = temp3.iter().rev().copied().collect();
+    let cekicv = decrypt_cbc_raw::<des::TdesEde3>(&kek, &temp2[..8], &temp2[8..])?;
+    let cek = &cekicv[..24];
+    let icv = &cekicv[24..32];
+    let mut hasher = Sha1::new();
+    hasher.update(cek);
+    let digest = hasher.finalize();
+    if !constant_time_eq(&digest[..8], icv) {
+        return Err("CMS3DESwrap key checksum mismatch".to_string());
+    }
+    if cek.iter().any(|byte| byte.count_ones() % 2 == 0) {
+        return Err("CMS3DESwrap key has invalid DES parity".to_string());
+    }
+    Ok(cek.to_vec())
+}
+
 fn choose_recipient(
     certificates: Vec<Certificate>,
-    keys: Vec<PrivateKey>,
-) -> Result<(Certificate, PrivateKey), String> {
+    keys: Vec<super::RecipientKey>,
+) -> Result<(Certificate, super::RecipientKey), String> {
     if keys.is_empty() {
         return Err(
             "PKCS#12 bundle has no private key (keyBag or pkcs8ShroudedKeyBag)".to_string(),
@@ -1252,14 +1766,8 @@ fn choose_recipient(
         return Err("PKCS#12 bundle has no X.509 certificate (certBag)".to_string());
     }
     for key in keys {
-        let public = key.to_public_key();
         for certificate in &certificates {
-            let spki = certificate.tbs_certificate().subject_public_key_info();
-            let Ok(cert_public) = PublicKey::from_pkcs1_der(spki.subject_public_key.raw_bytes())
-            else {
-                continue;
-            };
-            if cert_public == public {
+            if key.matches_certificate(certificate) {
                 return Ok((certificate.clone(), key));
             }
         }
