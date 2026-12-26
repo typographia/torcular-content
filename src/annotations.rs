@@ -23,9 +23,13 @@ pub struct Annotation {
     pub rect: Option<Rect>,
     pub contents: Option<String>,
     pub author: Option<String>,
+    /// `/Subj` subject.
+    pub subject: Option<String>,
     /// `/NM` unique name.
     pub name: Option<String>,
     pub flags: u32,
+    /// `/CA` opacity in 0..=1, when explicit.
+    pub opacity: Option<f32>,
     /// Whether the annotation dictionary carries an `/AP` appearance.
     pub has_appearance: bool,
     /// `/C` in 0..=1.
@@ -302,7 +306,13 @@ fn annotation_from_dict(
         rect,
         contents: text(b"Contents"),
         author: text(b"T"),
+        subject: text(b"Subj"),
         name: text(b"NM"),
+        opacity: dict
+            .get_deref(b"CA", document)
+            .ok()
+            .and_then(|object| object.as_float().ok())
+            .map(|value| value.clamp(0.0, 1.0)),
         flags: dict
             .get_deref(b"F", document)
             .ok()
