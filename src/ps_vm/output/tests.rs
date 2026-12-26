@@ -231,6 +231,10 @@ fn simple_mask_style() -> VmTileStyle {
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         blend_mode: 0.0,
+        fill_profile: 0.0,
+        stroke_profile: 0.0,
+        render_intent: 0.0,
+        black_point: 0.0,
         text: [
             0.0, 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
         ],
@@ -331,6 +335,10 @@ fn display_list_from_vm_content_wraps_soft_masked_marks() {
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         blend_mode: 0.0,
+        fill_profile: 0.0,
+        stroke_profile: 0.0,
+        render_intent: 0.0,
+        black_point: 0.0,
         text: [
             0.0, 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
         ],
@@ -451,6 +459,10 @@ fn display_list_from_vm_content_converts_tiling_pattern_fills() {
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         blend_mode: 0.0,
+        fill_profile: 0.0,
+        stroke_profile: 0.0,
+        render_intent: 0.0,
+        black_point: 0.0,
         text: [
             0.0, 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
         ],

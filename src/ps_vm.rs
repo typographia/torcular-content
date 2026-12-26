@@ -24,9 +24,13 @@ use torcular_syntax::lopdf::{
 };
 
 mod annotations;
+mod color_metadata;
 mod output;
 mod pdf;
 pub mod pdf_resources;
+pub use color_metadata::{
+    VmIccProfile, VmImageMetadata, VmPageMetadata, VmShadingMetadata, VmShadingSource,
+};
 pub use output::{display_list_from_page_content, layout_page_from_page_content};
 use pdf_resources::{
     decode_image_request, resolve_inline_color_space, CcittParams, ImageDecodeRequest,
@@ -406,10 +410,18 @@ pub enum HostRegister {
     StrokeMagenta,
     StrokeYellow,
     StrokeBlack,
+    /// ICC profile id for the current fill colour space (0 = device space).
+    FillProfile,
+    /// ICC profile id for the current stroke colour space (0 = device space).
+    StrokeProfile,
+    /// Rendering intent index from `ri` or ExtGState `/RI` (0 = perceptual).
+    RenderIntent,
+    /// Black point compensation state: 0 = default, 1 = off, 2 = on.
+    BlackPoint,
 }
 
 /// Number of slots in the numeric host/device register bank.
-pub const HOST_REGISTER_COUNT: usize = 56;
+pub const HOST_REGISTER_COUNT: usize = 60;
 
 /// Numeric colour-space codes stored in `fill_color_space`/`stroke_color_space`
 /// (matching PDF device-space component counts).
@@ -422,6 +434,27 @@ pub const COLOR_SPACE_CMYK: f32 = 4.0;
 #[must_use]
 pub fn blend_mode_code(name: &[u8]) -> f32 {
     torcular_display::BlendMode::from_pdf_name(name) as u8 as f32
+}
+
+/// Encodes a black-point-compensation policy into the numeric host register:
+/// 0 = engine default, 1 = explicitly off, 2 = explicitly on.
+#[must_use]
+pub fn black_point_code(value: Option<bool>) -> f32 {
+    match value {
+        None => 0.0,
+        Some(false) => 1.0,
+        Some(true) => 2.0,
+    }
+}
+
+/// Decodes a black-point-compensation host register.
+#[must_use]
+pub fn black_point_from_code(value: f32) -> Option<bool> {
+    match value.round() as i32 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
 }
 
 impl HostRegister {
@@ -482,6 +515,10 @@ impl HostRegister {
         Self::StrokeMagenta,
         Self::StrokeYellow,
         Self::StrokeBlack,
+        Self::FillProfile,
+        Self::StrokeProfile,
+        Self::RenderIntent,
+        Self::BlackPoint,
     ];
 
     #[must_use]
@@ -548,6 +585,10 @@ impl HostRegister {
             Self::StrokeMagenta => "stroke_magenta",
             Self::StrokeYellow => "stroke_yellow",
             Self::StrokeBlack => "stroke_black",
+            Self::FillProfile => "fill_profile",
+            Self::StrokeProfile => "stroke_profile",
+            Self::RenderIntent => "render_intent",
+            Self::BlackPoint => "black_point",
         }
     }
 
@@ -895,7 +936,7 @@ pub const HOST_COMMAND_LIMIT: usize = 65_536;
 /// allocation).
 pub const TRACE_CAPACITY: usize = 64;
 pub const SAMPLE_CAPACITY: usize = 128;
-const OPCODE_COUNT: usize = 148;
+const OPCODE_COUNT: usize = 153;
 
 /// One entry of the optional execution trace ring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1133,7 +1174,7 @@ const STDIN_NAME: &str = "%stdin";
 const STDOUT_NAME: &str = "%stdout";
 const STDERR_NAME: &str = "%stderr";
 const FILE_HANDLE_KEY: &str = "__torcular_file_handle__";
-const MAX_FILE_HANDLE_ID: u32 = 1 << 24;
+pub(crate) const MAX_FILE_HANDLE_ID: u32 = 1 << 24;
 /// Maximum size of one sandboxed virtual file in bytes.
 pub const MAX_VIRTUAL_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of virtual files (including `%stdin`/`%stdout`/`%stderr`).
@@ -1688,7 +1729,7 @@ impl FileTable {
         Ok(())
     }
 
-    fn read_byte(&mut self, id: u32) -> Result<Option<u8>, VmError> {
+    pub(crate) fn read_byte(&mut self, id: u32) -> Result<Option<u8>, VmError> {
         let Self { files, handles, .. } = self;
         let index = handle_index(id)
             .ok_or_else(|| VmError::InvalidAccess("read: unknown file handle".to_string()))?;
@@ -1716,7 +1757,7 @@ impl FileTable {
         Ok(Some(byte))
     }
 
-    fn read_upto(&mut self, id: u32, max: usize) -> Result<Vec<u8>, VmError> {
+    pub(crate) fn read_upto(&mut self, id: u32, max: usize) -> Result<Vec<u8>, VmError> {
         let mut bytes = Vec::with_capacity(max.min(1024));
         for _ in 0..max {
             match self.read_byte(id)? {
@@ -1727,7 +1768,11 @@ impl FileTable {
         Ok(bytes)
     }
 
-    fn read_line(&mut self, id: u32, max_len: usize) -> Result<(Vec<u8>, bool), VmError> {
+    pub(crate) fn read_line(
+        &mut self,
+        id: u32,
+        max_len: usize,
+    ) -> Result<(Vec<u8>, bool), VmError> {
         let Self { files, handles, .. } = self;
         let index = handle_index(id)
             .ok_or_else(|| VmError::InvalidAccess("readline: unknown file handle".to_string()))?;
@@ -1768,7 +1813,7 @@ impl FileTable {
         }
     }
 
-    fn read_hex(&mut self, id: u32, max_len: usize) -> Result<(Vec<u8>, bool), VmError> {
+    pub(crate) fn read_hex(&mut self, id: u32, max_len: usize) -> Result<(Vec<u8>, bool), VmError> {
         let mut bytes = Vec::with_capacity(max_len.min(1024));
         let mut high: Option<u8> = None;
         while bytes.len() < max_len {
@@ -1788,7 +1833,7 @@ impl FileTable {
         Ok((bytes, filled))
     }
 
-    fn write_bytes(&mut self, id: u32, bytes: &[u8]) -> Result<(), VmError> {
+    pub(crate) fn write_bytes(&mut self, id: u32, bytes: &[u8]) -> Result<(), VmError> {
         let Self { files, handles, .. } = self;
         let index = handle_index(id)
             .ok_or_else(|| VmError::InvalidAccess("write: unknown file handle".to_string()))?;
@@ -2226,6 +2271,7 @@ pub struct VmCheckpoint<G = ()> {
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
     soft_masks: Vec<(u32, VmSoftMask)>,
+    metadata: VmPageMetadata,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -2267,6 +2313,7 @@ impl<G: Clone> Clone for VmCheckpoint<G> {
             shadings: self.shadings.clone(),
             patterns: self.patterns.clone(),
             soft_masks: self.soft_masks.clone(),
+            metadata: self.metadata.clone(),
             files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -2399,6 +2446,7 @@ impl<G: Clone> VmCheckpoint<G> {
                 .iter()
                 .map(|(_, mask)| mask.estimated_bytes())
                 .sum::<usize>()
+            + self.metadata.estimated_bytes()
             + self.files.estimated_bytes()
             + (self.debug.trace.len() * std::mem::size_of::<TraceFrame>())
     }
@@ -3125,6 +3173,10 @@ pub struct VmTileStyle {
     pub fill_alpha: f32,
     pub stroke_alpha: f32,
     pub blend_mode: f32,
+    pub fill_profile: f32,
+    pub stroke_profile: f32,
+    pub render_intent: f32,
+    pub black_point: f32,
     pub text: [f32; 13],
 }
 
@@ -3214,6 +3266,7 @@ pub struct Vm<G = ()> {
     shadings: Vec<(u32, VmShading)>,
     patterns: Vec<(u32, VmPattern)>,
     soft_masks: Vec<(u32, VmSoftMask)>,
+    metadata: VmPageMetadata,
     files: FileTable,
     pages_emitted: u32,
     step_limit: u64,
@@ -3267,6 +3320,7 @@ impl<G: Clone> Vm<G> {
             shadings: Vec::new(),
             patterns: Vec::new(),
             soft_masks: Vec::new(),
+            metadata: VmPageMetadata::default(),
             files: FileTable::new(),
             pages_emitted: 0,
             step_limit: 10_000_000,
@@ -3661,6 +3715,20 @@ impl<G: Clone> Vm<G> {
 
     pub(crate) fn restore_soft_masks(&mut self, soft_masks: Vec<(u32, VmSoftMask)>) {
         self.soft_masks = soft_masks;
+    }
+
+    /// Colour/group metadata carried beside the resource tables.
+    #[must_use]
+    pub fn metadata(&self) -> &VmPageMetadata {
+        &self.metadata
+    }
+
+    pub fn metadata_mut(&mut self) -> &mut VmPageMetadata {
+        &mut self.metadata
+    }
+
+    pub fn set_metadata(&mut self, metadata: VmPageMetadata) {
+        self.metadata = metadata;
     }
 
     /// Registers or replaces a sandboxed virtual file.  PostScript `file`
@@ -4070,6 +4138,7 @@ impl<G: Clone> Vm<G> {
             shadings: self.shadings.clone(),
             patterns: self.patterns.clone(),
             soft_masks: self.soft_masks.clone(),
+            metadata: self.metadata.clone(),
             files: self.files.clone(),
             pages_emitted: self.pages_emitted,
             step_limit: self.step_limit,
@@ -4102,6 +4171,7 @@ impl<G: Clone> Vm<G> {
         self.shadings = checkpoint.shadings;
         self.patterns = checkpoint.patterns;
         self.soft_masks = checkpoint.soft_masks;
+        self.metadata = checkpoint.metadata;
         self.files = checkpoint.files;
         self.pages_emitted = checkpoint.pages_emitted;
         self.step_limit = checkpoint.step_limit;
@@ -5022,12 +5092,33 @@ impl<G: Clone> Vm<G> {
         Ok(false)
     }
 
-    fn execute_begin_group(&mut self) -> Result<bool, VmError> {
-        let flags = self.pop_number("begingroup")?.max(0.0).trunc() as u32;
+    fn emit_begin_group(&mut self, flags: u32, profile: u32) -> Result<bool, VmError> {
+        let intent = self
+            .read_host(HostRegister::RenderIntent)
+            .clamp(0.0, 3.0)
+            .trunc();
+        let black_point = self
+            .read_host(HostRegister::BlackPoint)
+            .clamp(0.0, 2.0)
+            .trunc();
         let mut args = [0.0f32; HOST_COMMAND_ARGS];
         args[0] = (flags & 0xff) as f32;
+        args[1] = profile as f32;
+        args[2] = intent;
+        args[3] = black_point;
         self.emit_host_command(HostCommandOpcode::BeginGroup, &args)?;
         Ok(false)
+    }
+
+    fn execute_begin_group(&mut self) -> Result<bool, VmError> {
+        let flags = self.pop_number("begingroup")?.max(0.0).trunc() as u32;
+        self.emit_begin_group(flags, 0)
+    }
+
+    fn execute_begin_group_meta(&mut self) -> Result<bool, VmError> {
+        let profile = self.pop_number("begingroupmeta")?.max(0.0).trunc() as u32;
+        let flags = self.pop_number("begingroupmeta")?.max(0.0).trunc() as u32;
+        self.emit_begin_group(flags, profile)
     }
 
     fn execute_end_group(&mut self) -> Result<bool, VmError> {
@@ -5100,6 +5191,10 @@ impl<G: Clone> Vm<G> {
             fill_alpha: context(ContextRegister::FillAlpha),
             stroke_alpha: context(ContextRegister::StrokeAlpha),
             blend_mode: host(HostRegister::BlendMode),
+            fill_profile: host(HostRegister::FillProfile),
+            stroke_profile: host(HostRegister::StrokeProfile),
+            render_intent: host(HostRegister::RenderIntent),
+            black_point: host(HostRegister::BlackPoint),
             text: [
                 host(HostRegister::TextFont),
                 if self.host_registers.is_set(HostRegister::TextSize) {
@@ -5956,6 +6051,22 @@ impl<G: Clone> Vm<G> {
                 let value = self.pop_number(operator)?.max(0.0).trunc();
                 self.write_host(HostRegister::TextRenderMode, value);
             }
+            OpCode::SetFillProfile => {
+                let value = self.pop_number(operator)?.max(0.0).trunc();
+                self.write_host(HostRegister::FillProfile, value);
+            }
+            OpCode::SetStrokeProfile => {
+                let value = self.pop_number(operator)?.max(0.0).trunc();
+                self.write_host(HostRegister::StrokeProfile, value);
+            }
+            OpCode::SetRenderIntent => {
+                let value = self.pop_number(operator)?.clamp(0.0, 3.0).trunc();
+                self.write_host(HostRegister::RenderIntent, value);
+            }
+            OpCode::SetBlackPoint => {
+                let value = self.pop_number(operator)?.clamp(0.0, 2.0).trunc();
+                self.write_host(HostRegister::BlackPoint, value);
+            }
             OpCode::SetGray => {
                 let gray = self.pop_number(operator)?.clamp(0.0, 1.0);
                 self.write_context(ContextRegister::FillRed, gray);
@@ -6492,6 +6603,7 @@ impl<G: Clone> Vm<G> {
             OpCode::FillStroke => return self.execute_fill_stroke(false),
             OpCode::EofillStroke => return self.execute_fill_stroke(true),
             OpCode::BeginGroup => return self.execute_begin_group(),
+            OpCode::BeginGroupMeta => return self.execute_begin_group_meta(),
             OpCode::EndGroup => return self.execute_end_group(),
             OpCode::SetSoftMask => return self.execute_set_soft_mask(),
             OpCode::ClearSoftMask => return self.execute_clear_soft_mask(),
@@ -8080,7 +8192,15 @@ fn put_tile_style(style: &VmTileStyle, out: &mut Vec<u8>) {
     for value in style.dash {
         put_u32(out, value.to_bits());
     }
-    for value in [style.fill_alpha, style.stroke_alpha, style.blend_mode] {
+    for value in [
+        style.fill_alpha,
+        style.stroke_alpha,
+        style.blend_mode,
+        style.fill_profile,
+        style.stroke_profile,
+        style.render_intent,
+        style.black_point,
+    ] {
         put_u32(out, value.to_bits());
     }
     for value in style.text {
@@ -8129,6 +8249,10 @@ fn get_tile_style(reader: &mut CpReader<'_>) -> Result<VmTileStyle, CheckpointEr
     let fill_alpha = read_finite_f32(reader)?;
     let stroke_alpha = read_finite_f32(reader)?;
     let blend_mode = read_finite_f32(reader)?;
+    let fill_profile = read_finite_f32(reader)?;
+    let stroke_profile = read_finite_f32(reader)?;
+    let render_intent = read_finite_f32(reader)?;
+    let black_point = read_finite_f32(reader)?;
     let mut text = [0.0f32; 13];
     for value in &mut text {
         *value = read_finite_f32(reader)?;
@@ -8147,6 +8271,10 @@ fn get_tile_style(reader: &mut CpReader<'_>) -> Result<VmTileStyle, CheckpointEr
         fill_alpha,
         stroke_alpha,
         blend_mode,
+        fill_profile,
+        stroke_profile,
+        render_intent,
+        black_point,
         text,
     })
 }
@@ -8203,6 +8331,10 @@ fn put_tile_commands(
                 && style.fill_alpha.is_finite()
                 && style.stroke_alpha.is_finite()
                 && style.blend_mode.is_finite()
+                && style.fill_profile.is_finite()
+                && style.stroke_profile.is_finite()
+                && style.render_intent.is_finite()
+                && style.black_point.is_finite()
                 && style.text.iter().all(|value| value.is_finite());
             if !finite {
                 return Err(tile_codec_error(label, "style is invalid"));
@@ -8884,9 +9016,9 @@ fn get_undo(reader: &mut CpReader<'_>) -> Result<Undo, CheckpointError> {
     })
 }
 
-/// PSVC v21 adds per-font descriptor base name/flags, glyph names and
-/// CMap/CIDToGID encoding metadata.
-const CHECKPOINT_VERSION: u32 = 21;
+/// PSVC v22 adds VM colour/group metadata (ICC profiles, CMYK shading
+/// source samples) and profile/intent fields on tiled-cell style snapshots.
+const CHECKPOINT_VERSION: u32 = 22;
 
 impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
     /// Serializes a checkpoint (program, stacks, dictionaries, save chain,
@@ -8948,6 +9080,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             put_u32(&mut out, *id);
             put_soft_mask(mask, &mut out)?;
         }
+        color_metadata::put_page_metadata(&self.metadata, &mut out)?;
         put_file_table(&self.files, &mut out)?;
         put_bytes(&mut out, &self.program.encode()?)?;
         put_u32(&mut out, self.operands.len() as u32);
@@ -9100,6 +9233,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             let id = reader.u32()?;
             soft_masks.push((id, get_soft_mask(&mut reader)?));
         }
+        let metadata = color_metadata::get_page_metadata(&mut reader, bytes.len())?;
         let files = get_file_table(&mut reader)?;
         let program_bytes = reader.bytes()?;
         let program = Arc::new(PsProgram::decode(&program_bytes)?);
@@ -9195,6 +9329,7 @@ impl<G: Clone + CheckpointHostCodec> VmCheckpoint<G> {
             shadings,
             patterns,
             soft_masks,
+            metadata,
             files,
             pages_emitted,
             step_limit,
@@ -10348,7 +10483,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 18);
+        assert_eq!(snapshot.as_bytes()[4], 19);
         let mut jumped = Vm::<()>::default();
         jumped
             .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -10358,7 +10493,7 @@ mod tests {
         let page = PageContent::from_vm_minimal(&vm);
         let encoded = page.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 20);
+        assert_eq!(encoded[4], 21);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.fonts(), &[(9, metrics.clone())]);
         let mut content_vm = Vm::<()>::default();
@@ -10505,7 +10640,7 @@ mod tests {
 
         let snapshot = vm.page_snapshot().expect("page snapshot");
         assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-        assert_eq!(snapshot.as_bytes()[4], 18);
+        assert_eq!(snapshot.as_bytes()[4], 19);
         let mut jumped = Vm::<()>::with_program((), vm.program.clone(), VmMode::PostScript);
         jumped
             .restore_page_snapshot(&snapshot, vm.program.clone())
@@ -10517,7 +10652,7 @@ mod tests {
         let content = PageContent::from_vm_minimal(&vm);
         let encoded = content.encode().expect("encode page content");
         assert_eq!(&encoded[..4], b"PSPC");
-        assert_eq!(encoded[4], 20);
+        assert_eq!(encoded[4], 21);
         let decoded = PageContent::decode(&encoded).expect("decode page content");
         assert_eq!(decoded.shadings(), vm.shadings());
         let mut content_vm = Vm::<()>::default();

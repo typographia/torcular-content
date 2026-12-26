@@ -1,5 +1,6 @@
 //! Transparency `/Group` parsing and BeginGroup flag encoding.
 
+use super::profile::{profile_from_space_with_entries, profile_from_space_with_map};
 use super::*;
 
 /// `BeginGroup` flag bits for transparency groups.  The host protocol keeps
@@ -18,10 +19,11 @@ pub struct PdfFormGroup {
     pub knockout: bool,
     pub gray: bool,
     pub cmyk: bool,
-    /// The group's `/CS` is an ICCBased four-component profile.  The VM
-    /// resource model carries no ICC profile for group ink passes, so lowering
-    /// rejects these pages and leaves them to the legacy interpreter.
+    /// The group's `/CS` carries an `/ICCBased` four-component profile (also
+    /// through a DeviceN/Indexed alternate).  The profile is interned in the
+    /// VM page metadata and referenced by the BeginGroup command.
     pub cmyk_icc: bool,
+    pub icc: Option<VmIccProfile>,
 }
 
 impl PdfFormGroup {
@@ -84,19 +86,6 @@ pub(crate) fn is_cmyk_icc_space(document: &Document, object: &Object) -> bool {
         == Some(4)
 }
 
-fn named_cmyk_icc(document: &Document, resources: &Dictionary, name: &[u8]) -> bool {
-    let Ok(spaces) = resources.get_deref(b"ColorSpace", document) else {
-        return false;
-    };
-    let Ok(spaces) = spaces.as_dict() else {
-        return false;
-    };
-    let Ok(entry) = spaces.get_deref(name, document) else {
-        return false;
-    };
-    is_cmyk_icc_space(document, entry)
-}
-
 pub(crate) fn form_group(
     document: &Document,
     dict: &Dictionary,
@@ -117,18 +106,19 @@ pub(crate) fn form_group(
     };
     let isolated = flag(b"I");
     let knockout = flag(b"K");
-    let mut cmyk_icc = false;
+    let mut icc = None;
     let components = if isolated {
         group.get_deref(b"CS", document).ok().and_then(|space| {
-            if let Ok(name) = space.as_name() {
-                if resources.is_some_and(|maps| maps.cmyk_icc.contains(name)) {
-                    cmyk_icc = true;
+            icc = match resources {
+                Some(maps) => {
+                    profile_from_space_with_map(document, &space, &maps.color_space_profiles)
                 }
+                None => profile_from_space_with_entries(document, &space, None),
+            };
+            if let Ok(name) = space.as_name() {
                 if let Some(space) = resources.and_then(|maps| maps.color_spaces.get(name)) {
                     return Some(space.components());
                 }
-            } else if is_cmyk_icc_space(document, &space) {
-                cmyk_icc = true;
             }
             let defaults = DefaultColorSpaces::default();
             crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
@@ -142,7 +132,8 @@ pub(crate) fn form_group(
         knockout,
         gray: components == Some(1),
         cmyk: components == Some(4),
-        cmyk_icc,
+        cmyk_icc: icc.is_some(),
+        icc,
     })
 }
 
@@ -160,12 +151,11 @@ pub(crate) fn page_transparency_group(
     let mut defaults = DefaultColorSpaces::default();
     parse_default_color_spaces(document, &resources, &mut defaults);
     let space = group.get_deref(b"CS", document).ok()?;
-    let mut cmyk_icc = is_cmyk_icc_space(document, &space);
-    if let Ok(name) = space.as_name() {
-        if named_cmyk_icc(document, &resources, name) {
-            cmyk_icc = true;
-        }
-    }
+    let entries = resources
+        .get_deref(b"ColorSpace", document)
+        .ok()
+        .and_then(|spaces| spaces.as_dict().ok().cloned());
+    let icc = profile_from_space_with_entries(document, &space, entries.as_ref());
     let resolved = crate::interp::parse_color_space_with_defaults(document, &space, &defaults)
         .or_else(|| {
             let name = space.as_name().ok()?;
@@ -191,6 +181,7 @@ pub(crate) fn page_transparency_group(
         knockout,
         gray: components == 1,
         cmyk: components == 4,
-        cmyk_icc,
+        cmyk_icc: icc.is_some(),
+        icc,
     })
 }

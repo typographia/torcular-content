@@ -472,7 +472,7 @@ fn checkpoint_roundtrip_preserves_file_table_and_handles() {
     assert_eq!(&bytes[..4], b"PSVC");
     assert_eq!(
         u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        21
+        22
     );
     let decoded = VmCheckpoint::<()>::decode(&bytes).expect("decode PSVC");
     let mut restored = Vm::<()>::default();
@@ -521,7 +521,7 @@ fn page_snapshot_and_page_content_preserve_file_state() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 18);
+    assert_eq!(snapshot.as_bytes()[4], 19);
     let mut restored = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -535,7 +535,7 @@ fn page_snapshot_and_page_content_preserve_file_state() {
     let content = PageContent::from_vm(&vm).expect("PSPC full");
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 20);
+    assert_eq!(bytes[4], 21);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     let mut restored = Vm::<()>::default();
     decoded.restore_vm(&mut restored).expect("restore PSPC");
@@ -853,7 +853,7 @@ fn page_content_minimal_host_file_table_roundtrip_and_offsets() {
     assert_eq!(content.file_table(), &table);
     let bytes = content.encode().expect("encode PSPC");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 20);
+    assert_eq!(bytes[4], 21);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     assert_eq!(decoded.file_table(), &table);
 
@@ -899,7 +899,7 @@ fn page_content_full_snapshot_preserves_host_file_handles() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 18);
+    assert_eq!(snapshot.as_bytes()[4], 19);
     let mut restored = Vm::<()>::with_program((), Arc::clone(&program), VmMode::PostScript);
     restored
         .restore_page_snapshot(&snapshot, Arc::clone(&program))
@@ -916,7 +916,7 @@ fn page_content_full_snapshot_preserves_host_file_handles() {
 
     let content = PageContent::from_vm(&vm).expect("PSPC full");
     let bytes = content.encode().expect("encode PSPC");
-    assert_eq!(bytes[4], 20);
+    assert_eq!(bytes[4], 21);
     let decoded = PageContent::decode(&bytes).expect("decode PSPC");
     assert_eq!(
         decoded.file_table().handle_info(1).map(|h| h.position),

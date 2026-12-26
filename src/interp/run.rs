@@ -818,7 +818,14 @@ impl Interpreter {
             let saved_alphas = (self.fill_alpha, self.stroke_alpha);
             self.fill_alpha = 1.0;
             self.stroke_alpha = 1.0;
-            if group.cmyk && !group.knockout {
+            if group.cmyk && !group.knockout && self.ink.is_some() {
+                // A CMYK group nested inside another CMYK group's ink pass
+                // cannot be represented by two RGB passes: decline the outer
+                // passes so it is drawn once in the fallback frame (with its
+                // own ink passes).
+                self.ink_unsupported = true;
+            }
+            if group.cmyk && !group.knockout && self.ink.is_none() {
                 // ISO 32000-1 11.4.7: an isolated group whose /CS is
                 // DeviceCMYK blends its elements in CMYK.  Run it normally
                 // first - that pass collects the text page's glyphs and is

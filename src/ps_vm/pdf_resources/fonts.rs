@@ -1,4 +1,25 @@
+use std::collections::BTreeMap;
+
+use torcular_syntax::lopdf::Dictionary;
+use torcular_syntax::Document;
+
 use super::{FontMetrics, FontProgram};
+
+pub(super) fn find_font_dict<'a>(
+    document: &'a Document,
+    dicts: &[&'a Dictionary],
+    name: &[u8],
+) -> Option<&'a Dictionary> {
+    super::super::annotations::find_font_dict(document, dicts, name)
+}
+
+pub(super) fn extend_pdf_fonts(
+    document: &Document,
+    dict: &Dictionary,
+    out: &mut BTreeMap<Vec<u8>, crate::Font>,
+) {
+    crate::interp::extend_fonts_default(document, dict, out);
+}
 
 /// Collects sparse source-code → decoded text overrides where the PDF font's
 /// ToUnicode/encoding differs from the renderer's default shape decoding.

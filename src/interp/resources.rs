@@ -500,6 +500,20 @@ pub fn page_fonts_with_search(
     fonts
 }
 
+/// Extends `fonts` with page fonts resolved through the bundled font search.
+pub(crate) fn extend_fonts_default(
+    doc: &Document,
+    resource: &torcular_syntax::Dictionary,
+    fonts: &mut BTreeMap<Vec<u8>, Font>,
+) {
+    extend_fonts(
+        doc,
+        resource,
+        &crate::substitute::FontSearch::default(),
+        fonts,
+    );
+}
+
 /// Page fonts in the interpreter's shared form.  `Font` carries the full
 /// `/Widths`, `/ToUnicode` and encoding tables; copying one per `Tf` or `q`
 /// dominated text extraction on font-heavy documents, so the interpreter

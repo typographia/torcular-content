@@ -151,7 +151,7 @@ fn knockout_and_cmyk_page_groups_lower_with_group_flags() {
 }
 
 #[test]
-fn icc_cmyk_page_group_rejects_to_fallback() {
+fn icc_cmyk_page_group_carries_profile_metadata() {
     let mut document = Document::with_version("1.7");
     let pages_id = document.new_object_id();
     let profile_id = document.add_object(Stream::new(dictionary! { "N" => 4 }, vec![0u8; 16]));
@@ -180,14 +180,27 @@ fn icc_cmyk_page_group_rejects_to_fallback() {
         "Pages" => pages_id,
     });
     document.trailer.set("Root", catalog_id);
-    let error = pdf_page_content(
+    let content = pdf_page_content(
         &document,
         page_id,
         ContextRegisters::default(),
         VmMode::PostScript,
     )
-    .expect_err("ICC CMYK page group");
-    assert!(error.contains("ICCBased DeviceCMYK"), "{error}");
+    .expect("ICC CMYK page group");
+    let bytes = content.encode().expect("encode page content");
+    let decoded = PageContent::decode(&bytes).expect("decode page content");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore page content");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let begin = vm
+        .host_commands()
+        .iter()
+        .find(|command| command.opcode_name() == Some("begin_group"))
+        .expect("begin_group");
+    assert_eq!(begin.args[0], 17.0);
+    assert_eq!(begin.args[1], 1.0);
+    assert_eq!(begin.args[2], 0.0);
+    assert_eq!(begin.args[3], 0.0);
 }
 
 fn form_group_document(group: Dictionary, profile: Option<Vec<u8>>) -> (Document, ObjectId) {
@@ -284,12 +297,23 @@ fn form_group_knockout_and_cmyk_emit_flags_and_icc_rejects() {
         },
         Some(vec![0u8; 16]),
     );
-    let error = pdf_page_content(
+    let content = pdf_page_content(
         &document,
         page_id,
         ContextRegisters::default(),
         VmMode::PostScript,
     )
-    .expect_err("ICC CMYK form group");
-    assert!(error.contains("ICCBased DeviceCMYK"), "{error}");
+    .expect("ICC CMYK form group");
+    let bytes = content.encode().expect("encode form group");
+    let decoded = PageContent::decode(&bytes).expect("decode form group");
+    let mut vm = Vm::<()>::default();
+    decoded.restore_vm(&mut vm).expect("restore form group");
+    assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+    let begin = vm
+        .host_commands()
+        .iter()
+        .find(|command| command.opcode_name() == Some("begin_group"))
+        .expect("begin_group");
+    assert_eq!(begin.args[0], 17.0);
+    assert_eq!(begin.args[1], 1.0);
 }

@@ -264,6 +264,16 @@ pub(crate) fn generated_shape_appearance(
     }
 }
 
+pub(crate) fn generated_shape_appearance_from_page_fonts_default(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    fonts: &BTreeMap<Vec<u8>, Font>,
+) -> Option<(FormData, Rect)> {
+    let search = crate::substitute::FontSearch::default();
+    generated_shape_appearance_from_page_fonts(doc, annotation, rect, fonts, &search)
+}
+
 pub(crate) fn generated_shape_appearance_from_page_fonts(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,
@@ -4484,6 +4494,16 @@ pub(crate) fn stored_annotation_appearance(
 
 /// The reader's regenerated appearance for `/NeedAppearances true`: a simple
 /// single-line text field drawn from `/V` and the field/default `/DA`.
+pub(crate) fn generated_annotation_appearance_default(
+    doc: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    acroform: Option<&torcular_syntax::Dictionary>,
+) -> Option<(FormData, Rect)> {
+    let search = crate::substitute::FontSearch::default();
+    generated_annotation_appearance(doc, annotation, rect, acroform, &search)
+}
+
 pub(crate) fn generated_annotation_appearance(
     doc: &Document,
     annotation: &torcular_syntax::Dictionary,

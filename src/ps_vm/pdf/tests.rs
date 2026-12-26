@@ -68,6 +68,8 @@ fn ext_gstate_emits_line_and_dash_operators_and_keeps_alpha_parseable() {
             fill_alpha: Some(0.5),
             stroke_alpha: Some(0.25),
             blend_mode: Some(b"Multiply".to_vec()),
+            render_intent: None,
+            black_point: None,
             soft_mask_specified: false,
             soft_mask: None,
             unsupported_soft_mask: false,

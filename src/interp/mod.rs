@@ -530,6 +530,9 @@ pub(crate) fn ink_pass_supported(ops: &[DrawOp], group: Option<&Arc<IccProfile>>
         DrawOp::Shading { shading, .. } => {
             shading.ink_supported() && shading_ink_matches(shading.icc.as_ref(), group)
         }
+        // A soft mask is an alpha plane composited identically in both
+        // passes; only the masked marks need CMYK tints.
+        DrawOp::SoftMask { ops, .. } => ink_pass_supported(ops, group),
         // A tiling cell is content like any other: it was recorded under this
         // pass, so its CMYK marks already carry the pass's tint.  An RGB
         // colour, image or shading inside the cell still rejects the pass.

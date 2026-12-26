@@ -15,15 +15,9 @@ use torcular_display::{Bpc, ImageRasterizer, ShadingData, ShadingKind};
 use torcular_syntax::lopdf::{Dictionary, Object};
 use torcular_syntax::{Document, ObjectId};
 
-use super::annotations::{
-    annotation_bbox, annotation_has_generated_widget, annotation_hidden_by_oc,
-    annotation_need_appearances, annotation_needs_generated_appearance,
-    annotation_normal_appearance_stream, annotation_rect, annotation_stream_matrix, find_font_dict,
-    page_rotation, transform_annotation_bbox,
-};
 use super::{
-    CodespaceRange, FontMetrics, FontProgram, ImageFilter, ImageSpec, VmShading, VmShadingKind,
-    SHADING_RASTER_MAX_PIXELS,
+    CodespaceRange, FontMetrics, FontProgram, ImageFilter, ImageSpec, VmIccProfile, VmShading,
+    VmShadingKind, SHADING_RASTER_MAX_PIXELS,
 };
 
 mod annotations;
@@ -31,7 +25,9 @@ mod commands;
 mod fonts;
 mod geometry;
 mod group;
+mod gstate;
 mod image;
+mod profile;
 mod soft_mask;
 mod tiling;
 use crate::interp::{image_xobject_data, parse_default_color_spaces, DefaultColorSpaces};
@@ -40,12 +36,55 @@ use fonts::attach_font_metadata;
 pub(crate) use geometry::{bbox_from_stream, matrix_from_stream, stream_for};
 pub use group::PdfFormGroup;
 pub(crate) use group::{form_group, is_cmyk_icc_space, page_transparency_group};
+/// A parsed ExtGState dictionary.  Alpha/blend fields are retained for
+/// diagnostics even though the shared PS VM has no alpha/blend operator yet.
+#[derive(Clone, Debug, Default)]
+pub struct ExtGState {
+    pub line_width: Option<f32>,
+    pub line_cap: Option<f32>,
+    pub line_join: Option<f32>,
+    pub miter_limit: Option<f32>,
+    pub dash: Option<(Vec<f32>, f32)>,
+    pub overprint: Option<bool>,
+    pub fill_alpha: Option<f32>,
+    pub stroke_alpha: Option<f32>,
+    pub blend_mode: Option<Vec<u8>>,
+    /// `/RI`: the rendering intent for this state (ISO 32000-1 Table 58).
+    pub render_intent: Option<u8>,
+    /// `/UseBlackPointCompensation` or PDF 2.0 `/UseBlackPtComp`.  The outer
+    /// `None` keeps the current value; the inner `None` resets to the engine
+    /// default.
+    pub black_point: Option<Option<bool>>,
+    pub soft_mask_specified: bool,
+    pub soft_mask: Option<PdfSoftMaskSource>,
+    pub unsupported_soft_mask: bool,
+}
+
+impl ExtGState {
+    /// Returns true when the state has at least one field the VM can lower.
+    #[must_use]
+    pub fn has_lowerable_fields(&self) -> bool {
+        self.line_width.is_some()
+            || self.line_cap.is_some()
+            || self.line_join.is_some()
+            || self.miter_limit.is_some()
+            || self.dash.is_some()
+            || self.overprint.is_some()
+            || self.render_intent.is_some()
+            || self.black_point.is_some()
+    }
+}
+
+pub use gstate::parse_ext_gstate;
 use image::image_spec;
 pub(crate) use image::{
     decode_image_request, rasterized_image_spec, CcittParams, ImageDecodeRequest, ImageMaskSpec,
     MaskStencilSpec, SoftMaskSpec,
 };
 pub use image::{inline_image_spec, rasterizer_inline_image};
+pub(crate) use profile::{
+    profile_from_inline_space, profile_from_space, profile_from_space_with_map, PdfShadingInkMeta,
+};
 
 fn deref<'a>(document: &'a Document, object: &'a Object) -> &'a Object {
     document
@@ -649,104 +688,11 @@ pub struct PdfSoftMaskSource {
     pub transfer: Option<[u8; 256]>,
 }
 
-/// A parsed ExtGState dictionary.  Alpha/blend fields are retained for
-/// diagnostics even though the shared PS VM has no alpha/blend operator yet.
-#[derive(Clone, Debug, Default)]
-pub struct ExtGState {
-    pub line_width: Option<f32>,
-    pub line_cap: Option<f32>,
-    pub line_join: Option<f32>,
-    pub miter_limit: Option<f32>,
-    pub dash: Option<(Vec<f32>, f32)>,
-    pub overprint: Option<bool>,
-    pub fill_alpha: Option<f32>,
-    pub stroke_alpha: Option<f32>,
-    pub blend_mode: Option<Vec<u8>>,
-    pub soft_mask_specified: bool,
-    pub soft_mask: Option<PdfSoftMaskSource>,
-    pub unsupported_soft_mask: bool,
-}
-
-impl ExtGState {
-    /// Returns true when the state has at least one field the VM can lower.
-    #[must_use]
-    pub fn has_lowerable_fields(&self) -> bool {
-        self.line_width.is_some()
-            || self.line_cap.is_some()
-            || self.line_join.is_some()
-            || self.miter_limit.is_some()
-            || self.dash.is_some()
-            || self.overprint.is_some()
-    }
-}
-
-/// Parses an ExtGState object.
-pub fn parse_ext_gstate(document: &Document, object: &Object) -> ExtGState {
-    let mut state = ExtGState::default();
-    let Ok(dict) = deref(document, object).as_dict() else {
-        return state;
-    };
-    let float = |key: &[u8]| {
-        dict.get_deref(key, document)
-            .ok()
-            .and_then(|value| value.as_float().ok())
-    };
-    let boolean = |key: &[u8]| {
-        dict.get_deref(key, document)
-            .ok()
-            .and_then(|value| value.as_bool().ok())
-    };
-    state.line_width = float(b"LW");
-    state.line_cap = float(b"LC");
-    state.line_join = float(b"LJ");
-    state.miter_limit = float(b"ML");
-    state.fill_alpha = float(b"ca");
-    state.stroke_alpha = float(b"CA");
-    // OP covers stroking and op covers non-stroking; the VM has one overprint
-    // flag, so either being true wins.  A false OP must not mask a true op.
-    state.overprint = match (boolean(b"OP"), boolean(b"op")) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        _ => None,
-    };
-    state.soft_mask_specified = dict.get_opt(b"SMask").is_some();
-    state.unsupported_soft_mask = match dict.get_deref(b"SMask", document) {
-        Ok(Object::Name(name)) => name.as_slice() != b"None",
-        Ok(_) => true,
-        Err(_) => false,
-    };
-    if let Ok(value) = dict.get_deref(b"BM", document) {
-        match value {
-            Object::Name(name) => state.blend_mode = Some(name.as_slice().to_vec()),
-            Object::Array(items) => {
-                state.blend_mode = items.first().and_then(name_bytes);
-            }
-            _ => {}
-        }
-    }
-    if let Ok(value) = dict.get_deref(b"D", document) {
-        if let Ok(items) = value.as_array() {
-            if let Some(Object::Array(dashes)) = items.first() {
-                let values = dashes
-                    .iter()
-                    .filter_map(|item| number("D", item).ok())
-                    .map(|value| value.max(0.0))
-                    .collect();
-                let phase = items
-                    .get(1)
-                    .and_then(|item| number("D", item).ok())
-                    .unwrap_or(0.0);
-                state.dash = Some((values, phase));
-            }
-        }
-    }
-    state
-}
-
 #[derive(Clone, Debug)]
 pub struct PdfShadingDef {
     pub id: u32,
     pub shading: VmShading,
+    pub(crate) meta: Option<PdfShadingInkMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -896,6 +842,10 @@ pub struct ResourceMaps {
     pub type3_fonts: BTreeMap<u32, PdfType3Font>,
     /// Named colour spaces that resolve to an ICCBased four-component profile.
     pub cmyk_icc: BTreeSet<Vec<u8>>,
+    /// `/ICCBased` profiles keyed by named colour-space resource.
+    pub color_space_profiles: BTreeMap<Vec<u8>, VmIccProfile>,
+    /// `/ICCBased` profiles keyed by named image XObject resource.
+    pub image_profiles: BTreeMap<Vec<u8>, VmIccProfile>,
 }
 
 #[cold]
@@ -986,6 +936,12 @@ pub trait PdfResourceProvider {
     fn type3_font(&self, _font_id: u32) -> Option<&PdfType3Font> {
         None
     }
+    fn color_space_profile(&self, _name: &str) -> Option<VmIccProfile> {
+        None
+    }
+    fn image_profile(&self, _name: &str) -> Option<VmIccProfile> {
+        None
+    }
 }
 
 impl PdfResourceProvider for ResourceMaps {
@@ -1015,6 +971,12 @@ impl PdfResourceProvider for ResourceMaps {
     }
     fn type3_font(&self, font_id: u32) -> Option<&PdfType3Font> {
         self.type3_fonts.get(&font_id)
+    }
+    fn color_space_profile(&self, name: &str) -> Option<VmIccProfile> {
+        self.color_space_profiles.get(name.as_bytes()).cloned()
+    }
+    fn image_profile(&self, name: &str) -> Option<VmIccProfile> {
+        self.image_profiles.get(name.as_bytes()).cloned()
     }
 }
 
@@ -1111,13 +1073,15 @@ fn build_page_resources_core(
         if !font.type3 {
             continue;
         }
-        let font_dict = find_font_dict(document, &dicts, name);
+        let font_dict = fonts::find_font_dict(document, &dicts, name);
         let info = builder.type3_font_info(font, font_dict, 0);
         page_type3.insert(index as u32 + 1, info);
     }
     let built = builder.build_maps(&dicts, 0);
     maps.images = built.images;
+    maps.image_profiles = built.image_profiles;
     maps.color_spaces = built.color_spaces;
+    maps.color_space_profiles = built.color_space_profiles;
     maps.ext_gstates = built.ext_gstates;
     maps.shadings = built.shadings;
     maps.patterns = built.patterns;
@@ -1419,7 +1383,7 @@ struct Builder<'a, 'r> {
     next_shading_id: u32,
     next_pattern_id: u32,
     page_fonts: BTreeMap<Vec<u8>, (u32, FontMetrics)>,
-    page_legacy_fonts: crate::interp::appearance::PageFontMap,
+    page_legacy_fonts: BTreeMap<Vec<u8>, crate::Font>,
     fonts: Vec<(u32, FontMetrics)>,
     images: Vec<(u32, ImageSpec)>,
     visiting: Vec<ObjectId>,
@@ -1439,13 +1403,25 @@ impl<'a, 'r> Builder<'a, 'r> {
             if depth > 0 {
                 self.collect_fonts(dict, &mut maps.fonts, &mut maps.type3_fonts, depth);
             }
-            self.collect_color_spaces(dict, &mut maps.color_spaces, &mut maps.cmyk_icc);
+            self.collect_color_spaces(
+                dict,
+                &mut maps.color_spaces,
+                &mut maps.cmyk_icc,
+                &mut maps.color_space_profiles,
+            );
             self.collect_ext_gstates(dict, &mut maps.ext_gstates, depth);
-            self.collect_shadings(dict, &mut maps.shadings);
+            self.collect_shadings(dict, &mut maps.shadings, &maps.color_space_profiles);
         }
         for dict in dicts {
             let color_spaces = &maps.color_spaces;
-            self.collect_images(dict, &mut maps.images, color_spaces);
+            let color_space_profiles = &maps.color_space_profiles;
+            self.collect_images(
+                dict,
+                &mut maps.images,
+                &mut maps.image_profiles,
+                color_spaces,
+                color_space_profiles,
+            );
         }
         for dict in dicts {
             self.collect_forms(dict, &mut maps.forms, dicts, depth);
@@ -1476,12 +1452,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             .and_then(|object| object.as_dict().ok())
             .cloned();
         let mut resolved = BTreeMap::new();
-        crate::interp::extend_fonts(
-            doc,
-            dict,
-            &crate::substitute::FontSearch::default(),
-            &mut resolved,
-        );
+        fonts::extend_pdf_fonts(doc, dict, &mut resolved);
         for (name, font) in resolved {
             if out.contains_key(&name) {
                 continue;
@@ -1547,6 +1518,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         dict: &Dictionary,
         out: &mut BTreeMap<Vec<u8>, PdfColorSpace>,
         cmyk_icc: &mut BTreeSet<Vec<u8>>,
+        profiles: &mut BTreeMap<Vec<u8>, VmIccProfile>,
     ) {
         let Ok(spaces) = dict
             .get_deref(b"ColorSpace", self.document)
@@ -1559,8 +1531,12 @@ impl<'a, 'r> Builder<'a, 'r> {
                 continue;
             }
             if let Some(space) = resolve_color_space(self.document, value, 0) {
+                let profile = profile_from_space(self.document, value, 0);
                 if space.components() == 4 && is_cmyk_icc_space(self.document, value) {
                     cmyk_icc.insert(name.to_vec());
+                }
+                if let Some(profile) = profile {
+                    profiles.insert(name.to_vec(), profile);
                 }
                 out.insert(name.to_vec(), space);
             }
@@ -1592,6 +1568,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         &mut self,
         dict: &Dictionary,
         out: &mut BTreeMap<Vec<u8>, PdfShadingResource>,
+        profiles: &BTreeMap<Vec<u8>, VmIccProfile>,
     ) {
         let Ok(entries) = dict
             .get_deref(b"Shading", self.document)
@@ -1603,7 +1580,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             if out.contains_key(name.as_slice()) {
                 continue;
             }
-            out.insert(name.to_vec(), self.shading_resource(value));
+            out.insert(name.to_vec(), self.shading_resource(value, profiles));
         }
     }
 
@@ -1632,7 +1609,11 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
     }
 
-    fn shading_resource(&mut self, object: &Object) -> PdfShadingResource {
+    fn shading_resource(
+        &mut self,
+        object: &Object,
+        profiles: &BTreeMap<Vec<u8>, VmIccProfile>,
+    ) -> PdfShadingResource {
         let object = deref(self.document, object);
         let (dict, stream) = match object {
             Object::Dictionary(dict) => (dict, None),
@@ -1679,9 +1660,11 @@ impl<'a, 'r> Builder<'a, 'r> {
                 "pdf shading raster is invalid or too large".to_string(),
             );
         };
+        let meta = PdfShadingInkMeta::from_shading_data(self.document, dict, &data, profiles);
+        let meta = (!meta.is_empty()).then_some(meta);
         let id = self.next_shading_id;
         self.next_shading_id = self.next_shading_id.saturating_add(1);
-        PdfShadingResource::Supported(PdfShadingDef { id, shading })
+        PdfShadingResource::Supported(PdfShadingDef { id, shading, meta })
     }
 
     fn pattern_resource(
@@ -1721,12 +1704,13 @@ impl<'a, 'r> Builder<'a, 'r> {
                         "pdf shading pattern has no Shading".to_string(),
                     );
                 };
-                let shading = match self.shading_resource(shading_object) {
-                    PdfShadingResource::Supported(shading) => shading,
-                    PdfShadingResource::Unsupported(reason) => {
-                        return PdfPatternResource::Unsupported(reason)
-                    }
-                };
+                let shading =
+                    match self.shading_resource(shading_object, &base_maps.color_space_profiles) {
+                        PdfShadingResource::Supported(shading) => shading,
+                        PdfShadingResource::Unsupported(reason) => {
+                            return PdfPatternResource::Unsupported(reason)
+                        }
+                    };
                 let matrix = dict
                     .get_deref(b"Matrix", self.document)
                     .ok()
@@ -1745,7 +1729,9 @@ impl<'a, 'r> Builder<'a, 'r> {
         &mut self,
         dict: &Dictionary,
         out: &mut BTreeMap<Vec<u8>, u32>,
+        image_profiles: &mut BTreeMap<Vec<u8>, VmIccProfile>,
         color_spaces: &BTreeMap<Vec<u8>, PdfColorSpace>,
+        color_space_profiles: &BTreeMap<Vec<u8>, VmIccProfile>,
     ) {
         let Ok(xobjects) = dict
             .get_deref(b"XObject", self.document)
@@ -1777,6 +1763,19 @@ impl<'a, 'r> Builder<'a, 'r> {
                 self.next_image_id = self.next_image_id.saturating_add(1);
                 if let Some(object_id) = object_id {
                     self.seen_images.push((object_id, id));
+                }
+                if let Some(object) = stream
+                    .dict
+                    .get_opt(b"ColorSpace")
+                    .or_else(|| stream.dict.get_opt(b"CS"))
+                {
+                    if let Some(profile) =
+                        profile_from_space_with_map(self.document, object, color_space_profiles)
+                    {
+                        if profile.components == image.components {
+                            image_profiles.insert(name.to_vec(), profile);
+                        }
+                    }
                 }
                 out.insert(name.to_vec(), id);
                 self.images.push((id, image));

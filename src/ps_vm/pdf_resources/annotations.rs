@@ -14,7 +14,6 @@ use super::super::annotations::{
 };
 use super::*;
 use crate::interp::FormData;
-use crate::substitute::FontSearch;
 
 fn blend_mode_name(mode: torcular_display::BlendMode) -> Vec<u8> {
     use torcular_display::BlendMode as B;
@@ -224,6 +223,7 @@ fn appearance_from_generated(
                 gray: group.gray,
                 cmyk: group.cmyk,
                 cmyk_icc: group.icc.is_some(),
+                icc: None,
             }),
             raw_resources: None,
             error: None,
@@ -306,15 +306,15 @@ impl<'a, 'r> Builder<'a, 'r> {
                 rect
             };
             let acroform = annotation_acroform(document);
-            let search = FontSearch::default();
             if need_appearances && annotation_has_generated_widget(document, annotation) {
-                if let Some((form, bbox)) = crate::interp::generated_annotation_appearance(
-                    document,
-                    annotation,
-                    generated_rect,
-                    acroform.as_ref(),
-                    &search,
-                ) {
+                if let Some((form, bbox)) =
+                    crate::interp::generated_annotation_appearance_default(
+                        document,
+                        annotation,
+                        generated_rect,
+                        acroform.as_ref(),
+                    )
+                {
                     let resources =
                         generated_resources(&form, &mut self.next_font_id, &mut self.fonts)?;
                     out.push(appearance_from_generated(
@@ -330,22 +330,21 @@ impl<'a, 'r> Builder<'a, 'r> {
             }
             let Some(stream) = annotation_normal_appearance_stream(document, annotation) else {
                 if annotation_needs_generated_appearance(document, annotation) {
-                    let generated = crate::interp::generated_annotation_appearance(
-                        document,
-                        annotation,
-                        generated_rect,
-                        acroform.as_ref(),
-                        &search,
-                    )
-                    .or_else(|| {
-                        crate::interp::generated_shape_appearance_from_page_fonts(
+                    let generated =
+                        crate::interp::generated_annotation_appearance_default(
                             document,
                             annotation,
                             generated_rect,
-                            &self.page_legacy_fonts,
-                            &search,
+                            acroform.as_ref(),
                         )
-                    });
+                        .or_else(|| {
+                            crate::interp::generated_shape_appearance_from_page_fonts_default(
+                                document,
+                                annotation,
+                                generated_rect,
+                                &self.page_legacy_fonts,
+                            )
+                        });
                     let Some((form, bbox)) = generated else {
                         return Err("pdf annotation needs a generated appearance".to_string());
                     };

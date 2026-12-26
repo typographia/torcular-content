@@ -76,7 +76,7 @@ fn run_page(document: &Document, page_id: ObjectId) -> (PageContent, Vm<()>) {
     .expect("lower tiling pattern page");
     let bytes = content.encode().expect("encode tiling pattern page");
     assert_eq!(&bytes[..4], b"PSPC");
-    assert_eq!(bytes[4], 20);
+    assert_eq!(bytes[4], 21);
     let decoded = PageContent::decode(&bytes).expect("decode tiling pattern page");
     assert_eq!(decoded.patterns(), content.patterns());
     let mut vm = Vm::<()>::default();
@@ -535,6 +535,10 @@ fn pdf_tiling_pattern_roundtrips_psvc_psps_and_page_content() {
                     fill_alpha: 0.5,
                     stroke_alpha: 1.0,
                     blend_mode: 1.0,
+                    fill_profile: 0.0,
+                    stroke_profile: 0.0,
+                    render_intent: 0.0,
+                    black_point: 0.0,
                     text: [
                         1.0, 12.0, 0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
                     ],
@@ -569,7 +573,7 @@ fn pdf_tiling_pattern_roundtrips_psvc_psps_and_page_content() {
 
     let snapshot = vm.page_snapshot().expect("PSPS");
     assert_eq!(&snapshot.as_bytes()[..4], b"PSPS");
-    assert_eq!(snapshot.as_bytes()[4], 18);
+    assert_eq!(snapshot.as_bytes()[4], 19);
     let mut old_snapshot = snapshot.as_bytes().to_vec();
     old_snapshot[4] = 16;
     assert!(PageSnapshot::from_bytes(old_snapshot).is_err());
@@ -582,7 +586,7 @@ fn pdf_tiling_pattern_roundtrips_psvc_psps_and_page_content() {
     let content = PageContent::from_vm_minimal(&vm);
     let encoded = content.encode().expect("PSPC");
     assert_eq!(&encoded[..4], b"PSPC");
-    assert_eq!(encoded[4], 20);
+    assert_eq!(encoded[4], 21);
     let mut old_content = encoded.clone();
     old_content[4] = 18;
     assert!(PageContent::decode(&old_content).is_err());

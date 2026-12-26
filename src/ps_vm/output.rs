@@ -6,28 +6,133 @@
 use std::sync::Arc;
 
 use torcular_display::{
-    BlendMode, ClipPoint, ClipStroke, DisplayList, DrawOp, GlyphOutline, ImageColorSpace,
-    ImageData, ImageFilter as DisplayImageFilter, InkPass, PathSegment, ShadingData, ShadingKind,
-    StrokeCap, StrokeJoin, StrokeStyle,
+    BlendMode, Bpc, ClipPoint, ClipStroke, DisplayList, DrawOp, GlyphOutline, IccProfile, InkPass,
+    PathSegment, StrokeCap, StrokeJoin, StrokeStyle,
 };
 use torcular_layout::{LayoutPage, PageBox, Point, Rect};
 
 #[cfg(test)]
-use super::{VmPattern, VmSoftMask};
+use super::{
+    ImageAlphaKind, ImageFilter, ImageSpec, VmPattern, VmShading, VmShadingKind, VmSoftMask,
+};
 #[cfg(test)]
-use torcular_display::TilingPatternData;
+use torcular_display::{
+    ImageColorSpace, ImageData, ImageFilter as DisplayImageFilter, ShadingData, ShadingKind,
+    ShadingSource, TilingPatternData,
+};
 
 use super::pdf_resources::{cell_command_style, CellCommandStyle};
 use super::{
-    ContextRegister, FontMetrics, HostCommandOpcode, HostRegister, ImageAlphaKind, ImageFilter,
-    ImageSpec, PageContent, StepOutcome, Vm, VmShading, VmShadingKind, VmTileCommand, VmTileStyle,
+    black_point_from_code, ContextRegister, FontMetrics, HostCommandOpcode, HostRegister,
+    PageContent, StepOutcome, Vm, VmTileCommand, VmTileStyle,
 };
 use crate::{ContentInterpreter, DecodedText, GlyphInput, TextState};
 
+pub(super) const INK_FALLBACK: &str = "vm display list CMYK group ink passes are unsupported";
+
+#[derive(Clone)]
+pub(super) struct InkContext {
+    pub pass: InkPass,
+    pub group: Option<Arc<IccProfile>>,
+    pub intent: u8,
+    pub bpc: Option<bool>,
+}
+
+pub(super) fn host_render_intent(vm: &Vm<()>) -> u8 {
+    vm.read_host(HostRegister::RenderIntent)
+        .clamp(0.0, 3.0)
+        .trunc() as u8
+}
+
+pub(super) fn host_black_point(vm: &Vm<()>) -> Option<bool> {
+    black_point_from_code(vm.read_host(HostRegister::BlackPoint))
+}
+
+pub(super) fn style_policy(style: &VmTileStyle) -> (u8, Option<bool>) {
+    (
+        style.render_intent.clamp(0.0, 3.0).trunc() as u8,
+        black_point_from_code(style.black_point),
+    )
+}
+
+fn color_to_rgb(
+    vm: &Vm<()>,
+    space: i32,
+    components: [f32; 4],
+    profile_id: u32,
+    intent: u8,
+    bpc: Option<bool>,
+) -> [f32; 3] {
+    if profile_id != 0 {
+        if let Some(profile) = vm.metadata().profile(profile_id) {
+            let slice: &[f32] = match space {
+                1 => &components[..1],
+                3 => &components[..3],
+                _ => &components[..4],
+            };
+            if let Some(rgba) = profile.convert_components(slice, intent, Bpc::from(bpc)) {
+                return [rgba[0], rgba[1], rgba[2]];
+            }
+        }
+    }
+    match space {
+        4 => {
+            let rgb = torcular_display::cmyk::to_rgb_f32(
+                components[0],
+                components[1],
+                components[2],
+                components[3],
+            );
+            [
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+            ]
+        }
+        1 => {
+            let gray = components[0];
+            [gray, gray, gray]
+        }
+        _ => [components[0], components[1], components[2]],
+    }
+}
+
+pub(super) fn style_color(vm: &Vm<()>, style: &VmTileStyle, fill: bool) -> [f32; 4] {
+    let alpha = if fill {
+        if style.fill_alpha > 0.0 {
+            style.fill_alpha.min(1.0)
+        } else {
+            1.0
+        }
+    } else if style.stroke_alpha > 0.0 {
+        style.stroke_alpha.min(1.0)
+    } else {
+        1.0
+    };
+    let entry = if fill { &style.fill } else { &style.stroke };
+    let space = entry[3] as i32;
+    let components = if space == 4 {
+        [entry[4], entry[5], entry[6], entry[7]]
+    } else {
+        [entry[0], entry[1], entry[2], 0.0]
+    };
+    let profile_id = if fill {
+        style.fill_profile
+    } else {
+        style.stroke_profile
+    }
+    .max(0.0)
+    .trunc() as u32;
+    let (intent, bpc) = style_policy(style);
+    let rgb = color_to_rgb(vm, space, components, profile_id, intent, bpc);
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
+
 mod text;
 use text::{
-    convert_cell_commands, push_mark_op, soft_mask_op, tiling_pattern_mark, tiling_pattern_op,
-    TextGlyphContext, TextOutput, TextSink,
+    convert_cell_commands, push_mark_op, selected_shading_mark, selected_shading_op,
+    shading_selection, show_image_op, show_shading_op, soft_mask_op, tiling_pattern_mark,
+    tiling_pattern_op, ShadingSelection, TextGlyphContext, TextOutput, TextSink,
 };
 
 fn context_matrix(vm: &Vm<()>) -> crate::Matrix {
@@ -295,47 +400,62 @@ fn paint_color(vm: &Vm<()>, fill: bool) -> [f32; 4] {
     } else {
         HostRegister::StrokeColorSpace
     }) as i32;
-    let (red, green, blue) = if space == 4 {
+    let components = if space == 4 {
         let host = |register: HostRegister| vm.read_host(register).clamp(0.0, 1.0);
-        let cyan = host(if fill {
-            HostRegister::FillCyan
-        } else {
-            HostRegister::StrokeCyan
-        });
-        let magenta = host(if fill {
-            HostRegister::FillMagenta
-        } else {
-            HostRegister::StrokeMagenta
-        });
-        let yellow = host(if fill {
-            HostRegister::FillYellow
-        } else {
-            HostRegister::StrokeYellow
-        });
-        let black = host(if fill {
-            HostRegister::FillBlack
-        } else {
-            HostRegister::StrokeBlack
-        });
-        (
-            1.0 - (cyan + black).min(1.0),
-            1.0 - (magenta + black).min(1.0),
-            1.0 - (yellow + black).min(1.0),
-        )
+        [
+            host(if fill {
+                HostRegister::FillCyan
+            } else {
+                HostRegister::StrokeCyan
+            }),
+            host(if fill {
+                HostRegister::FillMagenta
+            } else {
+                HostRegister::StrokeMagenta
+            }),
+            host(if fill {
+                HostRegister::FillYellow
+            } else {
+                HostRegister::StrokeYellow
+            }),
+            host(if fill {
+                HostRegister::FillBlack
+            } else {
+                HostRegister::StrokeBlack
+            }),
+        ]
     } else if fill {
-        (
+        [
             channel(ContextRegister::FillRed),
             channel(ContextRegister::FillGreen),
             channel(ContextRegister::FillBlue),
-        )
+            0.0,
+        ]
     } else {
-        (
+        [
             channel(ContextRegister::StrokeRed),
             channel(ContextRegister::StrokeGreen),
             channel(ContextRegister::StrokeBlue),
-        )
+            0.0,
+        ]
     };
-    [red, green, blue, alpha]
+    let profile_id = vm
+        .read_host(if fill {
+            HostRegister::FillProfile
+        } else {
+            HostRegister::StrokeProfile
+        })
+        .max(0.0)
+        .trunc() as u32;
+    let rgb = color_to_rgb(
+        vm,
+        space,
+        components,
+        profile_id,
+        host_render_intent(vm),
+        host_black_point(vm),
+    );
+    [rgb[0], rgb[1], rgb[2], alpha]
 }
 
 fn blend_mode(vm: &Vm<()>) -> BlendMode {
@@ -724,343 +844,6 @@ fn begin_group_frame(
     })
 }
 
-fn image_data_from_spec(spec: &ImageSpec) -> Result<ImageData, String> {
-    let color_space = match spec.components {
-        1 => ImageColorSpace::Gray,
-        3 => ImageColorSpace::Rgb,
-        4 => ImageColorSpace::Cmyk,
-        _ => {
-            return Err(format!(
-                "vm display list image has {} components",
-                spec.components
-            ))
-        }
-    };
-    let filter = match spec.filter {
-        ImageFilter::Raw => DisplayImageFilter::Raw,
-        ImageFilter::Dct => DisplayImageFilter::Dct,
-        ImageFilter::Jpx => DisplayImageFilter::Jpx,
-        ImageFilter::Ccitt => DisplayImageFilter::Ccitt {
-            k: 0,
-            columns: 0,
-            black_is_1: false,
-        },
-        ImageFilter::Jbig2 => DisplayImageFilter::Jbig2 { globals: None },
-        ImageFilter::Mask => {
-            return Err("vm display list image mask metadata is not lowered".to_string())
-        }
-    };
-    let mut smask = None;
-    let mut mask_ranges = None;
-    let mut matte = None;
-    if let Some(alpha) = &spec.alpha {
-        if let Some(values) = alpha.matte {
-            matte = Some(Arc::new(values.to_vec()));
-        }
-        match &alpha.kind {
-            ImageAlphaKind::Coverage {
-                width,
-                height,
-                data,
-            } => {
-                smask = Some(Arc::new(ImageData {
-                    lab: false,
-                    width: *width,
-                    height: *height,
-                    bits_per_component: 8,
-                    color_space: ImageColorSpace::Gray,
-                    filter: DisplayImageFilter::Raw,
-                    data: Arc::new(data.clone()),
-                    palette: None,
-                    cmyk_palette: None,
-                    cmyk_palette_icc: None,
-                    palette_icc: None,
-                    palette_src: None,
-                    mask_ranges: None,
-                    decode: None,
-                    image_mask: false,
-                    smask: None,
-                    mask_image: None,
-                    matte: None,
-                    icc: None,
-                    interpolate: false,
-                }));
-            }
-            ImageAlphaKind::Ranges { ranges, .. } => {
-                mask_ranges = Some(Arc::new(ranges.clone()));
-            }
-        }
-    }
-    Ok(ImageData {
-        lab: false,
-        width: spec.width,
-        height: spec.height,
-        bits_per_component: 8,
-        color_space,
-        filter,
-        data: Arc::new(spec.data.clone()),
-        palette: None,
-        cmyk_palette: None,
-        cmyk_palette_icc: None,
-        palette_icc: None,
-        palette_src: None,
-        mask_ranges,
-        decode: None,
-        image_mask: false,
-        smask,
-        mask_image: None,
-        matte,
-        icc: None,
-        interpolate: false,
-    })
-}
-
-fn image_bbox(matrix: [f32; 6]) -> Rect {
-    let m = crate::Matrix::new(
-        f64::from(matrix[0]),
-        f64::from(matrix[1]),
-        f64::from(matrix[2]),
-        f64::from(matrix[3]),
-        f64::from(matrix[4]),
-        f64::from(matrix[5]),
-    );
-    let corners = [
-        m.apply_xy(0.0, 0.0),
-        m.apply_xy(1.0, 0.0),
-        m.apply_xy(1.0, 1.0),
-        m.apply_xy(0.0, 1.0),
-    ];
-    let mut left = i64::MAX;
-    let mut bottom = i64::MAX;
-    let mut right = i64::MIN;
-    let mut top = i64::MIN;
-    for (x, y) in corners {
-        let x = crate::to_micro(x);
-        let y = crate::to_micro(y);
-        left = left.min(x);
-        right = right.max(x);
-        bottom = bottom.min(y);
-        top = top.max(y);
-    }
-    Rect::new(left, bottom, right, top)
-}
-
-fn rect_from_points(points: [f32; 4]) -> Rect {
-    Rect::new(
-        crate::to_micro(f64::from(points[0])),
-        crate::to_micro(f64::from(points[1])),
-        crate::to_micro(f64::from(points[2])),
-        crate::to_micro(f64::from(points[3])),
-    )
-}
-
-fn transform_bbox(matrix: crate::Matrix, points: [f32; 4]) -> Rect {
-    let corners = [
-        matrix.apply_xy(f64::from(points[0]), f64::from(points[1])),
-        matrix.apply_xy(f64::from(points[2]), f64::from(points[1])),
-        matrix.apply_xy(f64::from(points[2]), f64::from(points[3])),
-        matrix.apply_xy(f64::from(points[0]), f64::from(points[3])),
-    ];
-    let mut left = i64::MAX;
-    let mut bottom = i64::MAX;
-    let mut right = i64::MIN;
-    let mut top = i64::MIN;
-    for (x, y) in corners {
-        let x = crate::to_micro(x);
-        let y = crate::to_micro(y);
-        left = left.min(x);
-        right = right.max(x);
-        bottom = bottom.min(y);
-        top = top.max(y);
-    }
-    Rect::new(left, bottom, right, top)
-}
-
-fn shading_from_vm(shading: &VmShading, command: crate::Matrix) -> Result<ShadingData, String> {
-    let spec_matrix = crate::Matrix::new(
-        f64::from(shading.matrix[0]),
-        f64::from(shading.matrix[1]),
-        f64::from(shading.matrix[2]),
-        f64::from(shading.matrix[3]),
-        f64::from(shading.matrix[4]),
-        f64::from(shading.matrix[5]),
-    );
-    let full = command.then(spec_matrix);
-    let scale = ((full.a.hypot(full.b) + full.c.hypot(full.d)) / 2.0) as f32;
-    let (kind, bbox) = match &shading.kind {
-        VmShadingKind::Axial { start, end } => {
-            let (sx, sy) = full.apply_xy(f64::from(start[0]), f64::from(start[1]));
-            let (ex, ey) = full.apply_xy(f64::from(end[0]), f64::from(end[1]));
-            (
-                ShadingKind::Axial {
-                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
-                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
-                },
-                PageBox::default().crop,
-            )
-        }
-        VmShadingKind::Radial {
-            start,
-            start_radius,
-            end,
-            end_radius,
-        } => {
-            let (sx, sy) = full.apply_xy(f64::from(start[0]), f64::from(start[1]));
-            let (ex, ey) = full.apply_xy(f64::from(end[0]), f64::from(end[1]));
-            (
-                ShadingKind::Radial {
-                    start: [(sx * 1_000_000.0) as f32, (sy * 1_000_000.0) as f32],
-                    start_radius: *start_radius * scale * 1_000_000.0,
-                    end: [(ex * 1_000_000.0) as f32, (ey * 1_000_000.0) as f32],
-                    end_radius: *end_radius * scale * 1_000_000.0,
-                },
-                PageBox::default().crop,
-            )
-        }
-        VmShadingKind::Raster {
-            width,
-            height,
-            bottom_up,
-            bounds,
-            pixels,
-        } => {
-            let bounds = transform_bbox(full, *bounds);
-            let clip = shading.bbox.map(|bbox| transform_bbox(full, bbox));
-            (
-                ShadingKind::Sampled {
-                    bounds,
-                    clip,
-                    background: shading.background,
-                    width: *width,
-                    height: *height,
-                    bottom_up: *bottom_up,
-                    pixels: Arc::new(pixels.to_vec()),
-                },
-                bounds,
-            )
-        }
-    };
-    Ok(ShadingData {
-        kind,
-        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-        stops: shading.stops.clone(),
-        extend: shading.extend,
-        background: shading.background,
-        bbox: shading.bbox.map(rect_from_points),
-        cmyk_stops: None,
-        cmyk_background: None,
-        cmyk_pixels: None,
-        icc: None,
-        source: None,
-    })
-}
-
-#[derive(Clone, Copy)]
-struct ShadingSelection {
-    id: u32,
-    matrix: crate::Matrix,
-}
-
-pub(super) fn shading_selection(args: &[f32; 8]) -> ShadingSelection {
-    ShadingSelection {
-        id: args[0].max(0.0).trunc() as u32,
-        matrix: crate::Matrix::new(
-            f64::from(args[1]),
-            f64::from(args[2]),
-            f64::from(args[3]),
-            f64::from(args[4]),
-            f64::from(args[5]),
-            f64::from(args[6]),
-        ),
-    }
-}
-
-impl ShadingSelection {
-    pub(super) fn translated(self, base: Option<crate::Matrix>) -> Self {
-        match base {
-            Some(base) => Self {
-                id: self.id,
-                matrix: self.matrix.then(base),
-            },
-            None => self,
-        }
-    }
-}
-
-pub(super) fn shading_mark_op(
-    vm: &Vm<()>,
-    selection: ShadingSelection,
-    bbox: Rect,
-    alpha: f32,
-    blend: BlendMode,
-) -> Result<DrawOp, String> {
-    let shading = vm
-        .shading_spec(selection.id)
-        .ok_or_else(|| format!("vm display list shading {} is not registered", selection.id))?;
-    let data = shading_from_vm(shading, selection.matrix)?;
-    let shading_bbox = match &data.kind {
-        ShadingKind::Sampled { bounds, .. } => *bounds,
-        _ => bbox,
-    };
-    Ok(DrawOp::Shading {
-        bbox: shading_bbox,
-        shading: Arc::new(data),
-        alpha,
-        flip_y: selection.matrix.d < 0.0,
-        blend,
-    })
-}
-
-pub(super) fn shading_clip_op(
-    vm: &Vm<()>,
-    selection: ShadingSelection,
-    bbox: Rect,
-    even_odd: bool,
-    segments: Vec<PathSegment>,
-    alpha: f32,
-    blend: BlendMode,
-) -> Result<DrawOp, String> {
-    let shading_op = shading_mark_op(vm, selection, bbox, alpha, blend)?;
-    let segments = crate::interp::simplify_clip_segments(segments, bbox, even_odd);
-    Ok(DrawOp::Clip {
-        bbox,
-        segments: segments.into(),
-        even_odd,
-        stroke: None,
-        ops: vec![shading_op],
-    })
-}
-
-fn selected_shading_mark(
-    vm: &Vm<()>,
-    selection: ShadingSelection,
-    bbox: Rect,
-    fill: bool,
-) -> Result<DrawOp, String> {
-    let alpha = paint_color(vm, fill)[3];
-    shading_mark_op(vm, selection, bbox, alpha, blend_mode(vm))
-}
-
-fn selected_shading_op(
-    vm: &Vm<()>,
-    selection: ShadingSelection,
-    bbox: Rect,
-    even_odd: bool,
-    segments: Vec<PathSegment>,
-    fill: bool,
-) -> Result<DrawOp, String> {
-    let alpha = paint_color(vm, fill)[3];
-    shading_clip_op(
-        vm,
-        selection,
-        bbox,
-        even_odd,
-        segments,
-        alpha,
-        blend_mode(vm),
-    )
-}
-
 #[derive(Clone, Copy)]
 struct PatternSelection {
     id: u32,
@@ -1137,78 +920,12 @@ fn stroke_pattern_clip(
     )
 }
 
-fn show_shading_mark(
-    vm: &Vm<()>,
-    id: u32,
-    command: crate::Matrix,
-    alpha: f32,
-    blend: BlendMode,
-) -> Result<DrawOp, String> {
-    let shading = vm
-        .shading_spec(id)
-        .ok_or_else(|| format!("vm display list shading {id} is not registered"))?;
-    let data = shading_from_vm(shading, command)?;
-    let bbox = match &data.kind {
-        ShadingKind::Sampled { bounds, .. } => *bounds,
-        _ => PageBox::default().crop,
-    };
-    Ok(DrawOp::Shading {
-        bbox,
-        shading: Arc::new(data),
-        alpha,
-        flip_y: command.d < 0.0,
-        blend,
-    })
-}
-
-pub(super) fn show_shading_op_at(
-    vm: &Vm<()>,
-    id: u32,
-    command: crate::Matrix,
-    alpha: f32,
-    blend: BlendMode,
-) -> Result<DrawOp, String> {
-    show_shading_mark(vm, id, command, alpha, blend)
-}
-
-fn show_shading_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
-    let id = args[0].max(0.0).trunc() as u32;
-    let command = crate::Matrix::new(
-        f64::from(args[1]),
-        f64::from(args[2]),
-        f64::from(args[3]),
-        f64::from(args[4]),
-        f64::from(args[5]),
-        f64::from(args[6]),
-    );
-    show_shading_mark(vm, id, command, paint_color(vm, true)[3], blend_mode(vm))
-}
-
-fn show_image_op(vm: &Vm<()>, args: &[f32; 8]) -> Result<DrawOp, String> {
-    let image_id = args[0].max(0.0).trunc() as u32;
-    let spec = vm
-        .image_spec(image_id)
-        .ok_or_else(|| format!("vm display list image {image_id} is not registered"))?;
-    let image = Arc::new(image_data_from_spec(spec)?);
-    let matrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
-    let bbox = image_bbox(matrix);
-    let fill = paint_color(vm, true);
-    let tint = image.image_mask.then_some(fill);
-    Ok(DrawOp::Image {
-        bbox,
-        image,
-        matrix,
-        tint,
-        ink: None,
-        intent: 0,
-        bpc: None,
-        alpha: fill[3],
-        blend: blend_mode(vm),
-    })
-}
-
 struct CmykRecording {
     depth: u32,
+    flags: u32,
+    profile_id: u32,
+    intent: u8,
+    bpc: Option<bool>,
     alpha: f32,
     blend: BlendMode,
     previous_mask: Option<u32>,
@@ -1266,28 +983,62 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     HostCommandOpcode::BeginGroup => record.depth = record.depth.saturating_add(1),
                     HostCommandOpcode::EndGroup if record.depth == 0 => {
                         let record = cmyk_record.take().expect("record checked above");
-                        let cmy = convert_cell_commands(
-                            &record.commands,
-                            &vm,
-                            None,
-                            false,
-                            Some(InkPass::Cmy),
-                        )?;
-                        let k = convert_cell_commands(
-                            &record.commands,
-                            &vm,
-                            None,
-                            false,
-                            Some(InkPass::K),
-                        )?;
-                        let mut op = DrawOp::CmykGroup {
-                            alpha: record.alpha,
-                            blend: record.blend,
-                            cmy: cmy.ops,
-                            k: k.ops,
-                            icc: None,
-                            intent: 0,
-                            bpc: None,
+                        let group = vm.metadata().profile(record.profile_id);
+                        let passes = (|| -> Result<(Vec<DrawOp>, Vec<DrawOp>), String> {
+                            let cmy = convert_cell_commands(
+                                &record.commands,
+                                &vm,
+                                None,
+                                false,
+                                Some(InkContext {
+                                    pass: InkPass::Cmy,
+                                    group: group.clone(),
+                                    intent: record.intent,
+                                    bpc: record.bpc,
+                                }),
+                            )?;
+                            let k = convert_cell_commands(
+                                &record.commands,
+                                &vm,
+                                None,
+                                false,
+                                Some(InkContext {
+                                    pass: InkPass::K,
+                                    group: group.clone(),
+                                    intent: record.intent,
+                                    bpc: record.bpc,
+                                }),
+                            )?;
+                            Ok((cmy.ops, k.ops))
+                        })();
+                        let mut op = match passes {
+                            Ok((cmy, k)) => DrawOp::CmykGroup {
+                                alpha: record.alpha,
+                                blend: record.blend,
+                                cmy,
+                                k,
+                                icc: group,
+                                intent: record.intent,
+                                bpc: record.bpc,
+                            },
+                            Err(error) if error == INK_FALLBACK => {
+                                let normal = convert_cell_commands(
+                                    &record.commands,
+                                    &vm,
+                                    None,
+                                    false,
+                                    None,
+                                )?;
+                                DrawOp::Group {
+                                    alpha: record.alpha,
+                                    blend: record.blend,
+                                    isolated: record.flags & 1 != 0,
+                                    knockout: record.flags & 8 != 0,
+                                    gray: record.flags & 1 != 0 && record.flags & 2 != 0,
+                                    ops: normal.ops,
+                                }
+                            }
+                            Err(error) => return Err(error),
                         };
                         if let Some(mask_id) = record.previous_mask {
                             let mask = vm
@@ -1571,6 +1322,10 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                     if flags & 16 != 0 {
                         cmyk_record = Some(CmykRecording {
                             depth: 0,
+                            flags,
+                            profile_id: args[1].max(0.0).trunc() as u32,
+                            intent: args[2].clamp(0.0, 3.0).trunc() as u8,
+                            bpc: black_point_from_code(args[3]),
                             alpha: paint_color(&vm, true)[3],
                             blend: blend_mode(&vm),
                             previous_mask,
@@ -1683,6 +1438,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         &mut list,
                         active_soft_mask,
                         &mut soft_mask_cache,
+                        convert_cell_commands,
                     );
                     text.emit_glyph(&vm, &mut sink, context, font_id, code, linear, paint)?;
                 }
@@ -1717,6 +1473,7 @@ pub fn display_list_from_page_content(content: &PageContent) -> Result<DisplayLi
                         &mut list,
                         active_soft_mask,
                         &mut soft_mask_cache,
+                        convert_cell_commands,
                     );
                     text.emit_glyph(&vm, &mut sink, context, font_id, code, (a, b, c, d), (e, f))?;
                 }
@@ -1896,22 +1653,63 @@ impl TextPaintSelections {
 }
 
 fn cell_paint_color(
+    vm: &Vm<()>,
     style: &VmTileStyle,
     fill: bool,
-    ink: Option<InkPass>,
+    ink: Option<&InkContext>,
 ) -> Result<[f32; 4], String> {
-    let base = tile_paint_color(style, fill);
-    let Some(pass) = ink else {
+    let base = style_color(vm, style, fill);
+    let Some(ink) = ink else {
         return Ok(base);
     };
     let entry = if fill { &style.fill } else { &style.stroke };
     if entry[3].round() as i32 != 4 {
-        return Err(format!(
-            "vm display list CMYK transparency group {} colour is not DeviceCMYK",
-            if fill { "fill" } else { "stroke" }
-        ));
+        return Err(INK_FALLBACK.to_string());
     }
-    let mut color = crate::interp::ink_pass_color(pass, &[entry[4], entry[5], entry[6], entry[7]]);
+    let components = [entry[4], entry[5], entry[6], entry[7]];
+    let profile_id = if fill {
+        style.fill_profile
+    } else {
+        style.stroke_profile
+    }
+    .max(0.0)
+    .trunc() as u32;
+    let source = if profile_id != 0 {
+        vm.metadata().profile(profile_id)
+    } else {
+        None
+    };
+    let mapped = if let (Some(IccProfile::Cmyk(dest)), Some(IccProfile::Cmyk(source))) =
+        (ink.group.as_deref(), source.as_deref())
+    {
+        if source == dest {
+            components
+        } else {
+            let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mapped = torcular_display::cmyk_icc::CmykIccTransform::link_with_policy(
+                source,
+                dest,
+                [
+                    byte(components[0]),
+                    byte(components[1]),
+                    byte(components[2]),
+                    byte(components[3]),
+                ],
+                ink.intent,
+                Bpc::from(ink.bpc),
+            )
+            .ok_or_else(|| INK_FALLBACK.to_string())?;
+            [
+                f32::from(mapped[0]) / 255.0,
+                f32::from(mapped[1]) / 255.0,
+                f32::from(mapped[2]) / 255.0,
+                f32::from(mapped[3]) / 255.0,
+            ]
+        }
+    } else {
+        components
+    };
+    let mut color = crate::interp::ink_pass_color(ink.pass, &mapped);
     color[3] = base[3];
     Ok(color)
 }

@@ -171,6 +171,12 @@ pub enum OpCode {
     ShowShading,
     /// Ends a PDF text object; emits the numeric host `EndText` event.
     EndText,
+    // Colour-space/group profile and rendering-intent state (numeric register slots).
+    SetFillProfile,
+    SetStrokeProfile,
+    SetRenderIntent,
+    SetBlackPoint,
+    BeginGroupMeta,
 }
 
 impl OpCode {
@@ -324,6 +330,11 @@ impl OpCode {
             "setstrokeshading" => Self::SetStrokeShading,
             "showshading" => Self::ShowShading,
             "endtext" => Self::EndText,
+            "setfillprofile" => Self::SetFillProfile,
+            "setstrokeprofile" => Self::SetStrokeProfile,
+            "setrenderintent" => Self::SetRenderIntent,
+            "setblackpoint" => Self::SetBlackPoint,
+            "begingroupmeta" => Self::BeginGroupMeta,
             _ => return None,
         })
     }
@@ -478,6 +489,11 @@ impl OpCode {
             Self::SetStrokeShading => "setstrokeshading",
             Self::ShowShading => "showshading",
             Self::EndText => "endtext",
+            Self::SetFillProfile => "setfillprofile",
+            Self::SetStrokeProfile => "setstrokeprofile",
+            Self::SetRenderIntent => "setrenderintent",
+            Self::SetBlackPoint => "setblackpoint",
+            Self::BeginGroupMeta => "begingroupmeta",
         }
     }
 
@@ -631,6 +647,11 @@ impl OpCode {
             145 => Self::SetStrokeShading,
             146 => Self::ShowShading,
             147 => Self::EndText,
+            148 => Self::SetFillProfile,
+            149 => Self::SetStrokeProfile,
+            150 => Self::SetRenderIntent,
+            151 => Self::SetBlackPoint,
+            152 => Self::BeginGroupMeta,
             _ => return None,
         })
     }
@@ -1491,7 +1512,8 @@ mod tests {
         assert_eq!(OpCode::from_u8(136), Some(OpCode::FillStroke));
         assert_eq!(OpCode::from_u8(146), Some(OpCode::ShowShading));
         assert_eq!(OpCode::from_u8(147), Some(OpCode::EndText));
-        assert_eq!(OpCode::from_u8(148), None);
+        assert_eq!(OpCode::from_u8(152), Some(OpCode::BeginGroupMeta));
+        assert_eq!(OpCode::from_u8(153), None);
         let encoded = program.encode().expect("encode");
         let decoded = PsProgram::decode(&encoded).expect("decode");
         assert_eq!(decoded, program);

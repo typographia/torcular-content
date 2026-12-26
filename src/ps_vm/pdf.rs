@@ -18,6 +18,8 @@ pub(crate) use api::{
     lower_full, lower_full_with_ctm, lower_full_with_ctm_and_annotations, lower_with_fonts,
     lower_with_provider, LowerOutput,
 };
+mod ops;
+use ops::*;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -31,90 +33,21 @@ use torcular_syntax::{Document, ObjectId};
 use super::pdf_resources::build_page_resources;
 use super::pdf_resources::{
     build_page_resources_with_annotations, cell_command_style, inline_image_spec,
-    merged_page_resources, page_transparency_group, rasterizer_inline_image,
-    resolve_inline_color_space, CellCommandStyle, ExtGState, PdfAnnotationAppearance,
-    PdfColorSpace, PdfForm, PdfFormGroup, PdfPatternResource, PdfResourceProvider,
-    PdfShadingResource, PdfSoftMaskSource, PdfTilingPattern, PdfType3Font, ResourceMaps,
-    MAX_FORM_FRAME_DEPTH,
+    merged_page_resources, page_transparency_group, profile_from_inline_space,
+    rasterizer_inline_image, resolve_inline_color_space, CellCommandStyle, ExtGState,
+    PdfAnnotationAppearance, PdfColorSpace, PdfForm, PdfFormGroup, PdfPatternResource,
+    PdfResourceProvider, PdfShadingInkMeta, PdfShadingResource, PdfSoftMaskSource,
+    PdfTilingPattern, PdfType3Font, ResourceMaps, MAX_FORM_FRAME_DEPTH,
 };
 use crate::ps_ir::PsProgram;
 use crate::ps_vm::{
-    blend_mode_code, compile_program, parse_ps_program, ContextRegisters, FontMetrics,
-    HostCommandOpcode, ImageSpec, PageContent, StepOutcome, Vm, VmMode, VmPattern, VmShading,
-    VmSoftMask, VmTileCommand, VmTileStyle, TILE_PATTERN_MAX_COMMANDS,
+    black_point_code, blend_mode_code, compile_program, parse_ps_program, ContextRegisters,
+    FontMetrics, HostCommandOpcode, ImageSpec, PageContent, StepOutcome, Vm, VmIccProfile,
+    VmImageMetadata, VmMode, VmPageMetadata, VmPattern, VmShading, VmShadingMetadata,
+    VmShadingSource, VmSoftMask, VmTileCommand, VmTileStyle, TILE_PATTERN_MAX_COMMANDS,
 };
 use crate::Matrix;
 use torcular_display::ImageRasterizer;
-
-fn operand_number(operator: &str, operand: &Object) -> Result<f32, String> {
-    match operand {
-        Object::Integer(value) => Ok(*value as f32),
-        Object::Real(value) => Ok(*value),
-        other => Err(format!(
-            "pdf operator {operator:?} expects numbers, got {other:?}"
-        )),
-    }
-}
-
-fn numbers(operator: &str, operands: &[Object]) -> Result<Vec<f32>, String> {
-    operands
-        .iter()
-        .map(|operand| operand_number(operator, operand))
-        .collect()
-}
-
-fn exact(operator: &str, operands: &[Object], count: usize) -> Result<Vec<f32>, String> {
-    if operands.len() != count {
-        return Err(format!(
-            "pdf operator {operator:?} expects {count} operands, got {}",
-            operands.len()
-        ));
-    }
-    numbers(operator, operands)
-}
-
-fn write_numbers(out: &mut String, values: &[f32]) {
-    for value in values {
-        let _ = write!(out, "{value} ");
-    }
-}
-
-fn operand_string(operator: &str, operand: &Object) -> Result<Vec<u8>, String> {
-    match operand {
-        Object::String(value, _) => Ok(value.as_slice().to_vec()),
-        other => Err(format!(
-            "pdf operator {operator:?} expects a string, got {other:?}"
-        )),
-    }
-}
-
-fn operand_name(operator: &str, operand: &Object) -> Result<String, String> {
-    match operand {
-        Object::Name(name) => std::str::from_utf8(name)
-            .map(str::to_string)
-            .map_err(|_| format!("pdf operator {operator:?} has a non-UTF-8 name")),
-        other => Err(format!(
-            "pdf operator {operator:?} expects a name, got {other:?}"
-        )),
-    }
-}
-
-fn ps_string(bytes: &[u8], out: &mut String) {
-    out.push('(');
-    for byte in bytes {
-        match *byte {
-            b'(' | b')' | b'\\' => {
-                out.push('\\');
-                out.push(char::from(*byte));
-            }
-            0x20..=0x7e => out.push(char::from(*byte)),
-            other => {
-                let _ = write!(out, "\\{other:03o}");
-            }
-        }
-    }
-    out.push(')');
-}
 
 #[derive(Clone)]
 struct TextState {
@@ -532,6 +465,10 @@ where
 struct GStateEntry {
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
+    fill_profile: u32,
+    stroke_profile: u32,
+    render_intent: u8,
+    black_point: Option<bool>,
     ctm: Matrix,
     stream_ctm: Matrix,
     text: TextState,
@@ -543,6 +480,11 @@ struct LowerState {
     text: TextState,
     fill_space: PdfColorSpace,
     stroke_space: PdfColorSpace,
+    fill_profile: u32,
+    stroke_profile: u32,
+    render_intent: u8,
+    black_point: Option<bool>,
+    metadata: VmPageMetadata,
     space_stack: Vec<GStateEntry>,
     ctm: Matrix,
     stream_ctm: Matrix,
@@ -568,6 +510,11 @@ impl Default for LowerState {
             text: TextState::default(),
             fill_space: PdfColorSpace::Gray,
             stroke_space: PdfColorSpace::Gray,
+            fill_profile: 0,
+            stroke_profile: 0,
+            render_intent: 0,
+            black_point: None,
+            metadata: VmPageMetadata::default(),
             space_stack: Vec::new(),
             ctm: Matrix::IDENTITY,
             stream_ctm: Matrix::IDENTITY,
@@ -600,13 +547,61 @@ impl LowerState {
             .ok_or_else(|| format!("pdf colour space resource {name:?} is not resolved"))
     }
 
-    fn record_shading(&mut self, id: u32, shading: &VmShading) -> Result<(), String> {
+    pub(super) fn add_profile(&mut self, profile: Option<&VmIccProfile>) -> u32 {
+        profile.map_or(0, |profile| self.metadata.add_profile(profile.clone()))
+    }
+
+    pub(super) fn emit_transparency_group_begin(
+        &mut self,
+        out: &mut String,
+        flags: u32,
+        profile: Option<&VmIccProfile>,
+    ) {
+        let profile_id = if flags & 16 != 0 {
+            self.add_profile(profile)
+        } else {
+            0
+        };
+        if profile_id != 0 {
+            write_numbers(out, &[flags as f32, profile_id as f32]);
+            out.push_str("begingroupmeta\n");
+        } else {
+            write_numbers(out, &[flags as f32]);
+            out.push_str("begingroup\n");
+        }
+    }
+
+    fn record_shading(
+        &mut self,
+        id: u32,
+        shading: &VmShading,
+        meta: Option<&PdfShadingInkMeta>,
+    ) -> Result<(), String> {
         if let Some(existing) = self.shadings.get(&id) {
             if existing != shading {
                 return Err(format!("pdf shading id {id} is registered twice"));
             }
         } else {
             self.shadings.insert(id, shading.clone());
+        }
+        if let Some(meta) = meta {
+            let icc = self.add_profile(meta.icc.as_ref());
+            let source = meta.source_profile.as_ref().map(|profile| VmShadingSource {
+                profile: self.add_profile(Some(profile)),
+                stops: meta.source_stops.clone().unwrap_or_default(),
+                background: meta.source_background,
+                pixels: meta.source_pixels.clone(),
+            });
+            let metadata = VmShadingMetadata {
+                icc,
+                cmyk_stops: meta.cmyk_stops.clone(),
+                cmyk_background: meta.cmyk_background,
+                cmyk_pixels: meta.cmyk_pixels.clone(),
+                source,
+            };
+            if metadata.has_ink_metadata() {
+                self.metadata.set_shading(id, metadata);
+            }
         }
         Ok(())
     }
@@ -632,6 +627,10 @@ impl LowerState {
     fn restore_gstate(&mut self, entry: GStateEntry) {
         self.fill_space = entry.fill_space;
         self.stroke_space = entry.stroke_space;
+        self.fill_profile = entry.fill_profile;
+        self.stroke_profile = entry.stroke_profile;
+        self.render_intent = entry.render_intent;
+        self.black_point = entry.black_point;
         self.ctm = entry.ctm;
         self.stream_ctm = entry.stream_ctm;
         self.text = entry.text;
@@ -642,6 +641,10 @@ impl LowerState {
         self.space_stack.push(GStateEntry {
             fill_space: self.fill_space.clone(),
             stroke_space: self.stroke_space.clone(),
+            fill_profile: self.fill_profile,
+            stroke_profile: self.stroke_profile,
+            render_intent: self.render_intent,
+            black_point: self.black_point,
             ctm: self.ctm,
             stream_ctm: self.stream_ctm,
             text: self.text.clone(),
@@ -823,6 +826,7 @@ impl LowerState {
             shadings: self.shadings.into_iter().collect(),
             patterns: self.patterns.into_iter().collect(),
             soft_masks: self.soft_masks,
+            metadata: self.metadata,
         }
     }
 
@@ -858,43 +862,15 @@ impl LowerState {
         self.text = TextState::default();
         self.fill_space = PdfColorSpace::Gray;
         self.stroke_space = PdfColorSpace::Gray;
+        self.fill_profile = 0;
+        self.stroke_profile = 0;
+        self.render_intent = 0;
+        self.black_point = None;
         self.space_stack.clear();
         self.ctm = Matrix::IDENTITY;
         self.stream_ctm = Matrix::IDENTITY;
         self.type3_depth = 0;
     }
-}
-
-fn write_color_operator(out: &mut String, space: &PdfColorSpace, values: &[f32], stroke: bool) {
-    let (count, operator) = match space {
-        PdfColorSpace::Gray => (
-            1,
-            if stroke {
-                "setstrokegray\n"
-            } else {
-                "setfillgray\n"
-            },
-        ),
-        PdfColorSpace::Rgb => (
-            3,
-            if stroke {
-                "setstrokergbcolor\n"
-            } else {
-                "setfillrgbcolor\n"
-            },
-        ),
-        PdfColorSpace::Cmyk => (
-            4,
-            if stroke {
-                "setstrokecmykcolor\n"
-            } else {
-                "setfillcmykcolor\n"
-            },
-        ),
-        _ => return,
-    };
-    write_numbers(out, &values[..count.min(values.len())]);
-    out.push_str(operator);
 }
 
 fn emit_ext_gstate(state: &ExtGState, out: &mut String) {
@@ -936,6 +912,14 @@ fn emit_ext_gstate(state: &ExtGState, out: &mut String) {
     if let Some(blend) = &state.blend_mode {
         write_numbers(out, &[blend_mode_code(blend)]);
         out.push_str("setblendmode\n");
+    }
+    if let Some(intent) = state.render_intent {
+        write_numbers(out, &[intent as f32]);
+        out.push_str("setrenderintent\n");
+    }
+    if let Some(black_point) = state.black_point {
+        write_numbers(out, &[black_point_code(black_point)]);
+        out.push_str("setblackpoint\n");
     }
 }
 
@@ -1056,6 +1040,10 @@ where
             };
             let name = operand_name(operator, value)?;
             state.fill_space = state.color_space(&name, provider)?;
+            let profile = provider.color_space_profile(&name);
+            state.fill_profile = state.add_profile(profile.as_ref());
+            write_numbers(out, &[state.fill_profile as f32]);
+            out.push_str("setfillprofile\n");
         }
         "CS" => {
             let [value] = operation.operands.as_slice() else {
@@ -1063,6 +1051,10 @@ where
             };
             let name = operand_name(operator, value)?;
             state.stroke_space = state.color_space(&name, provider)?;
+            let profile = provider.color_space_profile(&name);
+            state.stroke_profile = state.add_profile(profile.as_ref());
+            write_numbers(out, &[state.stroke_profile as f32]);
+            out.push_str("setstrokeprofile\n");
         }
         "sc" | "scn" | "SC" | "SCN" => {
             let stroke = operator.starts_with('S');
@@ -1100,7 +1092,11 @@ where
                         if !components.is_empty() {
                             let _ = numbers(operator, components)?;
                         }
-                        state.record_shading(pattern.shading.id, &pattern.shading.shading)?;
+                        state.record_shading(
+                            pattern.shading.id,
+                            &pattern.shading.shading,
+                            pattern.shading.meta.as_ref(),
+                        )?;
                         let combined = Matrix::new(
                             f64::from(pattern.matrix[0]),
                             f64::from(pattern.matrix[1]),
@@ -1157,27 +1153,44 @@ where
         }
         "g" => {
             write_numbers(out, &exact(operator, &operation.operands, 1)?);
-            out.push_str("setfillgray\n");
+            state.fill_profile = 0;
+            out.push_str("setfillgray\n0 setfillprofile\n");
         }
         "G" => {
             write_numbers(out, &exact(operator, &operation.operands, 1)?);
-            out.push_str("setstrokegray\n");
+            state.stroke_profile = 0;
+            out.push_str("setstrokegray\n0 setstrokeprofile\n");
         }
         "rg" => {
             write_numbers(out, &exact(operator, &operation.operands, 3)?);
-            out.push_str("setfillrgbcolor\n");
+            state.fill_profile = 0;
+            out.push_str("setfillrgbcolor\n0 setfillprofile\n");
         }
         "RG" => {
             write_numbers(out, &exact(operator, &operation.operands, 3)?);
-            out.push_str("setstrokergbcolor\n");
+            state.stroke_profile = 0;
+            out.push_str("setstrokergbcolor\n0 setstrokeprofile\n");
         }
         "k" => {
             write_numbers(out, &exact(operator, &operation.operands, 4)?);
-            out.push_str("setfillcmykcolor\n");
+            state.fill_profile = 0;
+            out.push_str("setfillcmykcolor\n0 setfillprofile\n");
         }
         "K" => {
             write_numbers(out, &exact(operator, &operation.operands, 4)?);
-            out.push_str("setstrokecmykcolor\n");
+            state.stroke_profile = 0;
+            out.push_str("setstrokecmykcolor\n0 setstrokeprofile\n");
+        }
+        "ri" => {
+            let [value] = operation.operands.as_slice() else {
+                return Err("pdf operator \"ri\" expects one intent name".to_string());
+            };
+            let name = operand_name(operator, value)?;
+            if let Some(intent) = crate::interp::render_intent_index(name.as_bytes()) {
+                state.render_intent = intent;
+                write_numbers(out, &[intent as f32]);
+                out.push_str("setrenderintent\n");
+            }
         }
         "gs" => {
             let [value] = operation.operands.as_slice() else {
@@ -1196,6 +1209,12 @@ where
                 return Err("nested soft masks are too deep".to_string());
             }
             emit_ext_gstate(&gstate, out);
+            if let Some(intent) = gstate.render_intent {
+                state.render_intent = intent;
+            }
+            if let Some(black_point) = gstate.black_point {
+                state.black_point = black_point;
+            }
             if gstate.soft_mask_specified {
                 if let Some(mask) = &gstate.soft_mask {
                     let (
@@ -1220,7 +1239,7 @@ where
                     }
                     let mut shading_error = None;
                     for (id, shading) in shadings {
-                        if let Err(reason) = state.record_shading(id, &shading) {
+                        if let Err(reason) = state.record_shading(id, &shading, None) {
                             shading_error = Some(reason);
                             break;
                         }
@@ -1378,7 +1397,7 @@ where
             let name = operand_name(operator, value)?;
             match provider.shading(&name) {
                 Some(PdfShadingResource::Supported(shading)) => {
-                    state.record_shading(shading.id, &shading.shading)?;
+                    state.record_shading(shading.id, &shading.shading, shading.meta.as_ref())?;
                     write_numbers(out, &[shading.id as f32]);
                     out.push_str("showshading\n");
                 }
@@ -1395,7 +1414,23 @@ where
                 return Err("pdf inline image BI has no decoded stream".to_string());
             };
             let image = inline_image(stream, provider, inline)?;
+            let profile = stream
+                .dict
+                .get_opt(b"ColorSpace")
+                .or_else(|| stream.dict.get_opt(b"CS"))
+                .and_then(|object| {
+                    profile_from_inline_space(object, &|name| {
+                        std::str::from_utf8(name)
+                            .ok()
+                            .and_then(|name| provider.color_space_profile(name))
+                    })
+                })
+                .filter(|profile| profile.components == image.components);
             let id = state.register_image(image);
+            if let Some(profile) = profile {
+                let icc = state.add_profile(Some(&profile));
+                state.metadata.set_image(id, VmImageMetadata { icc });
+            }
             write_numbers(out, &[id as f32]);
             out.push_str("showimageid\n");
         }
@@ -1407,6 +1442,10 @@ where
             if let Some(form) = provider.form(&name) {
                 lower_form(form, state, out, inline, page_maps)?;
             } else if let Some(id) = provider.image(&name) {
+                if let Some(profile) = provider.image_profile(&name) {
+                    let icc = state.add_profile(Some(&profile));
+                    state.metadata.set_image(id, VmImageMetadata { icc });
+                }
                 write_numbers(out, &[id as f32]);
                 out.push_str("showimageid\n");
             } else {
@@ -1434,11 +1473,6 @@ fn lower_form(
     }
     if state.form_depth >= MAX_FORM_FRAME_DEPTH {
         return Err("pdf Form XObject nesting is too deep".to_string());
-    }
-    if let Some(group) = &form.group {
-        if group.cmyk_icc {
-            return Err("ICCBased DeviceCMYK transparency groups are not supported".to_string());
-        }
     }
     let frame_id = state.alloc_form_frame()?;
     let mask_group = form.group.is_none()
@@ -1468,8 +1502,8 @@ fn lower_form(
         body.push_str("rect clip newpath\n");
     }
     if let Some(group) = &form.group {
-        write_numbers(&mut body, &[group.form_begin_flags() as f32]);
-        body.push_str("begingroup\n");
+        let flags = group.form_begin_flags();
+        state.emit_transparency_group_begin(&mut body, flags, group.icc.as_ref());
         body.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
         state.active_soft_mask = None;
     } else if mask_group {
@@ -1506,26 +1540,10 @@ fn lower_form(
     Ok(())
 }
 
-#[cold]
-fn tile_vm_error(error: impl std::fmt::Display) -> String {
-    format!("tiling pattern cell VM: {error}")
-}
+#[cfg(test)]
+mod tests;
 
-#[cold]
-fn pattern_resource_error(name: &str, reason: String) -> String {
-    format!("pdf Pattern resource {name:?}: {reason}")
-}
-
-#[cold]
-fn ext_gstate_resource_error(name: &str, reason: String) -> String {
-    format!("pdf ExtGState resource {name:?}: {reason}")
-}
-
-fn tile_opcode_error(opcode: u16) -> String {
-    format!("tiling pattern cell emitted unknown opcode {opcode}")
-}
-
-fn lower_tiling_pattern(
+pub(super) fn lower_tiling_pattern(
     state: &mut LowerState,
     out: &mut String,
     operator: &str,
@@ -1566,6 +1584,7 @@ fn lower_tiling_pattern(
         }
         write_color_operator(out, &resolved, &resolved_values, stroke);
     }
+    let mut child_metadata = state.metadata.child_profiles();
     let (tile, fonts, images, shadings, patterns, soft_masks, next_soft_mask_id, next_image_id) =
         capture_tiling_pattern(
             pattern,
@@ -1573,8 +1592,10 @@ fn lower_tiling_pattern(
             state.next_soft_mask_id,
             state.pattern_depth + 1,
             page_maps,
+            &mut child_metadata,
         )
         .map_err(|reason| format!("pdf Pattern resource {name:?}: {reason}"))?;
+    state.metadata.merge_child(child_metadata);
     for (id, metrics) in fonts {
         state.record_font(id, &metrics);
     }
@@ -1585,7 +1606,7 @@ fn lower_tiling_pattern(
     }
     let mut shading_error = None;
     for (id, shading) in shadings {
-        if let Err(reason) = state.record_shading(id, &shading) {
+        if let Err(reason) = state.record_shading(id, &shading, None) {
             shading_error = Some(reason);
             break;
         }
@@ -1640,12 +1661,13 @@ fn lower_tiling_pattern(
     Ok(())
 }
 
-fn capture_tiling_pattern(
+pub(super) fn capture_tiling_pattern(
     pattern: &PdfTilingPattern,
     next_image_id: u32,
     next_soft_mask_id: u32,
     pattern_depth: u8,
     page_maps: Option<&ResourceMaps>,
+    metadata: &mut VmPageMetadata,
 ) -> Result<
     (
         VmPattern,
@@ -1660,6 +1682,7 @@ fn capture_tiling_pattern(
     String,
 > {
     let mut cell_state = LowerState::default();
+    cell_state.metadata = std::mem::take(metadata);
     cell_state.pattern_depth = pattern_depth;
     cell_state.next_image_id = next_image_id;
     cell_state.next_soft_mask_id = next_soft_mask_id;
@@ -1745,6 +1768,7 @@ fn capture_tiling_pattern(
             }
         }
     }
+    *metadata = std::mem::take(&mut cell_state.metadata);
     Ok((
         VmPattern {
             matrix: pattern.matrix,
@@ -1765,7 +1789,7 @@ fn capture_tiling_pattern(
 }
 
 impl LowerState {
-    fn capture_soft_mask_group(
+    pub(super) fn capture_soft_mask_group(
         &mut self,
         mask: &PdfSoftMaskSource,
         page_maps: Option<&ResourceMaps>,
@@ -1810,6 +1834,7 @@ impl LowerState {
             .unwrap_or(Matrix::IDENTITY);
         let placement = form_matrix.then(self.ctm);
         let mut cell_state = LowerState::default();
+        cell_state.metadata = self.metadata.child_profiles();
         cell_state.soft_mask_depth = self.soft_mask_depth + 1;
         cell_state.next_soft_mask_id = self.next_soft_mask_id;
         cell_state.ctm = placement;
@@ -1832,11 +1857,8 @@ impl LowerState {
         write_numbers(&mut source, &[left, bottom, right - left, top - bottom]);
         source.push_str("rect clip newpath\n");
         if let Some(group) = &mask.form.group {
-            if group.cmyk_icc {
-                return Err("ICCBased DeviceCMYK transparency groups are not supported".to_string());
-            }
-            write_numbers(&mut source, &[group.form_begin_flags() as f32]);
-            source.push_str("begingroup\n");
+            let flags = group.form_begin_flags();
+            cell_state.emit_transparency_group_begin(&mut source, flags, group.icc.as_ref());
         }
         let child_inline;
         let inline_scope = if let (Some(parent), Some(raw)) = (inline, &mask.form.raw_resources) {
@@ -1928,6 +1950,8 @@ impl LowerState {
                 }
             }
         }
+        let child_metadata = std::mem::take(&mut cell_state.metadata);
+        self.metadata.merge_child(child_metadata);
         Ok((
             VmSoftMask {
                 bbox,
@@ -1946,6 +1970,3 @@ impl LowerState {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests;

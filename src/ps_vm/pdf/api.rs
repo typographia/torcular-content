@@ -38,6 +38,7 @@ pub(crate) struct LowerOutput {
     pub(crate) shadings: Vec<(u32, VmShading)>,
     pub(crate) patterns: Vec<(u32, VmPattern)>,
     pub(crate) soft_masks: Vec<(u32, VmSoftMask)>,
+    pub(crate) metadata: crate::ps_vm::VmPageMetadata,
 }
 
 pub(crate) fn lower_full<P>(
@@ -65,7 +66,7 @@ where
     lower_full_with_ctm_and_annotations(data, provider, next_image_id, inline, ctm, None, None, &[])
 }
 
-const ANNOTATION_DEFAULT_STATE: &str = "0 setfillgray\n0 setstrokegray\n1 setlinewidth\n0 setlinecap\n0 setlinejoin\n10 setmiterlimit\n[] 0 setdash\n0 setflat\nfalse setoverprint\nfalse setstrokeadjust\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n0 settextrendermode\n0 setcharspacing\n0 setwordspacing\n100 sethorizontalscale\n1 0 0 1 0 0 settextmatrix\n0 setfontsize\n0 setfontid\n";
+const ANNOTATION_DEFAULT_STATE: &str = "0 setfillgray\n0 setstrokegray\n0 setfillprofile\n0 setstrokeprofile\n0 setrenderintent\n0 setblackpoint\n1 setlinewidth\n0 setlinecap\n0 setlinejoin\n10 setmiterlimit\n[] 0 setdash\n0 setflat\nfalse setoverprint\nfalse setstrokeadjust\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n0 settextrendermode\n0 setcharspacing\n0 setwordspacing\n100 sethorizontalscale\n1 0 0 1 0 0 settextmatrix\n0 setfontsize\n0 setfontid\n";
 
 fn lower_annotation_appearances(
     annotations: &[PdfAnnotationAppearance],
@@ -102,20 +103,15 @@ pub(crate) fn lower_full_with_ctm_and_annotations<P>(
 where
     P: PdfResourceProvider + ?Sized,
 {
-    let page_flags = match page_group {
-        Some(group) if group.cmyk_icc => {
-            return Err(
-                "ICCBased DeviceCMYK page transparency groups are not supported".to_string(),
-            )
-        }
-        Some(group) => Some(group.page_begin_flags()),
-        None => None,
-    };
+    let page_flags = page_group.map(PdfFormGroup::page_begin_flags);
     let mut state = LowerState::new_for_page(ctm, next_image_id);
     let mut out = String::new();
     if let Some(flags) = page_flags {
-        write_numbers(&mut out, &[flags as f32]);
-        out.push_str("begingroup\n");
+        state.emit_transparency_group_begin(
+            &mut out,
+            flags,
+            page_group.and_then(|group| group.icc.as_ref()),
+        );
         out.push_str("clearsoftmask\n1 setfillalpha\n1 setstrokealpha\n0 setblendmode\n");
     }
     let wrap_page = !annotations.is_empty();
@@ -308,6 +304,7 @@ fn build_pdf_page_content(
             .with_images(images)
             .with_shadings(lowered.shadings)
             .with_patterns(lowered.patterns)
-            .with_soft_masks(lowered.soft_masks),
+            .with_soft_masks(lowered.soft_masks)
+            .with_metadata(lowered.metadata),
     )
 }
