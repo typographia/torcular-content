@@ -35,3 +35,11 @@ tools/gen-pubsec-fixture.py.  The PDF uses /V 4 /R 4 /Length 128,
 AES-128-CBC with the per-object key from ISO 32000 Algorithm 1, so
 document_with_pubsec_key decrypts it to "Hello PubSec" (covered by
 loads_and_extracts_text_from_the_compliant_fixture).
+
+## P-521 CMS fixture
+
+`recipient-ec-p521.pem` and `recipient-ec-p521.cms` were generated with
+OpenSSL (`ecparam -name secp521r1`, self-signed `CN=p521-test`, `cms -encrypt
+-binary` over `p521-eckey-ok` with default AES-256 wrap/SHA-1 KDF).  They
+exercise P-521 ECDH key agreement, curve OID 1.3.132.0.35 and the parses for
+PKCS#8/PKCS#1/SEC1 keys in `crates/torcular-content/src/pubsec_crypto_tests.rs`.
