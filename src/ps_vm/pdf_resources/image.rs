@@ -653,20 +653,49 @@ fn decode_dct_raw_samples(
             info.width, info.height, width, height
         ));
     }
-    let (pixels, components) = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => (pixels, 1usize),
-        jpeg_decoder::PixelFormat::RGB24 => (pixels, 3usize),
-        jpeg_decoder::PixelFormat::CMYK32 => {
-            let mut pixels = pixels;
-            if jpeg_has_adobe_marker(data) {
-                for byte in &mut pixels {
-                    *byte = 255 - *byte;
-                }
+    let precision = dct_precision(data).unwrap_or(8);
+    let (pixels, components) = if precision > 8 {
+        let channels = match info.pixel_format {
+            jpeg_decoder::PixelFormat::L16 => 1usize,
+            jpeg_decoder::PixelFormat::RGB24 => 3usize,
+            jpeg_decoder::PixelFormat::CMYK32 => 4usize,
+            other => {
+                return Err(format!(
+                    "{context} high-bit-depth DCT pixel format {other:?} is not supported"
+                ))
             }
-            (pixels, 4usize)
+        };
+        if !pixels.len().is_multiple_of(2) {
+            return Err(format!("{context} 16-bit DCT sample buffer is truncated"));
         }
-        jpeg_decoder::PixelFormat::L16 => {
-            return Err(format!("{context} 16-bit DCT samples are not supported"))
+        let shift = precision.saturating_sub(8) as u32;
+        let mut samples = Vec::with_capacity(pixels.len() / 2);
+        for sample in pixels.chunks_exact(2) {
+            let value = u32::from(u16::from_ne_bytes([sample[0], sample[1]]));
+            samples.push((value >> shift).min(255) as u8);
+        }
+        if channels == 4 && jpeg_has_adobe_marker(data) {
+            for byte in &mut samples {
+                *byte = 255 - *byte;
+            }
+        }
+        (samples, channels)
+    } else {
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::L8 => (pixels, 1usize),
+            jpeg_decoder::PixelFormat::RGB24 => (pixels, 3usize),
+            jpeg_decoder::PixelFormat::CMYK32 => {
+                let mut pixels = pixels;
+                if jpeg_has_adobe_marker(data) {
+                    for byte in &mut pixels {
+                        *byte = 255 - *byte;
+                    }
+                }
+                (pixels, 4usize)
+            }
+            jpeg_decoder::PixelFormat::L16 => {
+                return Err(format!("{context} 16-bit DCT samples are not supported"))
+            }
         }
     };
     if components != space.components() {
@@ -686,6 +715,36 @@ fn decode_dct_raw_samples(
         ));
     }
     Ok(pixels)
+}
+
+fn dct_precision(data: &[u8]) -> Option<u8> {
+    let mut index = 2usize;
+    while index + 4 <= data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = data[index + 1];
+        index += 2;
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if marker == 0xDA || index + 2 > data.len() {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([data[index], data[index + 1]]));
+        if length < 2 || index + length > data.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        ) {
+            return data.get(index + 2).copied();
+        }
+        index += length;
+    }
+    None
 }
 
 fn decode_jpx_raw_samples(
@@ -1795,5 +1854,36 @@ pub(crate) fn rasterized_image_spec(
         filter: ImageFilter::Raw,
         data: rgba,
         alpha: None,
+    }
+}
+
+
+#[cfg(test)]
+mod high_bit_depth_dct_tests {
+    use super::*;
+
+    const GRAY16: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 0x10, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+        0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08,
+        0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x7F, 0xFF, 0xD9,
+    ];
+
+    const RGB16: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x11, 0x10, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11,
+        0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x1F, 0xFF, 0xD9,
+    ];
+
+    #[test]
+    fn high_bit_depth_dct_samples_scale_to_raw_8_bit_components() {
+        let gray = decode_dct_raw_samples(GRAY16, 1, 1, &PdfColorSpace::Gray, "test")
+            .expect("16-bit gray");
+        assert_eq!(gray, vec![128]);
+        let rgb = decode_dct_raw_samples(RGB16, 1, 1, &PdfColorSpace::Rgb, "test")
+            .expect("16-bit rgb");
+        assert_eq!(rgb, vec![128, 128, 128]);
     }
 }
