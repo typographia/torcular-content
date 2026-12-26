@@ -89,6 +89,9 @@ pub struct FormWidget {
     pub caption: Option<String>,
     pub rollover_caption: Option<String>,
     pub down_caption: Option<String>,
+    pub icon: Option<String>,
+    pub rollover_icon: Option<String>,
+    pub down_icon: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -304,7 +307,6 @@ pub struct FormInfo {
     /// The `/CO` calculation order resolved to field objects, array order.
     pub calculation_order: Vec<ObjectId>,
 }
-
 pub fn document_form_fields(document: &Document) -> Vec<FormField> {
     let mut fields = Vec::new();
     let pages = FormPages::collect(document);
@@ -598,6 +600,8 @@ fn walk_field(
             let colours = crate::forms_support::widget_colours(document, widget);
             let (caption, rollover_caption, down_caption) =
                 crate::forms_support::widget_captions(document, widget);
+            let (icon, rollover_icon, down_icon) =
+                crate::forms_support::widget_icons(document, widget);
             let (border_width, border_style, _, _) =
                 crate::annotations::extracted_border(document, widget);
             FormWidget {
@@ -634,6 +638,9 @@ fn walk_field(
             caption,
             rollover_caption,
             down_caption,
+            icon,
+            rollover_icon,
+            down_icon,
             }
         })
         .collect::<Vec<_>>();
@@ -745,7 +752,6 @@ fn field_type(name: &[u8]) -> FieldType {
         _ => FieldType::Unknown,
     }
 }
-
 fn field_value(document: &Document, object: Option<&Object>) -> Option<String> {
     match object? {
         Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
@@ -1545,6 +1551,9 @@ mod tests {
                 "CA" => Object::string_literal(b"Go".to_vec()),
                 "RC" => Object::string_literal(b"Roll".to_vec()),
                 "AC" => Object::string_literal(b"Down".to_vec()),
+                "I" => Object::string_literal(b"Icon".to_vec()),
+                "RI" => Object::string_literal(b"IconRoll".to_vec()),
+                "IX" => Object::string_literal(b"IconDown".to_vec()),
             },
             "BS" => dictionary! {
                 "W" => Object::Real(1.5),
@@ -1626,6 +1635,9 @@ mod tests {
         assert_eq!(child.widgets[0].caption.as_deref(), Some("Go"));
         assert_eq!(child.widgets[0].rollover_caption.as_deref(), Some("Roll"));
         assert_eq!(child.widgets[0].down_caption.as_deref(), Some("Down"));
+        assert_eq!(child.widgets[0].icon.as_deref(), Some("Icon"));
+        assert_eq!(child.widgets[0].rollover_icon.as_deref(), Some("IconRoll"));
+        assert_eq!(child.widgets[0].down_icon.as_deref(), Some("IconDown"));
         assert_eq!(child.alignment, Some(2));
         assert_eq!(child.max_len, Some(7));
         assert_eq!(child.value.as_deref(), Some("parent value"));
