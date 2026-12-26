@@ -85,6 +85,10 @@ pub struct FormField {
     /// Fully qualified field name (`parent.child`).
     pub name: String,
     pub field_type: FieldType,
+    /// `/TU` alternate user-facing field name.
+    pub user_name: Option<String>,
+    /// `/TM` mapping name used when submitting form data.
+    pub submit_name: Option<String>,
     /// The effective value: `/V`, else `/DV`, else a non-authoritative XFA
     /// datasets node (pdf.js annotation.js:1975-2005).
     pub value: Option<String>,
@@ -357,6 +361,8 @@ fn acroform(document: &Document) -> Option<&Dictionary> {
 #[derive(Clone, Debug, Default)]
 struct Inherited {
     field_type: Option<FieldType>,
+    user_name: Option<String>,
+    submit_name: Option<String>,
     flags: Option<u32>,
     default_appearance: Option<String>,
     alignment: Option<i64>,
@@ -376,6 +382,12 @@ fn merge_inherited(document: &Document, dict: &Dictionary, inherited: &Inherited
         .map(field_type)
     {
         merged.field_type = Some(field_type);
+    }
+    if let Some(name) = string_value(dict.get_opt(b"TU")) {
+        merged.user_name = Some(name);
+    }
+    if let Some(name) = string_value(dict.get_opt(b"TM")) {
+        merged.submit_name = Some(name);
     }
     if let Some(flags) = dict.get_opt(b"Ff").and_then(|object| object.as_i64().ok()) {
         merged.flags = Some(flags as u32);
@@ -638,6 +650,8 @@ fn walk_field(
     fields.push(FormField {
         name,
         field_type: field_type.unwrap_or(FieldType::Unknown),
+        user_name: merged.user_name.clone(),
+        submit_name: merged.submit_name.clone(),
         value,
         default_value: merged.default_value.clone(),
         rich_text: merged.rich_text.clone(),
