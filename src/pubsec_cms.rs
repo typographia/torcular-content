@@ -6,7 +6,7 @@ use ::cms::enveloped_data::{
 };
 use ::cms::spki::AlgorithmIdentifierOwned;
 use der::asn1::{OctetString, Uint};
-use der::{Any, Decode, Encode, EncodingRules, Sequence, SliceReader};
+use der::{Any, Decode, Encode, EncodingRules, Sequence, SliceReader, Tag, TagNumber, Tagged};
 use rsa::traits::PublicKeyParts as _;
 
 use super::*;
@@ -286,6 +286,21 @@ fn mqv_bar_p384(public: &p384::PublicKey) -> Result<p384::Scalar, String> {
         .ok_or_else(|| "invalid P-384 MQV scalar".to_string())
 }
 
+fn mqv_bar_p521(public: &p521::PublicKey) -> Result<p521::Scalar, String> {
+    use p521::elliptic_curve::point::AffineCoordinates as _;
+    use p521::elliptic_curve::PrimeField as _;
+    let x = public.as_affine().x();
+    let x = x.as_slice();
+    let mut bytes = [0u8; 66];
+    bytes[33] = 0x20 | (x[33] & 0x1f);
+    bytes[34..].copy_from_slice(&x[34..]);
+    let field = p521::FieldBytes::try_from(&bytes[..])
+        .map_err(|_| "invalid P-521 MQV scalar".to_string())?;
+    p521::Scalar::from_repr(field)
+        .into_option()
+        .ok_or_else(|| "invalid P-521 MQV scalar".to_string())
+}
+
 pub(super) fn mqv_shared_secret(
     key: &RecipientKey,
     originator: &EcPublicKey,
@@ -319,7 +334,91 @@ pub(super) fn mqv_shared_secret(
             let point = (ephemeral_point + originator_point * &bar) * recipient_scalar;
             Ok(point.to_affine().x().as_slice().to_vec())
         }
+        (
+            RecipientKey::P521(secret),
+            EcPublicKey::P521(originator),
+            EcPublicKey::P521(ephemeral),
+        ) => {
+            let bar = mqv_bar_p521(ephemeral)?;
+            let recipient = secret.to_nonzero_scalar();
+            let recipient_scalar: &p521::Scalar = recipient.as_ref();
+            let originator_point = p521::ProjectivePoint::from(*originator.as_affine());
+            let ephemeral_point = p521::ProjectivePoint::from(*ephemeral.as_affine());
+            let point = (ephemeral_point + originator_point * &bar) * recipient_scalar;
+            Ok(point.to_affine().x().as_slice().to_vec())
+        }
         _ => Err("MQV originator and ephemeral keys do not match the recipient curve".to_string()),
+    }
+}
+
+pub(super) fn ec_private_key_curve_oid(der: &[u8]) -> Option<String> {
+    let mut reader = SliceReader::new(der).ok()?;
+    let outer = Any::decode(&mut reader).ok()?;
+    if outer.tag() != Tag::Sequence {
+        return None;
+    }
+    let mut fields = SliceReader::new(outer.value()).ok()?;
+    let version = Any::decode(&mut fields).ok()?;
+    if version.tag() != Tag::Integer {
+        return None;
+    }
+    let second = Any::decode(&mut fields).ok()?;
+    if second.tag() == Tag::Sequence {
+        let mut algorithm = SliceReader::new(second.value()).ok()?;
+        let oid: ObjectIdentifier = ObjectIdentifier::decode(&mut algorithm).ok()?;
+        if oid.to_string() != ID_EC_PUBLIC_KEY {
+            return None;
+        }
+        let parameters = Any::decode(&mut algorithm).ok()?;
+        if parameters.tag() != Tag::ObjectIdentifier {
+            return None;
+        }
+        return parameters
+            .decode_as::<ObjectIdentifier>()
+            .ok()
+            .map(|curve| curve.to_string());
+    }
+    if second.tag() != Tag::OctetString {
+        return None;
+    }
+    let explicit_oid_tag = Tag::ContextSpecific {
+        constructed: true,
+        number: TagNumber(0),
+    };
+    loop {
+        let field = Any::decode(&mut fields).ok()?;
+        if field.tag() == explicit_oid_tag {
+            let inner = Any::from_der(field.value()).ok()?;
+            if inner.tag() != Tag::ObjectIdentifier {
+                return None;
+            }
+            return inner
+                .decode_as::<ObjectIdentifier>()
+                .ok()
+                .map(|curve| curve.to_string());
+        }
+    }
+}
+
+pub(super) fn curve_name(oid: &str) -> Option<&'static str> {
+    match oid {
+        "1.2.840.10045.3.1.1" => Some("P-192"),
+        "1.3.132.0.33" => Some("P-224"),
+        CURVE_P256 => Some("P-256"),
+        CURVE_P384 => Some("P-384"),
+        CURVE_P521 => Some("P-521"),
+        "1.3.132.0.10" => Some("secp256k1"),
+        "1.3.36.3.3.2.8.1.1.7" => Some("brainpoolP256r1"),
+        "1.3.36.3.3.2.8.1.1.11" => Some("brainpoolP384r1"),
+        "1.3.36.3.3.2.8.1.1.13" => Some("brainpoolP512r1"),
+        _ => None,
+    }
+}
+
+pub(super) fn curve_label(oid: &str) -> String {
+    match curve_name(oid) {
+        Some(name) => format!("{name} ({oid})"),
+        None => oid.to_string(),
     }
 }
 

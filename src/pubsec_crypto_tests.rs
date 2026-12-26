@@ -50,6 +50,13 @@ const PWRI_SHA512_PAD_CMS: &[u8] =
 const PWRI_OPENSSL_KEK_CMS: &[u8] =
     include_bytes!("../tests/fixtures/pubsec/recipient-pwri-openssl-kek.cms");
 const PWRI_PDF: &[u8] = include_bytes!("../tests/fixtures/pubsec/pubsec_s5_pwri.pdf");
+const KEK_GCM_CMS: &[u8] = include_bytes!("../tests/fixtures/pubsec/recipient-kek-aes256-gcm.cms");
+const KEK_GCM_LONG_NONCE_CMS: &[u8] =
+    include_bytes!("../tests/fixtures/pubsec/recipient-kek-aes192-gcm-long-nonce.cms");
+const KEK_CCM_CMS: &[u8] = include_bytes!("../tests/fixtures/pubsec/recipient-kek-aes128-ccm.cms");
+const KEK_CAMELLIA_CMS: &[u8] =
+    include_bytes!("../tests/fixtures/pubsec/recipient-kek-camellia256.cms");
+const MQV_P521_CMS: &[u8] = include_bytes!("../tests/fixtures/pubsec/recipient-ec-p521-mqv.cms");
 
 fn rsa_recipient() -> PubSecRecipient {
     PubSecRecipient::from_pem(RSA_PEM).expect("RSA recipient")
@@ -66,7 +73,9 @@ fn p384_recipient() -> PubSecRecipient {
 fn unlock_compliant(recipient: &PubSecRecipient) {
     let file = torcular_syntax::PdfFile::from_bytes(COMPLIANT_PDF.to_vec());
     let key = recipient.unlock(&file).expect("unlock compliant PDF");
-    let document = file.document_with_pubsec_key(key.clone()).expect("pubsec document");
+    let document = file
+        .document_with_pubsec_key(key.clone())
+        .expect("pubsec document");
     let page = document.page_iter().next().expect("page");
     let content = document.get_page_content(page);
     assert!(String::from_utf8_lossy(&content).contains("Hello PubSec"));
@@ -270,6 +279,207 @@ fn cms_extra_algorithm(oid: &str) -> AlgorithmIdentifierOwned {
     }
 }
 
+#[test]
+fn unwraps_p521_ecmqv_and_rejects_a_mismatched_recipient() {
+    let p521 = PubSecRecipient::from_pem(include_str!(
+        "../tests/fixtures/pubsec/recipient-ec-p521.pem"
+    ))
+    .expect("P-521 recipient");
+    let content = p521.unwrap(MQV_P521_CMS).expect("ECMQV P-521");
+    assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.2");
+    assert_eq!(plain(content), b"ECMQV p521 ok");
+    let error = p384_recipient().unwrap(MQV_P521_CMS).unwrap_err();
+    assert!(error.contains("no recipientInfo matches"), "{error}");
+}
+
+#[test]
+fn unwraps_kek_recipient_info_with_aes_gcm_and_ccm_content_ciphers() {
+    let content = unwrap_enveloped_with_kek(KEK_GCM_CMS, KEK_AES256_KEY).expect("AES-GCM");
+    assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.46");
+    assert_eq!(content.rc2_bits, Some(16));
+    assert_eq!(content.iv.as_deref().map(<[u8]>::len), Some(12));
+    let mut tampered = content.clone();
+    *tampered
+        .encrypted_content
+        .as_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap() ^= 1;
+    let tag_error = tampered.decrypt_payload().unwrap_err();
+    assert!(
+        tag_error.contains("AES-GCM authentication tag mismatch"),
+        "{tag_error}"
+    );
+    assert_eq!(plain(content), b"gcm aead ok");
+
+    let content = unwrap_enveloped_with_kek(KEK_GCM_LONG_NONCE_CMS, KEK_AES256_KEY)
+        .expect("AES-GCM long nonce");
+    assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.26");
+    assert_eq!(content.rc2_bits, Some(14));
+    assert_eq!(content.iv.as_deref().map(<[u8]>::len), Some(16));
+    assert_eq!(plain(content), b"gcm long nonce ok");
+
+    let content = unwrap_enveloped_with_kek(KEK_CCM_CMS, KEK_AES256_KEY).expect("AES-CCM");
+    assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.7");
+    assert_eq!(content.rc2_bits, Some(12));
+    assert_eq!(content.iv.as_deref().map(<[u8]>::len), Some(13));
+    let mut tampered = content.clone();
+    *tampered
+        .encrypted_content
+        .as_mut()
+        .unwrap()
+        .first_mut()
+        .unwrap() ^= 1;
+    let tag_error = tampered.decrypt_payload().unwrap_err();
+    assert!(
+        tag_error.contains("AES-CCM authentication tag mismatch"),
+        "{tag_error}"
+    );
+    assert_eq!(plain(content), b"ccm aead ok");
+}
+
+#[test]
+fn aes_gcm_and_ccm_known_vectors_and_parameter_diagnostics() {
+    let tag = hex("58e2fccefa7e3061367f1d57a4e7455a");
+    let plaintext = aead::decrypt(aead::OID_AES128_GCM, &[0u8; 16], &[0u8; 12], 16, &tag)
+        .expect("NIST GCM empty vector");
+    assert!(plaintext.is_empty());
+
+    let ciphertext = hex("0388dace60b6a392f328c2b971b2fe78");
+    let tag = hex("ab6e47d42cec13bdf53a67b21257bddf");
+    let mut payload = ciphertext;
+    payload.extend_from_slice(&tag);
+    let plaintext = aead::decrypt(aead::OID_AES128_GCM, &[0u8; 16], &[0u8; 12], 16, &payload)
+        .expect("NIST GCM block vector");
+    assert_eq!(plaintext, [0u8; 16]);
+
+    let ccm_cases = [
+        ("", "38ef179fa6e09f76c8027bb9"),
+        (
+            "68656c6c6f2063636d",
+            "06a233de8d94e42573583a12759faa4d5dbec92018",
+        ),
+        (
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            "6ec65db1e6b1814116d4c1b39b1c9cb523da74815f836ace8d866238103dad5d62e7fc29988be400f56eac0553",
+        ),
+    ];
+    for (expected, payload) in ccm_cases {
+        let ciphertext = hex(payload);
+        let plaintext = aead::decrypt(
+            aead::OID_AES128_CCM,
+            &[0u8; 16],
+            &[0u8; 12],
+            12,
+            &ciphertext,
+        )
+        .expect("AES-CCM vector");
+        assert_eq!(plaintext, hex(expected));
+    }
+    let ccm_short_nonce = aead::decrypt(
+        aead::OID_AES128_CCM,
+        &[0u8; 16],
+        b"1234567",
+        4,
+        &hex("6683ae0dce674a"),
+    )
+    .expect("AES-CCM 7-byte nonce");
+    assert_eq!(ccm_short_nonce, b"abc");
+
+    let error = aead::decrypt(
+        aead::OID_AES128_CCM,
+        &[0u8; 16],
+        &[0u8; 12],
+        5,
+        &hex("06a233de8d94e42573583a12759faa4d5dbec92018"),
+    )
+    .unwrap_err();
+    assert!(error.contains("AES-CCM ICV length"), "{error}");
+    let error = aead::decrypt(
+        aead::OID_AES128_GCM,
+        &[0u8; 16],
+        &[0u8; 12],
+        16,
+        &hex("58e2fccefa7e3061367f1d57a4e7455b"),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("AES-GCM authentication tag mismatch"),
+        "{error}"
+    );
+}
+
+#[test]
+fn reports_explicit_errors_for_unsupported_content_ciphers_and_curves() {
+    let content = unwrap_enveloped_with_kek(KEK_CAMELLIA_CMS, KEK_AES256_KEY)
+        .expect("Camellia envelope unwrap");
+    assert_eq!(content.algorithm, "1.2.392.200011.61.1.1.1.4");
+    let error = content.decrypt_payload().unwrap_err();
+    assert!(error.contains("Camellia-256-CBC"), "{error}");
+    assert!(error.contains("1.2.392.200011.61.1.1.1.4"), "{error}");
+
+    let cert_start = P384_PEM.find("-----BEGIN CERTIFICATE-----").unwrap();
+    let cert_end =
+        P384_PEM.find("-----END CERTIFICATE-----").unwrap() + "-----END CERTIFICATE-----".len();
+    let secp256k1_key = "-----BEGIN EC PRIVATE KEY-----\n\
+MHQCAQEEIH/N4SPGVY/7x5VVxgeprtgnhUFmku3IjbOTDc+puvU3oAcGBSuBBAAK\n\
+oUQDQgAEGvdNIXzCf6oRdufUq8jMbjsf6n04YVfEjQmsnZdI5ONdmZToMQKmylUt\n\
+95f6t3hbmhdSBg7ZUpAZyym5yl4NWg==\n\
+-----END EC PRIVATE KEY-----\n";
+    let bundle = format!("{}\n{secp256k1_key}", &P384_PEM[cert_start..cert_end]);
+    let error = PubSecRecipient::from_pem(&bundle).unwrap_err();
+    assert!(error.contains("unsupported EC curve"), "{error}");
+    assert!(error.contains("secp256k1"), "{error}");
+    assert!(error.contains("P-521"), "{error}");
+
+    let curve_der = ObjectIdentifier::new_unwrap("1.3.132.0.10")
+        .to_der()
+        .expect("curve OID DER");
+    let params = Any::from_der(&curve_der).expect("curve parameters");
+    let error = check_curve_parameters(Some(&params), EcCurve::P256).unwrap_err();
+    assert!(error.contains("unsupported originator EC curve"), "{error}");
+    assert!(error.contains("secp256k1"), "{error}");
+}
+
+#[test]
+fn reports_other_recipient_info_type_without_matching_a_certificate() {
+    use der::Encode as _;
+    let data_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1")
+        .to_der()
+        .unwrap();
+    let enveloped_oid = ObjectIdentifier::new_unwrap(ID_ENVELOPED_DATA)
+        .to_der()
+        .unwrap();
+    let ori_type = ObjectIdentifier::new_unwrap("1.2.3.4").to_der().unwrap();
+    let ori_content = vec![ori_type, der_tlv(0x02, &[1])].concat();
+    let recipient_infos = der_tlv(0x31, &der_tlv(0xa4, &ori_content));
+    let content_alg = der_tlv(
+        0x30,
+        &vec![
+            ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2")
+                .to_der()
+                .unwrap(),
+            der_tlv(0x04, &[0u8; 16]),
+        ]
+        .concat(),
+    );
+    let encrypted_content_info = der_tlv(
+        0x30,
+        &vec![data_oid, content_alg, der_tlv(0x80, &[0u8; 16])].concat(),
+    );
+    let enveloped = der_tlv(
+        0x30,
+        &vec![der_tlv(0x02, &[2]), recipient_infos, encrypted_content_info].concat(),
+    );
+    let cms = der_tlv(
+        0x30,
+        &vec![enveloped_oid, der_tlv(0xa0, &enveloped)].concat(),
+    );
+    let error = rsa_recipient().unwrap(&cms).unwrap_err();
+    assert!(error.contains("OtherRecipientInfo"), "{error}");
+    assert!(error.contains("1.2.3.4"), "{error}");
+}
+
 fn hex(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     (0..bytes.len())
@@ -371,7 +581,9 @@ fn unwraps_password_recipient_info_with_pbkdf2_prfs() {
 fn unlocks_pubsec_pdfs_with_kek_and_password_recipient() {
     let file = torcular_syntax::PdfFile::from_bytes(KEK_PDF.to_vec());
     let key = unlock_pubsec_with_kek(&file, KEK_AES256_KEY).expect("unlock KEK PDF");
-    let document = file.document_with_pubsec_key(key.clone()).expect("pubsec document");
+    let document = file
+        .document_with_pubsec_key(key.clone())
+        .expect("pubsec document");
     let page = document.page_iter().next().expect("page");
     assert!(String::from_utf8_lossy(&document.get_page_content(page)).contains("Hello PubSec KEK"));
 

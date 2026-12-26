@@ -23,6 +23,8 @@ use sha1::Sha1;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use x509_cert::certificate::Certificate;
 
+#[path = "pubsec_aead.rs"]
+mod aead;
 #[path = "pubsec_cms.rs"]
 mod cms_extra;
 #[cfg(test)]
@@ -34,8 +36,8 @@ mod p12;
 mod recipients;
 pub use recipients::{
     unlock_pubsec_with_kek, unlock_pubsec_with_kek_id, unlock_pubsec_with_password_recipient,
-    unwrap_enveloped_with_kek,
-    unwrap_enveloped_with_kek_id, unwrap_enveloped_with_password_recipient,
+    unwrap_enveloped_with_kek, unwrap_enveloped_with_kek_id,
+    unwrap_enveloped_with_password_recipient,
 };
 
 /// id-envelopedData
@@ -118,7 +120,7 @@ pub struct EnvelopedContent {
     /// file key inside a second symmetric layer instead of using the unwrapped
     /// key directly).
     pub encrypted_content: Option<Vec<u8>>,
-    /// Effective RC2 key bits when `algorithm` is RC2-CBC.
+    /// Effective RC2 key bits for RC2-CBC, or the ICV length for AES-GCM/AES-CCM.
     pub rc2_bits: Option<usize>,
 }
 
@@ -130,6 +132,20 @@ impl EnvelopedContent {
         let Some(payload) = &self.encrypted_content else {
             return Ok(None);
         };
+        if aead::classify(&self.algorithm).is_some() {
+            let nonce = self
+                .iv
+                .as_deref()
+                .ok_or_else(|| "AEAD content nonce is missing".to_string())?;
+            return aead::decrypt(
+                &self.algorithm,
+                &self.key,
+                nonce,
+                self.rc2_bits.unwrap_or(12),
+                payload,
+            )
+            .map(Some);
+        }
         let iv = if self.algorithm == "1.2.840.113549.3.4" {
             &[][..]
         } else {
@@ -146,7 +162,7 @@ impl EnvelopedContent {
                 p12::decrypt_rc2_cbc(&self.key, iv, payload, self.rc2_bits.unwrap_or(128)).map(Some)
             }
             "1.2.840.113549.3.4" => p12::rc4(&self.key, payload).map(Some),
-            other => Err(format!("unsupported enveloped content algorithm {other}")),
+            other => Err(aead::unsupported_content_algorithm_error(other)),
         }
     }
 }
@@ -420,7 +436,7 @@ impl PubSecRecipient {
             return Err(format!("CMS content type {}", info.content_type));
         }
         let enveloped = parse_enveloped_data(&info.content)?;
-        let mut unsupported_recipient_kind = None;
+        let mut unsupported_recipient_kind: Option<String> = None;
         for recipient in enveloped.recip_infos.0.iter() {
             match recipient {
                 RecipientInfo::Ktri(info) => {
@@ -436,13 +452,17 @@ impl PubSecRecipient {
                     }
                 }
                 RecipientInfo::Kekri(_) => {
-                    unsupported_recipient_kind.get_or_insert("KEKRecipientInfo");
+                    unsupported_recipient_kind
+                        .get_or_insert_with(|| "KEKRecipientInfo".to_string());
                 }
                 RecipientInfo::Pwri(_) => {
-                    unsupported_recipient_kind.get_or_insert("PasswordRecipientInfo");
+                    unsupported_recipient_kind
+                        .get_or_insert_with(|| "PasswordRecipientInfo".to_string());
                 }
-                RecipientInfo::Ori(_) => {
-                    unsupported_recipient_kind.get_or_insert("OtherRecipientInfo");
+                RecipientInfo::Ori(ori) => {
+                    unsupported_recipient_kind.get_or_insert_with(|| {
+                        format!("OtherRecipientInfo (oriType {})", ori.ori_type)
+                    });
                 }
             }
         }
@@ -509,7 +529,7 @@ impl PubSecRecipient {
                 .ok_or_else(|| missing_key_wrap_parameters_error(&algorithm_oid))?;
             let wrap_der = parameters.to_der().map_err(|error| error.to_string())?;
             let wrap_algorithm = AlgorithmIdentifierOwned::from_der(&wrap_der)
-                .map_err(|error| format!("invalid KeyWrapAlgorithm parameters: {error}"))?;
+                .map_err(invalid_key_wrap_parameters_error)?;
             let (wrap_kind, kek_bits) = parse_key_wrap_algorithm(&wrap_algorithm)?;
             let originator = resolve_originator_public_key(&kari.originator, enveloped, curve)?;
             let (hash, shared, ukm_bytes) = match scheme {
@@ -586,10 +606,21 @@ fn parse_recipient_key_der(der: &[u8]) -> Result<RecipientKey, String> {
     if let Ok(key) = p521::SecretKey::from_sec1_der(der) {
         return Ok(RecipientKey::P521(key));
     }
+    if let Some(curve) = cms_extra::ec_private_key_curve_oid(der) {
+        return Err(format!(
+            "unsupported EC curve {}; supported curves are P-256, P-384 and P-521",
+            cms_extra::curve_label(&curve)
+        ));
+    }
     Err(
         "private key is not a supported RSA, P-256, P-384 or P-521 key (PKCS#8, PKCS#1 or SEC1)"
             .to_string(),
     )
+}
+
+#[cold]
+fn invalid_key_wrap_parameters_error(error: der::Error) -> String {
+    format!("invalid KeyWrapAlgorithm parameters: {error}")
 }
 
 fn parse_pem_content(label: &str, raw: &str) -> Result<(Vec<(String, String)>, Vec<u8>), String> {
@@ -908,7 +939,11 @@ fn enveloped_content(enveloped: &EnvelopedData, key: Vec<u8>) -> Result<Envelope
     let algorithm = &enveloped.encrypted_content.content_enc_alg;
     let oid = algorithm.oid.to_string();
     let mut rc2_bits = None;
-    let iv = if oid == "1.2.840.113549.3.2" {
+    let iv = if aead::classify(&oid).is_some() {
+        let (nonce, tag_len) = aead::parse_parameters(&oid, algorithm.parameters.as_ref())?;
+        rc2_bits = Some(tag_len);
+        Some(nonce)
+    } else if oid == "1.2.840.113549.3.2" {
         let parameters = algorithm
             .parameters
             .as_ref()
@@ -1100,8 +1135,16 @@ fn check_curve_parameters(parameters: Option<&Any>, curve: EcCurve) -> Result<()
         EcCurve::P521 => CURVE_P521,
     };
     if oid != expected {
+        if cms_extra::curve_name(&oid)
+            .is_some_and(|name| matches!(name, "P-256" | "P-384" | "P-521"))
+        {
+            return Err(format!(
+                "originator key curve {oid} does not match recipient key"
+            ));
+        }
         return Err(format!(
-            "originator key curve {oid} does not match recipient key"
+            "unsupported originator EC curve {}; supported curves are P-256, P-384 and P-521",
+            cms_extra::curve_label(&oid)
         ));
     }
     Ok(())
