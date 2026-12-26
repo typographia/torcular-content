@@ -1251,6 +1251,7 @@ enum ImageAbsValue {
     Static(StaticImageValue),
     Mark,
     Proc(u32),
+    Save(usize),
     Choice(Vec<ImageAbsValue>),
 }
 
@@ -1306,10 +1307,293 @@ impl ImageArena {
     }
 }
 
+#[derive(Clone)]
+struct ArenaRemap {
+    strings: Vec<(usize, usize)>,
+    arrays: Vec<(usize, usize)>,
+    dicts: Vec<(usize, usize)>,
+}
+
+fn remap_id(map: &[(usize, usize)], id: usize) -> usize {
+    map.iter()
+        .find(|(old, _)| *old == id)
+        .map_or(id, |(_, new)| *new)
+}
+
+fn value_references_changed(
+    value: &ImageAbsValue,
+    strings: &[bool],
+    arrays: &[bool],
+    dicts: &[bool],
+) -> bool {
+    match value {
+        ImageAbsValue::Static(StaticImageValue::String(id)) => {
+            strings.get(*id).copied().unwrap_or(false)
+        }
+        ImageAbsValue::Static(StaticImageValue::Array(id)) => {
+            arrays.get(*id).copied().unwrap_or(false)
+        }
+        ImageAbsValue::Static(StaticImageValue::Dict(id)) => {
+            dicts.get(*id).copied().unwrap_or(false)
+        }
+        ImageAbsValue::Choice(values) => values
+            .iter()
+            .any(|inner| value_references_changed(inner, strings, arrays, dicts)),
+        _ => false,
+    }
+}
+
+impl ArenaRemap {
+    fn identity() -> Self {
+        Self {
+            strings: Vec::new(),
+            arrays: Vec::new(),
+            dicts: Vec::new(),
+        }
+    }
+
+    fn remap_static(&self, value: &StaticImageValue) -> StaticImageValue {
+        match value {
+            StaticImageValue::String(id) => StaticImageValue::String(remap_id(&self.strings, *id)),
+            StaticImageValue::Array(id) => StaticImageValue::Array(remap_id(&self.arrays, *id)),
+            StaticImageValue::Dict(id) => StaticImageValue::Dict(remap_id(&self.dicts, *id)),
+            other => other.clone(),
+        }
+    }
+
+    fn remap_value(&self, value: &ImageAbsValue) -> ImageAbsValue {
+        match value {
+            ImageAbsValue::Static(value) => ImageAbsValue::Static(self.remap_static(value)),
+            ImageAbsValue::Choice(values) => {
+                ImageAbsValue::Choice(values.iter().map(|v| self.remap_value(v)).collect())
+            }
+            ImageAbsValue::Mark => ImageAbsValue::Mark,
+            ImageAbsValue::Proc(proc) => ImageAbsValue::Proc(*proc),
+            ImageAbsValue::Save(save) => ImageAbsValue::Save(*save),
+        }
+    }
+}
+
+impl ImageArena {
+    fn import_branch_general(&mut self, base: &Self, branch: &Self) -> ArenaRemap {
+        let mut changed_strings = vec![false; base.strings.len()];
+        let mut changed_arrays = vec![false; base.arrays.len()];
+        let mut changed_dicts = vec![false; base.dicts.len()];
+        for index in 0..base.strings.len() {
+            if branch.strings.get(index) != Some(&base.strings[index]) {
+                changed_strings[index] = true;
+            }
+        }
+        for index in 0..base.arrays.len() {
+            if branch.arrays.get(index) != Some(&base.arrays[index]) {
+                changed_arrays[index] = true;
+            }
+        }
+        for index in 0..base.dicts.len() {
+            if branch.dicts.get(index) != Some(&base.dicts[index]) {
+                changed_dicts[index] = true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for index in 0..base.arrays.len() {
+                if !changed_arrays[index]
+                    && branch.arrays.get(index).is_some_and(|items| {
+                        items.iter().any(|item| {
+                            value_references_changed(
+                                item,
+                                &changed_strings,
+                                &changed_arrays,
+                                &changed_dicts,
+                            )
+                        })
+                    })
+                {
+                    changed_arrays[index] = true;
+                    changed = true;
+                }
+            }
+            for index in 0..base.dicts.len() {
+                if !changed_dicts[index]
+                    && branch.dicts.get(index).is_some_and(|entries| {
+                        entries.iter().any(|(_, item)| {
+                            value_references_changed(
+                                item,
+                                &changed_strings,
+                                &changed_arrays,
+                                &changed_dicts,
+                            )
+                        })
+                    })
+                {
+                    changed_dicts[index] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let copy_strings: Vec<usize> = (0..base.strings.len())
+            .filter(|index| changed_strings[*index])
+            .chain(base.strings.len()..branch.strings.len())
+            .collect();
+        let copy_arrays: Vec<usize> = (0..base.arrays.len())
+            .filter(|index| changed_arrays[*index])
+            .chain(base.arrays.len()..branch.arrays.len())
+            .collect();
+        let copy_dicts: Vec<usize> = (0..base.dicts.len())
+            .filter(|index| changed_dicts[*index])
+            .chain(base.dicts.len()..branch.dicts.len())
+            .collect();
+        let mut remap = ArenaRemap::identity();
+        for id in copy_strings {
+            let new_id = self.strings.len();
+            remap.strings.push((id, new_id));
+            self.strings.push(Vec::new());
+        }
+        for id in copy_arrays {
+            let new_id = self.arrays.len();
+            remap.arrays.push((id, new_id));
+            self.arrays.push(Vec::new());
+        }
+        for id in copy_dicts {
+            let new_id = self.dicts.len();
+            remap.dicts.push((id, new_id));
+            self.dicts.push(Vec::new());
+        }
+        for (id, new_id) in &remap.strings {
+            self.strings[*new_id] = branch.strings[*id].clone();
+        }
+        for (id, new_id) in &remap.arrays {
+            self.arrays[*new_id] = branch.arrays[*id]
+                .iter()
+                .map(|value| remap.remap_value(value))
+                .collect();
+        }
+        for (id, new_id) in &remap.dicts {
+            self.dicts[*new_id] = branch.dicts[*id]
+                .iter()
+                .map(|(key, value)| (*key, remap.remap_value(value)))
+                .collect();
+        }
+        remap
+    }
+}
+
+const IMAGE_HASH_OFFSET: u32 = 0x811c_9dc5;
+const IMAGE_HASH_PRIME: u32 = 0x0100_0193;
+const IMAGE_HASH_DEPTH_LIMIT: u32 = 32;
+const IMAGE_HASH_DEPTH_VALUE: u32 = 0x9e37_79b9;
+const MAX_FIXED_IMAGES: usize = 1024;
+
+fn image_hash_step(hash: u32, value: u32) -> u32 {
+    (hash ^ value).wrapping_mul(IMAGE_HASH_PRIME)
+}
+
+fn static_image_value_hash(
+    arena: &ImageArena,
+    value: &StaticImageValue,
+    depth: u32,
+) -> Option<u32> {
+    if depth > IMAGE_HASH_DEPTH_LIMIT {
+        return Some(IMAGE_HASH_DEPTH_VALUE);
+    }
+    match value {
+        StaticImageValue::Number(number) => {
+            let mut hash = image_hash_step(IMAGE_HASH_OFFSET, 0x01);
+            hash = image_hash_step(hash, number.to_bits());
+            Some(hash)
+        }
+        StaticImageValue::Bool(flag) => {
+            let mut hash = image_hash_step(IMAGE_HASH_OFFSET, 0x02);
+            hash = image_hash_step(hash, u32::from(*flag));
+            Some(hash)
+        }
+        StaticImageValue::Name(id) => {
+            let mut hash = image_hash_step(IMAGE_HASH_OFFSET, 0x03);
+            hash = image_hash_step(hash, *id);
+            Some(hash)
+        }
+        StaticImageValue::String(id) => {
+            let bytes = arena.strings.get(*id)?;
+            let mut hash = image_hash_step(IMAGE_HASH_OFFSET, 0x04);
+            hash = image_hash_step(hash, bytes.len() as u32);
+            for byte in bytes {
+                hash = image_hash_step(hash, u32::from(*byte));
+            }
+            Some(hash)
+        }
+        StaticImageValue::Array(id) => {
+            let items = arena.arrays.get(*id)?;
+            let mut hash = image_hash_step(IMAGE_HASH_OFFSET, 0x05);
+            hash = image_hash_step(hash, items.len() as u32);
+            for item in items {
+                let ImageAbsValue::Static(item) = item else {
+                    return None;
+                };
+                hash = image_hash_step(hash, static_image_value_hash(arena, item, depth + 1)?);
+            }
+            Some(hash)
+        }
+        StaticImageValue::Dict(id) => {
+            let entries = arena.dicts.get(*id)?;
+            let mut hash = image_hash_step(IMAGE_HASH_OFFSET, 0x06);
+            hash = image_hash_step(hash, entries.len() as u32);
+            let mut acc = 0u32;
+            for (key, value) in entries {
+                let ImageAbsValue::Static(value) = value else {
+                    return None;
+                };
+                let mut entry_hash = image_hash_step(IMAGE_HASH_OFFSET, *key);
+                entry_hash = image_hash_step(
+                    entry_hash,
+                    static_image_value_hash(arena, value, depth + 1)?,
+                );
+                acc = acc.wrapping_add(entry_hash);
+            }
+            hash = image_hash_step(hash, acc);
+            Some(hash)
+        }
+        StaticImageValue::Null => Some(image_hash_step(IMAGE_HASH_OFFSET, 0x07)),
+        StaticImageValue::Unknown => None,
+    }
+}
+
+fn image_abs_value_hash(arena: &ImageArena, value: &ImageAbsValue) -> Option<u32> {
+    let ImageAbsValue::Static(value) = value else {
+        return None;
+    };
+    static_image_value_hash(arena, value, 0)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ImageSiteObservation {
+    hash: u32,
+    spec: ImageSpec,
+    matrix: Option<[f32; 6]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DynamicImageVariant {
+    hash: u32,
+    image_id: u32,
+    matrix: Option<[f32; 6]>,
+}
+
 #[derive(Clone, Debug)]
 enum BakedImageSite {
     /// Static `/ImageMatrix` values, or `None` to read the live CTM registers.
+    /// The runtime image id is allocated from `IMAGE_COUNTER_GLOBAL`.
     Spec { matrix: Option<[f32; 6]> },
+    /// A fixed baked image id (used when alternative runtime specs required a
+    /// distinct id mapping).
+    Fixed {
+        image_id: u32,
+        matrix: Option<[f32; 6]>,
+    },
+    /// Runtime dictionary dispatch over pre-baked alternatives.
+    Dynamic { variants: Vec<DynamicImageVariant> },
     /// A statically known non-dictionary operand: a no-op in Type 4 and a
     /// runtime type error in PostScript mode.
     NonDictionary,
@@ -1321,6 +1605,86 @@ enum BakedImageSite {
 struct BakedImages {
     sites: BTreeMap<(u32, u32), BakedImageSite>,
     images: Vec<(u32, ImageSpec)>,
+    observations: BTreeMap<(u32, u32), Vec<ImageSiteObservation>>,
+    fixed_mode: bool,
+}
+
+impl BakedImages {
+    fn normalize_fixed_sites(&mut self) -> Result<(), Error> {
+        let mut specs: Vec<ImageSpec> = Vec::new();
+        let mut site_variants: BTreeMap<(u32, u32), Vec<DynamicImageVariant>> = BTreeMap::new();
+        for (site, observations) in &self.observations {
+            if !matches!(self.sites.get(site), Some(BakedImageSite::Spec { .. })) {
+                continue;
+            }
+            let mut variants: Vec<DynamicImageVariant> = Vec::new();
+            for observation in observations {
+                let image_id = if let Some(index) =
+                    specs.iter().position(|spec| spec == &observation.spec)
+                {
+                    index as u32 + 1
+                } else {
+                    if specs.len() >= MAX_FIXED_IMAGES {
+                        return Err(Error::Unsupported(
+                            "operator \"image\": baked alternative image table exceeds the bounded limit"
+                                .to_string(),
+                        ));
+                    }
+                    specs.push(observation.spec.clone());
+                    specs.len() as u32
+                };
+                let variant = DynamicImageVariant {
+                    hash: observation.hash,
+                    image_id,
+                    matrix: observation.matrix,
+                };
+                if !variants.contains(&variant) {
+                    variants.push(variant);
+                }
+            }
+            if variants.len() > 1 {
+                let mut deduped: Vec<DynamicImageVariant> = Vec::new();
+                for variant in variants {
+                    if deduped.iter().any(|existing| existing.hash == variant.hash) {
+                        continue;
+                    }
+                    deduped.push(variant);
+                }
+                variants = deduped;
+            }
+            site_variants.insert(*site, variants);
+        }
+        let sites: Vec<(u32, u32)> = self.sites.keys().copied().collect();
+        for site in sites {
+            let entry = self.sites.get(&site).cloned();
+            match entry {
+                Some(BakedImageSite::Spec { .. }) => {
+                    let Some(variants) = site_variants.remove(&site) else {
+                        return Err(Error::Unsupported(
+                            "operator \"image\": baked site has no image variant observations"
+                                .to_string(),
+                        ));
+                    };
+                    let replacement = if variants.len() == 1 {
+                        BakedImageSite::Fixed {
+                            image_id: variants[0].image_id,
+                            matrix: variants[0].matrix,
+                        }
+                    } else {
+                        BakedImageSite::Dynamic { variants }
+                    };
+                    self.sites.insert(site, replacement);
+                }
+                _ => {}
+            }
+        }
+        self.images = specs
+            .into_iter()
+            .enumerate()
+            .map(|(index, spec)| (index as u32 + 1, spec))
+            .collect();
+        Ok(())
+    }
 }
 
 fn static_image_value_known(arena: &ImageArena, value: &StaticImageValue, depth: usize) -> bool {
@@ -1350,7 +1714,10 @@ fn static_image_value_known(arena: &ImageArena, value: &StaticImageValue, depth:
 fn image_abs_value_known(arena: &ImageArena, value: &ImageAbsValue, depth: usize) -> bool {
     match value {
         ImageAbsValue::Static(value) => static_image_value_known(arena, value, depth),
-        ImageAbsValue::Mark | ImageAbsValue::Proc(_) | ImageAbsValue::Choice(_) => false,
+        ImageAbsValue::Mark
+        | ImageAbsValue::Proc(_)
+        | ImageAbsValue::Save(_)
+        | ImageAbsValue::Choice(_) => false,
     }
 }
 
@@ -1503,6 +1870,14 @@ struct ImageScanState<'a> {
     steps: usize,
     loop_scan_depth: u32,
     exit_requested: bool,
+    stop_at_image_capacity: bool,
+    saves: Vec<ScanSaveFrame>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ScanSaveFrame {
+    arena: ImageArena,
+    dict_stack: Vec<usize>,
 }
 
 const MAX_IMAGE_SCAN_STEPS: usize = 200_000;
@@ -1527,6 +1902,33 @@ impl<'a> ImageScanState<'a> {
             steps: 0,
             loop_scan_depth: 0,
             exit_requested: false,
+            stop_at_image_capacity: false,
+            saves: Vec::new(),
+        }
+    }
+
+    fn finish_baked(mut self) -> Result<BakedImages, Error> {
+        if self.baked.fixed_mode {
+            self.baked.normalize_fixed_sites()?;
+        }
+        Ok(self.baked)
+    }
+
+    fn record_observation(
+        &mut self,
+        site: (u32, u32),
+        hash: u32,
+        spec: &ImageSpec,
+        matrix: Option<[f32; 6]>,
+    ) {
+        let observations = self.baked.observations.entry(site).or_default();
+        let observation = ImageSiteObservation {
+            hash,
+            spec: spec.clone(),
+            matrix,
+        };
+        if !observations.contains(&observation) {
+            observations.push(observation);
         }
     }
 
@@ -1723,10 +2125,7 @@ impl<'a> ImageScanState<'a> {
                 };
                 if let Some(existing) = &spec {
                     if existing != branch_spec {
-                        return Err(Error::Unsupported(
-                            "operator \"image\": dynamic procedure dispatch requires different image specs at the same image id"
-                                .to_string(),
-                        ));
+                        self.baked.fixed_mode = true;
                     }
                 } else {
                     spec = Some(branch_spec.clone());
@@ -1746,16 +2145,35 @@ impl<'a> ImageScanState<'a> {
             .checked_add(count as u32)
             .ok_or_else(|| Error::Unsupported("too many baked image dictionaries".to_string()))?;
         for branch in branches {
-            for (site, entry) in &branch.baked.sites {
-                if let Some(existing) = self.baked.sites.get(site) {
-                    if !baked_site_compatible(existing, entry) {
+            self.merge_branch_sites(branch)?;
+        }
+        Ok(())
+    }
+
+    fn merge_branch_sites(&mut self, branch: &Self) -> Result<(), Error> {
+        for (site, entry) in &branch.baked.sites {
+            if let Some(existing) = self.baked.sites.get(site) {
+                if !baked_site_compatible(existing, entry) {
+                    if matches!(existing, BakedImageSite::Spec { .. })
+                        && matches!(entry, BakedImageSite::Spec { .. })
+                    {
+                        self.baked.fixed_mode = true;
+                    } else {
                         return Err(Error::Unsupported(
                             "operator \"image\": dynamic procedure dispatch branches disagree on one image site"
                                 .to_string(),
                         ));
                     }
-                } else {
-                    self.baked.sites.insert(*site, entry.clone());
+                }
+            } else {
+                self.baked.sites.insert(*site, entry.clone());
+            }
+        }
+        for (site, observations) in &branch.baked.observations {
+            let target = self.baked.observations.entry(*site).or_default();
+            for observation in observations {
+                if !target.contains(observation) {
+                    target.push(observation.clone());
                 }
             }
         }
@@ -1771,6 +2189,115 @@ impl<'a> ImageScanState<'a> {
             && self.arena.strings[..start.arena.strings.len()] == start.arena.strings
             && self.arena.arrays[..start.arena.arrays.len()] == start.arena.arrays
             && self.arena.dicts[..start.arena.dicts.len()] == start.arena.dicts
+    }
+
+    fn merge_choice_value(left: &ImageAbsValue, right: &ImageAbsValue) -> ImageAbsValue {
+        if left == right {
+            return left.clone();
+        }
+        let mut values = Vec::new();
+        let mut push = |value: &ImageAbsValue| match value {
+            ImageAbsValue::Choice(inner) => {
+                for item in inner {
+                    if !values.contains(item) {
+                        values.push(item.clone());
+                    }
+                }
+            }
+            other => {
+                if !values.contains(other) {
+                    values.push(other.clone());
+                }
+            }
+        };
+        push(left);
+        push(right);
+        if values.len() == 1 {
+            values.pop().expect("checked non-empty")
+        } else {
+            ImageAbsValue::Choice(values)
+        }
+    }
+
+    fn merge_branch_state(&mut self, base: &Self, branches: &[&Self]) -> bool {
+        if branches.is_empty() {
+            return false;
+        }
+        let mut remaps = Vec::with_capacity(branches.len());
+        let mut stacks: Vec<Vec<ImageAbsValue>> = Vec::with_capacity(branches.len());
+        for branch in branches {
+            if !branch.ordered
+                || branch.exit_requested
+                || branch.dict_stack != base.dict_stack
+                || branch.saves != base.saves
+            {
+                return false;
+            }
+            let remap = self.arena.import_branch_general(&base.arena, &branch.arena);
+            stacks.push(
+                branch
+                    .stack
+                    .iter()
+                    .map(|value| remap.remap_value(value))
+                    .collect(),
+            );
+            remaps.push(remap);
+        }
+        let length = stacks[0].len();
+        if stacks.iter().any(|stack| stack.len() != length) {
+            return false;
+        }
+        let mut merged = Vec::with_capacity(length);
+        for index in 0..length {
+            let mut value = stacks[0][index].clone();
+            for stack in &stacks[1..] {
+                value = Self::merge_choice_value(&value, &stack[index]);
+            }
+            merged.push(value);
+        }
+        for &dict_id in &base.dict_stack {
+            let mut keys: Vec<u32> = Vec::new();
+            for branch in branches {
+                if let Some(entries) = branch.arena.dicts.get(dict_id) {
+                    for (key, _) in entries {
+                        if !keys.contains(key) {
+                            keys.push(*key);
+                        }
+                    }
+                }
+            }
+            let mut merged_entries: Vec<(u32, ImageAbsValue)> = Vec::with_capacity(keys.len());
+            for key in keys {
+                let mut combined: Option<ImageAbsValue> = None;
+                for (branch, remap) in branches.iter().zip(remaps.iter()) {
+                    let value = branch
+                        .arena
+                        .dicts
+                        .get(dict_id)
+                        .and_then(|entries| {
+                            entries
+                                .iter()
+                                .find(|(candidate, _)| *candidate == key)
+                                .map(|(_, value)| value)
+                        })
+                        .map(|value| remap.remap_value(value))
+                        .unwrap_or(ImageAbsValue::Static(StaticImageValue::Unknown));
+                    combined = Some(match combined {
+                        None => value,
+                        Some(existing) => Self::merge_choice_value(&existing, &value),
+                    });
+                }
+                if let Some(value) = combined {
+                    merged_entries.push((key, value));
+                }
+            }
+            let Some(target) = self.arena.dicts.get_mut(dict_id) else {
+                return false;
+            };
+            *target = merged_entries;
+        }
+        self.stack = merged;
+        true
     }
 
     fn bake_pattern_to_capacity(
@@ -2084,7 +2611,17 @@ impl<'a> ImageScanState<'a> {
                     }
                     (ImageAbsValue::Static(StaticImageValue::Dict(dict)), _) if unknown_key => {
                         let values = self.dict_choice_values(dict);
-                        if Self::all_proc_like(&values) {
+                        let all_static_known = !values.is_empty()
+                            && values.iter().all(|value| {
+                                matches!(
+                                    value,
+                                    ImageAbsValue::Static(inner)
+                                        if static_image_value_known(&self.arena, inner, 0)
+                                )
+                            });
+                        if all_static_known {
+                            self.stack.push(ImageAbsValue::Choice(values));
+                        } else if Self::all_proc_like(&values) {
                             self.stack.push(ImageAbsValue::Choice(values));
                         } else if let Some(choice) = Self::choice_of(
                             values
@@ -2131,22 +2668,34 @@ impl<'a> ImageScanState<'a> {
                     }
                     (ImageAbsValue::Static(StaticImageValue::Array(array)), _) if unknown_key => {
                         let elements = self.arena.arrays.get(array).cloned().unwrap_or_default();
-                        let proc_values: Vec<ImageAbsValue> = elements
-                            .into_iter()
-                            .filter(|value| {
+                        let all_static_known = !elements.is_empty()
+                            && elements.iter().all(|value| {
                                 matches!(
                                     value,
-                                    ImageAbsValue::Proc(_)
-                                        | ImageAbsValue::Static(StaticImageValue::Name(_))
+                                    ImageAbsValue::Static(inner)
+                                        if static_image_value_known(&self.arena, inner, 0)
                                 )
-                            })
-                            .collect();
-                        if let Some(choice) = Self::choice_of(proc_values) {
-                            self.stack.push(choice);
-                        } else if self.mode == VmMode::Type4 {
-                            self.push_static(StaticImageValue::Number(0.0));
+                            });
+                        if all_static_known {
+                            self.stack.push(ImageAbsValue::Choice(elements));
                         } else {
-                            self.push_static(StaticImageValue::Unknown);
+                            let proc_values: Vec<ImageAbsValue> = elements
+                                .into_iter()
+                                .filter(|value| {
+                                    matches!(
+                                        value,
+                                        ImageAbsValue::Proc(_)
+                                            | ImageAbsValue::Static(StaticImageValue::Name(_))
+                                    )
+                                })
+                                .collect();
+                            if let Some(choice) = Self::choice_of(proc_values) {
+                                self.stack.push(choice);
+                            } else if self.mode == VmMode::Type4 {
+                                self.push_static(StaticImageValue::Number(0.0));
+                            } else {
+                                self.push_static(StaticImageValue::Unknown);
+                            }
                         }
                     }
                     (
@@ -2539,13 +3088,23 @@ impl<'a> ImageScanState<'a> {
                         let base_next = self.next_image_id;
                         let base_images = self.baked.images.len();
                         let branch = self.scan_branch(Some(proc))?;
-                        self.merge_conditional_branches(
-                            base_next,
-                            base_images,
-                            &branch,
-                            &self.clone(),
-                        )?;
-                        self.invalidate();
+                        let branch_exited = branch.exit_requested;
+                        let branch_new_images = branch.baked.images.len() > base_images;
+                        let base = self.clone();
+                        self.merge_conditional_branches(base_next, base_images, &branch, &base)?;
+                        if self.loop_scan_depth > 0 && branch_exited && !branch_new_images {
+                            // An optional runtime exit: continue simulating the
+                            // non-exit path so the remaining image sequence can
+                            // be baked for the bounded runtime loop.
+                        } else if branch_exited {
+                            self.invalidate();
+                        } else if self.merge_branch_state(&base, &[&branch, &base]) {
+                            if branch_new_images {
+                                self.baked.fixed_mode = true;
+                            }
+                        } else {
+                            self.invalidate();
+                        }
                     }
                     (None, Some(None)) if self.mode == VmMode::Type4 => {}
                     _ => self.invalidate(),
@@ -2585,15 +3144,52 @@ impl<'a> ImageScanState<'a> {
                         };
                         let base_next = self.next_image_id;
                         let base_images = self.baked.images.len();
+                        let base = self.clone();
                         let consequent_branch = self.scan_branch(consequent)?;
                         let alternate_branch = self.scan_branch(alternate)?;
+                        let consequent_exit = consequent_branch.exit_requested;
+                        let alternate_exit = alternate_branch.exit_requested;
+                        let consequent_new = consequent_branch.baked.images.len() > base_images;
+                        let alternate_new = alternate_branch.baked.images.len() > base_images;
+                        let consequent_count = consequent_branch.baked.images.len() - base_images;
+                        let alternate_count = alternate_branch.baked.images.len() - base_images;
                         self.merge_conditional_branches(
                             base_next,
                             base_images,
                             &consequent_branch,
                             &alternate_branch,
                         )?;
-                        self.invalidate();
+                        if self.loop_scan_depth > 0
+                            && (consequent_exit != alternate_exit)
+                            && !consequent_new
+                            && !alternate_new
+                        {
+                            let continuing = if consequent_exit {
+                                alternate_branch
+                            } else {
+                                consequent_branch
+                            };
+                            if continuing.ordered && !continuing.exit_requested {
+                                let baked = self.baked.clone();
+                                let next_image_id = self.next_image_id;
+                                *self = continuing;
+                                self.baked = baked;
+                                self.next_image_id = next_image_id;
+                                self.exit_requested = false;
+                            } else {
+                                self.invalidate();
+                            }
+                        } else if !consequent_exit
+                            && !alternate_exit
+                            && self
+                                .merge_branch_state(&base, &[&consequent_branch, &alternate_branch])
+                        {
+                            if consequent_count != alternate_count {
+                                self.baked.fixed_mode = true;
+                            }
+                        } else {
+                            self.invalidate();
+                        }
                     }
                     _ => self.invalidate(),
                 }
@@ -2611,6 +3207,7 @@ impl<'a> ImageScanState<'a> {
                                 }
                                 self.execute_proc(proc)?;
                             }
+                            self.exit_requested = false;
                         }
                     }
                     (Some(Some(proc)), None) if self.ordered => {
@@ -2620,6 +3217,7 @@ impl<'a> ImageScanState<'a> {
                         self.execute_proc(proc)?;
                         let ordered = self.ordered;
                         let exited = self.exit_requested;
+                        self.exit_requested = false;
                         let delta: Vec<(u32, ImageSpec)> =
                             self.baked.images[base_images..].to_vec();
                         let unchanged = self.existing_arena_unchanged(&start);
@@ -2642,14 +3240,31 @@ impl<'a> ImageScanState<'a> {
                             }
                             self.invalidate();
                         } else if !delta.is_empty() {
-                            if !unchanged {
-                                return Err(Error::Unsupported(
-                                    "operator \"image\": runtime repeat body changes state"
-                                        .to_string(),
-                                ));
+                            if unchanged {
+                                self.bake_pattern_to_capacity(base_next, base_images, &delta)?;
+                                self.invalidate();
+                            } else {
+                                let previous_stop = self.stop_at_image_capacity;
+                                self.stop_at_image_capacity = true;
+                                let mut iterations = 1usize;
+                                while self.ordered
+                                    && !self.exit_requested
+                                    && self.baked.images.len() < JIT_HOST_COMMAND_CAPACITY as usize
+                                {
+                                    self.execute_proc(proc)?;
+                                    iterations += 1;
+                                    if self.exit_requested {
+                                        self.exit_requested = false;
+                                        break;
+                                    }
+                                    if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
+                                        break;
+                                    }
+                                }
+                                self.stop_at_image_capacity = previous_stop;
+                                self.exit_requested = false;
+                                self.invalidate();
                             }
-                            self.bake_pattern_to_capacity(base_next, base_images, &delta)?;
-                            self.invalidate();
                         } else if !unchanged {
                             self.invalidate();
                         }
@@ -2776,6 +3391,8 @@ impl<'a> ImageScanState<'a> {
                 match proc {
                     Some(Some(proc)) if self.ordered => {
                         let mut iterations = 0usize;
+                        let previous_stop = self.stop_at_image_capacity;
+                        self.stop_at_image_capacity = true;
                         loop {
                             let start = self.clone();
                             let base_next = self.next_image_id;
@@ -2784,12 +3401,16 @@ impl<'a> ImageScanState<'a> {
                             self.exit_requested = false;
                             let result = self.execute_proc(proc);
                             self.loop_scan_depth = self.loop_scan_depth.saturating_sub(1);
-                            result?;
+                            if let Err(error) = result {
+                                self.stop_at_image_capacity = previous_stop;
+                                return Err(error);
+                            }
                             let exited = self.exit_requested;
                             self.exit_requested = false;
                             let delta: Vec<(u32, ImageSpec)> =
                                 self.baked.images[base_images..].to_vec();
                             if !self.ordered {
+                                self.stop_at_image_capacity = previous_stop;
                                 if !delta.is_empty() {
                                     return Err(Error::Unsupported(
                                         "operator \"image\": loop body image control flow is not statically baked"
@@ -2800,9 +3421,11 @@ impl<'a> ImageScanState<'a> {
                                 return Ok(());
                             }
                             if exited {
+                                self.stop_at_image_capacity = previous_stop;
                                 return Ok(());
                             }
                             if self.existing_arena_unchanged(&start) {
+                                self.stop_at_image_capacity = previous_stop;
                                 if delta.is_empty() {
                                     self.invalidate();
                                     return Ok(());
@@ -2811,8 +3434,14 @@ impl<'a> ImageScanState<'a> {
                                 self.invalidate();
                                 return Ok(());
                             }
+                            if self.baked.images.len() >= JIT_HOST_COMMAND_CAPACITY as usize {
+                                self.stop_at_image_capacity = previous_stop;
+                                self.invalidate();
+                                return Ok(());
+                            }
                             iterations += 1;
                             if iterations >= MAX_IMAGE_SCAN_SIMULATED_LOOPS {
+                                self.stop_at_image_capacity = previous_stop;
                                 if delta.is_empty() {
                                     self.invalidate();
                                     return Ok(());
@@ -2859,10 +3488,154 @@ impl<'a> ImageScanState<'a> {
                     self.invalidate();
                 }
             }
-            OpCode::Save | OpCode::Restore | OpCode::Showpage => {
+            OpCode::Save => {
+                let save_id = self.saves.len();
+                self.saves.push(ScanSaveFrame {
+                    arena: self.arena.clone(),
+                    dict_stack: self.dict_stack.clone(),
+                });
+                self.stack.push(ImageAbsValue::Save(save_id));
+            }
+            OpCode::Restore => {
+                let save = self.pop_value();
+                match save {
+                    ImageAbsValue::Save(save_id) if save_id < self.saves.len() => {
+                        let frame = self.saves[save_id].clone();
+                        self.arena = frame.arena;
+                        self.dict_stack = frame.dict_stack;
+                        self.saves.truncate(save_id + 1);
+                    }
+                    _ if self.mode == VmMode::Type4 => {}
+                    _ => self.invalidate(),
+                }
+            }
+            OpCode::Showpage => {
                 self.invalidate();
             }
             _ => self.stack.clear(),
+        }
+        Ok(())
+    }
+
+    fn push_baked_image_entry(&mut self, spec: ImageSpec) -> Result<(), Error> {
+        if self.baked.images.len() >= JIT_HOST_COMMAND_CAPACITY as usize {
+            if self.stop_at_image_capacity {
+                return Ok(());
+            }
+            return Err(Error::Unsupported(
+                "operator \"image\": more than the JIT host-command queue capacity of image executions"
+                    .to_string(),
+            ));
+        }
+        let image_id = self.next_image_id;
+        self.next_image_id = self
+            .next_image_id
+            .checked_add(1)
+            .ok_or_else(|| Error::Unsupported("too many baked image dictionaries".to_string()))?;
+        self.baked.images.push((image_id, spec));
+        Ok(())
+    }
+
+    fn decode_image_dict_alternative(
+        &self,
+        dict_id: usize,
+    ) -> Result<(u32, ImageSpec, Option<[f32; 6]>), Error> {
+        let (spec, matrix) = decode_static_image_dictionary(self.program, &self.arena, dict_id)
+            .map_err(|detail| {
+                Error::Unsupported(format!(
+                    "operator \"image\": {detail} (the wasm JIT bakes image specs at compile time and has no host image decoder/rasterizer import; the VM set_image_decoder hook is not available to compiled modules)"
+                ))
+            })?;
+        let hash = image_abs_value_hash(
+            &self.arena,
+            &ImageAbsValue::Static(StaticImageValue::Dict(dict_id)),
+        )
+        .ok_or_else(|| {
+            Error::Unsupported(
+                "operator \"image\": image dictionary is not statically hashable".to_string(),
+            )
+        })?;
+        Ok((hash, spec, matrix))
+    }
+
+    fn record_image_site(
+        &mut self,
+        site: (u32, u32),
+        hash: u32,
+        spec: &ImageSpec,
+        matrix: Option<[f32; 6]>,
+    ) -> Result<(), Error> {
+        self.record_observation(site, hash, spec, matrix);
+        match self.baked.sites.get(&site) {
+            None => {
+                self.baked
+                    .sites
+                    .insert(site, BakedImageSite::Spec { matrix });
+            }
+            Some(BakedImageSite::Spec {
+                matrix: existing_matrix,
+            }) => {
+                if *existing_matrix != matrix {
+                    self.baked.fixed_mode = true;
+                }
+            }
+            Some(_) => {
+                return Err(Error::Unsupported(
+                    "operator \"image\": operand changes between executions of one site"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_image_choice(
+        &mut self,
+        site: (u32, u32),
+        alternatives: Vec<ImageAbsValue>,
+    ) -> Result<(), Error> {
+        let mut flattened = Vec::new();
+        let mut pending = alternatives;
+        while let Some(alternative) = pending.pop() {
+            match alternative {
+                ImageAbsValue::Choice(inner) => pending.extend(inner),
+                other => flattened.push(other),
+            }
+        }
+        flattened.reverse();
+        if flattened.is_empty() {
+            return Err(Error::Unsupported(
+                "operator \"image\" requires a statically known dictionary".to_string(),
+            ));
+        }
+        let mut decoded = Vec::with_capacity(flattened.len());
+        for alternative in flattened {
+            let ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) = alternative else {
+                return Err(Error::Unsupported(
+                    "operator \"image\" requires a statically known dictionary".to_string(),
+                ));
+            };
+            decoded.push(self.decode_image_dict_alternative(dict_id)?);
+        }
+        let first_spec = decoded[0].1.clone();
+        let first_matrix = decoded[0].2;
+        let all_same = decoded
+            .iter()
+            .all(|(_, spec, matrix)| *spec == first_spec && *matrix == first_matrix);
+        for (hash, spec, matrix) in &decoded {
+            self.record_image_site(site, *hash, spec, *matrix)?;
+        }
+        if all_same {
+            self.push_baked_image_entry(first_spec)?;
+        } else {
+            self.baked.fixed_mode = true;
+            let mut pushed_specs: Vec<ImageSpec> = Vec::new();
+            for (_, spec, _) in decoded {
+                if !pushed_specs.contains(&spec) {
+                    pushed_specs.push(spec.clone());
+                    self.push_baked_image_entry(spec)?;
+                }
+            }
         }
         Ok(())
     }
@@ -2890,7 +3663,10 @@ impl<'a> ImageScanState<'a> {
         let value = self.pop_value();
         let dict_id = match value {
             ImageAbsValue::Static(StaticImageValue::Dict(dict_id)) => dict_id,
-            ImageAbsValue::Static(StaticImageValue::Unknown) | ImageAbsValue::Choice(_) => {
+            ImageAbsValue::Choice(alternatives) => {
+                return self.handle_image_choice(site, alternatives);
+            }
+            ImageAbsValue::Static(StaticImageValue::Unknown) => {
                 return Err(Error::Unsupported(
                     "operator \"image\" requires a statically known dictionary".to_string(),
                 ));
@@ -2909,37 +3685,9 @@ impl<'a> ImageScanState<'a> {
                 return Ok(());
             }
         };
-        if self.baked.images.len() >= JIT_HOST_COMMAND_CAPACITY as usize {
-            return Err(Error::Unsupported(
-                "operator \"image\": more than the JIT host-command queue capacity of image executions"
-                    .to_string(),
-            ));
-        }
-        let (spec, matrix) = decode_static_image_dictionary(self.program, &self.arena, dict_id)
-            .map_err(|detail| Error::Unsupported(format!("operator \"image\": {detail}")))?;
-        if let Some(existing) = self.baked.sites.get(&site) {
-            match existing {
-                BakedImageSite::Spec {
-                    matrix: existing_matrix,
-                } if *existing_matrix == matrix => {}
-                _ => {
-                    return Err(Error::Unsupported(
-                        "operator \"image\": image matrix or operand changes between executions of one site"
-                            .to_string(),
-                    ));
-                }
-            }
-        } else {
-            self.baked
-                .sites
-                .insert(site, BakedImageSite::Spec { matrix });
-        }
-        let image_id = self.next_image_id;
-        self.next_image_id = self
-            .next_image_id
-            .checked_add(1)
-            .ok_or_else(|| Error::Unsupported("too many baked image dictionaries".to_string()))?;
-        self.baked.images.push((image_id, spec));
+        let (hash, spec, matrix) = self.decode_image_dict_alternative(dict_id)?;
+        self.record_image_site(site, hash, &spec, matrix)?;
+        self.push_baked_image_entry(spec)?;
         Ok(())
     }
 
@@ -2972,10 +3720,7 @@ impl<'a> ImageScanState<'a> {
             let spec = match (first_images.get(index), second_images.get(index)) {
                 (Some(left), Some(right)) => {
                     if left.1 != right.1 {
-                        return Err(Error::Unsupported(
-                            "operator \"image\": conditional branches require different image specs at the same image id"
-                                .to_string(),
-                        ));
+                        self.baked.fixed_mode = true;
                     }
                     left.1.clone()
                 }
@@ -2993,18 +3738,7 @@ impl<'a> ImageScanState<'a> {
             .checked_add(count as u32)
             .ok_or_else(|| Error::Unsupported("too many baked image dictionaries".to_string()))?;
         for branch in [first, second] {
-            for (site, entry) in &branch.baked.sites {
-                if let Some(existing) = self.baked.sites.get(site) {
-                    if !baked_site_compatible(existing, entry) {
-                        return Err(Error::Unsupported(
-                            "operator \"image\": conditional branches disagree on one image site"
-                                .to_string(),
-                        ));
-                    }
-                } else {
-                    self.baked.sites.insert(*site, entry.clone());
-                }
-            }
+            self.merge_branch_sites(branch)?;
         }
         Ok(())
     }
@@ -3089,8 +3823,24 @@ impl<'a> ImageScanState<'a> {
                             ImageAbsValue::Mark => {
                                 self.stack.push(ImageAbsValue::Mark);
                             }
-                            ImageAbsValue::Choice(_) => {
-                                self.invalidate();
+                            ImageAbsValue::Save(save) => {
+                                self.stack.push(ImageAbsValue::Save(save));
+                            }
+                            ImageAbsValue::Choice(alternatives) => {
+                                let all_callable = !alternatives.is_empty()
+                                    && alternatives.iter().all(|alternative| {
+                                        matches!(
+                                            alternative,
+                                            ImageAbsValue::Proc(_)
+                                                | ImageAbsValue::Static(StaticImageValue::Name(_))
+                                                | ImageAbsValue::Choice(_)
+                                        )
+                                    });
+                                if all_callable && self.ordered {
+                                    self.exec_alternatives(alternatives)?;
+                                } else {
+                                    self.stack.push(ImageAbsValue::Choice(alternatives));
+                                }
                             }
                         }
                     } else if name == "image" {
@@ -3119,7 +3869,7 @@ fn bake_image_sites(
     }
     let mut scanner = ImageScanState::new(program, mode, inputs);
     scanner.scan_proc(program.entry())?;
-    Ok(scanner.baked)
+    scanner.finish_baked()
 }
 
 fn is_postscript_file_operator(name: &str) -> bool {
@@ -3416,6 +4166,8 @@ struct Compiler<'a> {
     nesting: usize,
     /// Nesting level of the block associated with each enclosing PS loop.
     loop_targets: Vec<usize>,
+    /// Runtime loop-depth locals aligned with `loop_targets`.
+    loop_depths: Vec<u32>,
     /// Nesting level of the per-sample block (`showpage` jumps to its end).
     sample_target: Option<usize>,
     /// True when the program touches `showpage` or host-command operators, so
@@ -3480,6 +4232,7 @@ impl<'a> Compiler<'a> {
             dynamic_stack: false,
             nesting: 0,
             loop_targets: Vec::new(),
+            loop_depths: Vec::new(),
             sample_target: None,
             page_state: program_uses_page_state(program)
                 || (page_protocol && program_uses_state_commands(program)),
@@ -4674,9 +5427,20 @@ impl<'a> Compiler<'a> {
                         }
                         self.pop_runtime();
                         let mut unrolled = base.clone();
+                        let loop_depth = self.emit_loop_depth_enter();
+                        self.body.push(Instruction::Block(BlockType::Empty));
+                        self.nesting += 1;
+                        let target = self.nesting;
+                        self.loop_targets.push(target);
+                        self.loop_depths.push(loop_depth);
                         for _ in 0..count {
                             self.compile_proc(body, &mut unrolled)?;
                         }
+                        self.loop_targets.pop();
+                        self.loop_depths.pop();
+                        self.body.push(Instruction::End);
+                        self.nesting -= 1;
+                        self.emit_loop_depth_decrement();
                         *state = unrolled;
                         return Ok(());
                     }
@@ -4699,22 +5463,20 @@ impl<'a> Compiler<'a> {
                     self.i32_const(10_000);
                     self.local_set(counter);
                     self.body.push(Instruction::End);
+                    let loop_depth = self.emit_loop_depth_enter();
                     self.body.push(Instruction::Block(BlockType::Empty));
                     self.nesting += 1;
+                    let target = self.nesting;
                     self.body.push(Instruction::Loop(BlockType::Empty));
                     self.nesting += 1;
+                    self.loop_targets.push(target);
+                    self.loop_depths.push(loop_depth);
                     self.local_get(counter);
                     self.i32_const(0);
                     self.body.push(Instruction::I32LeS);
                     self.body.push(Instruction::BrIf(1));
                     let mut loop_state = base.clone();
                     self.compile_proc(body, &mut loop_state)?;
-                    if self.command_sites > command_sites_before {
-                        return Err(Error::Unsupported(
-                            "host commands inside a runtime repeat body cannot fit the JIT command queue"
-                                .to_string(),
-                        ));
-                    }
                     self.local_get(counter);
                     self.i32_const(1);
                     self.body.push(Instruction::I32Sub);
@@ -4723,6 +5485,9 @@ impl<'a> Compiler<'a> {
                     self.body.push(Instruction::End);
                     self.body.push(Instruction::End);
                     self.nesting -= 2;
+                    self.loop_targets.pop();
+                    self.loop_depths.pop();
+                    self.emit_loop_depth_decrement();
                     self.dynamic_stack = true;
                     state.clear();
                     return Ok(());
@@ -4749,10 +5514,14 @@ impl<'a> Compiler<'a> {
                 self.i32_const(10_000);
                 self.local_set(counter);
                 self.body.push(Instruction::End);
+                let loop_depth = self.emit_loop_depth_enter();
                 self.body.push(Instruction::Block(BlockType::Empty));
                 self.nesting += 1;
+                let target = self.nesting;
                 self.body.push(Instruction::Loop(BlockType::Empty));
                 self.nesting += 1;
+                self.loop_targets.push(target);
+                self.loop_depths.push(loop_depth);
                 self.local_get(counter);
                 self.i32_const(0);
                 self.body.push(Instruction::I32LeS);
@@ -4778,6 +5547,9 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::End);
                 self.body.push(Instruction::End);
                 self.nesting -= 2;
+                self.loop_targets.pop();
+                self.loop_depths.pop();
+                self.emit_loop_depth_decrement();
                 *state = base;
             }
             "loop" => {
@@ -4794,12 +5566,14 @@ impl<'a> Compiler<'a> {
                 };
                 let base = state.clone();
                 self.pop_runtime();
+                let loop_depth = self.emit_loop_depth_enter();
                 self.body.push(Instruction::Block(BlockType::Empty));
                 self.nesting += 1;
                 let target = self.nesting;
                 self.body.push(Instruction::Loop(BlockType::Empty));
                 self.nesting += 1;
                 self.loop_targets.push(target);
+                self.loop_depths.push(loop_depth);
                 let mut loop_state = base.clone();
                 self.compile_proc(body, &mut loop_state)?;
                 self.body.push(Instruction::Br(0));
@@ -4807,6 +5581,8 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::End);
                 self.nesting -= 2;
                 self.loop_targets.pop();
+                self.loop_depths.pop();
+                self.emit_loop_depth_decrement();
                 self.dynamic_stack = true;
                 state.clear();
             }
@@ -4903,12 +5679,14 @@ impl<'a> Compiler<'a> {
                 self.pop_runtime();
                 self.pop_runtime();
                 self.pop_runtime();
+                let loop_depth = self.emit_loop_depth_enter();
                 self.body.push(Instruction::Block(BlockType::Empty));
                 self.nesting += 1;
                 let target = self.nesting;
                 self.body.push(Instruction::Loop(BlockType::Empty));
                 self.nesting += 1;
                 self.loop_targets.push(target);
+                self.loop_depths.push(loop_depth);
                 // active = step != 0 && (step >= 0 ? current <= limit : current >= limit)
                 self.local_get(step);
                 self.f32_const(0.0);
@@ -4986,6 +5764,8 @@ impl<'a> Compiler<'a> {
                 self.body.push(Instruction::End);
                 self.nesting -= 2;
                 self.loop_targets.pop();
+                self.loop_depths.pop();
+                self.emit_loop_depth_decrement();
                 let combined = self.dynamic_stack || !same_shape(&base, &loop_state);
                 self.dynamic_stack = combined;
                 if combined {
@@ -6186,13 +6966,59 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_check_stop_and_error(&mut self) {
-        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL, EXIT_TARGET_GLOBAL] {
+        for global in [STOP_SAMPLE_GLOBAL, RUNTIME_ERROR_GLOBAL] {
             self.body.push(Instruction::GlobalGet(global));
             self.i32_const(0);
             self.body.push(Instruction::I32Ne);
             self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
             self.emit_abort_to_sample();
             self.body.push(Instruction::End);
+            self.nesting -= 1;
+        }
+        if let (Some(&target), Some(&depth_local)) =
+            (self.loop_targets.last(), self.loop_depths.last())
+        {
+            self.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+            self.i32_const(0);
+            self.body.push(Instruction::I32Ne);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+            self.local_get(depth_local);
+            self.body.push(Instruction::I32Eq);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.i32_const(0);
+            self.body.push(Instruction::GlobalSet(EXIT_TARGET_GLOBAL));
+            self.emit_loop_depth_decrement();
+            let depth = self.nesting.saturating_sub(target) as u32;
+            self.body.push(Instruction::Br(depth));
+            self.body.push(Instruction::Else);
+            self.emit_abort_to_sample();
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
+        } else if self.is_proc_helper {
+            self.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+            self.i32_const(0);
+            self.body.push(Instruction::I32Ne);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.local_get(SP);
+            self.body.push(Instruction::Return);
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
+        } else {
+            self.body.push(Instruction::GlobalGet(EXIT_TARGET_GLOBAL));
+            self.i32_const(0);
+            self.body.push(Instruction::I32Ne);
+            self.body.push(Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.emit_abort_to_sample();
+            self.body.push(Instruction::End);
+            self.nesting -= 1;
         }
     }
 
@@ -6362,56 +7188,26 @@ impl<'a> Compiler<'a> {
         self.emit_check_stop_and_error();
     }
 
-    fn compile_baked_image(
+    fn emit_show_image_command(
         &mut self,
-        proc: u32,
-        pc: u32,
-        state: &mut StackState,
-    ) -> Result<(), Error> {
-        let site = self
-            .baked_images
-            .sites
-            .get(&(proc, pc))
-            .cloned()
-            .ok_or_else(|| {
-                Error::Unsupported(
-                    "operator \"image\" requires a statically known dictionary".to_string(),
-                )
-            })?;
-        if !matches!(site, BakedImageSite::EmptyStack) {
-            self.pop_runtime();
-            if !self.dynamic_stack {
-                state.pop().ok_or_else(|| self.underflow("image"))?;
-            }
-        }
-        let matrix = match site {
-            BakedImageSite::Spec { matrix } => matrix,
-            BakedImageSite::NonDictionary | BakedImageSite::EmptyStack => {
-                if self.page_protocol() {
-                    self.i32_const(EVAL_ERROR_TYPE);
-                    self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
-                    self.emit_abort_to_sample();
-                }
-                return Ok(());
-            }
-        };
+        image_id: CommandArg,
+        matrix: Option<[f32; 6]>,
+        matrix_locals: Option<[u32; 6]>,
+    ) {
         let mut args = Vec::with_capacity(8);
-        let image_id = self.alloc_local(ValType::F32);
-        self.body.push(Instruction::GlobalGet(IMAGE_COUNTER_GLOBAL));
-        self.body.push(Instruction::F32ConvertI32U);
-        self.local_set(image_id);
-        self.body.push(Instruction::GlobalGet(IMAGE_COUNTER_GLOBAL));
-        self.i32_const(1);
-        self.body.push(Instruction::I32Add);
-        self.body.push(Instruction::GlobalSet(IMAGE_COUNTER_GLOBAL));
-        args.push(CommandArg::Local(image_id));
-        match matrix {
-            Some(matrix) => {
+        args.push(image_id);
+        match (matrix, matrix_locals) {
+            (Some(matrix), _) => {
                 for value in matrix {
                     args.push(CommandArg::Const(value));
                 }
             }
-            None => {
+            (None, Some(locals)) => {
+                for local in locals {
+                    args.push(CommandArg::Local(local));
+                }
+            }
+            (None, None) => {
                 for register in [
                     ContextRegister::MatrixA,
                     ContextRegister::MatrixB,
@@ -6430,6 +7226,177 @@ impl<'a> Compiler<'a> {
         }
         args.push(CommandArg::Const(0.0));
         self.emit_command(HostCommandOpcode::ShowImage, &args);
+    }
+
+    fn load_context_matrix_locals(&mut self) -> [u32; 6] {
+        let mut locals = [0u32; 6];
+        for (index, register) in [
+            ContextRegister::MatrixA,
+            ContextRegister::MatrixB,
+            ContextRegister::MatrixC,
+            ContextRegister::MatrixD,
+            ContextRegister::MatrixE,
+            ContextRegister::MatrixF,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let local = self.alloc_local(ValType::F32);
+            self.emit_state_addr(STATE_CONTEXT_OFFSET + register.index() as u32 * 4);
+            self.body.push(Instruction::F32Load(mem_arg()));
+            self.local_set(local);
+            locals[index] = local;
+        }
+        locals
+    }
+
+    fn emit_image_mismatch_error(&mut self, type_error: bool) {
+        self.emit_state_addr(STATE_COMMAND_COUNT_OFFSET);
+        self.body.push(Instruction::I32Load(mem_arg()));
+        self.i32_const(JIT_HOST_COMMAND_CAPACITY as i32);
+        self.body.push(Instruction::I32GeU);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(EVAL_ERROR_COMMAND_QUEUE);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.emit_abort_to_sample();
+        if type_error {
+            self.body.push(Instruction::Else);
+            self.i32_const(EVAL_ERROR_TYPE);
+            self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+            self.emit_abort_to_sample();
+        }
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
+    fn compile_baked_image(
+        &mut self,
+        proc: u32,
+        pc: u32,
+        state: &mut StackState,
+    ) -> Result<(), Error> {
+        let site = self
+            .baked_images
+            .sites
+            .get(&(proc, pc))
+            .cloned()
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "operator \"image\" requires a statically known dictionary".to_string(),
+                )
+            })?;
+        let operand_word = if matches!(site, BakedImageSite::Dynamic { .. }) {
+            let word = self.alloc_local(ValType::I32);
+            self.load_bits_at_sp(4);
+            self.local_set(word);
+            Some(word)
+        } else {
+            None
+        };
+        if !matches!(site, BakedImageSite::EmptyStack) {
+            self.pop_runtime();
+            if !self.dynamic_stack {
+                state.pop().ok_or_else(|| self.underflow("image"))?;
+            }
+        }
+        match site {
+            BakedImageSite::Spec { matrix } => {
+                let image_id = self.alloc_local(ValType::F32);
+                self.body.push(Instruction::GlobalGet(IMAGE_COUNTER_GLOBAL));
+                self.body.push(Instruction::F32ConvertI32U);
+                self.local_set(image_id);
+                self.body.push(Instruction::GlobalGet(IMAGE_COUNTER_GLOBAL));
+                self.i32_const(1);
+                self.body.push(Instruction::I32Add);
+                self.body.push(Instruction::GlobalSet(IMAGE_COUNTER_GLOBAL));
+                let id_arg = CommandArg::Local(image_id);
+                self.emit_show_image_command(id_arg, matrix, None);
+            }
+            BakedImageSite::Fixed { image_id, matrix } => {
+                self.emit_show_image_command(CommandArg::Const(image_id as f32), matrix, None);
+            }
+            BakedImageSite::Dynamic { variants } => {
+                let Some(word) = operand_word else {
+                    return Err(Error::Unsupported(
+                        "operator \"image\": dynamic image site has no operand".to_string(),
+                    ));
+                };
+                let is_dict = self.alloc_local(ValType::I32);
+                self.local_get(word);
+                self.i32_const(TAG_MASK as i32);
+                self.body.push(Instruction::I32And);
+                self.i32_const(TAG_BASE as i32);
+                self.body.push(Instruction::I32Eq);
+                self.local_get(word);
+                self.i32_const(TAG_TYPE_SHIFT as i32);
+                self.body.push(Instruction::I32ShrU);
+                self.i32_const(TAG_TYPE_MASK as i32);
+                self.body.push(Instruction::I32And);
+                self.i32_const(TAG_DICT as i32);
+                self.body.push(Instruction::I32Eq);
+                self.body.push(Instruction::I32And);
+                self.local_set(is_dict);
+                self.local_get(is_dict);
+                self.body.push(Instruction::If(BlockType::Empty));
+                self.nesting += 1;
+                let hash = self.alloc_local(ValType::I32);
+                self.local_get(word);
+                self.i32_const(0);
+                self.emit_call_helper(Helper::ImageHash);
+                self.local_set(hash);
+                let image_id = self.alloc_local(ValType::I32);
+                self.i32_const(0);
+                self.local_set(image_id);
+                let matrix_locals = self.load_context_matrix_locals();
+                for variant in &variants {
+                    self.local_get(hash);
+                    self.i32_const(variant.hash as i32);
+                    self.body.push(Instruction::I32Eq);
+                    self.body.push(Instruction::If(BlockType::Empty));
+                    self.nesting += 1;
+                    self.i32_const(variant.image_id as i32);
+                    self.local_set(image_id);
+                    if let Some(matrix) = variant.matrix {
+                        for (local, value) in matrix_locals.iter().copied().zip(matrix) {
+                            self.f32_const(value);
+                            self.local_set(local);
+                        }
+                    }
+                    self.body.push(Instruction::End);
+                    self.nesting -= 1;
+                }
+                self.local_get(image_id);
+                self.body.push(Instruction::I32Eqz);
+                self.body.push(Instruction::If(BlockType::Empty));
+                self.nesting += 1;
+                self.emit_image_mismatch_error(self.page_protocol());
+                self.body.push(Instruction::Else);
+                let image_id_f32 = self.alloc_local(ValType::F32);
+                self.local_get(image_id);
+                self.body.push(Instruction::F32ConvertI32U);
+                self.local_set(image_id_f32);
+                let id_arg = CommandArg::Local(image_id_f32);
+                self.emit_show_image_command(id_arg, None, Some(matrix_locals));
+                self.body.push(Instruction::End);
+                self.nesting -= 1;
+                self.body.push(Instruction::Else);
+                if self.page_protocol() {
+                    self.i32_const(EVAL_ERROR_TYPE);
+                    self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                    self.emit_abort_to_sample();
+                }
+                self.body.push(Instruction::End);
+                self.nesting -= 1;
+            }
+            BakedImageSite::NonDictionary | BakedImageSite::EmptyStack => {
+                if self.page_protocol() {
+                    self.i32_const(EVAL_ERROR_TYPE);
+                    self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                    self.emit_abort_to_sample();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -7203,10 +8170,14 @@ impl<'a> Compiler<'a> {
         self.i32_const(10_000);
         self.local_set(counter);
         self.body.push(Instruction::End);
+        let loop_depth = self.emit_loop_depth_enter();
         self.body.push(Instruction::Block(BlockType::Empty));
         self.nesting += 1;
+        let target = self.nesting;
         self.body.push(Instruction::Loop(BlockType::Empty));
         self.nesting += 1;
+        self.loop_targets.push(target);
+        self.loop_depths.push(loop_depth);
         self.local_get(counter);
         self.i32_const(0);
         self.body.push(Instruction::I32LeS);
@@ -7220,6 +8191,9 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::End);
         self.body.push(Instruction::End);
         self.nesting -= 2;
+        self.loop_targets.pop();
+        self.loop_depths.pop();
+        self.emit_loop_depth_decrement();
         self.dynamic_stack = true;
     }
 
@@ -8580,6 +9554,7 @@ enum Helper {
     SetFont,
     ExecDynamicName,
     BlendMode,
+    ImageHash,
     UnboxNumber,
     CallProc,
 }
@@ -8612,7 +9587,8 @@ impl Helper {
             | Self::Store
             | Self::Def
             | Self::RightArray
-            | Self::RightDict => 5,
+            | Self::RightDict
+            | Self::ImageHash => 5,
             Self::DictSet
             | Self::CallProc
             | Self::LoopProc
@@ -11177,6 +12153,7 @@ fn build_helpers(
         build_exec_name_helper(program, op_targets, page_protocol, true),
     ));
     out.push((BlendMode, build_blend_mode_helper(program)));
+    out.push((ImageHash, build_image_hash_helper()));
     // UnboxNumber(word) -> f32 bits with tagged booleans mapped to 1.0/0.0.
     {
         let mut h = Hb::new(1);
@@ -11477,6 +12454,296 @@ fn build_exec_name_helper(
         h.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
     }
     h.get(1);
+    h
+}
+
+fn hb_image_hash_mix_const(h: &mut Hb, hash: u32, value: u32) {
+    h.get(hash);
+    h.i32c(value as i32);
+    h.body.push(Instruction::I32Xor);
+    h.i32c(IMAGE_HASH_PRIME as i32);
+    h.mul();
+    h.set(hash);
+}
+
+fn hb_image_hash_mix_local(h: &mut Hb, hash: u32, value: u32) {
+    h.get(hash);
+    h.get(value);
+    h.body.push(Instruction::I32Xor);
+    h.i32c(IMAGE_HASH_PRIME as i32);
+    h.mul();
+    h.set(hash);
+}
+
+fn build_image_hash_helper() -> Hb {
+    let mut h = Hb::new(2);
+    let hash = h.local(ValType::I32);
+    let typ = h.local(ValType::I32);
+    let payload = h.local(ValType::I32);
+    let len = h.local(ValType::I32);
+    let idx = h.local(ValType::I32);
+    let entry = h.local(ValType::I32);
+    let acc = h.local(ValType::I32);
+    let name = h.local(ValType::I32);
+    let val = h.local(ValType::I32);
+    let entry_hash = h.local(ValType::I32);
+    let value_hash = h.local(ValType::I32);
+    let bool_value = h.local(ValType::I32);
+
+    h.get(1);
+    h.i32c(IMAGE_HASH_DEPTH_LIMIT as i32);
+    h.gt_s();
+    h.if_empty();
+    h.i32c(IMAGE_HASH_DEPTH_VALUE as i32);
+    h.return_();
+    h.end();
+
+    h.i32c(IMAGE_HASH_OFFSET as i32);
+    h.set(hash);
+
+    h.get(0);
+    h.i32c(TAG_MASK as i32);
+    h.and();
+    h.i32c(TAG_BASE as i32);
+    h.eq();
+    h.if_empty();
+    h.get(0);
+    h.i32c(TAG_TYPE_SHIFT as i32);
+    h.shr_u();
+    h.i32c(TAG_TYPE_MASK as i32);
+    h.and();
+    h.set(typ);
+    h.get(0);
+    h.i32c(PAYLOAD_MASK as i32);
+    h.and();
+    h.set(payload);
+
+    // Boolean.
+    h.get(typ);
+    h.i32c(TAG_BOOL as i32);
+    h.eq();
+    h.if_empty();
+    hb_image_hash_mix_const(&mut h, hash, 0x02);
+    h.get(payload);
+    h.i32c(BOOL_TRUE_PAYLOAD as i32);
+    h.eq();
+    h.body
+        .push(Instruction::If(BlockType::Result(ValType::I32)));
+    h.i32c(1);
+    h.else_();
+    h.get(payload);
+    h.i32c(BOOL_FALSE_PAYLOAD as i32);
+    h.eq();
+    h.body
+        .push(Instruction::If(BlockType::Result(ValType::I32)));
+    h.i32c(0);
+    h.else_();
+    h.get(payload);
+    h.end();
+    h.end();
+    h.set(bool_value);
+    hb_image_hash_mix_local(&mut h, hash, bool_value);
+    h.get(hash);
+    h.return_();
+    h.end();
+
+    // Name.
+    h.get(typ);
+    h.i32c(TAG_NAME as i32);
+    h.eq();
+    h.if_empty();
+    hb_image_hash_mix_const(&mut h, hash, 0x03);
+    hb_image_hash_mix_local(&mut h, hash, payload);
+    h.get(hash);
+    h.return_();
+    h.end();
+
+    // Null.
+    h.get(typ);
+    h.i32c(TAG_NULL as i32);
+    h.eq();
+    h.if_empty();
+    hb_image_hash_mix_const(&mut h, hash, 0x07);
+    h.get(hash);
+    h.return_();
+    h.end();
+
+    // String.
+    h.get(typ);
+    h.i32c(TAG_STRING as i32);
+    h.eq();
+    h.if_empty();
+    hb_image_hash_mix_const(&mut h, hash, 0x04);
+    h.heap_base();
+    h.get(payload);
+    h.add();
+    h.load(4);
+    h.set(len);
+    hb_image_hash_mix_local(&mut h, hash, len);
+    h.i32c(0);
+    h.set(idx);
+    h.block();
+    h.loop_();
+    h.get(idx);
+    h.get(len);
+    h.ge_s();
+    h.br_if(1);
+    h.heap_base();
+    h.get(payload);
+    h.add();
+    h.get(idx);
+    h.i32c(4);
+    h.mul();
+    h.add();
+    h.load(8);
+    h.set(val);
+    hb_image_hash_mix_local(&mut h, hash, val);
+    h.get(idx);
+    h.i32c(1);
+    h.add();
+    h.set(idx);
+    h.br(0);
+    h.end();
+    h.end();
+    h.get(hash);
+    h.return_();
+    h.end();
+
+    // Array.
+    h.get(typ);
+    h.i32c(TAG_ARRAY as i32);
+    h.eq();
+    h.if_empty();
+    hb_image_hash_mix_const(&mut h, hash, 0x05);
+    h.heap_base();
+    h.get(payload);
+    h.add();
+    h.load(4);
+    h.set(len);
+    hb_image_hash_mix_local(&mut h, hash, len);
+    h.i32c(0);
+    h.set(idx);
+    h.block();
+    h.loop_();
+    h.get(idx);
+    h.get(len);
+    h.ge_s();
+    h.br_if(1);
+    h.heap_base();
+    h.get(payload);
+    h.add();
+    h.get(idx);
+    h.i32c(4);
+    h.mul();
+    h.add();
+    h.load(8);
+    h.set(val);
+    h.get(val);
+    h.get(1);
+    h.i32c(1);
+    h.add();
+    h.body.push(Instruction::Call(Helper::ImageHash.index()));
+    h.set(value_hash);
+    hb_image_hash_mix_local(&mut h, hash, value_hash);
+    h.get(idx);
+    h.i32c(1);
+    h.add();
+    h.set(idx);
+    h.br(0);
+    h.end();
+    h.end();
+    h.get(hash);
+    h.return_();
+    h.end();
+
+    // Dictionary (entry order independent).
+    h.get(typ);
+    h.i32c(TAG_DICT as i32);
+    h.eq();
+    h.if_empty();
+    hb_image_hash_mix_const(&mut h, hash, 0x06);
+    h.heap_base();
+    h.get(payload);
+    h.add();
+    h.load(4);
+    h.set(len);
+    hb_image_hash_mix_local(&mut h, hash, len);
+    h.i32c(0);
+    h.set(acc);
+    h.heap_base();
+    h.get(payload);
+    h.add();
+    h.load(8);
+    h.set(entry);
+    h.block();
+    h.loop_();
+    h.get(entry);
+    h.i32c(0);
+    h.eq();
+    h.br_if(1);
+    h.heap_base();
+    h.get(entry);
+    h.add();
+    h.load(4);
+    h.set(name);
+    h.heap_base();
+    h.get(entry);
+    h.add();
+    h.load(8);
+    h.set(val);
+    h.i32c(IMAGE_HASH_OFFSET as i32);
+    h.get(name);
+    h.body.push(Instruction::I32Xor);
+    h.i32c(IMAGE_HASH_PRIME as i32);
+    h.mul();
+    h.set(entry_hash);
+    h.get(val);
+    h.get(1);
+    h.i32c(1);
+    h.add();
+    h.body.push(Instruction::Call(Helper::ImageHash.index()));
+    h.set(value_hash);
+    h.get(entry_hash);
+    h.get(value_hash);
+    h.body.push(Instruction::I32Xor);
+    h.i32c(IMAGE_HASH_PRIME as i32);
+    h.mul();
+    h.set(entry_hash);
+    h.get(acc);
+    h.get(entry_hash);
+    h.add();
+    h.set(acc);
+    h.heap_base();
+    h.get(entry);
+    h.add();
+    h.load(0);
+    h.set(entry);
+    h.br(0);
+    h.end();
+    h.end();
+    hb_image_hash_mix_local(&mut h, hash, acc);
+    h.get(hash);
+    h.return_();
+    h.end();
+
+    // Save/Proc/other tagged values.
+    h.get(typ);
+    h.i32c(0x08);
+    h.add();
+    h.set(value_hash);
+    hb_image_hash_mix_local(&mut h, hash, value_hash);
+    hb_image_hash_mix_local(&mut h, hash, payload);
+    h.get(hash);
+    h.return_();
+    h.else_();
+
+    // Raw scalar number bits.
+    hb_image_hash_mix_const(&mut h, hash, 0x01);
+    hb_image_hash_mix_local(&mut h, hash, 0);
+    h.get(hash);
+    h.return_();
+    h.end();
+    h.i32c(0);
     h
 }
 
