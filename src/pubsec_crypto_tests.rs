@@ -255,3 +255,25 @@ fn hex(text: &str) -> Vec<u8> {
         })
         .collect()
 }
+
+#[test]
+fn unwraps_p521_ecdh_cms_recipient() {
+    let p521 = PubSecRecipient::from_pem(include_str!(
+        "../tests/fixtures/pubsec/recipient-ec-p521.pem"
+    ))
+    .expect("P-521 recipient");
+    let content = p521
+        .unwrap(include_bytes!(
+            "../tests/fixtures/pubsec/recipient-ec-p521.cms"
+        ))
+        .expect("unwrap P-521 ECDH CMS");
+    assert_eq!(content.algorithm, "2.16.840.1.101.3.4.1.42");
+    assert_eq!(content.key.len(), 32);
+    assert_eq!(
+        content
+            .decrypt_payload()
+            .expect("decrypt")
+            .expect("payload"),
+        b"p521-eckey-ok"
+    );
+}

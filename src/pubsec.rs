@@ -41,6 +41,7 @@ const ID_PSPECIFIED: &str = "1.2.840.113549.1.1.9";
 const ID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
 const CURVE_P256: &str = "1.2.840.10045.3.1.7";
 const CURVE_P384: &str = "1.3.132.0.34";
+const CURVE_P521: &str = "1.3.132.0.35";
 const OID_SHA1: &str = "1.3.14.3.2.26";
 const OID_SHA224: &str = "2.16.840.1.101.3.4.2.4";
 const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
@@ -61,6 +62,7 @@ pub(crate) enum RecipientKey {
     Rsa(PrivateKey),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
+    P521(p521::SecretKey),
 }
 
 impl RecipientKey {
@@ -79,6 +81,11 @@ impl RecipientKey {
                 .to_der()
                 .ok()
                 .and_then(|der| p384::PublicKey::from_public_key_der(&der).ok())
+                .is_some_and(|public| public == key.public_key()),
+            Self::P521(key) => spki
+                .to_der()
+                .ok()
+                .and_then(|der| p521::PublicKey::from_public_key_der(&der).ok())
                 .is_some_and(|public| public == key.public_key()),
         }
     }
@@ -503,6 +510,7 @@ impl PubSecRecipient {
             let curve = match &self.key {
                 RecipientKey::P256(_) => EcCurve::P256,
                 RecipientKey::P384(_) => EcCurve::P384,
+                RecipientKey::P521(_) => EcCurve::P521,
                 RecipientKey::Rsa(_) => {
                     return Err(key_agreement_requires_ec_error(&algorithm_oid));
                 }
@@ -579,14 +587,20 @@ fn parse_recipient_key_der(der: &[u8]) -> Result<RecipientKey, String> {
     if let Ok(key) = p384::SecretKey::from_pkcs8_der(der) {
         return Ok(RecipientKey::P384(key));
     }
+    if let Ok(key) = p521::SecretKey::from_pkcs8_der(der) {
+        return Ok(RecipientKey::P521(key));
+    }
     if let Ok(key) = p256::SecretKey::from_sec1_der(der) {
         return Ok(RecipientKey::P256(key));
     }
     if let Ok(key) = p384::SecretKey::from_sec1_der(der) {
         return Ok(RecipientKey::P384(key));
     }
+    if let Ok(key) = p521::SecretKey::from_sec1_der(der) {
+        return Ok(RecipientKey::P521(key));
+    }
     Err(
-        "private key is not a supported RSA, P-256 or P-384 key (PKCS#8, PKCS#1 or SEC1)"
+        "private key is not a supported RSA, P-256, P-384 or P-521 key (PKCS#8, PKCS#1 or SEC1)"
             .to_string(),
     )
 }
@@ -944,11 +958,13 @@ fn enveloped_content(enveloped: &EnvelopedData, key: Vec<u8>) -> Result<Envelope
 enum EcCurve {
     P256,
     P384,
+    P521,
 }
 
 enum EcPublicKey {
     P256(p256::PublicKey),
     P384(p384::PublicKey),
+    P521(p521::PublicKey),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1094,6 +1110,7 @@ fn check_curve_parameters(parameters: Option<&Any>, curve: EcCurve) -> Result<()
     let expected = match curve {
         EcCurve::P256 => CURVE_P256,
         EcCurve::P384 => CURVE_P384,
+        EcCurve::P521 => CURVE_P521,
     };
     if oid != expected {
         return Err(format!(
@@ -1111,6 +1128,9 @@ fn parse_ec_point(curve: EcCurve, bytes: &[u8]) -> Result<EcPublicKey, String> {
         EcCurve::P384 => p384::PublicKey::from_sec1_bytes(bytes)
             .map(EcPublicKey::P384)
             .map_err(|_| "invalid P-384 originator public key".to_string()),
+        EcCurve::P521 => p521::PublicKey::from_sec1_bytes(bytes)
+            .map(EcPublicKey::P521)
+            .map_err(|_| "invalid P-521 originator public key".to_string()),
     }
 }
 
@@ -1202,6 +1222,13 @@ fn ecdh_shared_secret(key: &RecipientKey, public: &EcPublicKey) -> Result<Vec<u8
             let scalar_ref: &p384::Scalar = scalar.as_ref();
             let shared =
                 (p384::ProjectivePoint::from(*public.as_affine()) * scalar_ref).to_affine();
+            Ok(shared.x().as_slice().to_vec())
+        }
+        (RecipientKey::P521(secret), EcPublicKey::P521(public)) => {
+            let scalar = secret.to_nonzero_scalar();
+            let scalar_ref: &p521::Scalar = scalar.as_ref();
+            let shared =
+                (p521::ProjectivePoint::from(*public.as_affine()) * scalar_ref).to_affine();
             Ok(shared.x().as_slice().to_vec())
         }
         _ => {
