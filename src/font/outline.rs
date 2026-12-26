@@ -274,6 +274,91 @@ impl Font {
             Some((substitute.face_data(), index, u32::from(gid), false))
         }
     }
+
+    /// Draws a face glyph id, bypassing PDF code lookup.  Used for shaped
+    /// glyphs (complex-script substitutions and vertical `vert`/`vrt2`).
+    pub(crate) fn outline_gid_to(&self, gid: u32, size: f64, pen: &mut impl OutlinePen) -> bool {
+        if let Some(data) = &self.font_data {
+            if let Ok(font) = FontRef::new(data) {
+                if self.draw_embedded_gid(&font, data, gid, size, pen) {
+                    return true;
+                }
+            }
+        }
+        if let Some(substitute) = &self.substitute {
+            if let Some(font) = substitute.font_ref() {
+                if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
+                    let settings =
+                        DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+                    if glyph.draw(settings, pen).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn draw_embedded_gid(
+        &self,
+        font: &FontRef<'_>,
+        data: &[u8],
+        gid: u32,
+        size: f64,
+        pen: &mut impl OutlinePen,
+    ) -> bool {
+        let is_tt = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Glyf);
+        #[cfg(feature = "freetype-hinting")]
+        if is_tt
+            && freetype_hinting_enabled()
+            && (torcular_freetype::face_is_tricky(data, 0) || all_outline_hinting_enabled())
+        {
+            let events = torcular_freetype::glyph_outline_events(data, gid, size, true);
+            if let Some(events) = events {
+                for event in events {
+                    match event {
+                        torcular_freetype::OutlineEvent::MoveTo(x, y) => {
+                            pen.move_to(x as f32, y as f32)
+                        }
+                        torcular_freetype::OutlineEvent::LineTo(x, y) => {
+                            pen.line_to(x as f32, y as f32)
+                        }
+                        torcular_freetype::OutlineEvent::QuadTo(cx, cy, x, y) => {
+                            pen.quad_to(cx as f32, cy as f32, x as f32, y as f32)
+                        }
+                        torcular_freetype::OutlineEvent::CubicTo(c1x, c1y, c2x, c2y, x, y) => pen
+                            .curve_to(
+                                c1x as f32, c1y as f32, c2x as f32, c2y as f32, x as f32, y as f32,
+                            ),
+                    }
+                }
+                pen.close();
+                return true;
+            }
+        }
+        if is_tt && hinting_enabled() {
+            if let Ok(instance) = HintingInstance::new(
+                &font.outline_glyphs(),
+                Size::new(size as f32),
+                LocationRef::default(),
+                HintingOptions::default(),
+            ) {
+                if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
+                    let settings = DrawSettings::hinted(&instance, false);
+                    if glyph.draw(settings, pen).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(gid)) {
+            let settings = DrawSettings::unhinted(Size::new(size as f32), LocationRef::default());
+            if glyph.draw(settings, pen).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
     /// Draws one glyph outline into `pen`, scaled to `size` points, with the
     /// baseline origin at (0, 0).  Returns false when the font is not
     /// embedded, has no outline table, or the code has no glyph.

@@ -303,6 +303,7 @@ mod load;
 mod metrics;
 mod names;
 mod outline;
+mod shaping;
 mod standard_widths;
 mod text;
 mod type3;
@@ -316,6 +317,7 @@ pub use load::*;
 pub use metrics::*;
 pub use names::*;
 pub use outline::*;
+pub use shaping::*;
 pub use standard_widths::*;
 pub use text::*;
 pub use type3::*;
@@ -325,6 +327,8 @@ pub use type3_path::*;
 mod differences_base_suppression_tests;
 #[cfg(test)]
 mod notdef_tests;
+#[cfg(test)]
+mod shaping_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

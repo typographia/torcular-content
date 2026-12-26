@@ -1139,13 +1139,59 @@ impl Interpreter {
             ink,
             metric_bits: GlyphStyle::compute_metrics(trm_abcd, font.vertical),
         });
+        if let Some(glyphs) = font.shape_page_run(bytes) {
+            for glyph in glyphs {
+                let (dx, dy) = self.show_code_with(
+                    &font,
+                    &[],
+                    Some(glyph),
+                    metrics,
+                    trm,
+                    text_to_user,
+                    font_id,
+                    style_id,
+                );
+                let de = dx * text_to_user.a + dy * text_to_user.c;
+                let df = dx * text_to_user.b + dy * text_to_user.d;
+                text_to_user.e += de;
+                text_to_user.f += df;
+                trm.e += de;
+                trm.f += df;
+            }
+            self.showed_since_eol = true;
+            return;
+        }
+        let vertical_gids = if font.vertical {
+            font.vertical_variant_gids(bytes)
+        } else {
+            None
+        };
         // Fixed-width simple fonts are the common case: iterate the byte
         // slices directly instead of collecting them into a Vec first.
+        let mut chunk_index = 0usize;
         if font.embedded_cmap.is_none() && !font.shift_jis && !font.gbk {
             let code_len = usize::from(font.code_len.max(1));
             for chunk in bytes.chunks(code_len) {
-                let (dx, dy) =
-                    self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
+                let shaped = vertical_gids
+                    .as_ref()
+                    .and_then(|gids| gids.get(chunk_index))
+                    .map(|&gid| {
+                        let code = chunk
+                            .iter()
+                            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                        crate::font::PageShapedGlyph::vertical(code, chunk.len() as u8, gid)
+                    });
+                chunk_index += 1;
+                let (dx, dy) = self.show_code_with(
+                    &font,
+                    chunk,
+                    shaped,
+                    metrics,
+                    trm,
+                    text_to_user,
+                    font_id,
+                    style_id,
+                );
                 let de = dx * text_to_user.a + dy * text_to_user.c;
                 let df = dx * text_to_user.b + dy * text_to_user.d;
                 text_to_user.e += de;
@@ -1155,8 +1201,26 @@ impl Interpreter {
             }
         } else {
             for chunk in font.code_chunks(bytes) {
-                let (dx, dy) =
-                    self.show_code(&font, chunk, metrics, trm, text_to_user, font_id, style_id);
+                let shaped = vertical_gids
+                    .as_ref()
+                    .and_then(|gids| gids.get(chunk_index))
+                    .map(|&gid| {
+                        let code = chunk
+                            .iter()
+                            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                        crate::font::PageShapedGlyph::vertical(code, chunk.len() as u8, gid)
+                    });
+                chunk_index += 1;
+                let (dx, dy) = self.show_code_with(
+                    &font,
+                    chunk,
+                    shaped,
+                    metrics,
+                    trm,
+                    text_to_user,
+                    font_id,
+                    style_id,
+                );
                 let de = dx * text_to_user.a + dy * text_to_user.c;
                 let df = dx * text_to_user.b + dy * text_to_user.d;
                 text_to_user.e += de;
@@ -1315,34 +1379,88 @@ impl Interpreter {
     }
 
     #[inline]
-    pub(crate) fn show_code(
+    #[allow(clippy::too_many_arguments)]
+    fn show_code_with(
         &mut self,
         font: &Arc<Font>,
         chunk: &[u8],
+        shaped: Option<crate::font::PageShapedGlyph>,
         metrics: Option<GlyphMetrics>,
         trm: Matrix,
         text_to_user: Matrix,
         font_id: FontId,
         style_id: u32,
     ) -> (f64, f64) {
-        let code = chunk
-            .iter()
-            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
-        let actual_len = chunk.len() as u8;
-        let w_glyph = font.width(code);
+        let (
+            code,
+            actual_len,
+            override_gid,
+            glyph_text,
+            width_override,
+            shaped_offset,
+            char_code,
+            word_space,
+        ) = match shaped {
+            Some(glyph) => (
+                glyph.code,
+                glyph.code_len,
+                Some(glyph.gid),
+                glyph
+                    .text
+                    .unwrap_or_else(|| font.decode_text(glyph.code, glyph.code_len)),
+                glyph.width,
+                glyph.offset,
+                glyph.char_code.unwrap_or(glyph.code),
+                glyph
+                    .word_space
+                    .unwrap_or(!font.composite && glyph.code == 32),
+            ),
+            None => {
+                let code = chunk
+                    .iter()
+                    .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+                let actual_len = chunk.len() as u8;
+                (
+                    code,
+                    actual_len,
+                    None,
+                    font.decode_text(code, actual_len),
+                    None,
+                    (0.0, 0.0),
+                    code,
+                    !font.composite && code == 32,
+                )
+            }
+        };
+        let w_glyph = width_override.unwrap_or_else(|| font.width(code));
         let w_text = w_glyph * font.font_matrix_a;
-        let bbox_tight = transform_bbox(trm, 0.0, font.descent, w_text, font.ascent);
+        let bbox_tight = transform_bbox(
+            trm,
+            shaped_offset.0,
+            font.descent + shaped_offset.1,
+            shaped_offset.0 + w_text,
+            font.ascent + shaped_offset.1,
+        );
         let bbox_loose = if self.core.paint_glyphs {
-            transform_bbox(trm, 0.0, font.bbox[1], w_text, font.bbox[3])
+            transform_bbox(
+                trm,
+                shaped_offset.0,
+                font.bbox[1] + shaped_offset.1,
+                shaped_offset.0 + w_text,
+                font.bbox[3] + shaped_offset.1,
+            )
         } else {
             torcular_layout::Rect::ZERO
         };
 
         let origin_offset = if font.vertical {
             let (v1x, v1y) = font.vertical_origin(code);
-            (-v1x / 1000.0, -v1y / 1000.0)
+            (
+                -v1x / 1000.0 + shaped_offset.0,
+                -v1y / 1000.0 + shaped_offset.1,
+            )
         } else {
-            (0.0, 0.0)
+            shaped_offset
         };
         // Vertical glyphs are centred on the text position: pdfium shifts
         // the glyph origin by (-v1x, -v1y)*font_size/1000
@@ -1368,8 +1486,17 @@ impl Interpreter {
         if font.type3 && mode != 3 {
             mode = 0;
         }
-        let outline_key = (!self.text_only && !font.type3).then(|| {
-            GlyphOutlineKey::new(
+        let outline_key = (!self.text_only && !font.type3).then(|| match override_gid {
+            Some(gid) => GlyphOutlineKey::new(
+                font,
+                gid,
+                0,
+                glyph_to_user,
+                self.core.text_state.font_size,
+                self.core.text_state.h_scale,
+                self.core.text_state.rise,
+            ),
+            None => GlyphOutlineKey::new(
                 font,
                 code,
                 actual_len,
@@ -1377,7 +1504,7 @@ impl Interpreter {
                 self.core.text_state.font_size,
                 self.core.text_state.h_scale,
                 self.core.text_state.rise,
-            )
+            ),
         });
         let cached_outline = outline_key.and_then(|key| self.cached_glyph_outline(key));
         let mut has_outline = cached_outline.is_some();
@@ -1385,16 +1512,17 @@ impl Interpreter {
         // Layout metrics come from the font's /Widths and bbox, so text
         // extraction must not pay for Type2/CFF charstring interpretation.
         if !has_outline && !self.text_only {
-            has_outline =
-                font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+            has_outline = match override_gid {
+                Some(gid) => font.outline_gid_to(gid, self.core.text_state.font_size, &mut pen),
+                None => font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen),
+            };
         }
-        let glyph_text = font.decode_text(code, actual_len);
         let glyphs_before = self.core.page.glyphs.len();
         let (dx, dy) = self.core.record_glyph_prepared(
             GlyphInput {
                 text: glyph_text,
-                char_code: code,
-                gid: code,
+                char_code,
+                gid: override_gid.unwrap_or(code),
                 rise: self.core.text_state.rise,
                 style_id,
                 mcid: None,
@@ -1407,7 +1535,7 @@ impl Interpreter {
                 bbox_tight,
                 bbox_loose,
                 origin_offset,
-                word_space: !font.composite && code == 32,
+                word_space,
                 italic_angle_mdeg: font
                     .italic_angle
                     .map(|angle| clamp_i32((angle * 1000.0) as i64))
@@ -1436,8 +1564,10 @@ impl Interpreter {
                 || self.fill_pattern.is_some()
                 || self.fill_shading_pattern.is_some())
         {
-            has_outline =
-                font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen);
+            has_outline = match override_gid {
+                Some(gid) => font.outline_gid_to(gid, self.core.text_state.font_size, &mut pen),
+                None => font.outline_to(code, actual_len, self.core.text_state.font_size, &mut pen),
+            };
         }
         // `ActualText` is positioned at the first glyph of the marked
         // span.  Capture that origin before the text matrix advances.
@@ -1528,9 +1658,10 @@ impl Interpreter {
                 && self.fill_pattern.is_none()
                 && self.fill_shading_pattern.is_none()
             {
-                if let (Some(index), Some((face, face_index, gid, hinted))) =
+                if let (Some(index), Some((face, face_index, legacy_gid, hinted))) =
                     (glyph_index, font.render_face(code, actual_len))
                 {
+                    let gid = override_gid.unwrap_or(legacy_gid);
                     let origin = self.core.page.glyph_origin(index);
                     // A generic substitute face is a multiple master: pdfium
                     // sets its weight axis from the requested weight and its

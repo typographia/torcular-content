@@ -59,6 +59,7 @@ qrcodegen = "1.8"
 pdf417 = { git = "https://github.com/typographia/pdf417.git", rev = "d412693ee314812c73aee99e522448952ae68e68" }
 datamatrix = { git = "https://github.com/typographia/datamatrix.git", rev = "8654f2a22aaf708100baaca99fcdb7346058e9bf" }
 rustc-hash = "2.1"
+rustybuzz = "0.20.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"
 unicode-properties = "0.1"

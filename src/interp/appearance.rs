@@ -868,10 +868,9 @@ pub(crate) fn free_text_border_style(
     style
 }
 
-/// Feature-gated HarfBuzz advance sum for one run.  Returns None when the
-/// face has no program or HarfBuzz cannot shape the text, so the character
-/// width path stays the fallback.
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+/// Pure-Rust shaped advance sum for one run.  Returns None when the face has
+/// no program or the shaper cannot handle the text, so the character width
+/// path stays the fallback.
 pub(crate) fn shaped_run_advance(font: &Font, text: &str, size: f64) -> Option<f64> {
     let first = text.chars().next()? as u32;
     let (face, index, _, _) = font.render_face(first, font.code_len)?;
@@ -881,10 +880,18 @@ pub(crate) fn shaped_run_advance(font: &Font, text: &str, size: f64) -> Option<f
             unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL | unicode_bidi::BidiClass::AN
         )
     });
-    let glyphs = torcular_harfbuzz::shape(text, &face, index, rtl)?;
-    let upem = f64::from(torcular_harfbuzz::units_per_em(&face, index)?);
-    let advance: i64 = glyphs.iter().map(|glyph| i64::from(glyph.x_advance)).sum();
-    Some(advance as f64 / upem * size)
+    let direction = if rtl {
+        crate::font::ShapeDirection::RightToLeft
+    } else {
+        crate::font::ShapeDirection::LeftToRight
+    };
+    let run = crate::font::shape_text(&face, index, text, direction)?;
+    let advance: i64 = run
+        .glyphs
+        .iter()
+        .map(|glyph| i64::from(glyph.x_advance))
+        .sum();
+    Some(advance as f64 / f64::from(run.units_per_em) * size)
 }
 
 pub(crate) fn free_text_line_width(text: &str, font: &Font, size: f64) -> f64 {
@@ -2511,8 +2518,7 @@ pub(crate) fn rich_base_font(family: &str, bold: bool, italic: bool) -> String {
 }
 
 /// Scripts that need complex shaping even in LTR order (Indic, Thai, Khmer,
-/// Myanmar, Tai).  Latin/CJK do not need HarfBuzz here.
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
+/// Myanmar, Tai).  Latin/CJK do not need shaping here.
 pub(crate) fn complex_ltr_script(character: char) -> bool {
     matches!(
         character as u32,
@@ -2527,7 +2533,6 @@ pub(crate) fn complex_ltr_script(character: char) -> bool {
     )
 }
 
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub(crate) fn line_is_complex_ltr(line: &[RichRun]) -> bool {
     let mut complex = false;
     for run in line {
@@ -2546,7 +2551,6 @@ pub(crate) fn line_is_complex_ltr(line: &[RichRun]) -> bool {
     complex
 }
 
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub(crate) fn run_is_rtl(run: &RichRun) -> bool {
     run.text
         .chars()
@@ -2560,7 +2564,6 @@ pub(crate) fn run_is_rtl(run: &RichRun) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub(crate) fn run_has_complex_ltr(run: &RichRun) -> bool {
     !run_is_rtl(run) && run.text.chars().any(complex_ltr_script)
 }
@@ -2569,7 +2572,6 @@ pub(crate) fn run_has_complex_ltr(run: &RichRun) -> bool {
 /// any RTL content was found.  Run order follows the paragraph level: LTR
 /// paragraph -> RTL runs at level 1; RTL paragraph -> LTR runs at level 2.
 /// The characters inside a run stay logical so HarfBuzz can shape them.
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub(crate) fn reorder_rich_runs(line: &mut Vec<RichRun>, rtl: bool) -> bool {
     let text: String = line.iter().map(|run| run.text.as_str()).collect();
     let base = rtl.then_some(unicode_bidi::Level::rtl());
@@ -2610,9 +2612,8 @@ pub(crate) fn reorder_rich_runs(line: &mut Vec<RichRun>, rtl: bool) -> bool {
     true
 }
 
-/// Whether every strong character on the line is right-to-left, so HarfBuzz
+/// Whether every strong character on the line is right-to-left, so the shaper
 /// can shape the logical text directly instead of the bidi-reordered copy.
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub(crate) fn line_is_uniform_rtl(line: &[RichRun]) -> bool {
     let mut strong = false;
     for run in line {
@@ -2629,10 +2630,9 @@ pub(crate) fn line_is_uniform_rtl(line: &[RichRun]) -> bool {
     strong
 }
 
-/// Feature-gated HarfBuzz glyph emission.  Positions every glyph with its own
+/// Shaped glyph emission.  Positions every glyph with its own
 /// Tm and a 2-byte Identity-H code, so the Identity font's W array can stay
 /// empty (DW only).  Returns the x after the run.
-#[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_hb_run(
     content: &mut String,
@@ -2653,8 +2653,14 @@ pub(crate) fn emit_hb_run(
 ) -> Option<f64> {
     let first = run.text.chars().next()? as u32;
     let (face, index, _, _) = face_font.render_face(first, face_font.code_len)?;
-    let upem = f64::from(torcular_harfbuzz::units_per_em(&face, index)?);
-    let glyphs = torcular_harfbuzz::shape(&run.text, &face, index, rtl)?;
+    let direction = if rtl {
+        crate::font::ShapeDirection::RightToLeft
+    } else {
+        crate::font::ShapeDirection::LeftToRight
+    };
+    let shaped = crate::font::shape_text(&face, index, &run.text, direction)?;
+    let upem = f64::from(shaped.units_per_em);
+    let glyphs = &shaped.glyphs;
     if glyphs.iter().any(|glyph| glyph.glyph_id > 0xFFFF) {
         return None;
     }
@@ -2672,7 +2678,7 @@ pub(crate) fn emit_hb_run(
     };
     let alias = String::from_utf8_lossy(&alias).into_owned();
     let mut x = start_x;
-    for glyph in &glyphs {
+    for glyph in glyphs {
         let advance = f64::from(glyph.x_advance) / upem * size;
         content.push_str("/");
         content.push_str(&alias);
@@ -2907,10 +2913,9 @@ pub(crate) fn emit_styled_free_text(
             });
         }
         for line in &mut lines {
-            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
             if reorder_rich_runs(&mut line.runs, paragraph.props.rtl) {
-                // HarfBuzz shapes each logical run in its own direction; the
-                // run order is already visual, so the character reorder would
+                // Each logical run is shaped in its own direction; the run
+                // order is already visual, so the character reorder would
                 // reverse RTL runs twice.
                 continue;
             }
@@ -2968,9 +2973,7 @@ pub(crate) fn emit_styled_free_text(
             _ => 0.0,
         }
     };
-    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
     let mut hb_cache: HashMap<(usize, usize, u32), (Vec<u8>, f64)> = HashMap::new();
-    #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
     let mut hb_next_alias = 0usize;
     let line_metrics = |line: &RichLine| {
         if line.runs.is_empty() {
@@ -3053,9 +3056,7 @@ pub(crate) fn emit_styled_free_text(
         let margin_right = props.margin_right.max(0.0);
         let inner = (plate_width - margin_left - margin_right).max(0.0);
         for (line_index, line) in lines.iter().enumerate() {
-            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
             let line_rtl = line_is_uniform_rtl(&line.runs);
-            #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
             let line_hb = line_rtl || line_is_complex_ltr(&line.runs);
             let indent = if line_index == 0 {
                 props.text_indent
@@ -3072,16 +3073,11 @@ pub(crate) fn emit_styled_free_text(
                     let key = (run.style.family.clone(), run.style.bold, run.style.italic);
                     let face = faces.get(&key).map(|(_, face)| face).unwrap_or(font);
                     let spacing = run.style.letter_spacing.unwrap_or(0.0);
-                    let base = {
-                        #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
-                        {
-                            shaped_run_advance(face, &run.text, size)
-                                .unwrap_or_else(|| free_text_line_width(&run.text, face, size))
-                        }
-                        #[cfg(not(all(feature = "harfbuzz", not(target_arch = "wasm32"))))]
-                        {
-                            free_text_line_width(&run.text, face, size)
-                        }
+                    let base = if line_hb || run_is_rtl(run) || run_has_complex_ltr(run) {
+                        shaped_run_advance(face, &run.text, size)
+                            .unwrap_or_else(|| free_text_line_width(&run.text, face, size))
+                    } else {
+                        free_text_line_width(&run.text, face, size)
                     };
                     (base + spacing * run.text.chars().count() as f64) * run.style.horz_scale
                 })
@@ -3155,11 +3151,8 @@ pub(crate) fn emit_styled_free_text(
                     .chars()
                     .filter(|character| matches!(character, ' ' | '\u{00A0}' | '\u{3000}'))
                     .count();
-                #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
                 let run_rtl = run_is_rtl(run);
-                #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
                 let run_hb = line_hb || run_rtl || run_has_complex_ltr(run);
-                #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
                 if run_hb {
                     let spacing = run.style.letter_spacing.unwrap_or(0.0);
                     if let Some(end) = emit_hb_run(
