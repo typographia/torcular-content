@@ -66,7 +66,7 @@ fn p384_recipient() -> PubSecRecipient {
 fn unlock_compliant(recipient: &PubSecRecipient) {
     let file = torcular_syntax::PdfFile::from_bytes(COMPLIANT_PDF.to_vec());
     let key = recipient.unlock(&file).expect("unlock compliant PDF");
-    let document = file.document_with_pubsec_key(key).expect("pubsec document");
+    let document = file.document_with_pubsec_key(key.clone()).expect("pubsec document");
     let page = document.page_iter().next().expect("page");
     let content = document.get_page_content(page);
     assert!(String::from_utf8_lossy(&content).contains("Hello PubSec"));
@@ -371,9 +371,15 @@ fn unwraps_password_recipient_info_with_pbkdf2_prfs() {
 fn unlocks_pubsec_pdfs_with_kek_and_password_recipient() {
     let file = torcular_syntax::PdfFile::from_bytes(KEK_PDF.to_vec());
     let key = unlock_pubsec_with_kek(&file, KEK_AES256_KEY).expect("unlock KEK PDF");
-    let document = file.document_with_pubsec_key(key).expect("pubsec document");
+    let document = file.document_with_pubsec_key(key.clone()).expect("pubsec document");
     let page = document.page_iter().next().expect("page");
     assert!(String::from_utf8_lossy(&document.get_page_content(page)).contains("Hello PubSec KEK"));
+
+    let key_id = unlock_pubsec_with_kek_id(&file, KEK_AES256_KEY, Some(b"\x00\x01"))
+        .expect("unlock KEK PDF by identifier");
+    assert_eq!(key_id, key);
+    let wrong_id = unlock_pubsec_with_kek_id(&file, KEK_AES256_KEY, Some(b"\x00\x02")).unwrap_err();
+    assert!(wrong_id.contains("KEK identifier"), "{wrong_id}");
 
     let wrong = b"wrong-kek-secret-material-000000";
     let error = unlock_pubsec_with_kek(&file, &wrong[..32]).unwrap_err();

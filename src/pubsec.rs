@@ -33,7 +33,8 @@ mod p12;
 #[path = "pubsec_recipients.rs"]
 mod recipients;
 pub use recipients::{
-    unlock_pubsec_with_kek, unlock_pubsec_with_password_recipient, unwrap_enveloped_with_kek,
+    unlock_pubsec_with_kek, unlock_pubsec_with_kek_id, unlock_pubsec_with_password_recipient,
+    unwrap_enveloped_with_kek,
     unwrap_enveloped_with_kek_id, unwrap_enveloped_with_password_recipient,
 };
 

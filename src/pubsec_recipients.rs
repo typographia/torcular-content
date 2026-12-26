@@ -4,10 +4,22 @@ pub fn unlock_pubsec_with_kek(
     file: &torcular_syntax::PdfFile,
     kek: &[u8],
 ) -> Result<Vec<u8>, String> {
+    unlock_pubsec_with_kek_id(file, kek, None)
+}
+
+pub fn unlock_pubsec_with_kek_id(
+    file: &torcular_syntax::PdfFile,
+    kek: &[u8],
+    kek_id: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     unlock_pubsec_with_blobs(
         file,
-        |cms| unwrap_enveloped_with_kek(cms, kek),
-        "no /Recipients entry matches the supplied KEK",
+        |cms| unwrap_enveloped_with_kek_id(cms, kek, kek_id),
+        if kek_id.is_some() {
+            "no /Recipients entry matches the supplied KEK identifier"
+        } else {
+            "no /Recipients entry matches the supplied KEK"
+        },
     )
 }
 
