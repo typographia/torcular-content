@@ -45,9 +45,6 @@ const OID_HMAC_SHA512: &str = "1.2.840.113549.2.11";
 const OID_AES128_CBC: &str = "2.16.840.1.101.3.4.1.2";
 const OID_AES192_CBC: &str = "2.16.840.1.101.3.4.1.22";
 const OID_AES256_CBC: &str = "2.16.840.1.101.3.4.1.42";
-const OID_CAMELLIA128_CBC: &str = "1.2.392.200011.61.1.1.1.2";
-const OID_CAMELLIA192_CBC: &str = "1.2.392.200011.61.1.1.1.3";
-const OID_CAMELLIA256_CBC: &str = "1.2.392.200011.61.1.1.1.4";
 const OID_3DES_CBC: &str = "1.2.840.113549.3.7";
 
 const OID_SHA1: &str = "1.3.14.3.2.26";
@@ -1007,7 +1004,7 @@ fn decrypt_pbes2(
     } else if cipher_oid.starts_with("2.16.840.1.101.3.4.1.") {
         decrypt_aes_cbc(&key, iv, ciphertext)
     } else if cipher_oid.starts_with("1.2.392.200011.61.1.1.1.") {
-        super::decrypt_cbc_camellia(&key, iv, ciphertext, key.len())
+        super::camellia::decrypt_cbc_camellia(&key, iv, ciphertext, key.len())
     } else {
         decrypt_rc2_cbc(&key, iv, ciphertext, rc2_bits)
     }
@@ -1081,15 +1078,11 @@ fn parse_pbes2_scheme<'a>(scheme: &AlgId<'a>) -> Result<(String, &'a [u8], usize
             };
             Ok((scheme.oid.clone(), params.value, key_len, 0))
         }
-        OID_CAMELLIA128_CBC | OID_CAMELLIA192_CBC | OID_CAMELLIA256_CBC => {
+        oid if super::camellia::is_pbes2(oid) => {
             if params.tag != 0x04 || params.value.len() != 16 {
                 return Err("PBES2 Camellia-CBC IV must be a 16-byte OCTET STRING".to_string());
             }
-            let key_len = match scheme.oid.as_str() {
-                OID_CAMELLIA128_CBC => 16,
-                OID_CAMELLIA192_CBC => 24,
-                _ => 32,
-            };
+            let key_len = super::camellia::pbes2_key_len(oid).unwrap_or(0);
             Ok((scheme.oid.clone(), params.value, key_len, 0))
         }
         OID_3DES_CBC => {
@@ -1660,39 +1653,6 @@ pub(super) fn decrypt_encrypted_private_key_info_der(
     decrypt_pbe(&encrypted.algorithm, password, encrypted.data).map_err(map_encrypted_pem_error)
 }
 
-fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
-    let text = text.trim();
-    if text.is_empty() || !text.len().is_multiple_of(2) {
-        return Err("legacy PEM DEK-Info IV is not valid hex".to_string());
-    }
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for index in (0..bytes.len()).step_by(2) {
-        let pair = std::str::from_utf8(&bytes[index..index + 2])
-            .map_err(|_| "legacy PEM DEK-Info IV is not valid hex".to_string())?;
-        out.push(
-            u8::from_str_radix(pair, 16)
-                .map_err(|_| "legacy PEM DEK-Info IV is not valid hex".to_string())?,
-        );
-    }
-    Ok(out)
-}
-
-fn evp_bytes_to_key_md5(password: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(key_len);
-    let mut previous = Vec::new();
-    while out.len() < key_len {
-        let mut hasher = Md5::new();
-        hasher.update(&previous);
-        hasher.update(password);
-        hasher.update(salt);
-        previous = hasher.finalize().to_vec();
-        out.extend_from_slice(&previous);
-    }
-    out.truncate(key_len);
-    out
-}
-
 pub(super) fn decrypt_legacy_pem_der(
     cipher_name: &str,
     iv_hex: &str,
@@ -1709,7 +1669,7 @@ pub(super) fn decrypt_legacy_pem_der(
         "RC2-CBC" => (16, 8),
         other => return Err(format!("unsupported legacy PEM cipher {other} in DEK-Info")),
     };
-    let iv = decode_hex(iv_hex)?;
+    let iv = super::pem::decode_hex(iv_hex)?;
     if iv.len() != block_size {
         return Err(format!(
             "legacy PEM DEK-Info IV for {cipher} is {} bytes, expected {block_size}",
@@ -1718,7 +1678,7 @@ pub(super) fn decrypt_legacy_pem_der(
     }
     let password =
         password.ok_or_else(|| "encrypted PEM private key requires a password".to_string())?;
-    let key = evp_bytes_to_key_md5(password.as_bytes(), &iv[..8], key_len);
+    let key = super::pem::evp_bytes_to_key_md5(password.as_bytes(), &iv[..8], key_len);
     let result = match cipher.as_str() {
         "AES-128-CBC" | "AES128-CBC" | "AES-192-CBC" | "AES192-CBC" | "AES-256-CBC"
         | "AES256-CBC" => decrypt_aes_cbc(&key, &iv, data),
