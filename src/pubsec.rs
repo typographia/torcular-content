@@ -1680,6 +1680,10 @@ mod tests {
                 "legacy DES-CBC",
                 include_str!("../tests/fixtures/pubsec/recipient-enc-legacy-des.pem"),
             ),
+            (
+                "legacy CAMELLIA-256-CBC",
+                include_str!("../tests/fixtures/pubsec/recipient-enc-legacy-camellia256.pem"),
+            ),
         ];
         for (label, pem) in fixtures {
             let recipient =
@@ -1747,11 +1751,11 @@ mod tests {
         let error = PubSecRecipient::from_pem_with_password(&no_dek, Some("x")).unwrap_err();
         assert!(error.contains("DEK-Info"), "{error}");
         let bad_cipher = format!(
-            "{cert}\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: CAMELLIA-256-CBC,000102030405060708090A0B0C0D0E0F\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"
+            "{cert}\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: BLOWFISH-CBC,000102030405060708090A0B0C0D0E0F\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"
         );
         let error = PubSecRecipient::from_pem_with_password(&bad_cipher, Some("x")).unwrap_err();
         assert!(error.contains("unsupported legacy PEM cipher"), "{error}");
-        assert!(error.contains("CAMELLIA-256-CBC"), "{error}");
+        assert!(error.contains("BLOWFISH-CBC"), "{error}");
         let unterminated = format!("{cert}\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n");
         let error = PubSecRecipient::from_pem_with_password(&unterminated, Some("x")).unwrap_err();
         assert!(error.contains("unterminated"), "{error}");

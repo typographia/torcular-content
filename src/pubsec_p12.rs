@@ -1667,6 +1667,9 @@ pub(super) fn decrypt_legacy_pem_der(
         "DES-EDE3-CBC" | "DES3-CBC" | "DES-EDE3" => (24, 8),
         "DES-CBC" => (8, 8),
         "RC2-CBC" => (16, 8),
+        "CAMELLIA-128-CBC" | "CAMELLIA128-CBC" => (16, 16),
+        "CAMELLIA-192-CBC" | "CAMELLIA192-CBC" => (24, 16),
+        "CAMELLIA-256-CBC" | "CAMELLIA256-CBC" => (32, 16),
         other => return Err(format!("unsupported legacy PEM cipher {other} in DEK-Info")),
     };
     let iv = super::pem::decode_hex(iv_hex)?;
@@ -1685,6 +1688,10 @@ pub(super) fn decrypt_legacy_pem_der(
         "DES-EDE3-CBC" | "DES3-CBC" | "DES-EDE3" => decrypt_3des_cbc(&key, &iv, data),
         "DES-CBC" => decrypt_des_cbc(&key, &iv, data),
         "RC2-CBC" => decrypt_rc2_cbc(&key, &iv, data, 128),
+        "CAMELLIA-128-CBC" | "CAMELLIA128-CBC" | "CAMELLIA-192-CBC"
+        | "CAMELLIA192-CBC" | "CAMELLIA-256-CBC" | "CAMELLIA256-CBC" => {
+            super::camellia::decrypt_cbc_camellia(&key, &iv, data, key_len)
+        }
         _ => unreachable!(),
     };
     result.map_err(map_encrypted_pem_error)
