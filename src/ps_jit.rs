@@ -2592,7 +2592,7 @@ impl<'a> ImageScanState<'a> {
             return None;
         }
         let steps = magnitude as u32;
-        if steps == 0 || !steps.is_power_of_two() {
+        if steps == 0 {
             return None;
         }
         let mut values = Vec::new();
