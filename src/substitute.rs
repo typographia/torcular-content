@@ -2146,14 +2146,6 @@ fn system_font_directories() -> Vec<PathBuf> {
             paths.push(PathBuf::from(&home).join(".local/share/fonts"));
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        paths.push(PathBuf::from("/System/Library/Fonts"));
-        paths.push(PathBuf::from("/Library/Fonts"));
-        if let Some(home) = std::env::var_os("HOME") {
-            paths.push(PathBuf::from(home).join("Library/Fonts"));
-        }
-    }
     #[cfg(target_os = "windows")]
     {
         if let Some(root) = std::env::var_os("WINDIR") {
@@ -2408,7 +2400,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_cjk_family_names_score_as_cjk_fallbacks() {
+    fn native_cjk_family_names_score_as_cjk_fallbacks() {
         for face in [
             "PingFang SC",
             "Songti SC",

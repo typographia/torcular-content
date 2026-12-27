@@ -4,6 +4,11 @@
 //! both a [`torcular_layout::LayoutPage`] (text geometry for translation) and,
 //! later, a display list for the renderer.
 
+#[cfg(target_os = "macos")]
+compile_error!(
+    "Torcular does not support native macOS builds; supported targets are Linux, Windows, and wasm32-unknown-unknown"
+);
+
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
