@@ -22,7 +22,7 @@ pub struct PageActions {
 pub struct DocumentActions {
     /// Catalog `/OpenAction` when it is a JavaScript action.
     pub open: Option<String>,
-    /// Catalog `/AA` entries keyed by event (`WC`, `WS`, `DS`, `WP`).
+    /// Catalog `/AA` entries keyed by event (`WC`, `WS`, `DS`, `WP`, `DP`).
     pub events: BTreeMap<String, String>,
     /// Page additional actions, keyed by the 1-based page number.
     pub pages: BTreeMap<u32, PageActions>,
@@ -40,7 +40,7 @@ pub fn document_actions(document: &Document) -> DocumentActions {
     if let Ok(catalog) = document.catalog() {
         actions.open = action_script(document, catalog.get_opt(b"OpenAction"));
         if let Ok(aa) = catalog.get_deref(b"AA", document).and_then(Object::as_dict) {
-            for key in [b"WC".as_slice(), b"WS", b"DS", b"WP"] {
+            for key in [b"WC".as_slice(), b"WS", b"DS", b"WP", b"DP"] {
                 let name = String::from_utf8_lossy(key).into_owned();
                 if let Some(script) = action_script(document, aa.get_opt(key)) {
                     actions.events.insert(name, script);
