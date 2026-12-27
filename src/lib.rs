@@ -23,6 +23,7 @@ pub mod images;
 pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
 pub mod labels;
+pub mod transitions;
 pub mod links;
 pub mod manifest;
 pub mod metadata;
@@ -80,6 +81,7 @@ pub use interp::{
     ImageCache, InterpretError, Interpreter,
 };
 pub use labels::{document_page_labels, PageLabel};
+pub use transitions::{document_page_transitions, PageTransition};
 pub use links::{document_links, Link, LinkTarget};
 pub use manifest::{document_manifest, Manifest, ManifestPage};
 pub use metadata::{document_metadata, parse_xmp, xmp_packet, DocumentMetadata, XmpMetadata};
