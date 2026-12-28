@@ -864,11 +864,11 @@ fn decode_png_image(_data: &[u8]) -> Result<PaintedImage, String> {
 
 /// Paints an XFA template image with every `aspect` mode and alignment:
 /// a JPEG's intrinsic size comes from the SOF marker and its bytes go
-/// straight to the renderer's DCT decoder; a PNG is decoded only when the
-/// `image-png` feature is on and its alpha rides along as a Gray smask.
-/// href, CMYK and a PNG without the feature warn and skip the image (never
-/// the page); the rectangle comes from the same [image_placement] geometry
-/// the multi-page writer uses.
+/// straight to the renderer's DCT decoder (Gray/RGB/CMYK); a PNG is decoded
+/// only when the `image-png` feature is on and its alpha rides along as a
+/// Gray smask. href and a PNG without the feature warn and skip the image
+/// (never the page); the rectangle comes from the same [image_placement]
+/// geometry the multi-page writer uses.
 fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> {
     let image = item.image.as_ref()?;
     let data = match &image.source {
@@ -903,6 +903,7 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
             let color_space = match components {
                 1 => ImageColorSpace::Gray,
                 3 => ImageColorSpace::Rgb,
+                4 => ImageColorSpace::Cmyk,
                 other => {
                     return Some(format!(
                         "{}: JPEG with {other} components is not supported; image skipped",
@@ -2477,9 +2478,8 @@ mod tests {
         near(sample(xr, yb), [255, 255, 255]);
     }
 
-    /// Base64 encoder for the BMP/GIF/TIFF fixtures; the template path only
-    /// accepts `transferEncoding="base64"`.
-    #[cfg(any(feature = "image-bmp", feature = "image-gif"))]
+    /// Base64 encoder for the image fixtures; the template path only accepts
+    /// `transferEncoding="base64"`.
     fn base64(data: &[u8]) -> String {
         const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -2518,6 +2518,59 @@ mod tests {
         255, 255, 0, 0, 0, 64, 32, 16, 16, 32, 64, 200, 100, 50, 10, 20, 30, 40, 50, 60, 70, 80,
         90, 100, 110, 120,
     ];
+
+    #[test]
+    fn paints_inline_cmyk_jpeg_as_cmyk_dct() {
+        let data = include_bytes!("../tests/fixtures/xfa_image/cmyk.jpg");
+        let template = png_image_template(&base64(data)).replace("image/png", "image/jpeg");
+        let (document, page_id) = document_with_template(
+            &template,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert_eq!(image.color_space, ImageColorSpace::Cmyk);
+        assert_eq!(image.filter, ImageFilter::Dct);
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.data.as_slice(), &data[..]);
+        let viewport = torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = torcular_render::render(&render.display_list, &viewport).expect("renders");
+        let width = pixmap.width() as usize;
+        let height = pixmap.height() as usize;
+        let pixel = |x: usize, y: usize| -> [u8; 3] {
+            let data = pixmap.data();
+            let offset = (y * width + x) * 4;
+            [data[offset], data[offset + 1], data[offset + 2]]
+        };
+        assert!(pixel(20, 792 - 20)[0] > 200, "red pixel");
+        assert!(pixel(80, 792 - 20)[1] > 200, "green pixel");
+        assert!(pixel(20, 792 - 80)[2] > 200, "blue pixel");
+        assert!(pixel(80, 792 - 80).iter().all(|c| *c > 200), "white pixel");
+    }
 
     #[cfg(feature = "image-bmp")]
     #[test]
