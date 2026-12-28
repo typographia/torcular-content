@@ -244,6 +244,22 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
         .and_then(|catalog| catalog.get(b"Outlines").ok())
         .and_then(|value| resolve_dict(document, value))
         .is_some_and(|outlines| outlines.get(b"First").is_ok());
+    fn has_content_reference(report: &A11yReport) -> bool {
+        fn node_has(node: &A11yNode) -> bool {
+            node.role == "#content" || node.mcid.is_some() || node.kids.iter().any(node_has)
+        }
+        report.nodes.iter().any(node_has)
+    }
+    if !has_content_reference(report) {
+        push_issue(
+            &mut issues,
+            "a11y.tagged-content",
+            A11ySeverity::Warning,
+            "structure tree references no marked content (MCID) on any page",
+            None,
+            None,
+        );
+    }
     let referenced_objects: BTreeSet<(u32, u16)> = {
         let mut ids = BTreeSet::new();
         if let Some(tree) = document_structure(document) {
@@ -275,13 +291,23 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
                     annotation.subtype,
                     annotation.page
                 );
+                let (code, role) = if annotation.subtype == "Widget" {
+                    ("a11y.tagged-form-fields", "Form")
+                } else if matches!(
+                    annotation.subtype.as_str(),
+                    "Movie" | "Sound" | "Screen" | "RichMedia"
+                ) {
+                    ("a11y.tagged-multimedia", annotation.subtype.as_str())
+                } else {
+                    ("a11y.annotation-untagged", annotation.subtype.as_str())
+                };
                 push_issue(
                     &mut issues,
-                    "a11y.annotation-untagged",
+                    code,
                     A11ySeverity::Warning,
                     message.as_str(),
                     Some(page),
-                    Some(annotation.subtype.as_str()),
+                    Some(role),
                 );
             }
         }
@@ -757,11 +783,12 @@ mod tests {
             "a11y.table-no-rows",
             "a11y.annotation-untagged",
             "a11y.navigation-links",
+            "a11y.tagged-content",
         ] {
             assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
         }
         assert_eq!(report.figures_without_alt, 1);
-        assert_eq!(report.score, 100 - 10 * 5 - 3);
+        assert_eq!(report.score, 100 - 11 * 5 - 3);
         let figure = report
             .issues
             .iter()
