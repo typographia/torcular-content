@@ -651,7 +651,36 @@ fn domain_errors_match_ghostscript() {
             "{5.5 2 mod pop} stopped",
             "{5.5 2 idiv pop} stopped",
             "{1 2.5 bitshift pop} stopped",
+            "{(abc) -1 1 getinterval pop} stopped",
+            "{(abc) 2 2 getinterval pop} stopped",
+            "{(ab) dup 1 (XY) putinterval} stopped",
+            "{[1 2] dup 0 [1 2 3] putinterval} stopped",
             "{7 -2 {pop 1} repeat pop} stopped",
+        ],
+    );
+}
+
+#[test]
+fn string_interval_and_search_operators_match_ghostscript() {
+    compare_cases(
+        "string-interval-search",
+        &[
+            "(abcde) 1 3 getinterval length",
+            "(abcde) 1 3 getinterval 0 get",
+            "(abcde) 5 0 getinterval length",
+            "[1 2 3 4] 1 2 getinterval 0 get",
+            "[1 2 3 4] 1 2 getinterval 1 get",
+            "(abcde) dup 1 (XY) putinterval 4 get",
+            "(abcde) dup 1 (XY) putinterval 2 get",
+            "[1 2 3 4] dup 1 [8 9] putinterval 1 get",
+            "[1 2 3 4] dup 1 [8 9] putinterval 3 get",
+            "(abcde) (cd) search { pop pop length } { pop 0 } ifelse",
+            "(abcde) (cd) search { pop length exch pop } { pop 0 } ifelse",
+            "(abcde) (zz) search { pop pop 0 } { pop 1 } ifelse",
+            "(abcde) () search { pop pop length } { pop 0 } ifelse",
+            "(abcde) (ab) anchorsearch { pop length } { pop 0 } ifelse",
+            "(abcde) (bc) anchorsearch { pop pop 0 } { pop 1 } ifelse",
+            "(abcde) () anchorsearch { pop length } { pop 0 } ifelse",
         ],
     );
 }

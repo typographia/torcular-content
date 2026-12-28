@@ -4544,6 +4544,14 @@ impl<G: Clone> Vm<G> {
         if name == "setstrokepattern" {
             return self.execute_set_pattern(false);
         }
+        if self.mode != VmMode::Type4
+            && matches!(
+                name,
+                "getinterval" | "putinterval" | "search" | "anchorsearch"
+            )
+        {
+            return self.execute_string_operator(name);
+        }
         if name == "setsoftmask" {
             return self.execute_set_soft_mask();
         }
@@ -4586,6 +4594,14 @@ impl<G: Clone> Vm<G> {
                 return Ok(false);
             }
             return self.execute_file_operator(name);
+        }
+        if self.mode != VmMode::Type4
+            && matches!(
+                name,
+                "getinterval" | "putinterval" | "search" | "anchorsearch"
+            )
+        {
+            return self.execute_string_operator(name);
         }
         if name == "setsoftmask" {
             return self.execute_set_soft_mask();
@@ -4647,6 +4663,128 @@ impl<G: Clone> Vm<G> {
         };
         let handle = self.pop_file_handle(operator)?;
         Ok((handle, target))
+    }
+
+    fn pop_count(&mut self, operator: &str) -> Result<usize, VmError> {
+        let value = self.pop_number(operator)?;
+        if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 16_777_216.0 {
+            return Err(VmError::RangeError(operator.to_string()));
+        }
+        Ok(value as usize)
+    }
+
+    fn execute_string_operator(&mut self, operator: &str) -> Result<bool, VmError> {
+        match operator {
+            "getinterval" => {
+                let count = self.pop_count(operator)?;
+                let index = self.pop_count(operator)?;
+                let container = match self.operands.pop() {
+                    Some(value @ Value::String(_)) | Some(value @ Value::Array(_)) => value,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let end = index
+                    .checked_add(count)
+                    .ok_or_else(|| VmError::RangeError(operator.to_string()))?;
+                match container {
+                    Value::String(bytes) => {
+                        let bytes = bytes.borrow();
+                        if end > bytes.len() {
+                            return Err(VmError::RangeError(operator.to_string()));
+                        }
+                        self.operands
+                            .push(Value::string(bytes[index..end].to_vec()));
+                    }
+                    Value::Array(values) => {
+                        let values = values.borrow();
+                        if end > values.len() {
+                            return Err(VmError::RangeError(operator.to_string()));
+                        }
+                        self.operands.push(Value::Array(Arc::new(RefCell::new(
+                            values[index..end].to_vec(),
+                        ))));
+                    }
+                    _ => unreachable!("container validated above"),
+                }
+            }
+            "putinterval" => {
+                let source = match self.operands.pop() {
+                    Some(value @ Value::String(_)) | Some(value @ Value::Array(_)) => value,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let index = self.pop_count(operator)?;
+                let target = match self.operands.pop() {
+                    Some(value @ Value::String(_)) | Some(value @ Value::Array(_)) => value,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                match (target, source) {
+                    (Value::String(target), Value::String(source)) => {
+                        let source = source.borrow();
+                        let mut target = target.borrow_mut();
+                        let end = index
+                            .checked_add(source.len())
+                            .ok_or_else(|| VmError::RangeError(operator.to_string()))?;
+                        if end > target.len() {
+                            return Err(VmError::RangeError(operator.to_string()));
+                        }
+                        target[index..end].copy_from_slice(&source);
+                    }
+                    (Value::Array(target), Value::Array(source)) => {
+                        let source = source.borrow();
+                        let mut target = target.borrow_mut();
+                        let end = index
+                            .checked_add(source.len())
+                            .ok_or_else(|| VmError::RangeError(operator.to_string()))?;
+                        if end > target.len() {
+                            return Err(VmError::RangeError(operator.to_string()));
+                        }
+                        target[index..end].clone_from_slice(&source);
+                    }
+                    _ => return Err(VmError::TypeMismatch(operator.to_string())),
+                }
+            }
+            "search" | "anchorsearch" => {
+                let seek = match self.operands.pop() {
+                    Some(Value::String(bytes)) => bytes.borrow().clone(),
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let string = match self.operands.pop() {
+                    Some(Value::String(bytes)) => bytes,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let haystack = string.borrow().clone();
+                let position = if operator == "anchorsearch" {
+                    haystack.starts_with(&seek).then_some(0)
+                } else {
+                    if seek.is_empty() {
+                        Some(0)
+                    } else {
+                        haystack
+                            .windows(seek.len())
+                            .position(|window| window == seek.as_slice())
+                    }
+                };
+                let Some(position) = position else {
+                    self.operands.push(Value::String(string));
+                    self.operands.push(Value::Bool(false));
+                    return Ok(false);
+                };
+                let end = position + seek.len();
+                self.operands.push(Value::string(haystack[end..].to_vec()));
+                self.operands.push(Value::string(seek));
+                if operator == "search" {
+                    self.operands
+                        .push(Value::string(haystack[..position].to_vec()));
+                }
+                self.operands.push(Value::Bool(true));
+            }
+            _ => unreachable!("string operator name validated above"),
+        }
+        Ok(false)
     }
 
     fn execute_file_operator(&mut self, operator: &str) -> Result<bool, VmError> {
