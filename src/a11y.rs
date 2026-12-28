@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use torcular_syntax::lopdf::{Document, ObjectId};
+use torcular_syntax::lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::annotations::document_annotations;
 use crate::forms::document_form_fields;
@@ -203,8 +203,77 @@ fn push_issue(
     });
 }
 
+fn resolve_dict<'a>(document: &'a Document, value: &'a Object) -> Option<&'a Dictionary> {
+    match value {
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    }
+}
+
 fn collect_issues(document: &Document, report: &mut A11yReport) {
     let mut issues = Vec::new();
+    let marked = document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get(b"MarkInfo").ok())
+        .and_then(|value| resolve_dict(document, value))
+        .and_then(|mark_info| mark_info.get(b"Marked").ok())
+        .map(|value| match value {
+            Object::Reference(id) => document.get_object(*id).ok(),
+            other => Some(other),
+        })
+        .flatten()
+        .and_then(|value| value.as_bool().ok())
+        .unwrap_or(false);
+    if !marked {
+        push_issue(
+            &mut issues,
+            "a11y.marked-missing",
+            A11ySeverity::Warning,
+            "catalog /MarkInfo does not declare /Marked true",
+            None,
+            None,
+        );
+    }
+    let has_outlines = document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get(b"Outlines").ok())
+        .and_then(|value| resolve_dict(document, value))
+        .is_some_and(|outlines| outlines.get(b"First").is_ok());
+    if !has_outlines {
+        push_issue(
+            &mut issues,
+            "a11y.bookmarks-missing",
+            A11ySeverity::Info,
+            "document has no bookmark outline (/Outlines)",
+            None,
+            None,
+        );
+    }
+    for (number, page_id) in document.get_pages() {
+        let tabs_ok = document
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page.get(b"Tabs").ok())
+            .and_then(|value| match value {
+                Object::Reference(id) => document.get_object(*id).ok(),
+                other => Some(other),
+            })
+            .and_then(|value| value.as_name().ok())
+            == Some(b"S".as_slice());
+        if !tabs_ok {
+            push_issue(
+                &mut issues,
+                "a11y.tabs-missing",
+                A11ySeverity::Info,
+                "page has no /Tabs /S (structure) tab order",
+                Some(number.saturating_sub(1)),
+                None,
+            );
+        }
+    }
     if report.language.is_none() {
         push_issue(
             &mut issues,
@@ -314,6 +383,36 @@ fn check_node(node: &A11yNode, heading_level: &mut Option<u8>, issues: &mut Vec<
             "Table has no TH header cells",
             node.page,
             Some("Table"),
+        );
+    }
+    if node.role == "Table" && !contains_role(&node.kids, "TR") {
+        push_issue(
+            issues,
+            "a11y.table-no-rows",
+            A11ySeverity::Warning,
+            "Table has no TR rows",
+            node.page,
+            Some("Table"),
+        );
+    }
+    if node.role == "TR" && !(contains_role(&node.kids, "TD") || contains_role(&node.kids, "TH")) {
+        push_issue(
+            issues,
+            "a11y.table-row-no-cells",
+            A11ySeverity::Warning,
+            "TR row has no TD or TH cells",
+            node.page,
+            Some("TR"),
+        );
+    }
+    if node.role == "L" && !contains_role(&node.kids, "LI") {
+        push_issue(
+            issues,
+            "a11y.list-no-items",
+            A11ySeverity::Warning,
+            "List element has no LI items",
+            node.page,
+            Some("L"),
         );
     }
     for kid in &node.kids {
@@ -458,11 +557,15 @@ mod tests {
             "a11y.table-no-headers",
             "a11y.form-field-tooltip",
             "a11y.link-no-description",
+            "a11y.marked-missing",
+            "a11y.bookmarks-missing",
+            "a11y.tabs-missing",
+            "a11y.table-no-rows",
         ] {
             assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
         }
         assert_eq!(report.figures_without_alt, 1);
-        assert_eq!(report.score, 100 - 6 * 5 - 1);
+        assert_eq!(report.score, 100 - 8 * 5 - 3);
         let figure = report
             .issues
             .iter()
