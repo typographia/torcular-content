@@ -16,6 +16,7 @@ use crate::annotations::document_annotations;
 use crate::forms::document_form_fields;
 use crate::metadata::{decode_pdf_string, document_metadata};
 use crate::structure::{document_structure, StructureKid};
+use std::collections::BTreeSet;
 
 /// One accessibility node: a structure element or one piece of its content.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -243,6 +244,48 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
         .and_then(|catalog| catalog.get(b"Outlines").ok())
         .and_then(|value| resolve_dict(document, value))
         .is_some_and(|outlines| outlines.get(b"First").is_ok());
+    let referenced_objects: BTreeSet<(u32, u16)> = {
+        let mut ids = BTreeSet::new();
+        if let Some(tree) = document_structure(document) {
+            fn collect(kids: &[StructureKid], ids: &mut BTreeSet<(u32, u16)>) {
+                for kid in kids {
+                    match kid {
+                        StructureKid::Element(element) => {
+                            collect(&element.kids, ids);
+                        }
+                        StructureKid::ObjectReference { object, .. } => {
+                            ids.insert((object.0, object.1));
+                        }
+                        StructureKid::MarkedContent { .. } => {}
+                    }
+                }
+            }
+            collect(&tree.kids, &mut ids);
+        }
+        ids
+    };
+    for annotation in document_annotations(document) {
+        if let Some(id) = annotation.id {
+            if !referenced_objects.contains(&(id.0, id.1)) {
+                let page = annotation.page.saturating_sub(1);
+                let mut message = String::new();
+                let _ = write!(
+                    message,
+                    "{} annotation on page {} is not referenced by the structure tree (OBJR)",
+                    annotation.subtype,
+                    annotation.page
+                );
+                push_issue(
+                    &mut issues,
+                    "a11y.annotation-untagged",
+                    A11ySeverity::Warning,
+                    message.as_str(),
+                    Some(page),
+                    Some(annotation.subtype.as_str()),
+                );
+            }
+        }
+    }
     let actions = document_actions(document);
     if !actions.is_empty() {
         push_issue(
@@ -423,6 +466,29 @@ fn check_node(node: &A11yNode, heading_level: &mut Option<u8>, issues: &mut Vec<
             Some("Table"),
         );
     }
+    if node.role == "Table" {
+        let mut rows = Vec::new();
+        collect_nodes_with_role(&node.kids, "TR", &mut rows);
+        let counts: Vec<usize> = rows
+            .iter()
+            .map(|row| {
+                row.kids
+                    .iter()
+                    .filter(|kid| kid.role == "TD" || kid.role == "TH")
+                    .count()
+            })
+            .collect();
+        if counts.len() >= 2 && counts.iter().any(|count| *count != counts[0]) {
+            push_issue(
+                issues,
+                "a11y.table-irregular",
+                A11ySeverity::Warning,
+                "Table rows have different cell counts",
+                node.page,
+                Some("Table"),
+            );
+        }
+    }
     if node.role == "TR" && !(contains_role(&node.kids, "TD") || contains_role(&node.kids, "TH")) {
         push_issue(
             issues,
@@ -457,6 +523,15 @@ fn heading_level_of(role: &str) -> Option<u8> {
         digits.parse().ok()
     } else {
         None
+    }
+}
+
+fn collect_nodes_with_role<'a>(nodes: &'a [A11yNode], role: &str, out: &mut Vec<&'a A11yNode>) {
+    for node in nodes {
+        if node.role == role {
+            out.push(node);
+        }
+        collect_nodes_with_role(&node.kids, role, out);
     }
 }
 
@@ -589,11 +664,12 @@ mod tests {
             "a11y.bookmarks-missing",
             "a11y.tabs-missing",
             "a11y.table-no-rows",
+            "a11y.annotation-untagged",
         ] {
             assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
         }
         assert_eq!(report.figures_without_alt, 1);
-        assert_eq!(report.score, 100 - 8 * 5 - 3);
+        assert_eq!(report.score, 100 - 9 * 5 - 3);
         let figure = report
             .issues
             .iter()
