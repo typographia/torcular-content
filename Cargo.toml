@@ -60,6 +60,7 @@ pdf417 = { git = "https://github.com/typographia/pdf417.git", rev = "d412693ee31
 datamatrix = { git = "https://github.com/typographia/datamatrix.git", rev = "8654f2a22aaf708100baaca99fcdb7346058e9bf" }
 rustc-hash = "2.1"
 web-time = "1"
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 rustybuzz = "0.20.1"
 skrifa = "0.45"
 unicode-bidi = "0.3"

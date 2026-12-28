@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::FxHashMap;
 
 pub mod a11y;
+pub mod audit;
 pub mod actions;
 pub mod annotations;
 pub mod appearance;
