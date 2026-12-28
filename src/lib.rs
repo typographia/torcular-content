@@ -23,6 +23,7 @@ pub mod font;
 pub mod forms;
 mod forms_support;
 mod glyphnames_agl;
+pub mod icons;
 pub mod images;
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub use torcular_harfbuzz as harfbuzz;
@@ -80,6 +81,7 @@ pub use forms::{
     build_submit_request, byte_range_covers_document, document_form_fields, document_signatures,
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
+pub use icons::{document_icons, DocumentIcon};
 pub use images::{page_images, ExtractedImage, ImageDecodeError, ImageError};
 pub use interp::{
     fonts_for_resources, page_fonts, page_fonts_with_search, AnnotationVisibility, FontCache,

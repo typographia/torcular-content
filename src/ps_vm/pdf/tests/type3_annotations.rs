@@ -1002,6 +1002,79 @@ fn annotation_hidden_by_optional_content_is_skipped() {
     assert!(commands_named(&vm, "save_state").is_empty());
 }
 
+#[test]
+fn fixed_print_watermark_applies_matrix_and_media_box_offsets() {
+    let mut document = Document::with_version("1.7");
+    let pages_id = document.new_object_id();
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(10),
+            ],
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let annot_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Watermark",
+        "Rect" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "F" => Object::Integer(4),
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
+        "FixedPrint" => dictionary! {
+            "Type" => "FixedPrint",
+            "Matrix" => vec![
+                Object::Real(0.5),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(0.5),
+                Object::Integer(10),
+                Object::Integer(20),
+            ],
+            "H" => Object::Real(0.25),
+            "V" => Object::Real(0.5),
+        },
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"q Q\n".to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "Annots" => vec![Object::Reference(annot_id)],
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+
+    let (_content, vm) = run_page(&document, page_id);
+    let concats = commands_named(&vm, "concat");
+    assert!(
+        concats.iter().any(|command| {
+            command.args.len() >= 6
+                && command.args[..6] == [10.0, 0.0, 0.0, 10.0, 60.0, 120.0]
+        }),
+        "{:?}",
+        command_names(&vm)
+    );
+    assert!(commands_named(&vm, "fill").len() >= 1);
+}
+
 fn generated_annotation_document(annotations: Vec<Dictionary>) -> (Document, ObjectId) {
     use torcular_syntax::lopdf::dictionary;
     let mut document = Document::with_version("1.7");

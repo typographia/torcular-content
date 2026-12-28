@@ -5677,3 +5677,174 @@ pub(crate) fn transformed_bbox(bbox: Rect, matrix: Matrix) -> Rect {
         round_to_i64(top),
     )
 }
+
+fn annotation_number(document: &Document, object: &Object) -> Option<f64> {
+    let (_, resolved) = document.dereference(object).ok()?;
+    resolved
+        .as_float()
+        .ok()
+        .map(f64::from)
+        .or_else(|| resolved.as_i64().ok().map(|value| value as f64))
+        .filter(|value| value.is_finite())
+}
+
+/// The page's inherited `/MediaBox` in micro-points, when well formed.
+pub(crate) fn page_media_box(document: &Document, page_id: ObjectId) -> Option<Rect> {
+    let mut current = Some(page_id);
+    for _ in 0..64 {
+        let id = current?;
+        let page = document.get_dictionary(id).ok()?;
+        if let Ok(object) = page.get(b"MediaBox") {
+            let (_, resolved) = document.dereference(object).ok()?;
+            let array = resolved.as_array().ok()?;
+            if array.len() < 4 {
+                return None;
+            }
+            let values = array
+                .iter()
+                .take(4)
+                .map(|value| annotation_number(document, value))
+                .collect::<Option<Vec<_>>>()?;
+            let left = values[0].min(values[2]);
+            let bottom = values[1].min(values[3]);
+            let right = values[0].max(values[2]);
+            let top = values[1].max(values[3]);
+            return Some(Rect::new(
+                to_micro(left),
+                to_micro(bottom),
+                to_micro(right),
+                to_micro(top),
+            ));
+        }
+        current = page
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+/// Applies a watermark annotation's `/FixedPrint` dictionary
+/// (ISO 32000-1 12.5.6.22, Table 191) to its `/Rect`.
+///
+/// The specification translates the annotation rectangle to the origin,
+/// transforms it by `/Matrix`, takes the upright bounding box of the
+/// resulting quadrilateral, and then offsets that box by `/H` and `/V`
+/// percentages of the media box width and height.  That effective rectangle
+/// replaces `/Rect` in the appearance-stream placement algorithm.
+///
+/// When drawing on screen the target print media is unknown, so the page's
+/// `/MediaBox` is the reference media (ISO 32000-1 12.5.6.22: if the target
+/// media dimensions are not known, drawing uses the MediaBox dimensions).
+/// The print-only canonicalising matrix `B` mentioned by the spec is a print
+/// pipeline transformation and is not applied by this screen renderer.
+pub(crate) fn fixed_print_rect(
+    document: &Document,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+    media: Option<Rect>,
+) -> Rect {
+    let subtype = annotation
+        .get_opt(b"Subtype")
+        .and_then(|object| object.as_name().ok());
+    if subtype != Some(b"Watermark") {
+        return rect;
+    }
+    let fixed = annotation
+        .get_deref(b"FixedPrint", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok());
+    let Some(fixed) = fixed else {
+        return rect;
+    };
+    let mut matrix = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    if let Ok(object) = fixed.get_deref(b"Matrix", document) {
+        if let Ok(array) = object.as_array() {
+            if array.len() == 6 {
+                if let Some(values) = array
+                    .iter()
+                    .map(|value| annotation_number(document, value))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    matrix.copy_from_slice(&values);
+                }
+            }
+        }
+    }
+    let h = fixed
+        .get_deref(b"H", document)
+        .ok()
+        .and_then(|object| annotation_number(document, object))
+        .unwrap_or(0.0);
+    let v = fixed
+        .get_deref(b"V", document)
+        .ok()
+        .and_then(|object| annotation_number(document, object))
+        .unwrap_or(0.0);
+    let media = media.unwrap_or_else(|| {
+        Rect::new(
+            0,
+            0,
+            612 * 1_000_000,
+            792 * 1_000_000,
+        )
+    });
+    // Work in PDF points for the matrix, then convert the bounding box back
+    // to micro-points.  The annotation rectangle is first moved to the
+    // origin, so its corners are (0,0)..(w,h).
+    let width = rect.width() as f64 / 1_000_000.0;
+    let height = rect.height() as f64 / 1_000_000.0;
+    let corners = [
+        (0.0, 0.0),
+        (width, 0.0),
+        (0.0, height),
+        (width, height),
+    ];
+    let [a, b, c, d, e, f] = matrix;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        let tx = a * x + c * y + e;
+        let ty = b * x + d * y + f;
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    let media_width = media.width() as f64 / 1_000_000.0;
+    let media_height = media.height() as f64 / 1_000_000.0;
+    let shift_x = h * media_width;
+    let shift_y = v * media_height;
+    let left = (min_x + shift_x) * 1_000_000.0;
+    let bottom = (min_y + shift_y) * 1_000_000.0;
+    let right = (max_x + shift_x) * 1_000_000.0;
+    let top = (max_y + shift_y) * 1_000_000.0;
+    Rect::new(
+        crate::round_to_i64(left),
+        crate::round_to_i64(bottom),
+        crate::round_to_i64(right),
+        crate::round_to_i64(top),
+    )
+}
+
+/// Effective annotation rectangle for placement and clipping: applies a
+/// watermark annotation's `/FixedPrint` dictionary, or returns `rect`
+/// unchanged.
+pub(crate) fn effective_annotation_rect(
+    document: &Document,
+    page_id: ObjectId,
+    annotation: &torcular_syntax::Dictionary,
+    rect: Rect,
+) -> Rect {
+    let media = page_media_box(document, page_id);
+    if media.is_none() && annotation
+        .get_deref(b"FixedPrint", document)
+        .is_err()
+    {
+        return rect;
+    }
+    fixed_print_rect(document, annotation, rect, media)
+}
+

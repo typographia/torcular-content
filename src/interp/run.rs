@@ -96,6 +96,11 @@ impl Interpreter {
             if hidden {
                 continue;
             }
+            // An annotation's /OC entry hides it when its OCG/OCMD resolves
+            // off, independently of the /F visibility flags.
+            if self.annotation_hidden_by_oc(doc, annotation) {
+                continue;
+            }
             let Some(mut rect) = annotation.get_deref(b"Rect", doc).ok().and_then(|object| {
                 let array = object.as_array().ok()?;
                 let values = array
@@ -121,6 +126,9 @@ impl Interpreter {
             }) else {
                 continue;
             };
+            // Watermark annotations with /FixedPrint use the transformed
+            // rectangle for placement and clipping (ISO 32000-1 12.5.6.22).
+            rect = effective_annotation_rect(doc, page_id, annotation, rect);
             // pdfium's GenerateTextAP enlarges a /Text annotation to 20x20
             // for its generated icon (cpdf_generateap.cpp:1239-1243); the
             // placement and the /Rect clip follow that box.
@@ -233,6 +241,44 @@ impl Interpreter {
             self.push_frame_to_parent(frame);
         }
         Ok(())
+    }
+
+    /// Whether an annotation's `/OC` entry resolves to hidden optional
+    /// content.  The state comes from the same OCG visibility table that
+    /// `/OC` marked-content uses (`ocg_states` / `hidden_ocg_names`).
+    pub(crate) fn annotation_hidden_by_oc(
+        &self,
+        doc: &Document,
+        annotation: &torcular_syntax::Dictionary,
+    ) -> bool {
+        let Some(object) = annotation.get_opt(b"OC") else {
+            return false;
+        };
+        !self.annotation_oc_visible(doc, object, 0)
+    }
+
+    fn annotation_oc_visible(&self, doc: &Document, object: &Object, level: usize) -> bool {
+        if level > 32 {
+            return true;
+        }
+        if let Object::Array(array) = object {
+            return self.ve_visible(array, level + 1).unwrap_or(false);
+        }
+        let id = object.as_reference().ok();
+        let resolved = match object {
+            Object::Reference(_) => doc
+                .dereference(object)
+                .ok()
+                .map(|(_, value)| value.clone()),
+            other => Some(other.clone()),
+        };
+        let Some(resolved) = resolved else {
+            return true;
+        };
+        let Ok(dict) = resolved.as_dict() else {
+            return true;
+        };
+        !self.optional_content_is_hidden(dict, id)
     }
 
     /// Restores the default graphics state (ISO 32000-1 Table 52) that an

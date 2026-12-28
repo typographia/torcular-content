@@ -8623,6 +8623,214 @@ fn a_missing_font_falls_back_to_helvetica() {
     assert!(diagnostics.iter().any(|line| line.contains("Missing")));
 }
 
+
+fn annotation_red_square_form(doc: &mut Document) -> ObjectId {
+    doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        },
+        b"1 0 0 rg 0 0 10 10 re f\n".to_vec(),
+    ))
+}
+
+fn annotation_path_boxes(ops: &[DrawOp], out: &mut Vec<Rect>) {
+    for op in ops {
+        match op {
+            DrawOp::Path { bbox, .. } => out.push(*bbox),
+            DrawOp::Group { ops, .. }
+            | DrawOp::CmykGroup { cmy: ops, .. }
+            | DrawOp::SoftMask { ops, .. }
+            | DrawOp::Clip { ops, .. } => annotation_path_boxes(ops, out),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn annotation_oc_hides_annotation_by_reference_and_shared_name() {
+    let mut doc = Document::new();
+    let pages_id = doc.new_object_id();
+    let ocg = doc.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::string_literal(b"Layer".to_vec()),
+    });
+    let form = annotation_red_square_form(&mut doc);
+    let by_reference = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![10.into(), 10.into(), 40.into(), 40.into()],
+        "F" => Object::Integer(4),
+        "OC" => Object::Reference(ocg),
+        "AP" => dictionary! { "N" => Object::Reference(form) },
+    });
+    let by_name = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![50.into(), 10.into(), 80.into(), 40.into()],
+        "F" => Object::Integer(4),
+        "OC" => dictionary! {
+            "Type" => "OCG",
+            "Name" => Object::string_literal(b"Layer".to_vec()),
+        },
+        "AP" => dictionary! { "N" => Object::Reference(form) },
+    });
+    let content_id = doc.add_object(Stream::new(dictionary! {}, b"q Q\n".to_vec()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Annots" => vec![Object::Reference(by_reference), Object::Reference(by_name)],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "OCProperties" => dictionary! {
+            "OCGs" => vec![Object::Reference(ocg)],
+            "D" => dictionary! {
+                "OFF" => vec![Object::Reference(ocg)],
+            },
+        },
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let count = |doc: &Document, page_id: ObjectId| -> usize {
+        let mut interpreter = Interpreter::for_page(doc, page_id, 1, PageBox::default());
+        interpreter.run_page(doc, page_id).unwrap();
+        interpreter
+            .run_annotations(doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let mut boxes = Vec::new();
+        annotation_path_boxes(&interpreter.finish_page().1.ops, &mut boxes);
+        boxes.len()
+    };
+    assert_eq!(count(&doc, page_id), 0, "OFF OCG hides both annotations");
+
+    let mut catalog = doc.get_dictionary(catalog_id).unwrap().clone();
+    catalog.set(
+        "OCProperties",
+        Object::Dictionary(dictionary! {
+            "OCGs" => vec![Object::Reference(ocg)],
+            "D" => dictionary! {
+                "ON" => vec![Object::Reference(ocg)],
+            },
+        }),
+    );
+    *doc.get_dictionary_mut(catalog_id).unwrap() = catalog;
+    assert_eq!(count(&doc, page_id), 2, "ON OCG shows both annotations");
+}
+
+#[test]
+fn fixed_print_watermark_uses_matrix_and_media_box_percentages_and_oc() {
+    let mut doc = Document::new();
+    let pages_id = doc.new_object_id();
+    let ocg = doc.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::string_literal(b"Watermark".to_vec()),
+    });
+    let form = annotation_red_square_form(&mut doc);
+    let watermark = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Watermark",
+        "Rect" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "F" => Object::Integer(4),
+        "OC" => Object::Reference(ocg),
+        "AP" => dictionary! { "N" => Object::Reference(form) },
+        "FixedPrint" => dictionary! {
+            "Type" => "FixedPrint",
+            "Matrix" => vec![
+                Object::Real(0.5),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(0.5),
+                Object::Integer(10),
+                Object::Integer(20),
+            ],
+            "H" => Object::Real(0.25),
+            "V" => Object::Real(0.5),
+        },
+    });
+    let content_id = doc.add_object(Stream::new(dictionary! {}, b"q Q\n".to_vec()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => dictionary! {},
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Annots" => vec![Object::Reference(watermark)],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "OCProperties" => dictionary! {
+            "OCGs" => vec![Object::Reference(ocg)],
+            "D" => dictionary! {
+                "OFF" => vec![Object::Reference(ocg)],
+            },
+        },
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let boxes = |doc: &Document, page_id: ObjectId| -> Vec<Rect> {
+        let mut interpreter = Interpreter::for_page(doc, page_id, 1, PageBox::default());
+        interpreter.run_page(doc, page_id).unwrap();
+        interpreter
+            .run_annotations(doc, page_id, &crate::substitute::FontSearch::default())
+            .unwrap();
+        let mut boxes = Vec::new();
+        annotation_path_boxes(&interpreter.finish_page().1.ops, &mut boxes);
+        boxes
+    };
+    assert!(boxes(&doc, page_id).is_empty(), "OFF OCG hides the watermark");
+
+    let mut catalog = doc.get_dictionary(catalog_id).unwrap().clone();
+    catalog.set(
+        "OCProperties",
+        Object::Dictionary(dictionary! {
+            "OCGs" => vec![Object::Reference(ocg)],
+            "D" => dictionary! {
+                "ON" => vec![Object::Reference(ocg)],
+            },
+        }),
+    );
+    *doc.get_dictionary_mut(catalog_id).unwrap() = catalog;
+    let painted = boxes(&doc, page_id);
+    assert_eq!(painted.len(), 1, "ON OCG paints the fixed-print watermark");
+    // Rect is translated to the origin, scaled by 0.5 and translated by
+    // (10,20): [10,20,110,120].  H=0.25 adds 50 x, V=0.5 adds 100 y:
+    // the effective placement rectangle is [60,120,160,220].
+    let bbox = painted[0];
+    assert_eq!(
+        (
+            bbox.left as f64 / 1_000_000.0,
+            bbox.bottom as f64 / 1_000_000.0,
+            bbox.right as f64 / 1_000_000.0,
+            bbox.top as f64 / 1_000_000.0,
+        ),
+        (60.0, 120.0, 160.0, 220.0)
+    );
+}
+
 #[cfg(test)]
 mod display_list_budget_tests {
     use super::*;

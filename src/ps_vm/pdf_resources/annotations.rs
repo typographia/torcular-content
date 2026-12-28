@@ -294,6 +294,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             let Some(rect) = annotation_rect(document, annotation) else {
                 continue;
             };
+            let rect = crate::interp::appearance::effective_annotation_rect(document, page_id, annotation, rect);
             let subtype = annotation_subtype(annotation);
             let generated_rect = if subtype == Some(b"Text".as_slice()) {
                 Rect::new(
