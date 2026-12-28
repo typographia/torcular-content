@@ -697,6 +697,9 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "1e15 cvi",
             "/x 5 def (x) cvn load",
             "/abcdef 7 def (abcdef) cvn load",
+            "(ab) (cd) concatstrings length",
+            "(ab) (cd) concatstrings 2 get",
+            "(ab) (cd) (ef) concatstrings length",
         ],
     );
     compare_top_cases(
@@ -708,6 +711,8 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "{true cvi pop} stopped",
             "{true cvr pop} stopped",
             "{1 cvn pop} stopped",
+            "{1 (a) concatstrings pop} stopped",
+            "{(a) 1 concatstrings pop} stopped",
         ],
     );
 }

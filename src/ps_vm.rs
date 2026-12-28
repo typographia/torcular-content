@@ -4547,7 +4547,13 @@ impl<G: Clone> Vm<G> {
         if self.mode != VmMode::Type4
             && matches!(
                 name,
-                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string" | "cvn"
+                "getinterval"
+                    | "putinterval"
+                    | "search"
+                    | "anchorsearch"
+                    | "string"
+                    | "cvn"
+                    | "concatstrings"
             )
         {
             return self.execute_string_operator(name);
@@ -4598,7 +4604,13 @@ impl<G: Clone> Vm<G> {
         if self.mode != VmMode::Type4
             && matches!(
                 name,
-                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string" | "cvn"
+                "getinterval"
+                    | "putinterval"
+                    | "search"
+                    | "anchorsearch"
+                    | "string"
+                    | "cvn"
+                    | "concatstrings"
             )
         {
             return self.execute_string_operator(name);
@@ -4706,6 +4718,20 @@ impl<G: Clone> Vm<G> {
                 };
                 let name = String::from_utf8_lossy(&bytes).into_owned();
                 self.operands.push(Value::Name(Arc::from(name)));
+            }
+            "concatstrings" => {
+                let second = match self.operands.pop() {
+                    Some(Value::String(bytes)) => bytes.borrow().clone(),
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let mut first = match self.operands.pop() {
+                    Some(Value::String(bytes)) => bytes.borrow().clone(),
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                first.extend_from_slice(&second);
+                self.operands.push(Value::string(first));
             }
             "getinterval" => {
                 let count = self.pop_count(operator)?;
