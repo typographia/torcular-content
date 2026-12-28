@@ -691,6 +691,10 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "(1e2) cvr",
             "3.9 cvi",
             "-3.9 cvi",
+            "1e10 cvi",
+            "(2147483648) cvi",
+            "(-2147483649) cvi",
+            "1e15 cvi",
         ],
     );
     compare_top_cases(

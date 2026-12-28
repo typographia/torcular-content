@@ -5501,7 +5501,7 @@ impl<G: Clone> Vm<G> {
                 None => return Err(VmError::StackUnderflow(operator.to_string())),
             };
             let converted = if op == OpCode::Cvi {
-                (value.trunc() as i32) as f32
+                value.trunc()
             } else {
                 value
             };
