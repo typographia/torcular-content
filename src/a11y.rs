@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::{Dictionary, Document, Object, ObjectId, Permissions};
 
 use crate::actions::document_actions;
@@ -25,6 +26,7 @@ pub struct A11yNode {
     pub role: String,
     pub alt: Option<String>,
     pub actual_text: Option<String>,
+    pub summary: Option<String>,
     pub title: Option<String>,
     pub lang: Option<String>,
     /// Zero-based page index, resolved from the element's /Pg.
@@ -162,6 +164,7 @@ fn walk(
                 role: element.structure_type.clone(),
                 alt: element.alt_text.clone(),
                 actual_text: element.actual_text.clone(),
+                summary: element.summary.clone(),
                 title: element.title.clone(),
                 lang: element.language.clone(),
                 page: element.page.and_then(|page| pages.get(&page).copied()),
@@ -369,6 +372,76 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
             }
         }
     }
+    let mut any_text = false;
+    let mut any_image = false;
+    for (_, page_id) in document.get_pages() {
+        let data = document.get_page_content(page_id);
+        let Ok(content) = Content::decode(&data) else {
+            continue;
+        };
+        let resources = document
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page.get(b"Resources").ok())
+            .and_then(|value| match value {
+                Object::Reference(id) => document.get_dictionary(*id).ok().cloned(),
+                Object::Dictionary(dict) => Some(dict.clone()),
+                _ => None,
+            });
+        let xobjects = resources
+            .and_then(|resources| resources.get(b"XObject").ok().cloned())
+            .and_then(|value| match value {
+                Object::Reference(id) => document.get_dictionary(id).ok().cloned(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            });
+        for operation in &content.operations {
+            match operation.operator.as_ref() {
+                "Tj" | "TJ" | "'" | "\"" => any_text = true,
+                "BI" => any_image = true,
+                "Do" => {
+                    let Some(name) = operation
+                        .operands
+                        .first()
+                        .and_then(|value| value.as_name().ok())
+                    else {
+                        continue;
+                    };
+                    let Some(value) = xobjects.as_ref().and_then(|dict| dict.get(name).ok()) else {
+                        continue;
+                    };
+                    let is_image = match value {
+                        Object::Reference(id) => document
+                            .get_dictionary(*id)
+                            .ok()
+                            .and_then(|dict| dict.get(b"Subtype").ok())
+                            .and_then(|value| value.as_name().ok())
+                            == Some(b"Image".as_slice()),
+                        Object::Dictionary(dict) => dict
+                            .get(b"Subtype")
+                            .ok()
+                            .and_then(|value| value.as_name().ok())
+                            == Some(b"Image".as_slice()),
+                        _ => false,
+                    };
+                    if is_image {
+                        any_image = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_text && any_image {
+        push_issue(
+            &mut issues,
+            "a11y.image-only",
+            A11ySeverity::Warning,
+            "no page has text operators; document appears to be images of pages",
+            None,
+            Some("Image"),
+        );
+    }
     let actions = document_actions(document);
     if !actions.is_empty() {
         push_issue(
@@ -519,6 +592,16 @@ fn check_node(
             Some("Figure"),
         );
     }
+    if node.role == "Formula" && node.text_alternative().is_none() {
+        push_issue(
+            issues,
+            "a11y.formula-no-alt",
+            A11ySeverity::Warning,
+            "Formula has no /Alt or /ActualText alternative",
+            node.page,
+            Some("Formula"),
+        );
+    }
     if node.role == "Figure" && inside_figure {
         push_issue(
             issues,
@@ -569,6 +652,16 @@ fn check_node(
             "a11y.table-no-headers",
             A11ySeverity::Warning,
             "Table has no TH header cells",
+            node.page,
+            Some("Table"),
+        );
+    }
+    if node.role == "Table" && node.summary.as_deref().map(str::trim).unwrap_or_default().is_empty() {
+        push_issue(
+            issues,
+            "a11y.table-summary",
+            A11ySeverity::Warning,
+            "Table has no /Summary attribute",
             node.page,
             Some("Table"),
         );
@@ -784,11 +877,12 @@ mod tests {
             "a11y.annotation-untagged",
             "a11y.navigation-links",
             "a11y.tagged-content",
+            "a11y.table-summary",
         ] {
             assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
         }
         assert_eq!(report.figures_without_alt, 1);
-        assert_eq!(report.score, 100 - 11 * 5 - 3);
+        assert_eq!(report.score, 100 - 12 * 5 - 3);
         let figure = report
             .issues
             .iter()

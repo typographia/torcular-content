@@ -24,6 +24,8 @@ pub struct StructureElement {
     pub alt_text: Option<String>,
     /// `/A` (or element-level) `/ActualText` replacement text.
     pub actual_text: Option<String>,
+    /// `/A` `/Summary` table summary text, when declared.
+    pub summary: Option<String>,
     /// `/Pg` page the element's content lives on, when declared.
     pub page: Option<ObjectId>,
     /// `/MCID` marked-content id when the element is a content element.
@@ -398,6 +400,7 @@ fn parse_element_fields(
         _ => None,
     };
     let actual_text = display_string(dict, attributes, b"ActualText");
+    let summary = display_string(dict, attributes, b"Summary");
     // pdf.js struct_tree.js `serializable`: Alt, then ActualText.
     let alt_text = display_string(dict, attributes, b"Alt").or_else(|| actual_text.clone());
     let language = match dict.get_opt(b"Lang") {
@@ -419,6 +422,7 @@ fn parse_element_fields(
         language,
         alt_text,
         actual_text,
+        summary,
         page,
         mcid: dict
             .get(b"MCID")
