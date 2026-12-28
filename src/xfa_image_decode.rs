@@ -812,6 +812,103 @@ fn tiff_dpi(decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> f64 {
 }
 
 #[cfg(feature = "image-tiff")]
+fn decode_tiff_fill_order2(
+    data: &[u8],
+    decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>,
+    color: tiff::ColorType,
+    width: u32,
+    height: u32,
+    dpi: f64,
+) -> Result<Option<DecodedImage>, String> {
+    use tiff::tags::Tag;
+    let offsets = decoder
+        .get_tag_u64_vec(Tag::StripOffsets)
+        .ok()
+        .filter(|values| !values.is_empty());
+    let Some(offsets) = offsets else {
+        return Ok(None);
+    };
+    let counts = decoder
+        .get_tag_u64_vec(Tag::StripByteCounts)
+        .map_err(|error| format!("TIFF strip byte counts failed: {error}; image skipped"))?;
+    if offsets.len() != counts.len() {
+        return Ok(None);
+    }
+    let compression = decoder
+        .get_tag_unsigned::<u16>(Tag::Compression)
+        .unwrap_or(1);
+    let mut raw = Vec::new();
+    for (&offset, &count) in offsets.iter().zip(&counts) {
+        raw.extend_from_slice(&tiff_chunk(data, offset, count, compression)?);
+    }
+    for byte in &mut raw {
+        *byte = byte.reverse_bits();
+    }
+    let pixels = width as usize * height as usize;
+    let (gray, samples, alpha) = match color {
+        tiff::ColorType::Gray(8) => {
+            checked_pixels(width, height, 1)?;
+            if raw.len() < pixels {
+                return Err("TIFF FillOrder 2 gray data is truncated; image skipped".to_string());
+            }
+            (true, raw[..pixels].to_vec(), None)
+        }
+        tiff::ColorType::RGB(8) => {
+            checked_pixels(width, height, 3)?;
+            if raw.len() < pixels * 3 {
+                return Err("TIFF FillOrder 2 RGB data is truncated; image skipped".to_string());
+            }
+            (false, raw[..pixels * 3].to_vec(), None)
+        }
+        tiff::ColorType::Gray(bits @ (1 | 2 | 4)) => {
+            checked_pixels(width, height, 1)?;
+            let expanded = expand_packed(bits, width, height, &raw)?;
+            let samples = if bits == 1 {
+                expanded
+                    .into_iter()
+                    .map(|sample| if sample == 0 { 0 } else { 255 })
+                    .collect()
+            } else {
+                let scale = 255 / ((1u16 << bits) - 1) as u16;
+                expanded
+                    .into_iter()
+                    .map(|sample| sample * scale as u8)
+                    .collect()
+            };
+            (true, samples, None)
+        }
+        tiff::ColorType::Palette(8) => {
+            let Some(map) = decoder.get_tag_u16_vec(Tag::ColorMap).ok() else {
+                return Err("TIFF palette has no colour map; image skipped".to_string());
+            };
+            checked_pixels(width, height, 3)?;
+            if raw.len() < pixels {
+                return Err("TIFF FillOrder 2 palette data is truncated; image skipped".to_string());
+            }
+            if map.len() < 256 * 3 {
+                return Err("TIFF palette table is truncated; image skipped".to_string());
+            }
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            for index in &raw[..pixels] {
+                for channel in 0..3usize {
+                    rgb.push((map[channel * 256 + usize::from(*index)] >> 8) as u8);
+                }
+            }
+            (false, rgb, None)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(DecodedImage {
+        width,
+        height,
+        dpi,
+        gray,
+        samples,
+        alpha,
+    }))
+}
+
+#[cfg(feature = "image-tiff")]
 fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
     use tiff::decoder::{Decoder, DecodingResult};
     use tiff::tags::Tag;
@@ -825,6 +922,14 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
         .map_err(|error| format!("TIFF colour type failed: {error}; image skipped"))?;
     checked_pixels(width, height, 4)?;
     let dpi = tiff_dpi(&mut decoder);
+    let fill_order = decoder.get_tag_unsigned::<u16>(Tag::FillOrder).unwrap_or(1);
+    if fill_order == 2 {
+        if let Some(decoded) =
+            decode_tiff_fill_order2(data, &mut decoder, color, width, height, dpi)?
+        {
+            return Ok(decoded);
+        }
+    }
     let colormap = if matches!(color, tiff::ColorType::Palette(_)) {
         decoder.get_tag_u16_vec(Tag::ColorMap).ok()
     } else {
@@ -1361,6 +1466,22 @@ mod tests {
     }
 
     #[cfg(feature = "image-tiff")]
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_fill_order_two_rgb_decodes_like_lsb_first() {
+        let baseline = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/rgb.tif"),
+        )
+        .expect("baseline rgb");
+        let reordered = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/rgb_fillorder2.tif"),
+        )
+        .expect("fill order 2 rgb");
+        assert_eq!(baseline, reordered);
+    }
+
     #[test]
     fn tiff_decodes_rgb_lzw_and_packbits() {
         for bytes in [
