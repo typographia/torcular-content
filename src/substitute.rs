@@ -739,9 +739,15 @@ pub struct HostFont {
     pub italic: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BundledData {
+    Asset(&'static str),
+    Raw(&'static [u8]),
+}
+
 struct BundledFont {
     family: &'static str,
-    data: &'static [u8],
+    data: BundledData,
     bold: bool,
     italic: bool,
     serif: bool,
@@ -755,7 +761,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     // are Type 1 programs, so their glyphs are addressed by name.
     BundledFont {
         family: "Chrome Sans",
-        data: include_bytes!("../data/fonts/FoxitSansMM.t1"),
+        data: BundledData::Asset("FoxitSansMM.t1"),
         bold: false,
         italic: false,
         serif: false,
@@ -763,7 +769,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Chrome Serif",
-        data: include_bytes!("../data/fonts/FoxitSerifMM.t1"),
+        data: BundledData::Asset("FoxitSerifMM.t1"),
         bold: false,
         italic: false,
         serif: true,
@@ -774,7 +780,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     // the pdfium oracle.  See data/fonts/LICENSE_FOXIT.
     BundledFont {
         family: "Helvetica",
-        data: include_bytes!("../data/fonts/FoxitSans.cff"),
+        data: BundledData::Asset("FoxitSans.cff"),
         bold: false,
         italic: false,
         serif: false,
@@ -782,7 +788,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Helvetica",
-        data: include_bytes!("../data/fonts/FoxitSansBold.cff"),
+        data: BundledData::Asset("FoxitSansBold.cff"),
         bold: true,
         italic: false,
         serif: false,
@@ -790,7 +796,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Helvetica",
-        data: include_bytes!("../data/fonts/FoxitSansItalic.cff"),
+        data: BundledData::Asset("FoxitSansItalic.cff"),
         bold: false,
         italic: true,
         serif: false,
@@ -798,7 +804,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Helvetica",
-        data: include_bytes!("../data/fonts/FoxitSansBoldItalic.cff"),
+        data: BundledData::Asset("FoxitSansBoldItalic.cff"),
         bold: true,
         italic: true,
         serif: false,
@@ -806,7 +812,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Times",
-        data: include_bytes!("../data/fonts/FoxitSerif.cff"),
+        data: BundledData::Asset("FoxitSerif.cff"),
         bold: false,
         italic: false,
         serif: true,
@@ -814,7 +820,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Times",
-        data: include_bytes!("../data/fonts/FoxitSerifBold.cff"),
+        data: BundledData::Asset("FoxitSerifBold.cff"),
         bold: true,
         italic: false,
         serif: true,
@@ -822,7 +828,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Times",
-        data: include_bytes!("../data/fonts/FoxitSerifItalic.cff"),
+        data: BundledData::Asset("FoxitSerifItalic.cff"),
         bold: false,
         italic: true,
         serif: true,
@@ -830,7 +836,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Times",
-        data: include_bytes!("../data/fonts/FoxitSerifBoldItalic.cff"),
+        data: BundledData::Asset("FoxitSerifBoldItalic.cff"),
         bold: true,
         italic: true,
         serif: true,
@@ -838,23 +844,23 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Courier",
-        data: include_bytes!("../data/fonts/FoxitFixed.cff"),
+        data: BundledData::Asset("FoxitFixed.cff"),
         bold: false,
-        italic: false,
-        serif: false,
-        monospace: true,
-    },
-    BundledFont {
-        family: "Courier",
-        data: include_bytes!("../data/fonts/FoxitFixedBold.cff"),
-        bold: true,
         italic: false,
         serif: false,
         monospace: true,
     },
     BundledFont {
         family: "Courier",
-        data: include_bytes!("../data/fonts/FoxitFixedItalic.cff"),
+        data: BundledData::Asset("FoxitFixedBold.cff"),
+        bold: true,
+        italic: false,
+        serif: false,
+        monospace: true,
+    },
+    BundledFont {
+        family: "Courier",
+        data: BundledData::Asset("FoxitFixedItalic.cff"),
         bold: false,
         italic: true,
         serif: false,
@@ -862,7 +868,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Courier",
-        data: include_bytes!("../data/fonts/FoxitFixedBoldItalic.cff"),
+        data: BundledData::Asset("FoxitFixedBoldItalic.cff"),
         bold: true,
         italic: true,
         serif: false,
@@ -870,7 +876,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Symbol",
-        data: include_bytes!("../data/fonts/FoxitSymbol.cff"),
+        data: BundledData::Asset("FoxitSymbol.cff"),
         bold: false,
         italic: false,
         serif: false,
@@ -878,7 +884,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "ZapfDingbats",
-        data: include_bytes!("../data/fonts/FoxitDingbats.cff"),
+        data: BundledData::Asset("FoxitDingbats.cff"),
         bold: false,
         italic: false,
         serif: false,
@@ -886,7 +892,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Sans",
-        data: include_bytes!("../data/fonts/LiberationSans-Regular.ttf"),
+        data: BundledData::Asset("LiberationSans-Regular.ttf"),
         bold: false,
         italic: false,
         serif: false,
@@ -894,7 +900,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Sans",
-        data: include_bytes!("../data/fonts/LiberationSans-Bold.ttf"),
+        data: BundledData::Asset("LiberationSans-Bold.ttf"),
         bold: true,
         italic: false,
         serif: false,
@@ -902,7 +908,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Sans",
-        data: include_bytes!("../data/fonts/LiberationSans-Italic.ttf"),
+        data: BundledData::Asset("LiberationSans-Italic.ttf"),
         bold: false,
         italic: true,
         serif: false,
@@ -910,7 +916,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Sans",
-        data: include_bytes!("../data/fonts/LiberationSans-BoldItalic.ttf"),
+        data: BundledData::Asset("LiberationSans-BoldItalic.ttf"),
         bold: true,
         italic: true,
         serif: false,
@@ -918,7 +924,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Serif",
-        data: include_bytes!("../data/fonts/LiberationSerif-Regular.ttf"),
+        data: BundledData::Asset("LiberationSerif-Regular.ttf"),
         bold: false,
         italic: false,
         serif: true,
@@ -926,7 +932,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Serif",
-        data: include_bytes!("../data/fonts/LiberationSerif-Bold.ttf"),
+        data: BundledData::Asset("LiberationSerif-Bold.ttf"),
         bold: true,
         italic: false,
         serif: true,
@@ -934,7 +940,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Serif",
-        data: include_bytes!("../data/fonts/LiberationSerif-Italic.ttf"),
+        data: BundledData::Asset("LiberationSerif-Italic.ttf"),
         bold: false,
         italic: true,
         serif: true,
@@ -942,7 +948,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Serif",
-        data: include_bytes!("../data/fonts/LiberationSerif-BoldItalic.ttf"),
+        data: BundledData::Asset("LiberationSerif-BoldItalic.ttf"),
         bold: true,
         italic: true,
         serif: true,
@@ -950,7 +956,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Mono",
-        data: include_bytes!("../data/fonts/LiberationMono-Regular.ttf"),
+        data: BundledData::Asset("LiberationMono-Regular.ttf"),
         bold: false,
         italic: false,
         serif: false,
@@ -958,7 +964,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Mono",
-        data: include_bytes!("../data/fonts/LiberationMono-Bold.ttf"),
+        data: BundledData::Asset("LiberationMono-Bold.ttf"),
         bold: true,
         italic: false,
         serif: false,
@@ -966,7 +972,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Mono",
-        data: include_bytes!("../data/fonts/LiberationMono-Italic.ttf"),
+        data: BundledData::Asset("LiberationMono-Italic.ttf"),
         bold: false,
         italic: true,
         serif: false,
@@ -974,7 +980,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     },
     BundledFont {
         family: "Liberation Mono",
-        data: include_bytes!("../data/fonts/LiberationMono-BoldItalic.ttf"),
+        data: BundledData::Asset("LiberationMono-BoldItalic.ttf"),
         bold: true,
         italic: true,
         serif: false,
@@ -992,7 +998,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     #[cfg(feature = "cjk-bundled-fonts")]
     BundledFont {
         family: "AR PL UMing CN Light",
-        data: include_bytes!("../data/fonts/ARPLUMingCN.ttf"),
+        data: BundledData::Raw(include_bytes!("../data/fonts/ARPLUMingCN.ttf")),
         bold: false,
         italic: false,
         serif: true,
@@ -1001,7 +1007,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     #[cfg(feature = "cjk-bundled-fonts")]
     BundledFont {
         family: "Noto Serif CJK SC",
-        data: include_bytes!("../data/fonts/NotoSerifCJKsc-Regular.otf"),
+        data: BundledData::Raw(include_bytes!("../data/fonts/NotoSerifCJKsc-Regular.otf")),
         bold: false,
         italic: false,
         serif: true,
@@ -1010,7 +1016,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
     #[cfg(feature = "cjk-bundled-fonts")]
     BundledFont {
         family: "Noto Serif CJK SC",
-        data: include_bytes!("../data/fonts/NotoSerifCJKsc-Bold.otf"),
+        data: BundledData::Raw(include_bytes!("../data/fonts/NotoSerifCJKsc-Bold.otf")),
         bold: true,
         italic: false,
         serif: true,
@@ -1020,7 +1026,7 @@ const BUNDLED_FONTS: &[BundledFont] = &[
 
 #[derive(Clone)]
 enum EntryData {
-    Bundled(&'static [u8]),
+    Bundled(BundledData),
     File(PathBuf),
     Host(Arc<Vec<u8>>),
 }
@@ -1041,7 +1047,11 @@ struct FontEntry {
 impl FontEntry {
     fn cache_key(&self) -> String {
         match &self.data {
-            EntryData::Bundled(data) => {
+            EntryData::Bundled(BundledData::Asset(name)) => {
+                format!("bundled:{}:{}:{}", self.family, self.bold, self.italic)
+                    + &format!(":{}", name)
+            }
+            EntryData::Bundled(BundledData::Raw(data)) => {
                 format!("bundled:{}:{}:{}", self.family, self.bold, self.italic)
                     + &format!(":{:p}", data)
             }
@@ -1221,7 +1231,10 @@ impl FontSearch {
         }
 
         let data = match &entry.data {
-            EntryData::Bundled(bytes) => Arc::new(bytes.to_vec()),
+            EntryData::Bundled(BundledData::Asset(name)) => {
+                Arc::new(crate::bundled::font_bytes(name)?)
+            }
+            EntryData::Bundled(BundledData::Raw(bytes)) => Arc::new(bytes.to_vec()),
             EntryData::File(path) => Arc::new(std::fs::read(path).ok()?),
             EntryData::Host(data) => data.clone(),
         };
@@ -2165,11 +2178,9 @@ mod mm_font_probe {
     /// paint nothing (they are addressed by name, not by a charmap).
     #[test]
     fn generic_type1_faces_expose_their_glyphs() {
-        for data in [
-            &include_bytes!("../data/fonts/FoxitSansMM.t1")[..],
-            &include_bytes!("../data/fonts/FoxitSerifMM.t1")[..],
-        ] {
-            let font = stet_fonts::type1_parser::parse_type1(data).expect("Type 1 program");
+        for name in ["FoxitSansMM.t1", "FoxitSerifMM.t1"] {
+            let data = crate::bundled::font_bytes(name).expect("bundled font");
+            let font = stet_fonts::type1_parser::parse_type1(&data).expect("Type 1 program");
             assert!(font.charstrings.len() > 200, "{}", font.charstrings.len());
             assert!(font.charstrings.contains_key("T"));
             assert_eq!(font.encoding.get(84).map(String::as_str), Some("T"));
@@ -2236,7 +2247,7 @@ mod tests {
 
     #[test]
     fn host_fonts_resolve_before_bundled_faces() {
-        let data = include_bytes!("../data/fonts/LiberationSans-Regular.ttf").to_vec();
+        let data = crate::bundled::font_bytes("LiberationSans-Regular.ttf").expect("bundled font");
         let search = FontSearch::with_host_fonts(vec![
             HostFont {
                 family: "SimSun".to_string(),

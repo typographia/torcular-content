@@ -18,6 +18,7 @@ pub mod actions;
 pub mod annotations;
 pub mod appearance;
 pub mod attachments;
+mod bundled;
 pub mod cmap;
 pub mod font;
 pub mod forms;

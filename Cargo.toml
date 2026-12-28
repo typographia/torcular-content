@@ -72,6 +72,7 @@ tiff = { git = "https://github.com/typographia/tiff.git", rev = "b167fe16d1a075b
 flate2 = { version = "1.1", optional = true }
 weezl = { version = "0.1", optional = true }
 wasm-encoder = { version = "0.263", optional = true }
+brotli-decompressor = "5"
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
 x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
@@ -89,6 +90,9 @@ p224 = { version = "=0.14.0-rc.15", default-features = false, features = ["arith
 des = "0.8"
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+
+[build-dependencies]
+brotli = { version = "8", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.git", rev = "d762b1b203e2952173fe9c5a2ccc0695a8d33e30" }
