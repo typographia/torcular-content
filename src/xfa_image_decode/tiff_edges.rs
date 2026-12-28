@@ -20,11 +20,19 @@ pub(super) fn decode_tiff_planar(
     icc: Option<Vec<u8>>,
 ) -> Result<Option<DecodedImage>, String> {
     let samples = match color {
-        tiff::ColorType::Gray(8) => 1usize,
-        tiff::ColorType::RGB(8) => 3,
+        tiff::ColorType::Gray(8) | tiff::ColorType::Gray(16) => 1usize,
+        tiff::ColorType::RGB(8) | tiff::ColorType::RGB(16) => 3,
         tiff::ColorType::Palette(8) => 1,
+        tiff::ColorType::CMYK(8) => 4,
+        tiff::ColorType::GrayA(8) => 2,
+        tiff::ColorType::RGBA(8) => 4,
         _ => return Ok(None),
     };
+    let bytes_per_sample = match color {
+        tiff::ColorType::Gray(16) | tiff::ColorType::RGB(16) => 2usize,
+        _ => 1,
+    };
+    let little = data.first_chunk::<2>() == Some(b"II");
     let offsets = decoder
         .get_tag_u64_vec(Tag::StripOffsets)
         .ok()
@@ -55,12 +63,12 @@ pub(super) fn decode_tiff_planar(
     let height = height as usize;
     let mut planes: Vec<Vec<u8>> = Vec::with_capacity(samples);
     for plane in 0..samples {
-        let mut bytes = Vec::with_capacity(width * height);
+        let mut bytes = Vec::with_capacity(width * height * bytes_per_sample);
         for strip in 0..strips_per_plane {
             let index = plane * strips_per_plane + strip;
             let mut chunk = tiff_chunk(data, offsets[index], counts[index], compression)?;
             let rows = rows_per_strip.min(height - strip * rows_per_strip);
-            let expected = width * rows;
+            let expected = width * rows * bytes_per_sample;
             if chunk.len() < expected {
                 return Err("TIFF planar strip data is truncated; image skipped".to_string());
             }
@@ -71,9 +79,35 @@ pub(super) fn decode_tiff_planar(
                 }
             }
             if predictor == 2 {
-                for row in chunk.chunks_exact_mut(width) {
-                    for x in 1..width {
-                        row[x] = row[x].wrapping_add(row[x - 1]);
+                if bytes_per_sample == 1 {
+                    for row in chunk.chunks_exact_mut(width) {
+                        for x in 1..width {
+                            row[x] = row[x].wrapping_add(row[x - 1]);
+                        }
+                    }
+                } else {
+                    for row in chunk.chunks_exact_mut(width * 2) {
+                        for x in 1..width {
+                            let previous_offset = (x - 1) * 2;
+                            let current_offset = x * 2;
+                            let previous = if little {
+                                u16::from_le_bytes([row[previous_offset], row[previous_offset + 1]])
+                            } else {
+                                u16::from_be_bytes([row[previous_offset], row[previous_offset + 1]])
+                            };
+                            let current = if little {
+                                u16::from_le_bytes([row[current_offset], row[current_offset + 1]])
+                            } else {
+                                u16::from_be_bytes([row[current_offset], row[current_offset + 1]])
+                            };
+                            let decoded = current.wrapping_add(previous);
+                            let bytes = if little {
+                                decoded.to_le_bytes()
+                            } else {
+                                decoded.to_be_bytes()
+                            };
+                            row[current_offset..current_offset + 2].copy_from_slice(&bytes);
+                        }
                     }
                 }
             }
@@ -81,16 +115,68 @@ pub(super) fn decode_tiff_planar(
         }
         planes.push(bytes);
     }
+    let pixels = width * height;
+    let high = |plane: &[u8]| -> Vec<u8> {
+        plane
+            .chunks_exact(2)
+            .map(|pair| {
+                (if little {
+                    u16::from_le_bytes([pair[0], pair[1]]) >> 8
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]]) >> 8
+                }) as u8
+            })
+            .collect()
+    };
     let (gray, samples_out, alpha) = match color {
         tiff::ColorType::Gray(8) => (true, planes.swap_remove(0), None),
+        tiff::ColorType::Gray(16) => (true, high(&planes[0]), None),
         tiff::ColorType::RGB(8) => {
-            let mut rgb = Vec::with_capacity(width * height * 3);
-            for index in 0..width * height {
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            for index in 0..pixels {
                 rgb.push(planes[0][index]);
                 rgb.push(planes[1][index]);
                 rgb.push(planes[2][index]);
             }
             (false, rgb, None)
+        }
+        tiff::ColorType::RGB(16) => {
+            let red = high(&planes[0]);
+            let green = high(&planes[1]);
+            let blue = high(&planes[2]);
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            for index in 0..pixels {
+                rgb.push(red[index]);
+                rgb.push(green[index]);
+                rgb.push(blue[index]);
+            }
+            (false, rgb, None)
+        }
+        tiff::ColorType::CMYK(8) => {
+            let mut cmyk = Vec::with_capacity(pixels * 4);
+            for index in 0..pixels {
+                cmyk.push(planes[0][index]);
+                cmyk.push(planes[1][index]);
+                cmyk.push(planes[2][index]);
+                cmyk.push(planes[3][index]);
+            }
+            (false, cmyk_to_rgb(&cmyk, 4), None)
+        }
+        tiff::ColorType::GrayA(8) => (
+            true,
+            planes[0].clone(),
+            drop_opaque(Some(planes[1].clone())),
+        ),
+        tiff::ColorType::RGBA(8) => {
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            let mut alpha = Vec::with_capacity(pixels);
+            for index in 0..pixels {
+                rgb.push(planes[0][index]);
+                rgb.push(planes[1][index]);
+                rgb.push(planes[2][index]);
+                alpha.push(planes[3][index]);
+            }
+            (false, rgb, drop_opaque(Some(alpha)))
         }
         tiff::ColorType::Palette(8) => {
             let Some(map) = decoder.get_tag_u16_vec(Tag::ColorMap).ok() else {

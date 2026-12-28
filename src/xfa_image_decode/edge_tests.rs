@@ -83,3 +83,37 @@ fn tiff_icc_profile_tag_is_carried_on_the_decoded_raster() {
     assert!(decoded.gray);
     assert_eq!((decoded.width, decoded.height), (2, 3));
 }
+
+#[cfg(feature = "image-tiff")]
+#[test]
+fn planar_rgba_cmyk_and_rgb16_decode() {
+    let rgba = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/planar_rgba.tif"),
+    )
+    .expect("planar rgba");
+    assert!(!rgba.gray);
+    assert_eq!(
+        rgba.samples,
+        vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+    );
+    assert_eq!(rgba.alpha, Some(vec![255, 128, 255, 0]));
+
+    let rgb16 = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/planar_rgb16.tif"),
+    )
+    .expect("planar rgb16");
+    assert!(!rgb16.gray);
+    assert_eq!(rgb16.samples, vec![0x12, 0x56, 0x9a, 0xde, 0xbe, 0xca]);
+    assert_eq!(rgb16.alpha, None);
+
+    let cmyk = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/planar_cmyk.tif"),
+    )
+    .expect("planar cmyk");
+    assert!(!cmyk.gray);
+    assert_eq!(cmyk.samples, vec![255, 255, 255, 0, 0, 0]);
+    assert_eq!(cmyk.alpha, None);
+}
