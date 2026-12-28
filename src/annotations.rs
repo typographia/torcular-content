@@ -49,6 +49,26 @@ pub struct Annotation {
     pub border_radii: Option<[f32; 2]>,
     /// `/QuadPoints` in PDF user space, micro-points, x/y pairs.
     pub quad_points: Vec<[i64; 2]>,
+    /// `/L` line endpoints `[x0, y0, x1, y1]` in PDF user-space points.
+    pub line: Option<[f32; 4]>,
+    /// `/Vertices` for Polygon/PolyLine in PDF user-space points.
+    pub vertices: Vec<[f32; 2]>,
+    /// `/LE` line endings (`None`, `Square`, `Circle`, `Diamond`, `OpenArrow`, ...).
+    pub line_endings: Option<[String; 2]>,
+    /// `/InkList` strokes in PDF user-space points.
+    pub strokes: Vec<Vec<[f32; 2]>>,
+    /// `/Name` icon name for Text and Stamp annotations.
+    pub icon: Option<String>,
+    /// Raw `/DA` default-appearance string, when present.
+    pub default_appearance: Option<String>,
+    /// Text colour parsed from `/DA`, in 0..=1 RGB.
+    pub text_color: Option<[f32; 3]>,
+    /// Font size parsed from `/DA`, in points.
+    pub font_size: Option<f32>,
+    /// `/Q` alignment for FreeText: 0 left, 1 centre, 2 right.
+    pub alignment: Option<u8>,
+    /// `/MK /BC` border colour, in 0..=1 RGB.
+    pub border_color: Option<[f32; 3]>,
     pub modification_date: Option<String>,
 }
 
@@ -204,6 +224,109 @@ pub(crate) fn extracted_border(
     (border_width, border_style, border_dash, border_radii)
 }
 
+fn colour_array_of(
+    document: &Document,
+    dict: &torcular_syntax::Dictionary,
+    key: &[u8],
+) -> Option<[f32; 3]> {
+    let array = dict.get_deref(key, document).ok()?.as_array().ok()?;
+    let values: Vec<f32> = array
+        .iter()
+        .filter_map(|value| {
+            document
+                .dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .collect();
+    let value = |index: usize| values.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    match values.len() {
+        1 => Some([value(0), value(0), value(0)]),
+        3 | 4 => Some([value(0), value(1), value(2)]),
+        _ => None,
+    }
+}
+
+fn number_array(document: &Document, dict: &torcular_syntax::Dictionary, key: &[u8]) -> Vec<f32> {
+    dict.get_deref(key, document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|value| {
+                    document
+                        .dereference(value)
+                        .ok()
+                        .and_then(|(_, value)| value.as_float().ok())
+                })
+                .filter(|value| value.is_finite())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn points_of(values: &[f32]) -> Vec<[f32; 2]> {
+    values
+        .chunks_exact(2)
+        .map(|point| [point[0], point[1]])
+        .collect()
+}
+
+fn parse_default_appearance_style(da: &str) -> (Option<[f32; 3]>, Option<f32>) {
+    let mut colour = None;
+    let mut size = None;
+    let mut operands: Vec<f64> = Vec::new();
+    for token in da.split_whitespace() {
+        if token.starts_with('/') || token.starts_with('<') || token.starts_with('(') {
+            operands.clear();
+            continue;
+        }
+        if let Ok(number) = token.parse::<f64>() {
+            operands.push(number);
+            continue;
+        }
+        match token {
+            "Tf" => {
+                if let Some(value) = operands.last().copied().filter(|value| *value > 0.0) {
+                    size = Some(value as f32);
+                }
+            }
+            "g" | "G" => {
+                if let Some(gray) = operands.last().copied() {
+                    let gray = gray.clamp(0.0, 1.0) as f32;
+                    colour = Some([gray, gray, gray]);
+                }
+            }
+            "rg" | "RG" if operands.len() >= 3 => {
+                let base = operands.len() - 3;
+                colour = Some([
+                    operands[base].clamp(0.0, 1.0) as f32,
+                    operands[base + 1].clamp(0.0, 1.0) as f32,
+                    operands[base + 2].clamp(0.0, 1.0) as f32,
+                ]);
+            }
+            "k" | "K" if operands.len() >= 4 => {
+                let base = operands.len() - 4;
+                let (c, m, y, k) = (
+                    operands[base].clamp(0.0, 1.0),
+                    operands[base + 1].clamp(0.0, 1.0),
+                    operands[base + 2].clamp(0.0, 1.0),
+                    operands[base + 3].clamp(0.0, 1.0),
+                );
+                colour = Some([
+                    ((1.0 - c) * (1.0 - k)) as f32,
+                    ((1.0 - m) * (1.0 - k)) as f32,
+                    ((1.0 - y) * (1.0 - k)) as f32,
+                ]);
+            }
+            _ => {}
+        }
+        operands.clear();
+    }
+    (colour, size)
+}
+
 fn annotation_from_dict(
     document: &Document,
     page: u32,
@@ -247,30 +370,8 @@ fn annotation_from_dict(
                 )
             })
         });
-    let colour_array = |key: &[u8]| {
-        dict.get_deref(key, document)
-            .ok()
-            .and_then(|object| object.as_array().ok())
-            .and_then(|array| {
-                let values = array
-                    .iter()
-                    .filter_map(|value| {
-                        document
-                            .dereference(value)
-                            .ok()
-                            .and_then(|(_, value)| value.as_float().ok())
-                    })
-                    .collect::<Vec<_>>();
-                let value = |index: usize| values.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                match values.len() {
-                    1 => Some([value(0), value(0), value(0)]),
-                    3 | 4 => Some([value(0), value(1), value(2)]),
-                    _ => None,
-                }
-            })
-    };
-    let color = colour_array(b"C");
-    let fill_color = colour_array(b"IC");
+    let color = colour_array_of(document, dict, b"C");
+    let fill_color = colour_array_of(document, dict, b"IC");
     let uri = dict
         .get_deref(b"A", document)
         .ok()
@@ -304,6 +405,84 @@ fn annotation_from_dict(
                 .collect()
         })
         .unwrap_or_default();
+    let line = {
+        let values = number_array(document, dict, b"L");
+        (values.len() >= 4).then(|| [values[0], values[1], values[2], values[3]])
+    };
+    let vertices = points_of(&number_array(document, dict, b"Vertices"));
+    let line_endings = dict
+        .get_deref(b"LE", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .and_then(|array| {
+            if array.len() < 2 {
+                return None;
+            }
+            let read = |item: &Object| {
+                document
+                    .dereference(item)
+                    .ok()
+                    .and_then(|(_, value)| value.as_name().ok())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+            };
+            read(&array[0]).zip(read(&array[1])).map(|(head, tail)| [head, tail])
+        });
+    let strokes = dict
+        .get_deref(b"InkList", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .map(|list| {
+            list.iter()
+                .filter_map(|stroke| {
+                    document
+                        .dereference(stroke)
+                        .ok()
+                        .map(|(_, stroke)| stroke)
+                        .and_then(|stroke| stroke.as_array().ok())
+                        .map(|array| {
+                            let values: Vec<f32> = array
+                                .iter()
+                                .filter_map(|value| {
+                                    document
+                                        .dereference(value)
+                                        .ok()
+                                        .and_then(|(_, value)| value.as_float().ok())
+                                })
+                                .filter(|value| value.is_finite())
+                                .collect();
+                            points_of(&values)
+                        })
+                        .filter(|stroke| !stroke.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let icon = dict
+        .get_deref(b"Name", document)
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .filter(|name| !name.is_empty());
+    let default_appearance = dict
+        .get_deref(b"DA", document)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(decode_pdf_string)
+        .filter(|da| !da.is_empty());
+    let (text_color, font_size) = default_appearance
+        .as_deref()
+        .map(parse_default_appearance_style)
+        .unwrap_or((None, None));
+    let alignment = dict
+        .get_deref(b"Q", document)
+        .ok()
+        .and_then(|object| object.as_i64().ok())
+        .map(|value| value.clamp(0, 2) as u8);
+    let border_color = dict
+        .get_deref(b"MK", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+        .and_then(|mk| colour_array_of(document, mk, b"BC"));
     Annotation {
         id: id.map(|id| (id.0, id.1)),
         page,
@@ -333,6 +512,16 @@ fn annotation_from_dict(
         border_dash,
         border_radii,
         quad_points,
+        line,
+        vertices,
+        line_endings,
+        strokes,
+        icon,
+        default_appearance,
+        text_color,
+        font_size,
+        alignment,
+        border_color,
         modification_date: text(b"M"),
     }
 }
