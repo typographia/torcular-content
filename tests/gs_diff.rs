@@ -761,6 +761,8 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "{1 2 3 1.5 copy pop} stopped",
             "{1 2 3 1 1.5 roll pop pop pop} stopped",
             "{1 2 3 2.5 1 roll pop pop pop} stopped",
+            "{{pop} 1.5 repeat} stopped",
+            "{{pop} -1 repeat} stopped",
         ],
     );
     compare_cases(

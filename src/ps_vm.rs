@@ -5872,7 +5872,9 @@ impl<G: Clone> Vm<G> {
             OpCode::Repeat => {
                 let proc = self.pop_proc(operator)?;
                 let raw_count = self.pop_number(operator)?;
-                if self.mode != VmMode::Type4 && raw_count < 0.0 {
+                if self.mode != VmMode::Type4
+                    && (!raw_count.is_finite() || raw_count.fract() != 0.0 || raw_count < 0.0)
+                {
                     return Err(VmError::RangeError(operator.to_string()));
                 }
                 let count = raw_count.max(0.0) as usize;
