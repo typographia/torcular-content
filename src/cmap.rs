@@ -303,24 +303,41 @@ pub(crate) fn rksj_90pv_v() -> Option<CidMap> {
     vertical_named(&CELL, "90pv-RKSJ-V", rksj_90pv_h)
 }
 
+fn from_lopdf_table(name: &str) -> Option<CidMap> {
+    let table = torcular_syntax::lopdf::encodings::cmap::adobe_ucs2_table(name)?;
+    let mut mapping = BTreeMap::new();
+    for (cid, value) in table.iter().enumerate() {
+        if let Some(code) = value {
+            if let Ok(cid) = u32::try_from(cid) {
+                mapping.insert(cid, normalize_code(*code));
+            }
+        }
+    }
+    Some(Arc::new(mapping))
+}
+
+fn cached_lopdf(name: &str, slot: &'static OnceLock<Option<CidMap>>) -> Option<CidMap> {
+    slot.get_or_init(|| from_lopdf_table(name)).clone()
+}
+
 pub(crate) fn adobe_japan1_ucs2() -> Option<CidMap> {
     static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
-    cached_named(&CELL, "Adobe-Japan1-UCS2", None)
+    cached_lopdf("Adobe-Japan1-UCS2", &CELL)
 }
 
 pub(crate) fn adobe_gb1_ucs2() -> Option<CidMap> {
     static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
-    cached_named(&CELL, "Adobe-GB1-UCS2", None)
+    cached_lopdf("Adobe-GB1-UCS2", &CELL)
 }
 
 pub(crate) fn adobe_cns1_ucs2() -> Option<CidMap> {
     static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
-    cached_named(&CELL, "Adobe-CNS1-UCS2", None)
+    cached_lopdf("Adobe-CNS1-UCS2", &CELL)
 }
 
 pub(crate) fn adobe_korea1_ucs2() -> Option<CidMap> {
     static CELL: OnceLock<Option<CidMap>> = OnceLock::new();
-    cached_named(&CELL, "Adobe-Korea1-UCS2", None)
+    cached_lopdf("Adobe-Korea1-UCS2", &CELL)
 }
 
 pub(crate) fn gbk_euc_h() -> Option<CidMap> {
@@ -328,21 +345,22 @@ pub(crate) fn gbk_euc_h() -> Option<CidMap> {
     cached_named(&CELL, "GBK-EUC-H", None)
 }
 
-fn insert(mapping: &mut BTreeMap<u32, u32>, character: u32, code: u32) {
+fn normalize_code(code: u32) -> u32 {
     // Full codepoints: the Adobe UCS2 CMaps carry non-BMP values too, and
     // they pack astral codepoints as a UTF-16 surrogate pair inside the
     // 32-bit value (Adobe-Japan1 CID 13706 stores D842 DFB7 = U+20BB7;
     // pdf.js reads the pair as two UTF-16 units, which fixes
     // pdf.js issue16176.pdf).  Truncating to u16 silently dropped those
     // entries and left the CID unmapped.
-    let code = if (0xD800..0xDC00).contains(&(code >> 16))
-        && (0xDC00..0xE000).contains(&(code & 0xFFFF))
-    {
+    if (0xD800..0xDC00).contains(&(code >> 16)) && (0xDC00..0xE000).contains(&(code & 0xFFFF)) {
         0x10000 + ((code >> 16) - 0xD800) * 0x400 + (code & 0xFFFF) - 0xDC00
     } else {
         code
-    };
-    mapping.insert(character, code);
+    }
+}
+
+fn insert(mapping: &mut BTreeMap<u32, u32>, character: u32, code: u32) {
+    mapping.insert(character, normalize_code(code));
 }
 
 fn insert_range(mapping: &mut BTreeMap<u32, u32>, start: u32, end: u32, code: u32) {
@@ -372,7 +390,11 @@ mod tests {
     // for issue16176.pdf); truncating to u16 left the CID unmapped.
     #[test]
     fn japan1_ucs2_unpacks_surrogate_pairs() {
-        let map = parse(&cmap_data("Adobe-Japan1-UCS2"), None).expect("Japan1-UCS2 parses");
+        let map = parse(
+            include_bytes!("../data/cmaps/Adobe-Japan1-UCS2.bcmap"),
+            None,
+        )
+        .expect("Japan1-UCS2 parses");
         assert_eq!(map.get(&13706), Some(&0x20BB7));
         // BMP neighbours stay exact.
         assert_eq!(map.get(&13705), Some(&0x98e2));
@@ -455,8 +477,7 @@ mod tests {
 
     #[test]
     fn adobe_japan1_cid_unicode() {
-        let mapping =
-            parse(&cmap_data("Adobe-Japan1-UCS2"), None).expect("Adobe-Japan1-UCS2.bcmap");
+        let mapping = predefined(b"Adobe-Japan1-UCS2").expect("Adobe-Japan1-UCS2.bcmap");
         assert_eq!(mapping.get(&7891), Some(&12540));
         assert_eq!(mapping.get(&982), Some(&12506));
     }
@@ -482,6 +503,29 @@ mod tests {
         let mapping = parse(&cmap_data("GBK-EUC-H"), None).expect("GBK-EUC-H.bcmap");
         assert_eq!(mapping.get(&u32::from(b'C')), Some(&848));
         assert_eq!(mapping.get(&0xB9FA), Some(&1875));
+    }
+
+    #[test]
+    fn lopdf_adobe_tables_match_binary_cmaps() {
+        for (name, file) in [
+            ("Adobe-Japan1-UCS2", "Adobe-Japan1-UCS2.bcmap"),
+            ("Adobe-GB1-UCS2", "Adobe-GB1-UCS2.bcmap"),
+            ("Adobe-CNS1-UCS2", "Adobe-CNS1-UCS2.bcmap"),
+            ("Adobe-Korea1-UCS2", "Adobe-Korea1-UCS2.bcmap"),
+        ] {
+            let raw = std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("data/cmaps")
+                    .join(file),
+            )
+            .expect("read Adobe bcmap");
+            let parsed = parse(&raw, None).expect("parse Adobe bcmap");
+            let shared = from_lopdf_table(name).expect("lopdf table");
+            assert_eq!(parsed.len(), shared.len(), "{name}");
+            for (cid, code) in &parsed {
+                assert_eq!(shared.get(cid), Some(code), "{name}: cid {cid}");
+            }
+        }
     }
 
     #[test]

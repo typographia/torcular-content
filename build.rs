@@ -84,7 +84,7 @@ fn push_slice_function(code: &mut String, function: &str, entries: &[(String, St
 fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").expect("manifest dir");
     let out_dir = env::var("OUT_DIR").expect("out dir");
-    let quality = if env::var("PROFILE").as_deref() == Ok("release") {
+    let quality = if env::var("OPT_LEVEL").as_deref() != Ok("0") {
         11
     } else {
         9
@@ -125,6 +125,14 @@ fn main() {
             let path = entry.path();
             let file_name = path.file_name()?.to_str()?.to_string();
             let stem = file_name.strip_suffix(".bcmap")?.to_string();
+            // These four Adobe UCS2 tables are embedded by lopdf and read
+            // back through its public accessor (no duplicate wasm data).
+            if matches!(
+                stem.as_str(),
+                "Adobe-Japan1-UCS2" | "Adobe-GB1-UCS2" | "Adobe-CNS1-UCS2" | "Adobe-Korea1-UCS2"
+            ) {
+                return None;
+            }
             Some((stem, path))
         })
         .collect();
