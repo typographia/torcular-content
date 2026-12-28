@@ -36,6 +36,12 @@ pub struct SignatureVerification {
     pub trust_error: Option<String>,
     /// SHA-256 fingerprint of the signer certificate (hex).
     pub signer_sha256: Option<String>,
+    /// Result of verifying the CMS signature-time-stamp token, when present.
+    pub signature_timestamp_verified: Option<bool>,
+    /// Why the signature-time-stamp token failed, when it did.
+    pub signature_timestamp_error: Option<String>,
+    /// SHA-256 fingerprint of the timestamp authority certificate (hex).
+    pub signature_timestamp_signer_sha256: Option<String>,
 }
 
 /// Trust decision from an external policy provider.  The engine has already
@@ -296,8 +302,62 @@ impl SignatureField {
         let decision = trust.evaluate(certificate, &certificate_chain(&signed_data));
         out.certificate_trusted = decision.trusted;
         out.trust_error = decision.error;
+        if let Some(unsigned) = &signer.unsigned_attrs {
+            match signature_timestamp_token(unsigned) {
+                Ok(Some(token)) => {
+                    let field = SignatureField {
+                        name: "SignatureTimestamp".to_string(),
+                        signed: true,
+                        sub_filter: Some("ETSI.RFC3161".to_string()),
+                        byte_range: vec![
+                            0,
+                            signer.signature.as_bytes().len() as i64,
+                            signer.signature.as_bytes().len() as i64,
+                            0,
+                        ],
+                        contents_len: token.len(),
+                        contents: token,
+                        ..SignatureField::default()
+                    };
+                    let verified =
+                        field.verify_with_trust(signer.signature.as_bytes(), &NoTrust);
+                    out.signature_timestamp_verified = Some(verified.verified);
+                    if !verified.verified {
+                        out.signature_timestamp_error = verified.error;
+                    }
+                    out.signature_timestamp_signer_sha256 = verified.signer_sha256;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    out.signature_timestamp_verified = Some(false);
+                    out.signature_timestamp_error = Some(error);
+                }
+            }
+        }
         out
     }
+}
+
+fn signature_timestamp_token(
+    attributes: &x509_cert::attr::Attributes,
+) -> Result<Option<Vec<u8>>, String> {
+    for attribute in attributes.iter() {
+        if attribute.oid != const_oid::db::rfc3161::ID_AA_TIME_STAMP_TOKEN {
+            continue;
+        }
+        if attribute.values.len() != 1 {
+            return Err("signature timestamp attribute has multiple values".to_string());
+        }
+        let value = attribute
+            .values
+            .get(0)
+            .ok_or_else(|| "signature timestamp attribute has no value".to_string())?;
+        return value
+            .to_der()
+            .map(Some)
+            .map_err(|error| error.to_string());
+    }
+    Ok(None)
 }
 
 impl SignatureField {
@@ -438,6 +498,7 @@ impl SignatureField {
         out
     }
 }
+
 
 const ID_CT_TSTINFO: &str = "1.2.840.113549.1.9.16.1.4";
 
