@@ -812,6 +812,116 @@ fn tiff_dpi(decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> f64 {
 }
 
 #[cfg(feature = "image-tiff")]
+fn decode_tiff_planar(
+    data: &[u8],
+    decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>,
+    color: tiff::ColorType,
+    width: u32,
+    height: u32,
+    dpi: f64,
+) -> Result<Option<DecodedImage>, String> {
+    use tiff::tags::Tag;
+    let samples = match color {
+        tiff::ColorType::Gray(8) => 1usize,
+        tiff::ColorType::RGB(8) => 3,
+        tiff::ColorType::Palette(8) => 1,
+        _ => return Ok(None),
+    };
+    let offsets = decoder
+        .get_tag_u64_vec(Tag::StripOffsets)
+        .ok()
+        .filter(|values| !values.is_empty());
+    let counts = decoder.get_tag_u64_vec(Tag::StripByteCounts).ok();
+    let (Some(offsets), Some(counts)) = (offsets, counts) else {
+        return Ok(None);
+    };
+    if offsets.len() != counts.len() {
+        return Err("TIFF planar strip table is inconsistent; image skipped".to_string());
+    }
+    let compression = decoder
+        .get_tag_unsigned::<u16>(Tag::Compression)
+        .unwrap_or(1);
+    let rows_per_strip = decoder
+        .get_tag_unsigned::<u32>(Tag::RowsPerStrip)
+        .unwrap_or(height) as usize;
+    if rows_per_strip == 0 {
+        return Err("TIFF planar RowsPerStrip is zero; image skipped".to_string());
+    }
+    let strips_per_plane = (height as usize).div_ceil(rows_per_strip);
+    if offsets.len() < strips_per_plane * samples {
+        return Err("TIFF planar strip table is truncated; image skipped".to_string());
+    }
+    let predictor = decoder.get_tag_unsigned::<u16>(Tag::Predictor).unwrap_or(1);
+    let fill_order = decoder.get_tag_unsigned::<u16>(Tag::FillOrder).unwrap_or(1);
+    let width = width as usize;
+    let height = height as usize;
+    let mut planes: Vec<Vec<u8>> = Vec::with_capacity(samples);
+    for plane in 0..samples {
+        let mut bytes = Vec::with_capacity(width * height);
+        for strip in 0..strips_per_plane {
+            let index = plane * strips_per_plane + strip;
+            let mut chunk = tiff_chunk(data, offsets[index], counts[index], compression)?;
+            let rows = rows_per_strip.min(height - strip * rows_per_strip);
+            let expected = width * rows;
+            if chunk.len() < expected {
+                return Err("TIFF planar strip data is truncated; image skipped".to_string());
+            }
+            chunk.truncate(expected);
+            if fill_order == 2 {
+                for byte in &mut chunk {
+                    *byte = byte.reverse_bits();
+                }
+            }
+            if predictor == 2 {
+                for row in chunk.chunks_exact_mut(width) {
+                    for x in 1..width {
+                        row[x] = row[x].wrapping_add(row[x - 1]);
+                    }
+                }
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        planes.push(bytes);
+    }
+    let (gray, samples_out, alpha) = match color {
+        tiff::ColorType::Gray(8) => (true, planes.remove(0), None),
+        tiff::ColorType::RGB(8) => {
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for index in 0..width * height {
+                rgb.push(planes[0][index]);
+                rgb.push(planes[1][index]);
+                rgb.push(planes[2][index]);
+            }
+            (false, rgb, None)
+        }
+        tiff::ColorType::Palette(8) => {
+            let Some(map) = decoder.get_tag_u16_vec(Tag::ColorMap).ok() else {
+                return Err("TIFF palette has no colour map; image skipped".to_string());
+            };
+            if map.len() < 256 * 3 {
+                return Err("TIFF palette table is truncated; image skipped".to_string());
+            }
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for index in &planes[0] {
+                for channel in 0..3usize {
+                    rgb.push((map[channel * 256 + usize::from(*index)] >> 8) as u8);
+                }
+            }
+            (false, rgb, None)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(DecodedImage {
+        width: width as u32,
+        height: height as u32,
+        dpi,
+        gray,
+        samples: samples_out,
+        alpha,
+    }))
+}
+
+#[cfg(feature = "image-tiff")]
 fn decode_tiff_fill_order2(
     data: &[u8],
     decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>,
@@ -821,6 +931,13 @@ fn decode_tiff_fill_order2(
     dpi: f64,
 ) -> Result<Option<DecodedImage>, String> {
     use tiff::tags::Tag;
+    if decoder
+        .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+        .unwrap_or(1)
+        == 2
+    {
+        return Ok(None);
+    }
     let offsets = decoder
         .get_tag_u64_vec(Tag::StripOffsets)
         .ok()
@@ -927,6 +1044,14 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
         if let Some(decoded) =
             decode_tiff_fill_order2(data, &mut decoder, color, width, height, dpi)?
         {
+            return Ok(decoded);
+        }
+    }
+    let planar = decoder
+        .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+        .unwrap_or(1);
+    if planar == 2 {
+        if let Some(decoded) = decode_tiff_planar(data, &mut decoder, color, width, height, dpi)? {
             return Ok(decoded);
         }
     }
@@ -1480,6 +1605,24 @@ mod tests {
         )
         .expect("fill order 2 rgb");
         assert_eq!(baseline, reordered);
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_planar_rgb_decodes_like_rgb_fixture() {
+        let baseline = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/rgb.tif"),
+        )
+        .expect("baseline rgb");
+        let planar = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/planar_rgb.tif"),
+        )
+        .expect("planar rgb");
+        assert_eq!(baseline.samples, planar.samples);
+        assert_eq!(baseline.width, planar.width);
+        assert_eq!(baseline.height, planar.height);
     }
 
     #[test]
