@@ -602,11 +602,42 @@ fn exit_in_for_and_forall_matches_ghostscript() {
     );
 }
 
+/// Compares only the top result value; `stopped` leaves earlier operands
+/// below the boolean, exactly as Ghostscript does.
+fn compare_top_cases<S: AsRef<str>>(label: &str, cases: &[S]) {
+    if skip_gs_diff() {
+        return;
+    }
+    for source in cases {
+        let source = source.as_ref();
+        let want = gs_eval(source)
+            .unwrap_or_else(|| panic!("ghostscript rejected {label} case {source:?}"));
+        let tokens = parse_ps_program(source).expect("parse");
+        let program = compile_program(&tokens);
+        let mut vm = Vm::<()>::default();
+        vm.push_compiled(program);
+        assert_eq!(
+            vm.run().expect("vm run"),
+            RunOutcome::Completed,
+            "vm did not complete: {source}"
+        );
+        let actual = vm
+            .operands()
+            .last()
+            .and_then(Value::as_number)
+            .unwrap_or_else(|| panic!("vm has no numeric top value for {source:?}"));
+        let actual = f64::from(actual);
+        assert!(
+            close(actual, want),
+            "mismatch for {label} case {source:?}: vm={actual} gs={want}"
+        );
+    }
+}
+
 #[test]
-#[ignore = "VM arithmetic/domain errors return values/clamps instead of raising; Ghostscript stopped returns true for div/mod/idiv/sqrt/ln/atan errors"]
-fn known_gap_domain_errors_match_ghostscript() {
-    compare_cases(
-        "known-gap-domain",
+fn domain_errors_match_ghostscript() {
+    compare_top_cases(
+        "domain-errors",
         &[
             "{1 0 div pop} stopped",
             "{1 0 mod pop} stopped",
