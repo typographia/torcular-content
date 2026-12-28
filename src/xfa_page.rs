@@ -101,9 +101,15 @@ fn xfa_typeface_alias(family: &str) -> Option<&'static str> {
         .collect::<String>()
         .to_ascii_lowercase();
     match key.as_str() {
-        "myriadpro" | "myriadproregular" | "minionpro" | "minionproregular" => {
-            Some("Liberation Serif")
-        }
+        "myriadpro"
+        | "myriadproregular"
+        | "myriadprolight"
+        | "myriadprosemibold"
+        | "myriadprolightit"
+        | "myriadprosemiboldit"
+        | "minionpro"
+        | "minionproregular"
+        | "minionprosmbd" => Some("Liberation Serif"),
         _ => None,
     }
 }
