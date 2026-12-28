@@ -661,6 +661,43 @@ fn domain_errors_match_ghostscript() {
 }
 
 #[test]
+fn comparison_operators_match_ghostscript() {
+    compare_cases(
+        "comparison",
+        &[
+            "(a) (a) eq",
+            "(a) (b) eq",
+            "(a) (b) lt",
+            "(a) (b) gt",
+            "(a) (a) le",
+            "(ab) (abc) lt",
+            "(abc) (abd) lt",
+            "(abc) (ab) gt",
+            "/a /a eq",
+            "/a /b eq",
+            "/a /b ne",
+            "true true eq",
+            "true false eq",
+            "true 1 eq",
+            "1 true eq",
+            "1 1.0 eq",
+            "1 (1) eq",
+            "null null eq",
+            "null 0 eq",
+        ],
+    );
+    compare_top_cases(
+        "comparison-errors",
+        &[
+            "{/a /b lt pop} stopped",
+            "{true false lt pop} stopped",
+            "{(a) 1 lt pop} stopped",
+            "{null null lt pop} stopped",
+        ],
+    );
+}
+
+#[test]
 fn collection_index_errors_match_ghostscript() {
     compare_top_cases(
         "collection-index-errors",

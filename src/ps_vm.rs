@@ -4544,6 +4544,10 @@ impl<G: Clone> Vm<G> {
         if name == "setstrokepattern" {
             return self.execute_set_pattern(false);
         }
+        if self.mode != VmMode::Type4 && name == "null" {
+            self.operands.push(Value::Null);
+            return Ok(false);
+        }
         if self.mode != VmMode::Type4
             && matches!(
                 name,
@@ -4600,6 +4604,10 @@ impl<G: Clone> Vm<G> {
                 return Ok(false);
             }
             return self.execute_file_operator(name);
+        }
+        if self.mode != VmMode::Type4 && name == "null" {
+            self.operands.push(Value::Null);
+            return Ok(false);
         }
         if self.mode != VmMode::Type4
             && matches!(
@@ -5702,6 +5710,58 @@ impl<G: Clone> Vm<G> {
             OpCode::True => self.operands.push(Value::Bool(true)),
             OpCode::False => self.operands.push(Value::Bool(false)),
             OpCode::Eq | OpCode::Ne | OpCode::Gt | OpCode::Ge | OpCode::Lt | OpCode::Le => {
+                if self.mode != VmMode::Type4 {
+                    let Some(b) = self.operands.pop() else {
+                        return Err(VmError::StackUnderflow(operator.to_string()));
+                    };
+                    let Some(a) = self.operands.pop() else {
+                        return Err(VmError::StackUnderflow(operator.to_string()));
+                    };
+                    let compare_numbers = |a: f32, b: f32| match op {
+                        OpCode::Eq => a == b,
+                        OpCode::Ne => a != b,
+                        OpCode::Gt => a > b,
+                        OpCode::Ge => a >= b,
+                        OpCode::Lt => a < b,
+                        _ => a <= b,
+                    };
+                    let value = match (&a, &b) {
+                        (Value::Number(a), Value::Number(b)) => compare_numbers(*a, *b),
+                        (Value::String(a), Value::String(b)) => {
+                            let a = a.borrow();
+                            let b = b.borrow();
+                            match op {
+                                OpCode::Eq => a.as_slice() == b.as_slice(),
+                                OpCode::Ne => a.as_slice() != b.as_slice(),
+                                OpCode::Gt => a.as_slice() > b.as_slice(),
+                                OpCode::Ge => a.as_slice() >= b.as_slice(),
+                                OpCode::Lt => a.as_slice() < b.as_slice(),
+                                _ => a.as_slice() <= b.as_slice(),
+                            }
+                        }
+                        (Value::Name(a), Value::Name(b)) => match op {
+                            OpCode::Eq => a == b,
+                            OpCode::Ne => a != b,
+                            _ => return Err(VmError::TypeMismatch(operator.to_string())),
+                        },
+                        (Value::Bool(a), Value::Bool(b)) => match op {
+                            OpCode::Eq => a == b,
+                            OpCode::Ne => a != b,
+                            _ => return Err(VmError::TypeMismatch(operator.to_string())),
+                        },
+                        (Value::Null, Value::Null) => match op {
+                            OpCode::Eq => true,
+                            OpCode::Ne => false,
+                            _ => return Err(VmError::TypeMismatch(operator.to_string())),
+                        },
+                        _ if matches!(op, OpCode::Eq | OpCode::Ne) => {
+                            matches!(op, OpCode::Ne)
+                        }
+                        _ => return Err(VmError::TypeMismatch(operator.to_string())),
+                    };
+                    self.operands.push(Value::Bool(value));
+                    return Ok(false);
+                }
                 let b = self.pop_number(operator)?;
                 let a = self.pop_number(operator)?;
                 let value = match op {
