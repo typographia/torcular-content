@@ -4547,7 +4547,7 @@ impl<G: Clone> Vm<G> {
         if self.mode != VmMode::Type4
             && matches!(
                 name,
-                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string"
+                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string" | "cvn"
             )
         {
             return self.execute_string_operator(name);
@@ -4598,7 +4598,7 @@ impl<G: Clone> Vm<G> {
         if self.mode != VmMode::Type4
             && matches!(
                 name,
-                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string"
+                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string" | "cvn"
             )
         {
             return self.execute_string_operator(name);
@@ -4697,6 +4697,15 @@ impl<G: Clone> Vm<G> {
             "string" => {
                 let count = self.pop_count(operator)?;
                 self.operands.push(Value::string(vec![0; count]));
+            }
+            "cvn" => {
+                let bytes = match self.operands.pop() {
+                    Some(Value::String(bytes)) => bytes.borrow().clone(),
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let name = String::from_utf8_lossy(&bytes).into_owned();
+                self.operands.push(Value::Name(Arc::from(name)));
             }
             "getinterval" => {
                 let count = self.pop_count(operator)?;

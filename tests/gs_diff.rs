@@ -695,6 +695,8 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "(2147483648) cvi",
             "(-2147483649) cvi",
             "1e15 cvi",
+            "/x 5 def (x) cvn load",
+            "/abcdef 7 def (abcdef) cvn load",
         ],
     );
     compare_top_cases(
@@ -705,6 +707,7 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "{() cvi pop} stopped",
             "{true cvi pop} stopped",
             "{true cvr pop} stopped",
+            "{1 cvn pop} stopped",
         ],
     );
 }
