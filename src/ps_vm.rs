@@ -4547,7 +4547,7 @@ impl<G: Clone> Vm<G> {
         if self.mode != VmMode::Type4
             && matches!(
                 name,
-                "getinterval" | "putinterval" | "search" | "anchorsearch"
+                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string"
             )
         {
             return self.execute_string_operator(name);
@@ -4598,7 +4598,7 @@ impl<G: Clone> Vm<G> {
         if self.mode != VmMode::Type4
             && matches!(
                 name,
-                "getinterval" | "putinterval" | "search" | "anchorsearch"
+                "getinterval" | "putinterval" | "search" | "anchorsearch" | "string"
             )
         {
             return self.execute_string_operator(name);
@@ -4675,6 +4675,10 @@ impl<G: Clone> Vm<G> {
 
     fn execute_string_operator(&mut self, operator: &str) -> Result<bool, VmError> {
         match operator {
+            "string" => {
+                let count = self.pop_count(operator)?;
+                self.operands.push(Value::string(vec![0; count]));
+            }
             "getinterval" => {
                 let count = self.pop_count(operator)?;
                 let index = self.pop_count(operator)?;
@@ -5457,6 +5461,34 @@ impl<G: Clone> Vm<G> {
 
     fn execute_op(&mut self, op: OpCode) -> Result<bool, VmError> {
         let operator = op.name();
+        if self.mode != VmMode::Type4 && matches!(op, OpCode::Cvr | OpCode::Cvi) {
+            let value = match self.operands.pop() {
+                Some(Value::Number(value)) => value,
+                Some(Value::String(bytes)) => {
+                    let borrowed = bytes.borrow();
+                    let text = std::str::from_utf8(&borrowed)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .ok_or_else(|| VmError::TypeMismatch(operator.to_string()))?;
+                    let number = text
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|number| number.is_finite())
+                        .ok_or_else(|| VmError::TypeMismatch(operator.to_string()))?;
+                    number
+                }
+                Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                None => return Err(VmError::StackUnderflow(operator.to_string())),
+            };
+            let converted = if op == OpCode::Cvi {
+                (value.trunc() as i32) as f32
+            } else {
+                value
+            };
+            self.operands.push(Value::Number(converted));
+            return Ok(false);
+        }
         match op {
             OpCode::Cvr => {
                 let value = self.pop_number(operator)?;

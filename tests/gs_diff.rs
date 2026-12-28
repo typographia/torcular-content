@@ -661,6 +661,33 @@ fn domain_errors_match_ghostscript() {
 }
 
 #[test]
+fn string_constructor_and_conversions_match_ghostscript() {
+    compare_cases(
+        "string-constructor-cvi-cvr",
+        &[
+            "5 string length",
+            "5 string 0 get",
+            "2 string dup 0 65 put 0 get",
+            "( 12 ) cvi",
+            "( -12.7 ) cvi",
+            "(1e2) cvr",
+            "3.9 cvi",
+            "-3.9 cvi",
+        ],
+    );
+    compare_top_cases(
+        "string-constructor-errors",
+        &[
+            "{-1 string pop} stopped",
+            "{(abc) cvi pop} stopped",
+            "{() cvi pop} stopped",
+            "{true cvi pop} stopped",
+            "{true cvr pop} stopped",
+        ],
+    );
+}
+
+#[test]
 fn string_interval_and_search_operators_match_ghostscript() {
     compare_cases(
         "string-interval-search",
