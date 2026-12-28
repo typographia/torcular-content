@@ -5337,6 +5337,12 @@ impl<G: Clone> Vm<G> {
             | OpCode::Exp => {
                 let b = self.pop_number(operator)?;
                 let a = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4
+                    && b == 0.0
+                    && matches!(op, OpCode::Div | OpCode::Idiv | OpCode::Mod)
+                {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
                 let value = match op {
                     OpCode::Add => a + b,
                     OpCode::Sub => a - b,
@@ -5368,6 +5374,13 @@ impl<G: Clone> Vm<G> {
             | OpCode::Round
             | OpCode::Truncate => {
                 let value = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4 {
+                    let domain_error = (matches!(op, OpCode::Sqrt) && value < 0.0)
+                        || (matches!(op, OpCode::Ln | OpCode::Log) && value <= 0.0);
+                    if domain_error {
+                        return Err(VmError::RangeError(operator.to_string()));
+                    }
+                }
                 let value = match op {
                     OpCode::Neg => -value,
                     OpCode::Abs => value.abs(),
@@ -5392,6 +5405,9 @@ impl<G: Clone> Vm<G> {
             OpCode::Atan => {
                 let x = self.pop_number(operator)?;
                 let y = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4 && x == 0.0 && y == 0.0 {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
                 let mut degrees = y.atan2(x).to_degrees();
                 if degrees < 0.0 {
                     degrees += 360.0;
@@ -5530,7 +5546,11 @@ impl<G: Clone> Vm<G> {
             },
             OpCode::Repeat => {
                 let proc = self.pop_proc(operator)?;
-                let count = self.pop_number(operator)?.max(0.0) as usize;
+                let raw_count = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4 && raw_count < 0.0 {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let count = raw_count.max(0.0) as usize;
                 self.push_proc(proc, count.min(10_000) as u32);
             }
             OpCode::Loop => {
@@ -9449,6 +9469,29 @@ mod tests {
         vm.push_program(&program);
         assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
         assert_eq!(vm.operands(), &[Value::Number(6.0), Value::Number(3.0)]);
+    }
+
+    #[test]
+    fn postscript_domain_errors_raise_and_are_catchable_by_stopped() {
+        for source in [
+            "{1 0 div pop} stopped",
+            "{1 0 mod pop} stopped",
+            "{1 0 idiv pop} stopped",
+            "{-1 sqrt pop} stopped",
+            "{-1 ln pop} stopped",
+            "{0 0 atan pop} stopped",
+        ] {
+            let program = parse_ps_program(source).expect("parse");
+            let mut vm = Vm::<()>::default();
+            vm.push_program(&program);
+            assert_eq!(vm.run().unwrap(), RunOutcome::Completed, "{source}");
+            assert_eq!(vm.operands(), &[Value::Bool(true)], "{source}");
+        }
+        let program = parse_ps_program("{7 -2 {pop 1} repeat pop} stopped").expect("parse");
+        let mut vm = Vm::<()>::default();
+        vm.push_program(&program);
+        assert_eq!(vm.run().unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.operands().last(), Some(&Value::Bool(true)));
     }
 
     #[test]
