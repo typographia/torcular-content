@@ -47,6 +47,8 @@ pub struct DecodedImage {
     pub samples: Vec<u8>,
     /// Gray alpha plane when the image is not fully opaque.
     pub alpha: Option<Vec<u8>>,
+    /// Embedded ICC profile bytes (TIFF tag 34675) when present.
+    pub icc: Option<Vec<u8>>,
 }
 
 /// Decodes BMP/GIF/TIFF bytes.  JPEG and PNG keep their existing paths.
@@ -697,6 +699,7 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, String> {
             gray: true,
             samples: buffer,
             alpha: None,
+            icc: None,
         },
         image::ColorType::La8 => {
             let (samples, alpha) = split_gray_alpha(buffer);
@@ -707,6 +710,7 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, String> {
                 gray: true,
                 samples,
                 alpha,
+                icc: None,
             }
         }
         image::ColorType::Rgb8 => DecodedImage {
@@ -716,6 +720,7 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, String> {
             gray: false,
             samples: buffer,
             alpha: None,
+            icc: None,
         },
         image::ColorType::Rgba8 => {
             let (samples, alpha) = split_rgba(buffer);
@@ -726,6 +731,7 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, String> {
                 gray: false,
                 samples,
                 alpha,
+                icc: None,
             }
         }
         _ => unreachable!("colour type was checked above"),
@@ -784,6 +790,7 @@ fn decode_gif(data: &[u8]) -> Result<DecodedImage, String> {
         gray: false,
         samples,
         alpha,
+        icc: None,
     })
 }
 
@@ -831,11 +838,18 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
         .map_err(|error| format!("TIFF colour type failed: {error}; image skipped"))?;
     checked_pixels(width, height, 4)?;
     let dpi = tiff_dpi(&mut decoder);
+    let icc = tiff_edges::tiff_icc(&mut decoder);
     let fill_order = decoder.get_tag_unsigned::<u16>(Tag::FillOrder).unwrap_or(1);
     if fill_order == 2 {
-        if let Some(decoded) =
-            tiff_edges::decode_tiff_fill_order2(data, &mut decoder, color, width, height, dpi)?
-        {
+        if let Some(decoded) = tiff_edges::decode_tiff_fill_order2(
+            data,
+            &mut decoder,
+            color,
+            width,
+            height,
+            dpi,
+            icc.clone(),
+        )? {
             return Ok(decoded);
         }
     }
@@ -843,7 +857,15 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
         .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
         .unwrap_or(1);
     if planar == 2 {
-        if let Some(decoded) = tiff_edges::decode_tiff_planar(data, &mut decoder, color, width, height, dpi)? {
+        if let Some(decoded) = tiff_edges::decode_tiff_planar(
+            data,
+            &mut decoder,
+            color,
+            width,
+            height,
+            dpi,
+            icc.clone(),
+        )? {
             return Ok(decoded);
         }
     }
@@ -1052,6 +1074,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                 gray: false,
                 samples,
                 alpha: None,
+                icc,
             });
         }
     }
@@ -1090,6 +1113,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             gray: false,
             samples,
             alpha: None,
+            icc: icc.clone(),
         });
     }
     let result = decoder
@@ -1279,6 +1303,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
         gray,
         samples,
         alpha,
+        icc,
     })
 }
 
@@ -1383,8 +1408,6 @@ mod tests {
     }
 
     #[cfg(feature = "image-tiff")]
-
-
     #[test]
     fn tiff_decodes_rgb_lzw_and_packbits() {
         for bytes in [
@@ -1456,7 +1479,6 @@ mod tests {
     }
 
     #[cfg(feature = "image-tiff")]
-
     #[test]
     fn tiff_uncompressed_subsampled_ycbcr_matches_libtiff() {
         // 4x4, 4:2:0 MCUs: red/green on the first MCU row, blue/white on

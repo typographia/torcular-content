@@ -1,5 +1,14 @@
 use super::*;
 use std::io::Cursor;
+use tiff::tags::Tag;
+
+pub(super) fn tiff_icc(decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
+    decoder
+        .get_tag(Tag::IccProfile)
+        .ok()
+        .and_then(|value| value.into_u8_vec().ok())
+        .filter(|profile| profile.len() >= 20)
+}
 
 pub(super) fn decode_tiff_planar(
     data: &[u8],
@@ -8,8 +17,8 @@ pub(super) fn decode_tiff_planar(
     width: u32,
     height: u32,
     dpi: f64,
+    icc: Option<Vec<u8>>,
 ) -> Result<Option<DecodedImage>, String> {
-    use tiff::tags::Tag;
     let samples = match color {
         tiff::ColorType::Gray(8) => 1usize,
         tiff::ColorType::RGB(8) => 3,
@@ -107,6 +116,7 @@ pub(super) fn decode_tiff_planar(
         gray,
         samples: samples_out,
         alpha,
+        icc,
     }))
 }
 
@@ -117,8 +127,8 @@ pub(super) fn decode_tiff_fill_order2(
     width: u32,
     height: u32,
     dpi: f64,
+    icc: Option<Vec<u8>>,
 ) -> Result<Option<DecodedImage>, String> {
-    use tiff::tags::Tag;
     if decoder
         .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
         .unwrap_or(1)
@@ -270,6 +280,6 @@ pub(super) fn decode_tiff_fill_order2(
         gray,
         samples,
         alpha,
+        icc,
     }))
 }
-

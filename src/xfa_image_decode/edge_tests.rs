@@ -4,53 +4,82 @@ use super::*;
 
 use torcular_xfa::layout::XfaImageFormat as F;
 
+#[cfg(feature = "image-tiff")]
+#[test]
+fn tiff_predictor_tag_on_subsampled_ycbcr_is_ignored_like_libtiff() {
+    let baseline = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/ycbcr420.tif"),
+    )
+    .expect("baseline 4:2:0");
+    let predicted = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/ycbcr420_predictor.tif"),
+    )
+    .expect("predictor tag ignored for subsampled YCbCr");
+    assert_eq!(baseline, predicted);
+}
 
-    #[cfg(feature = "image-tiff")]
-    #[test]
-    fn tiff_predictor_tag_on_subsampled_ycbcr_is_ignored_like_libtiff() {
-        let baseline = decode_image(
-            F::Tiff,
-            include_bytes!("../../tests/fixtures/xfa_image/ycbcr420.tif"),
-        )
-        .expect("baseline 4:2:0");
-        let predicted = decode_image(
-            F::Tiff,
-            include_bytes!("../../tests/fixtures/xfa_image/ycbcr420_predictor.tif"),
-        )
-        .expect("predictor tag ignored for subsampled YCbCr");
-        assert_eq!(baseline, predicted);
-    }
+#[cfg(feature = "image-tiff")]
+#[test]
+fn tiff_fill_order_two_rgb_decodes_like_lsb_first() {
+    let baseline = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/rgb.tif"),
+    )
+    .expect("baseline rgb");
+    let reordered = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/rgb_fillorder2.tif"),
+    )
+    .expect("fill order 2 rgb");
+    assert_eq!(baseline, reordered);
+}
 
-    #[cfg(feature = "image-tiff")]
-    #[test]
-    fn tiff_fill_order_two_rgb_decodes_like_lsb_first() {
-        let baseline = decode_image(
-            F::Tiff,
-            include_bytes!("../../tests/fixtures/xfa_image/rgb.tif"),
-        )
-        .expect("baseline rgb");
-        let reordered = decode_image(
-            F::Tiff,
-            include_bytes!("../../tests/fixtures/xfa_image/rgb_fillorder2.tif"),
-        )
-        .expect("fill order 2 rgb");
-        assert_eq!(baseline, reordered);
-    }
+#[cfg(feature = "image-tiff")]
+#[test]
+fn tiff_planar_rgb_decodes_like_rgb_fixture() {
+    let baseline = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/rgb.tif"),
+    )
+    .expect("baseline rgb");
+    let planar = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/planar_rgb.tif"),
+    )
+    .expect("planar rgb");
+    assert_eq!(baseline.samples, planar.samples);
+    assert_eq!(baseline.width, planar.width);
+    assert_eq!(baseline.height, planar.height);
+}
 
-    #[cfg(feature = "image-tiff")]
-    #[test]
-    fn tiff_planar_rgb_decodes_like_rgb_fixture() {
-        let baseline = decode_image(
-            F::Tiff,
-            include_bytes!("../../tests/fixtures/xfa_image/rgb.tif"),
-        )
-        .expect("baseline rgb");
-        let planar = decode_image(
-            F::Tiff,
-            include_bytes!("../../tests/fixtures/xfa_image/planar_rgb.tif"),
-        )
-        .expect("planar rgb");
-        assert_eq!(baseline.samples, planar.samples);
-        assert_eq!(baseline.width, planar.width);
-        assert_eq!(baseline.height, planar.height);
-    }
+#[cfg(feature = "image-tiff")]
+#[test]
+fn tiff_fill_order_two_gray16_matches_lsb_first() {
+    let baseline = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/gray16.tif"),
+    )
+    .expect("baseline gray16");
+    let reordered = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/gray16_fillorder2.tif"),
+    )
+    .expect("fill order 2 gray16");
+    assert_eq!(baseline, reordered);
+}
+
+#[cfg(feature = "image-tiff")]
+#[test]
+fn tiff_icc_profile_tag_is_carried_on_the_decoded_raster() {
+    let profile = include_bytes!("../../tests/fixtures/xfa_image/gray.icc");
+    let decoded = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/gray8_icc.tif"),
+    )
+    .expect("tiff with icc");
+    assert_eq!(decoded.icc.as_deref(), Some(&profile[..]));
+    assert!(decoded.gray);
+    assert_eq!((decoded.width, decoded.height), (2, 3));
+}

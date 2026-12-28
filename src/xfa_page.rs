@@ -980,7 +980,11 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
                         filter: ImageFilter::Raw,
                         data: Arc::new(decoded.samples),
                         smask,
-                        icc: None,
+                        icc: decoded
+                            .icc
+                            .as_deref()
+                            .and_then(IccProfile::parse)
+                            .map(Arc::new),
                     }
                 }
                 Err(message) => return Some(format!("{}: {message}", item.name)),
@@ -2540,10 +2544,8 @@ mod tests {
     fn paints_inline_jpeg_with_embedded_icc_profile() {
         let data = include_bytes!("../../torcular-render/tests/fixtures/embedded-icc-gray.jpg");
         let template = png_image_template(&base64(data)).replace("image/png", "image/jpeg");
-        let (document, page_id) = document_with_template(
-            &template,
-            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
-        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
         let render = layout_xfa_page(
             &document,
             page_id,
@@ -2566,14 +2568,41 @@ mod tests {
         assert!(image.icc.is_some(), "embedded JPEG ICC profile is attached");
     }
 
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn paints_inline_tiff_with_embedded_icc_profile() {
+        let data = include_bytes!("../tests/fixtures/xfa_image/gray8_icc.tif");
+        let template = png_image_template(&base64(data)).replace("image/png", "image/tiff");
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert!(image.icc.is_some(), "embedded TIFF ICC profile is attached");
+    }
+
     #[test]
     fn paints_inline_cmyk_jpeg_as_cmyk_dct() {
         let data = include_bytes!("../tests/fixtures/xfa_image/cmyk.jpg");
         let template = png_image_template(&base64(data)).replace("image/png", "image/jpeg");
-        let (document, page_id) = document_with_template(
-            &template,
-            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
-        );
+        let (document, page_id) =
+            document_with_template(&template, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
         let render = layout_xfa_page(
             &document,
             page_id,
@@ -2939,10 +2968,8 @@ mod tests {
         </subform>
       </subform>
     </template>"#;
-        let (document, page_id) = document_with_template(
-            TEMPLATE,
-            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
-        );
+        let (document, page_id) =
+            document_with_template(TEMPLATE, b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET");
         let instances = [XfaInstanceUpdate {
             path: "form1.body.Items".to_string(),
             count: 3,
