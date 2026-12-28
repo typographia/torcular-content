@@ -107,8 +107,9 @@ pub use regions::{
     RegionTextLine,
 };
 pub use signature::{
-    signer_fingerprint, ChainTrust, FingerprintTrust, NoTrust, SignatureTrustProvider,
-    SignatureVerification, TrustDecision,
+    archive_timestamp_chain, signer_fingerprint, ArchiveTimestamp, ArchiveTimestampChain,
+    ChainTrust, FingerprintTrust, NoTrust, SignatureTrustProvider, SignatureVerification,
+    TrustDecision,
 };
 pub use spans::{scan_marked_content_spans, scan_text_spans, MarkedContentSpan, TextSpans};
 pub use substitute::{FontRequest, FontSearch, HostFont, SubstituteFont};

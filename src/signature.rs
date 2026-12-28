@@ -1,4 +1,5 @@
 use cms::content_info::ContentInfo;
+use torcular_syntax::Document;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
 use const_oid::AssociatedOid as _;
 use der::asn1::{ObjectIdentifier, OctetString};
@@ -42,6 +43,9 @@ pub struct SignatureVerification {
     pub signature_timestamp_error: Option<String>,
     /// SHA-256 fingerprint of the timestamp authority certificate (hex).
     pub signature_timestamp_signer_sha256: Option<String>,
+    /// Unix seconds from a document timestamp's TSTInfo (when this field is
+    /// an RFC 3161 document timestamp).
+    pub timestamp_time: Option<i64>,
 }
 
 /// Trust decision from an external policy provider.  The engine has already
@@ -492,6 +496,7 @@ impl SignatureField {
         out.verified = true;
         out.status = "verified".to_string();
         out.signer_sha256 = signer_fingerprint(certificate);
+        out.timestamp_time = Some(gen_time);
         let decision = trust.evaluate(certificate, &certificate_chain(&signed_data));
         out.certificate_trusted = decision.trusted;
         out.trust_error = decision.error;
@@ -499,6 +504,113 @@ impl SignatureField {
     }
 }
 
+/// One document timestamp in an archive-timestamp chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveTimestamp {
+    pub name: String,
+    pub verified: bool,
+    pub time: Option<i64>,
+    pub coverage_end: u64,
+    pub signer_sha256: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Result of validating repeated RFC 3161 document timestamps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveTimestampChain {
+    pub timestamps: Vec<ArchiveTimestamp>,
+    pub valid: bool,
+    pub error: Option<String>,
+}
+
+/// Verifies every document timestamp (`ETSI.RFC3161`) and checks that later
+/// timestamps cover the whole prior revision and have non-decreasing times.
+pub fn archive_timestamp_chain(
+    document: &Document,
+    file: &[u8],
+    trust: &dyn SignatureTrustProvider,
+) -> ArchiveTimestampChain {
+    let mut chain = ArchiveTimestampChain::default();
+    let fields = crate::document_signatures(document);
+    for field in fields {
+        if !field.signed || field.sub_filter.as_deref() != Some("ETSI.RFC3161") {
+            continue;
+        }
+        let verification = field.verify_with_trust(file, trust);
+        let coverage_end = if field.byte_range.len() >= 4 {
+            let last_offset = field.byte_range[field.byte_range.len() - 2];
+            let last_len = field.byte_range[field.byte_range.len() - 1];
+            u64::try_from(last_offset.saturating_add(last_len)).unwrap_or(0)
+        } else {
+            0
+        };
+        chain.timestamps.push(ArchiveTimestamp {
+            name: field.name.clone(),
+            verified: verification.verified,
+            time: verification.timestamp_time,
+            coverage_end,
+            signer_sha256: verification.signer_sha256,
+            error: verification.error,
+        });
+    }
+    if chain.timestamps.is_empty() {
+        return chain;
+    }
+    chain.timestamps.sort_by_key(|entry| entry.coverage_end);
+    let mut error: Option<String> = None;
+    for entry in &chain.timestamps {
+        if !entry.verified {
+            error = Some(timestamp_verify_error(
+                &entry.name,
+                entry.error.as_deref().unwrap_or("unknown error"),
+            ));
+            break;
+        }
+        if entry.coverage_end == 0 {
+            error = Some(timestamp_coverage_error(&entry.name));
+            break;
+        }
+    }
+    if error.is_none() {
+        for pair in chain.timestamps.windows(2) {
+            let earlier = &pair[0];
+            let later = &pair[1];
+            if later.coverage_end <= earlier.coverage_end {
+                error = Some(timestamp_extend_error(&later.name, &earlier.name));
+                break;
+            }
+            if let (Some(prev), Some(next)) = (earlier.time, later.time) {
+                if next < prev {
+                    error = Some(timestamp_predate_error(&later.name, &earlier.name));
+                    break;
+                }
+            }
+        }
+    }
+    chain.valid = error.is_none();
+    chain.error = error;
+    chain
+}
+
+#[cold]
+fn timestamp_verify_error(name: &str, detail: &str) -> String {
+    format!("document timestamp {name} did not verify: {detail}")
+}
+
+#[cold]
+fn timestamp_coverage_error(name: &str) -> String {
+    format!("document timestamp {name} has no byte range coverage")
+}
+
+#[cold]
+fn timestamp_extend_error(later: &str, earlier: &str) -> String {
+    format!("document timestamp {later} does not extend {earlier}")
+}
+
+#[cold]
+fn timestamp_predate_error(later: &str, earlier: &str) -> String {
+    format!("document timestamp {later} predates {earlier}")
+}
 
 const ID_CT_TSTINFO: &str = "1.2.840.113549.1.9.16.1.4";
 
