@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use torcular_syntax::lopdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::actions::document_actions;
 use crate::annotations::document_annotations;
 use crate::forms::document_form_fields;
 use crate::metadata::{decode_pdf_string, document_metadata};
@@ -242,6 +243,33 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
         .and_then(|catalog| catalog.get(b"Outlines").ok())
         .and_then(|value| resolve_dict(document, value))
         .is_some_and(|outlines| outlines.get(b"First").is_ok());
+    let actions = document_actions(document);
+    if !actions.is_empty() {
+        push_issue(
+            &mut issues,
+            "a11y.script",
+            A11ySeverity::Warning,
+            "document or page carries JavaScript actions",
+            None,
+            Some("Script"),
+        );
+    }
+    for (number, page_id) in document.get_pages() {
+        let timed = document
+            .get_dictionary(page_id)
+            .ok()
+            .is_some_and(|page| page.get(b"Dur").is_ok() || page.get(b"Trans").is_ok());
+        if timed {
+            push_issue(
+                &mut issues,
+                "a11y.timed-response",
+                A11ySeverity::Info,
+                "page sets a timed page transition (/Dur or /Trans)",
+                Some(number.saturating_sub(1)),
+                None,
+            );
+        }
+    }
     if !has_outlines {
         push_issue(
             &mut issues,
@@ -600,4 +628,42 @@ mod tests {
         assert_eq!(report.language.as_deref(), Some("en-US"));
         assert_eq!(report.title.as_deref(), Some("Accessible document"));
     }
+    #[test]
+    fn reports_script_actions_and_timed_page_transitions() {
+        let mut document = tagged_pdf_with_issues();
+        let action = document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal("app.alert(1)"),
+        });
+        document
+            .catalog_mut()
+            .unwrap()
+            .set("OpenAction", Object::Reference(action));
+        let page_id = *document.get_pages().get(&1).unwrap();
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Dur", Object::Real(5.0));
+        let report = accessibility_report(&document).expect("tagged");
+        let codes: Vec<&str> = report
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect();
+        assert!(codes.contains(&"a11y.script"), "{codes:?}");
+        assert!(codes.contains(&"a11y.timed-response"), "{codes:?}");
+        let script = report
+            .issues
+            .iter()
+            .find(|issue| issue.code == "a11y.script")
+            .unwrap();
+        assert_eq!(script.role.as_deref(), Some("Script"));
+        let timed = report
+            .issues
+            .iter()
+            .find(|issue| issue.code == "a11y.timed-response")
+            .unwrap();
+        assert_eq!(timed.page, Some(0));
+    }
+
 }
