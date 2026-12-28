@@ -4558,6 +4558,8 @@ impl<G: Clone> Vm<G> {
                     | "string"
                     | "cvn"
                     | "concatstrings"
+                    | "aload"
+                    | "astore"
             )
         {
             return self.execute_string_operator(name);
@@ -4619,6 +4621,8 @@ impl<G: Clone> Vm<G> {
                     | "string"
                     | "cvn"
                     | "concatstrings"
+                    | "aload"
+                    | "astore"
             )
         {
             return self.execute_string_operator(name);
@@ -4717,6 +4721,37 @@ impl<G: Clone> Vm<G> {
             "string" => {
                 let count = self.pop_count(operator)?;
                 self.operands.push(Value::string(vec![0; count]));
+            }
+            "aload" => {
+                let array = match self.operands.pop() {
+                    Some(Value::Array(array)) => array,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let values = array.borrow().clone();
+                for value in values {
+                    self.operands.push(value);
+                }
+                self.operands.push(Value::Array(array));
+            }
+            "astore" => {
+                let array = match self.operands.pop() {
+                    Some(Value::Array(array)) => array,
+                    Some(_) => return Err(VmError::TypeMismatch(operator.to_string())),
+                    None => return Err(VmError::StackUnderflow(operator.to_string())),
+                };
+                let length = array.borrow().len();
+                if self.operands.len() < length {
+                    return Err(VmError::StackUnderflow(operator.to_string()));
+                }
+                let start = self.operands.len() - length;
+                {
+                    let mut values = array.borrow_mut();
+                    for (slot, value) in values.iter_mut().zip(self.operands.drain(start..)) {
+                        *slot = value;
+                    }
+                }
+                self.operands.push(Value::Array(array));
             }
             "cvn" => {
                 let bytes = match self.operands.pop() {

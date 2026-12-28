@@ -737,6 +737,10 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "(ab) (cd) concatstrings length",
             "(ab) (cd) concatstrings 2 get",
             "(ab) (cd) (ef) concatstrings length",
+            "[4 5 6] aload pop add add",
+            "1 2 3 3 array astore 1 get",
+            "1 2 3 3 array astore length",
+            "1 2 3 2 array astore 0 get exch pop",
         ],
     );
     compare_top_cases(
@@ -763,6 +767,9 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "{1 2 3 2.5 1 roll pop pop pop} stopped",
             "{{pop} 1.5 repeat} stopped",
             "{{pop} -1 repeat} stopped",
+            "{1 2 3 array astore} stopped",
+            "{1 2 astore pop} stopped",
+            "{(a) aload pop} stopped",
         ],
     );
     compare_cases(
