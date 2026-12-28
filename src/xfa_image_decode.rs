@@ -958,11 +958,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                     "TIFF planar subsampled YCbCr is not supported; image skipped".to_string(),
                 );
             }
-            if predictor != 1 {
-                return Err(
-                    "TIFF predicted subsampled YCbCr is not supported; image skipped".to_string(),
-                );
-            }
+            let _ = predictor;
             let tables = ycbcr
                 .as_ref()
                 .expect("YCbCr tables are built for a YCbCr image");
@@ -1436,6 +1432,22 @@ mod tests {
     }
 
     #[cfg(feature = "image-tiff")]
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_predictor_tag_on_subsampled_ycbcr_is_ignored_like_libtiff() {
+        let baseline = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/ycbcr420.tif"),
+        )
+        .expect("baseline 4:2:0");
+        let predicted = decode_image(
+            F::Tiff,
+            include_bytes!("../tests/fixtures/xfa_image/ycbcr420_predictor.tif"),
+        )
+        .expect("predictor tag ignored for subsampled YCbCr");
+        assert_eq!(baseline, predicted);
+    }
+
     #[test]
     fn tiff_uncompressed_subsampled_ycbcr_matches_libtiff() {
         // 4x4, 4:2:0 MCUs: red/green on the first MCU row, blue/white on
