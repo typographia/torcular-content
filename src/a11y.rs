@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use torcular_syntax::lopdf::{Dictionary, Document, Object, ObjectId};
+use torcular_syntax::lopdf::{Dictionary, Document, Object, ObjectId, Permissions};
 
 use crate::actions::document_actions;
 use crate::annotations::document_annotations;
@@ -282,6 +282,63 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
                     message.as_str(),
                     Some(page),
                     Some(annotation.subtype.as_str()),
+                );
+            }
+        }
+    }
+    if let Some(state) = &document.encryption_state {
+        if !state
+            .permissions()
+            .contains(Permissions::COPYABLE_FOR_ACCESSIBILITY)
+        {
+            push_issue(
+                &mut issues,
+                "a11y.permission-flag",
+                A11ySeverity::Warning,
+                "encrypted document does not grant accessibility extraction permission",
+                None,
+                None,
+            );
+        }
+    }
+    for (number, page_id) in document.get_pages() {
+        let Ok(page) = document.get_dictionary(page_id) else {
+            continue;
+        };
+        let Ok(annots) = page
+            .get_deref(b"Annots", document)
+            .and_then(Object::as_array)
+        else {
+            continue;
+        };
+        for annotation in annots {
+            let dict = match annotation {
+                Object::Reference(id) => document.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            let Some(dict) = dict else {
+                continue;
+            };
+            let Some(subtype) = dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok())
+            else {
+                continue;
+            };
+            if subtype != b"Link" {
+                continue;
+            }
+            let has_target = dict.get(b"A").is_ok() || dict.get(b"Dest").is_ok();
+            if !has_target {
+                push_issue(
+                    &mut issues,
+                    "a11y.navigation-links",
+                    A11ySeverity::Warning,
+                    "Link annotation has no action or destination",
+                    Some(number.saturating_sub(1)),
+                    Some("Link"),
                 );
             }
         }
@@ -699,11 +756,12 @@ mod tests {
             "a11y.tabs-missing",
             "a11y.table-no-rows",
             "a11y.annotation-untagged",
+            "a11y.navigation-links",
         ] {
             assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
         }
         assert_eq!(report.figures_without_alt, 1);
-        assert_eq!(report.score, 100 - 9 * 5 - 3);
+        assert_eq!(report.score, 100 - 10 * 5 - 3);
         let figure = report
             .issues
             .iter()
