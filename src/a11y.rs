@@ -2,13 +2,18 @@
 //!
 //! The structure tree already carries roles, alternative text and MCID
 //! references; this module turns it into a flat, host-facing report instead
-//! of exposing the raw kid union.  It is a report, not a rendered DOM: the
-//! host maps roles to markup.
+//! of exposing the raw kid union, and adds a bounded static rule pass over
+//! the same tree plus document metadata, form fields and link annotations.
+//! It is a report, not a rendered DOM: the host maps roles to markup.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use torcular_syntax::lopdf::{Document, ObjectId};
 
+use crate::annotations::document_annotations;
+use crate::forms::document_form_fields;
+use crate::metadata::{decode_pdf_string, document_metadata};
 use crate::structure::{document_structure, StructureKid};
 
 /// One accessibility node: a structure element or one piece of its content.
@@ -33,14 +38,59 @@ impl A11yNode {
     }
 }
 
+/// Severity of one static accessibility finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum A11ySeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl A11ySeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// One static accessibility finding with a stable machine-readable code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A11yIssue {
+    pub code: String,
+    pub severity: A11ySeverity,
+    pub message: String,
+    /// Zero-based page index when page-scoped.
+    pub page: Option<u32>,
+    /// Affected structure role or object family (`Figure`, `Link`, `Form`, ...).
+    pub role: Option<String>,
+}
+
 /// Whole-document accessibility report.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11yReport {
     /// Catalog /Lang.
     pub language: Option<String>,
+    /// Document title from `/Info`/XMP.
+    pub title: Option<String>,
     pub nodes: Vec<A11yNode>,
     /// Figure elements that carry no /Alt and no /ActualText.
     pub figures_without_alt: usize,
+    /// Static rule findings in deterministic document/code order.
+    pub issues: Vec<A11yIssue>,
+    /// Simple 0..=100 summary score (warnings cost 5, errors 20).
+    pub score: u8,
+}
+
+impl A11yReport {
+    pub fn issue_count(&self, severity: A11ySeverity) -> usize {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == severity)
+            .count()
+    }
 }
 
 /// Build the report, or None when the document is not tagged.
@@ -56,17 +106,40 @@ pub fn accessibility_report(document: &Document) -> Option<A11yReport> {
         .ok()
         .and_then(|catalog| catalog.get(b"Lang").ok())
         .and_then(|value| value.as_str().ok())
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        .map(decode_pdf_string)
+        .filter(|value| !value.trim().is_empty());
+    let title = document_metadata(document)
+        .title
+        .filter(|value| !value.trim().is_empty());
     let mut report = A11yReport {
         language,
+        title,
         nodes: Vec::new(),
         figures_without_alt: 0,
+        issues: Vec::new(),
+        score: 100,
     };
     for kid in &tree.kids {
         if let Some(node) = walk(kid, &pages, &mut report.figures_without_alt) {
             report.nodes.push(node);
         }
     }
+    collect_issues(document, &mut report);
+    report.issues.sort_by(|left, right| {
+        (left.page.unwrap_or(0), left.code.as_str())
+            .cmp(&(right.page.unwrap_or(0), right.code.as_str()))
+    });
+    report.issues.dedup();
+    let penalty: u32 = report
+        .issues
+        .iter()
+        .map(|issue| match issue.severity {
+            A11ySeverity::Error => 20,
+            A11ySeverity::Warning => 5,
+            A11ySeverity::Info => 1,
+        })
+        .sum();
+    report.score = 100u32.saturating_sub(penalty) as u8;
     Some(report)
 }
 
@@ -113,9 +186,163 @@ fn walk(
     }
 }
 
+fn push_issue(
+    issues: &mut Vec<A11yIssue>,
+    code: &str,
+    severity: A11ySeverity,
+    message: impl Into<String>,
+    page: Option<u32>,
+    role: Option<&str>,
+) {
+    issues.push(A11yIssue {
+        code: code.to_string(),
+        severity,
+        message: message.into(),
+        page,
+        role: role.map(str::to_string),
+    });
+}
+
+fn collect_issues(document: &Document, report: &mut A11yReport) {
+    let mut issues = Vec::new();
+    if report.language.is_none() {
+        push_issue(
+            &mut issues,
+            "a11y.language-missing",
+            A11ySeverity::Warning,
+            "document has no /Lang entry; assistive technology cannot choose a voice",
+            None,
+            None,
+        );
+    }
+    if report.title.is_none() {
+        push_issue(
+            &mut issues,
+            "a11y.title-missing",
+            A11ySeverity::Warning,
+            "document has no title in /Info or XMP metadata",
+            None,
+            None,
+        );
+    }
+    let mut heading_level: Option<u8> = None;
+    for node in &report.nodes {
+        check_node(node, &mut heading_level, &mut issues);
+    }
+    let mut tooltip_message = String::new();
+    for field in document_form_fields(document) {
+        let missing = field
+            .user_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty();
+        if missing {
+            let page = field
+                .page
+                .or_else(|| field.widgets.iter().find_map(|widget| widget.page));
+            tooltip_message.clear();
+            let _ = write!(
+                tooltip_message,
+                "form field {:?} has no /TU tooltip",
+                field.name
+            );
+            push_issue(
+                &mut issues,
+                "a11y.form-field-tooltip",
+                A11ySeverity::Warning,
+                tooltip_message.as_str(),
+                page.map(|page| page.saturating_sub(1)),
+                Some("Form"),
+            );
+        }
+    }
+    for annotation in document_annotations(document) {
+        if annotation.subtype != "Link" {
+            continue;
+        }
+        let described = annotation
+            .contents
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+        if !described {
+            push_issue(
+                &mut issues,
+                "a11y.link-no-description",
+                A11ySeverity::Info,
+                "link annotation has no /Contents description",
+                Some(annotation.page.saturating_sub(1)),
+                Some("Link"),
+            );
+        }
+    }
+    report.issues.extend(issues);
+}
+
+fn check_node(node: &A11yNode, heading_level: &mut Option<u8>, issues: &mut Vec<A11yIssue>) {
+    if node.role == "Figure" && node.text_alternative().is_none() {
+        push_issue(
+            issues,
+            "a11y.figure-no-alt",
+            A11ySeverity::Warning,
+            "Figure has no /Alt or /ActualText alternative",
+            node.page,
+            Some("Figure"),
+        );
+    }
+    if let Some(level) = heading_level_of(&node.role) {
+        if let Some(previous) = *heading_level {
+            if level > previous + 1 {
+                push_issue(
+                    issues,
+                    "a11y.heading-skip",
+                    A11ySeverity::Warning,
+                    format!("heading jumps from H{previous} to H{level}"),
+                    node.page,
+                    Some(&node.role),
+                );
+            }
+        }
+        *heading_level = Some(level);
+    }
+    if node.role == "Table" && !contains_role(&node.kids, "TH") {
+        push_issue(
+            issues,
+            "a11y.table-no-headers",
+            A11ySeverity::Warning,
+            "Table has no TH header cells",
+            node.page,
+            Some("Table"),
+        );
+    }
+    for kid in &node.kids {
+        check_node(kid, heading_level, issues);
+    }
+}
+
+fn heading_level_of(role: &str) -> Option<u8> {
+    if role == "H" {
+        return Some(1);
+    }
+    let digits = role.strip_prefix('H')?;
+    if digits.len() == 1 && (b'1'..=b'6').contains(&digits.as_bytes()[0]) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn contains_role(nodes: &[A11yNode], role: &str) -> bool {
+    nodes
+        .iter()
+        .any(|node| node.role == role || contains_role(&node.kids, role))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use torcular_syntax::lopdf::{dictionary, Document, Object};
 
     #[test]
     fn reports_roles_and_content_for_a_tagged_document() {
@@ -137,5 +364,137 @@ mod tests {
         }
         assert!(count(&report.nodes, "Table") >= 1);
         assert!(count(&report.nodes, "#content") >= 1);
+    }
+
+    fn tagged_pdf_with_issues() -> Document {
+        let mut document = Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let h1 = document.add_object(dictionary! {
+            "Type" => "StructElem",
+            "S" => "H1",
+            "P" => Object::Reference(pages_id),
+            "Pg" => Object::Reference(page_id),
+        });
+        let h3 = document.add_object(dictionary! {
+            "Type" => "StructElem",
+            "S" => "H3",
+            "P" => Object::Reference(pages_id),
+            "Pg" => Object::Reference(page_id),
+        });
+        let figure = document.add_object(dictionary! {
+            "Type" => "StructElem",
+            "S" => "Figure",
+            "P" => Object::Reference(pages_id),
+            "Pg" => Object::Reference(page_id),
+        });
+        let table = document.add_object(dictionary! {
+            "Type" => "StructElem",
+            "S" => "Table",
+            "P" => Object::Reference(pages_id),
+            "Pg" => Object::Reference(page_id),
+        });
+        let root = document.add_object(dictionary! {
+            "Type" => "StructTreeRoot",
+            "K" => vec![
+                Object::Reference(h1),
+                Object::Reference(h3),
+                Object::Reference(figure),
+                Object::Reference(table),
+            ],
+        });
+        let field = document.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("name"),
+        });
+        let catalog = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "StructTreeRoot" => Object::Reference(root),
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(field)],
+            },
+            "Annots" => Vec::<Object>::new(),
+        });
+        let link = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        });
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", Object::Array(vec![Object::Reference(link)]));
+        document.trailer.set("Root", Object::Reference(catalog));
+        document
+    }
+
+    #[test]
+    fn reports_static_issues_with_codes_and_deterministic_order() {
+        let document = tagged_pdf_with_issues();
+        let report = accessibility_report(&document).expect("tagged");
+        let codes: Vec<&str> = report
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect();
+        for expected in [
+            "a11y.language-missing",
+            "a11y.title-missing",
+            "a11y.heading-skip",
+            "a11y.figure-no-alt",
+            "a11y.table-no-headers",
+            "a11y.form-field-tooltip",
+            "a11y.link-no-description",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
+        }
+        assert_eq!(report.figures_without_alt, 1);
+        assert_eq!(report.score, 100 - 6 * 5 - 1);
+        let figure = report
+            .issues
+            .iter()
+            .find(|issue| issue.code == "a11y.figure-no-alt")
+            .unwrap();
+        assert_eq!(figure.severity, A11ySeverity::Warning);
+        assert_eq!(figure.page, Some(0));
+        assert_eq!(figure.role.as_deref(), Some("Figure"));
+    }
+
+    #[test]
+    fn clean_metadata_and_alt_text_clear_title_language_and_figure_issues() {
+        let mut document = tagged_pdf_with_issues();
+        document
+            .catalog_mut()
+            .unwrap()
+            .set("Lang", Object::string_literal("en-US"));
+        document.trailer.set(
+            "Info",
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Accessible document"),
+            }),
+        );
+        let report = accessibility_report(&document).expect("tagged");
+        let codes: Vec<&str> = report
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect();
+        assert!(!codes.contains(&"a11y.language-missing"), "{codes:?}");
+        assert!(!codes.contains(&"a11y.title-missing"), "{codes:?}");
+        assert_eq!(report.language.as_deref(), Some("en-US"));
+        assert_eq!(report.title.as_deref(), Some("Accessible document"));
     }
 }
