@@ -32,6 +32,7 @@ pub mod images;
 #[cfg(all(feature = "harfbuzz", not(target_arch = "wasm32")))]
 pub use torcular_harfbuzz as harfbuzz;
 pub mod interp;
+pub use interp::page_rules;
 pub mod labels;
 pub mod transitions;
 pub mod links;
