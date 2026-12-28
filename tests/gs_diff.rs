@@ -750,6 +750,12 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "{1 cvn pop} stopped",
             "{1 (a) concatstrings pop} stopped",
             "{(a) 1 concatstrings pop} stopped",
+            "{-1 dict pop} stopped",
+            "{3.5 dict pop} stopped",
+            "{-1 array pop} stopped",
+            "{3.5 array pop} stopped",
+            "{-1 string pop} stopped",
+            "{1.5 string pop} stopped",
         ],
     );
 }

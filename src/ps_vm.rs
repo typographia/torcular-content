@@ -5943,7 +5943,13 @@ impl<G: Clone> Vm<G> {
                 }
             }
             OpCode::Dict => {
-                let count = self.pop_number(operator)?.max(0.0).trunc();
+                let raw = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4
+                    && (!raw.is_finite() || raw.fract() != 0.0 || raw < 0.0)
+                {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let count = raw.max(0.0).trunc();
                 let capacity = if count.is_finite() {
                     (count as usize).min(16_777_216)
                 } else {
@@ -6299,7 +6305,13 @@ impl<G: Clone> Vm<G> {
                 self.operands.push(Value::Dict(dict));
             }
             OpCode::Array => {
-                let count = self.pop_number(operator)?.max(0.0) as usize;
+                let raw = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4
+                    && (!raw.is_finite() || raw.fract() != 0.0 || raw < 0.0)
+                {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let count = raw.max(0.0) as usize;
                 let values = vec![Value::Null; count.min(65536)];
                 self.operands.push(Value::array(values));
             }
