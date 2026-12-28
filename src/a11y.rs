@@ -576,6 +576,16 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
     report.issues.extend(issues);
 }
 
+fn subtree_has_content(node: &A11yNode) -> bool {
+    node.role == "#content"
+        || node.mcid.is_some()
+        || node.kids.iter().any(subtree_has_content)
+}
+
+fn subtree_has_object(node: &A11yNode) -> bool {
+    node.role == "#object" || node.kids.iter().any(subtree_has_object)
+}
+
 fn check_node(
     node: &A11yNode,
     heading_level: &mut Option<u8>,
@@ -590,6 +600,30 @@ fn check_node(
             "Figure has no /Alt or /ActualText alternative",
             node.page,
             Some("Figure"),
+        );
+    }
+    let has_content = node.mcid.is_some()
+        || node.role == "#content"
+        || node.kids.iter().any(subtree_has_content);
+    let has_object = node.role == "#object" || node.kids.iter().any(subtree_has_object);
+    if node.text_alternative().is_some() && !has_content {
+        push_issue(
+            issues,
+            "a11y.alt-text-associated",
+            A11ySeverity::Warning,
+            "alternate text is attached to an element with no page content",
+            node.page,
+            Some(&node.role),
+        );
+    }
+    if node.text_alternative().is_some() && has_object {
+        push_issue(
+            issues,
+            "a11y.alt-text-hides-annotation",
+            A11ySeverity::Warning,
+            "alternate text on an element hides an annotation inside it",
+            node.page,
+            Some(&node.role),
         );
     }
     if node.role == "Formula" && node.text_alternative().is_none() {
@@ -720,6 +754,31 @@ fn check_node(
         );
     }
     for kid in &node.kids {
+        if kid.role == "TR"
+            && !matches!(
+                node.role.as_str(),
+                "Table" | "THead" | "TBody" | "TFoot"
+            )
+        {
+            push_issue(
+                issues,
+                "a11y.table-row-placement",
+                A11ySeverity::Warning,
+                "TR row is not inside a Table/THead/TBody/TFoot",
+                kid.page,
+                Some("TR"),
+            );
+        }
+        if (kid.role == "TD" || kid.role == "TH") && node.role != "TR" {
+            push_issue(
+                issues,
+                "a11y.table-cell-placement",
+                A11ySeverity::Warning,
+                "TD/TH cell is not inside a TR row",
+                kid.page,
+                Some(kid.role.as_str()),
+            );
+        }
         check_node(kid, heading_level, issues, inside_figure || node.role == "Figure");
     }
 }
