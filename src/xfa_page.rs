@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use torcular_display::{DisplayList, ImageColorSpace, ImageData, ImageFilter};
+use torcular_display::{DisplayList, IccProfile, ImageColorSpace, ImageData, ImageFilter};
 use torcular_layout::{LayoutPage, PageBox, Rect};
 use torcular_syntax::lopdf::{dictionary, Document, Object};
 use torcular_syntax::ObjectId;
@@ -769,6 +769,7 @@ struct PaintedImage {
     filter: ImageFilter,
     data: Arc<Vec<u8>>,
     smask: Option<Arc<ImageData>>,
+    icc: Option<Arc<IccProfile>>,
 }
 
 /// Decodes an inline PNG into raw samples.  Every input is normalised to
@@ -786,6 +787,12 @@ fn decode_png_image(data: &[u8]) -> Result<PaintedImage, String> {
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
+    let icc = reader
+        .info()
+        .icc_profile
+        .as_deref()
+        .and_then(IccProfile::parse)
+        .map(Arc::new);
     let mut buffer = vec![0u8; size];
     let output = reader
         .next_frame(&mut buffer)
@@ -854,6 +861,7 @@ fn decode_png_image(data: &[u8]) -> Result<PaintedImage, String> {
         filter: ImageFilter::Raw,
         data: Arc::new(base),
         smask,
+        icc,
     })
 }
 
@@ -911,6 +919,7 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
                     ));
                 }
             };
+            let icc = torcular_display::embedded_icc(&ImageFilter::Dct, &data);
             PaintedImage {
                 width,
                 height,
@@ -919,6 +928,7 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
                 filter: ImageFilter::Dct,
                 data,
                 smask: None,
+                icc,
             }
         }
         XfaImageFormat::Png => match decode_png_image(&data) {
@@ -964,6 +974,7 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
                         filter: ImageFilter::Raw,
                         data: Arc::new(decoded.samples),
                         smask,
+                        icc: None,
                     }
                 }
                 Err(message) => return Some(format!("{}: {message}", item.name)),
@@ -1042,7 +1053,7 @@ fn paint_image(interpreter: &mut Interpreter, item: &XfaItem) -> Option<String> 
         smask: painted.smask,
         mask_image: None,
         matte: None,
-        icc: None,
+        icc: painted.icc,
         interpolate: false,
     });
     // Overflowing images need the frame clip; a fitted image stays inside it,
@@ -2518,6 +2529,36 @@ mod tests {
         255, 255, 0, 0, 0, 64, 32, 16, 16, 32, 64, 200, 100, 50, 10, 20, 30, 40, 50, 60, 70, 80,
         90, 100, 110, 120,
     ];
+
+    #[test]
+    fn paints_inline_jpeg_with_embedded_icc_profile() {
+        let data = include_bytes!("../../torcular-render/tests/fixtures/embedded-icc-gray.jpg");
+        let template = png_image_template(&base64(data)).replace("image/png", "image/jpeg");
+        let (document, page_id) = document_with_template(
+            &template,
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET",
+        );
+        let render = layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &PageBox::default(),
+            &FontSearch::bundled(),
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page");
+        let image = render
+            .display_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                torcular_display::DrawOp::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("image op");
+        assert!(image.icc.is_some(), "embedded JPEG ICC profile is attached");
+    }
 
     #[test]
     fn paints_inline_cmyk_jpeg_as_cmyk_dct() {
