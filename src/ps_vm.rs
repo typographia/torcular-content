@@ -5343,6 +5343,12 @@ impl<G: Clone> Vm<G> {
                 {
                     return Err(VmError::RangeError(operator.to_string()));
                 }
+                if self.mode != VmMode::Type4
+                    && matches!(op, OpCode::Idiv | OpCode::Mod)
+                    && (a.fract() != 0.0 || b.fract() != 0.0)
+                {
+                    return Err(VmError::TypeMismatch(operator.to_string()));
+                }
                 let value = match op {
                     OpCode::Add => a + b,
                     OpCode::Sub => a - b,
@@ -5360,6 +5366,9 @@ impl<G: Clone> Vm<G> {
                     }
                     _ => a.powf(b),
                 };
+                if self.mode != VmMode::Type4 && op == OpCode::Exp && !value.is_finite() {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
                 self.operands.push(Value::Number(value));
             }
             OpCode::Neg
@@ -5482,9 +5491,10 @@ impl<G: Clone> Vm<G> {
                 self.operands.push(Value::Bool(value));
             }
             OpCode::And | OpCode::Or | OpCode::Bitshift => {
-                let b = self.pop_number(operator)? as i32;
-                let a = self.pop_number(operator)? as i32;
+                let b = self.pop_number(operator)?;
+                let a = self.pop_number(operator)?;
                 let value = if self.mode == VmMode::Type4 {
+                    let (a, b) = (a as i32, b as i32);
                     let value = match op {
                         OpCode::And => (a & b) != 0,
                         OpCode::Or => (a | b) != 0,
@@ -5498,14 +5508,20 @@ impl<G: Clone> Vm<G> {
                     };
                     Value::Bool(value)
                 } else {
+                    if a.fract() != 0.0 || b.fract() != 0.0 {
+                        return Err(VmError::TypeMismatch(operator.to_string()));
+                    }
+                    let (a, b) = (a as i64, b as i64);
                     let value = match op {
                         OpCode::And => a & b,
                         OpCode::Or => a | b,
                         _ => {
-                            if b >= 0 {
+                            if b >= 64 || b <= -64 {
+                                0
+                            } else if b >= 0 {
                                 a.wrapping_shl(b as u32)
                             } else {
-                                a.wrapping_shr(b.unsigned_abs())
+                                a.wrapping_shr((-b) as u32)
                             }
                         }
                     };

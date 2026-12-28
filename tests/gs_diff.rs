@@ -645,7 +645,29 @@ fn domain_errors_match_ghostscript() {
             "{-1 sqrt pop} stopped",
             "{-1 ln pop} stopped",
             "{0 0 atan pop} stopped",
+            "{0 -1 exp pop} stopped",
+            "{-2 0.5 exp pop} stopped",
+            "{10 400 exp pop} stopped",
+            "{5.5 2 mod pop} stopped",
+            "{5.5 2 idiv pop} stopped",
+            "{1 2.5 bitshift pop} stopped",
             "{7 -2 {pop 1} repeat pop} stopped",
+        ],
+    );
+}
+
+#[test]
+fn large_bitshift_counts_match_ghostscript() {
+    compare_cases(
+        "bitshift-large",
+        &[
+            "1 31 bitshift",
+            "1 33 bitshift",
+            "1 63 bitshift",
+            "1 64 bitshift",
+            "-8 -31 bitshift",
+            "-8 -63 bitshift",
+            "-8 -64 bitshift",
         ],
     );
 }
