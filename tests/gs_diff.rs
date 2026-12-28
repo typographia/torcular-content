@@ -756,6 +756,18 @@ fn string_constructor_and_conversions_match_ghostscript() {
             "{3.5 array pop} stopped",
             "{-1 string pop} stopped",
             "{1.5 string pop} stopped",
+            "{1 2 -1 index pop} stopped",
+            "{1 2 3 1.5 index pop} stopped",
+            "{1 2 3 1.5 copy pop} stopped",
+            "{1 2 3 1 1.5 roll pop pop pop} stopped",
+            "{1 2 3 2.5 1 roll pop pop pop} stopped",
+        ],
+    );
+    compare_cases(
+        "stack-roll-zero",
+        &[
+            "1 2 3 0 1 roll pop pop pop 4",
+            "1 2 3 4 4 -1 roll pop pop pop pop 5",
         ],
     );
 }

@@ -5676,7 +5676,13 @@ impl<G: Clone> Vm<G> {
                 }
             }
             OpCode::Copy => {
-                let count = self.pop_number(operator)?.max(0.0) as usize;
+                let raw = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4
+                    && (!raw.is_finite() || raw.fract() != 0.0 || raw < 0.0)
+                {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let count = raw.max(0.0) as usize;
                 let length = self.operands.len();
                 if count <= length {
                     self.operands.extend_from_within(length - count..length);
@@ -5685,20 +5691,39 @@ impl<G: Clone> Vm<G> {
                 }
             }
             OpCode::Index => {
-                let index = self.pop_number(operator)?.max(0.0) as usize;
+                let raw = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4
+                    && (!raw.is_finite() || raw.fract() != 0.0 || raw < 0.0)
+                {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let index = raw.max(0.0) as usize;
                 let length = self.operands.len();
                 if index < length {
                     let value = self.operands[length - 1 - index].clone();
                     self.operands.push(value);
                 } else if self.mode != VmMode::Type4 {
-                    return Err(VmError::StackUnderflow(operator.to_string()));
+                    return Err(VmError::RangeError(operator.to_string()));
                 }
             }
             OpCode::Roll => {
-                let shift = self.pop_number(operator)? as i32;
-                let count = self.pop_number(operator)?.max(0.0) as usize;
+                let raw_shift = self.pop_number(operator)?;
+                let raw_count = self.pop_number(operator)?;
+                if self.mode != VmMode::Type4
+                    && (!raw_shift.is_finite()
+                        || raw_shift.fract() != 0.0
+                        || !raw_count.is_finite()
+                        || raw_count.fract() != 0.0
+                        || raw_count < 0.0)
+                {
+                    return Err(VmError::RangeError(operator.to_string()));
+                }
+                let shift = raw_shift as i32;
+                let count = raw_count.max(0.0) as usize;
                 let length = self.operands.len();
-                if count <= length && count > 0 {
+                if count == 0 {
+                    // PostScript `0 n roll` is a no-op.
+                } else if count <= length {
                     let start = length - count;
                     let slice = &mut self.operands[start..];
                     let shift = shift.rem_euclid(count as i32) as usize;
