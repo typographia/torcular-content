@@ -20,6 +20,10 @@ use std::io::Cursor;
 
 use torcular_xfa::layout::XfaImageFormat;
 
+#[cfg(all(test, feature = "image-tiff"))]
+#[path = "xfa_image_decode/edge_tests.rs"]
+mod edge_tests;
+
 /// Largest decoded raster kept for one XFA image.  Native builds follow
 /// pdfium's 1 GiB BMP guard; wasm keeps a 256 MiB cap to protect the single
 /// linear memory.
@@ -884,7 +888,7 @@ fn decode_tiff_planar(
         planes.push(bytes);
     }
     let (gray, samples_out, alpha) = match color {
-        tiff::ColorType::Gray(8) => (true, planes.remove(0), None),
+        tiff::ColorType::Gray(8) => (true, planes.swap_remove(0), None),
         tiff::ColorType::RGB(8) => {
             let mut rgb = Vec::with_capacity(width * height * 3);
             for index in 0..width * height {
@@ -1591,39 +1595,7 @@ mod tests {
     }
 
     #[cfg(feature = "image-tiff")]
-    #[cfg(feature = "image-tiff")]
-    #[test]
-    fn tiff_fill_order_two_rgb_decodes_like_lsb_first() {
-        let baseline = decode_image(
-            F::Tiff,
-            include_bytes!("../tests/fixtures/xfa_image/rgb.tif"),
-        )
-        .expect("baseline rgb");
-        let reordered = decode_image(
-            F::Tiff,
-            include_bytes!("../tests/fixtures/xfa_image/rgb_fillorder2.tif"),
-        )
-        .expect("fill order 2 rgb");
-        assert_eq!(baseline, reordered);
-    }
 
-    #[cfg(feature = "image-tiff")]
-    #[test]
-    fn tiff_planar_rgb_decodes_like_rgb_fixture() {
-        let baseline = decode_image(
-            F::Tiff,
-            include_bytes!("../tests/fixtures/xfa_image/rgb.tif"),
-        )
-        .expect("baseline rgb");
-        let planar = decode_image(
-            F::Tiff,
-            include_bytes!("../tests/fixtures/xfa_image/planar_rgb.tif"),
-        )
-        .expect("planar rgb");
-        assert_eq!(baseline.samples, planar.samples);
-        assert_eq!(baseline.width, planar.width);
-        assert_eq!(baseline.height, planar.height);
-    }
 
     #[test]
     fn tiff_decodes_rgb_lzw_and_packbits() {
@@ -1696,21 +1668,6 @@ mod tests {
     }
 
     #[cfg(feature = "image-tiff")]
-    #[cfg(feature = "image-tiff")]
-    #[test]
-    fn tiff_predictor_tag_on_subsampled_ycbcr_is_ignored_like_libtiff() {
-        let baseline = decode_image(
-            F::Tiff,
-            include_bytes!("../tests/fixtures/xfa_image/ycbcr420.tif"),
-        )
-        .expect("baseline 4:2:0");
-        let predicted = decode_image(
-            F::Tiff,
-            include_bytes!("../tests/fixtures/xfa_image/ycbcr420_predictor.tif"),
-        )
-        .expect("predictor tag ignored for subsampled YCbCr");
-        assert_eq!(baseline, predicted);
-    }
 
     #[test]
     fn tiff_uncompressed_subsampled_ycbcr_matches_libtiff() {
