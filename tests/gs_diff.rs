@@ -661,6 +661,24 @@ fn domain_errors_match_ghostscript() {
 }
 
 #[test]
+fn collection_index_errors_match_ghostscript() {
+    compare_top_cases(
+        "collection-index-errors",
+        &[
+            "{(abc) -1 get pop} stopped",
+            "{(abc) 3 get pop} stopped",
+            "{[1 2] -1 get pop} stopped",
+            "{[1 2] 2 get pop} stopped",
+            "{[1 2] 1.5 get pop} stopped",
+            "{(abc) dup -1 65 put} stopped",
+            "{(abc) dup 3 65 put} stopped",
+            "{(abc) dup 1.5 65 put} stopped",
+            "{[1 2] dup 2 7 put} stopped",
+        ],
+    );
+}
+
+#[test]
 fn string_constructor_and_conversions_match_ghostscript() {
     compare_cases(
         "string-constructor-cvi-cvr",

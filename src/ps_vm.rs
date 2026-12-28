@@ -4665,6 +4665,25 @@ impl<G: Clone> Vm<G> {
         Ok((handle, target))
     }
 
+    fn checked_index(&self, operator: &str, index: f32) -> Result<usize, VmError> {
+        if self.mode != VmMode::Type4 && (!index.is_finite() || index.fract() != 0.0 || index < 0.0)
+        {
+            return Err(VmError::RangeError(operator.to_string()));
+        }
+        if !index.is_finite() {
+            return Err(VmError::RangeError(operator.to_string()));
+        }
+        let index = if self.mode == VmMode::Type4 {
+            index.max(0.0).trunc()
+        } else {
+            index
+        };
+        if index > usize::MAX as f32 {
+            return Err(VmError::RangeError(operator.to_string()));
+        }
+        Ok(index as usize)
+    }
+
     fn pop_count(&mut self, operator: &str) -> Result<usize, VmError> {
         let value = self.pop_number(operator)?;
         if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 16_777_216.0 {
@@ -5934,15 +5953,23 @@ impl<G: Clone> Vm<G> {
                 let value = match (container, key) {
                     (Some(Value::Dict(dict)), Some(Value::Name(name))) => dict.get(name.as_ref()),
                     (Some(Value::Array(array)), Some(Value::Number(index))) => {
-                        let index = index.max(0.0).trunc() as usize;
-                        array.borrow().get(index).cloned()
+                        let index = self.checked_index(operator, index)?;
+                        let value = array.borrow().get(index).cloned();
+                        if value.is_none() && self.mode != VmMode::Type4 {
+                            return Err(VmError::RangeError(operator.to_string()));
+                        }
+                        value.or_else(|| (self.mode == VmMode::Type4).then_some(Value::Number(0.0)))
                     }
                     (Some(Value::String(bytes)), Some(Value::Number(index))) => {
-                        let index = index.max(0.0).trunc() as usize;
-                        bytes
+                        let index = self.checked_index(operator, index)?;
+                        let value = bytes
                             .borrow()
                             .get(index)
-                            .map(|b| Value::Number(f32::from(*b)))
+                            .map(|b| Value::Number(f32::from(*b)));
+                        if value.is_none() && self.mode != VmMode::Type4 {
+                            return Err(VmError::RangeError(operator.to_string()));
+                        }
+                        value.or_else(|| (self.mode == VmMode::Type4).then_some(Value::Number(0.0)))
                     }
                     (Some(_), Some(_)) if self.mode == VmMode::Type4 => Some(Value::Number(0.0)),
                     (Some(_), Some(_)) => {
@@ -5973,7 +6000,7 @@ impl<G: Clone> Vm<G> {
                         self.dict_bindings = self.dicts.iter().map(PsDict::len).sum();
                     }
                     (Some(Value::Array(array)), Some(Value::Number(index))) => {
-                        let index = index.max(0.0).trunc() as usize;
+                        let index = self.checked_index(operator, index)?;
                         let old = array.borrow().get(index).cloned();
                         if let Some(old) = old {
                             self.record_undo(Undo::Array {
@@ -5985,11 +6012,11 @@ impl<G: Clone> Vm<G> {
                                 *slot = value;
                             }
                         } else if self.mode != VmMode::Type4 {
-                            return Err(VmError::TypeMismatch(operator.to_string()));
+                            return Err(VmError::RangeError(operator.to_string()));
                         }
                     }
                     (Some(Value::String(bytes)), Some(Value::Number(index))) => {
-                        let index = index.max(0.0).trunc() as usize;
+                        let index = self.checked_index(operator, index)?;
                         if let Some(byte) = value.as_number() {
                             let old = bytes.borrow().get(index).copied();
                             if let Some(old) = old {
@@ -6002,7 +6029,7 @@ impl<G: Clone> Vm<G> {
                                     *slot = byte.clamp(0.0, 255.0) as u8;
                                 }
                             } else if self.mode != VmMode::Type4 {
-                                return Err(VmError::TypeMismatch(operator.to_string()));
+                                return Err(VmError::RangeError(operator.to_string()));
                             }
                         } else if self.mode != VmMode::Type4 {
                             return Err(VmError::TypeMismatch(operator.to_string()));
