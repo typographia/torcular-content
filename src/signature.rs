@@ -764,15 +764,22 @@ mod tests {
 #[derive(Clone, Debug, Default)]
 pub struct ChainTrust {
     roots: Vec<Certificate>,
+    intermediates: Vec<Certificate>,
     crls: Vec<CertificateList>,
     ocsp: Vec<crate::ocsp::OcspResponse>,
     require_crl: bool,
+}
+
+#[cold]
+fn dss_error(label: &str, error: &dyn std::fmt::Display) -> String {
+    format!("DSS {label}: {error}")
 }
 
 impl ChainTrust {
     pub fn new(roots: Vec<Certificate>) -> Self {
         Self {
             roots,
+            intermediates: Vec::new(),
             crls: Vec::new(),
             ocsp: Vec::new(),
             require_crl: false,
@@ -797,6 +804,33 @@ impl ChainTrust {
     pub fn with_ocsp(mut self, responses: Vec<crate::ocsp::OcspResponse>) -> Self {
         self.ocsp = responses;
         self
+    }
+
+    /// Attach extra intermediate certificates from the document's `/DSS`.
+    pub fn with_intermediates(mut self, certificates: Vec<Certificate>) -> Self {
+        self.intermediates = certificates;
+        self
+    }
+
+    /// Consume `/DSS` validation data: certificates become intermediate
+    /// candidates, OCSP responses and CRLs are attached to revocation checks.
+    pub fn with_dss(mut self, dss: &crate::dss::DssData) -> Result<Self, String> {
+        for der in &dss.certs {
+            let certificate = Certificate::from_der(der)
+                .map_err(|error| dss_error("cert", &error))?;
+            self.intermediates.push(certificate);
+        }
+        for der in &dss.ocsps {
+            let response = crate::ocsp::OcspResponse::from_der(der)
+                .map_err(|error| dss_error("OCSP", &error))?;
+            self.ocsp.push(response);
+        }
+        for der in &dss.crls {
+            let crl = CertificateList::from_der(der)
+                .map_err(|error| dss_error("CRL", &error))?;
+            self.crls.push(crl);
+        }
+        Ok(self)
     }
 
     pub fn from_der(roots: impl IntoIterator<Item = Vec<u8>>) -> Result<Self, String> {
@@ -870,6 +904,7 @@ impl SignatureTrustProvider for ChainTrust {
         match chain_to_root(
             signer,
             chain,
+            &self.intermediates,
             &self.roots,
             &self.crls,
             &self.ocsp,
@@ -884,6 +919,7 @@ impl SignatureTrustProvider for ChainTrust {
 fn chain_to_root(
     signer: &Certificate,
     chain: &[Certificate],
+    intermediates: &[Certificate],
     roots: &[Certificate],
     crls: &[CertificateList],
     ocsp: &[crate::ocsp::OcspResponse],
@@ -900,7 +936,11 @@ fn chain_to_root(
     let mut current = signer.clone();
     let mut constraints = Vec::new();
     for _ in 0..8 {
-        let Some(issuer) = chain.iter().chain(roots).find(|candidate| {
+        let Some(issuer) = chain
+            .iter()
+            .chain(intermediates)
+            .chain(roots)
+            .find(|candidate| {
             candidate.tbs_certificate().subject() == current.tbs_certificate().issuer()
                 && !same_certificate(candidate, &current)
         }) else {
@@ -1590,6 +1630,37 @@ mod chain_tests {
             good,
             revoked,
         }
+    }
+
+    #[test]
+    fn dss_validation_data_is_consumed_by_chain_trust() {
+        use x509_cert::der::DecodePem;
+
+        let crl: CertificateList =
+            CertificateList::from_pem(include_str!("../tests/fixtures/revoked.pem"))
+                .expect("CRL");
+        let crl = crl.to_der().expect("CRL DER");
+        let dss = crate::dss::DssData {
+            certs: Vec::new(),
+            ocsps: Vec::new(),
+            crls: vec![crl],
+        };
+        let trust = ChainTrust::from_pem(include_str!("../tests/fixtures/root.pem"))
+            .unwrap()
+            .with_dss(&dss)
+            .expect("DSS");
+        let result = field().verify_with_trust(DATA, &trust);
+        assert!(result.verified, "{:?}", result.error);
+        assert!(!result.certificate_trusted);
+        assert!(
+            result
+                .trust_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("revoked"),
+            "{:?}",
+            result.trust_error
+        );
     }
 
     #[test]

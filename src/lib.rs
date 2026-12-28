@@ -16,6 +16,7 @@ use rustc_hash::FxHashMap;
 
 pub mod a11y;
 pub mod audit;
+pub mod dss;
 pub mod actions;
 pub mod annotations;
 pub mod appearance;
@@ -85,6 +86,7 @@ pub use forms::{
     build_submit_request, byte_range_covers_document, document_form_fields, document_signatures,
     FieldActions, FieldType, FormField, SignatureField, SubmitRequest,
 };
+pub use dss::{document_dss, DssData};
 pub use icons::{document_icons, DocumentIcon};
 pub use images::{page_images, ExtractedImage, ImageDecodeError, ImageError};
 pub use interp::{
