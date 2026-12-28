@@ -4194,14 +4194,20 @@ impl<G: Clone> Vm<G> {
     /// Runs until completion, `showpage`, breakpoint, or `limit` executed
     /// instructions.
     pub fn run_limited(&mut self, limit: u64) -> Result<RunOutcome, VmError> {
+        self.run_limited_counted(limit).0
+    }
+
+    /// [`Self::run_limited`] that also reports how many instructions ran, so
+    /// shading sampling can enforce a cumulative budget across many samples.
+    fn run_limited_counted(&mut self, limit: u64) -> (Result<RunOutcome, VmError>, u64) {
         let mut steps = 0u64;
         self.refresh_watch_baseline();
         loop {
             if steps >= limit {
-                return Err(VmError::LimitExceeded);
+                return (Err(VmError::LimitExceeded), steps);
             }
             let Some(inst) = self.next_inst() else {
-                return Ok(RunOutcome::Completed);
+                return (Ok(RunOutcome::Completed), steps);
             };
             if !self.breakpoints.is_empty() {
                 let location = Self::breakpoint_key(self.debug.current_proc, self.debug.current_pc);
@@ -4215,18 +4221,20 @@ impl<G: Clone> Vm<G> {
                             self.debug.breakpoint_hits =
                                 self.debug.breakpoint_hits.saturating_add(1);
                         }
-                        return Ok(RunOutcome::Breakpoint);
+                        return (Ok(RunOutcome::Breakpoint), steps);
                     }
                 } else {
                     self.skip_breakpoint = None;
                 }
             }
             steps += 1;
-            if self.execute_fetched(inst)? {
-                return Ok(RunOutcome::PageBoundary);
+            match self.execute_fetched(inst) {
+                Ok(true) => return (Ok(RunOutcome::PageBoundary), steps),
+                Ok(false) => {}
+                Err(error) => return (Err(error), steps),
             }
             if (self.watch_context != 0 || self.watch_host != 0) && self.watch_changed() {
-                return Ok(RunOutcome::Breakpoint);
+                return (Ok(RunOutcome::Breakpoint), steps);
             }
         }
     }
@@ -6665,7 +6673,8 @@ impl<G: Clone> Vm<G> {
             self.operands.push(Value::Number(*input));
         }
         self.push_compiled(Arc::clone(program));
-        let _ = self.run_limited(100_000);
+        let (_, steps) = self.run_limited_counted(100_000);
+        crate::consume_type4_steps(steps);
         if self.operands.len() == outputs
             && self
                 .operands
@@ -7526,7 +7535,13 @@ pub(crate) fn eval_type4_vm_batch(
     let mut vm = Vm::new_type4();
     let mut out = Vec::with_capacity(count.saturating_mul(outputs));
     for sample in input_data.chunks_exact(inputs) {
+        if crate::type4_budget_exhausted() {
+            return None;
+        }
         vm.type4_sample_into(program, sample, outputs, &mut out);
+    }
+    if crate::type4_budget_exhausted() {
+        return None;
     }
     Some(out)
 }
@@ -9388,6 +9403,9 @@ mod tests {
             Some(vec![4.0, 9.0, 16.0])
         );
         assert_eq!(eval_type4_vm_batch(&program, &[2.0], 0, 1), None);
+        let inputs = vec![2.0f32; 1000];
+        let _budget = crate::Type4StepBudget::enter(1000);
+        assert_eq!(eval_type4_vm_batch(&program, &inputs, 1, 1), None);
     }
 
     #[test]

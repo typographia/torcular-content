@@ -9,6 +9,7 @@ compile_error!(
     "Torcular does not support native macOS builds; supported targets are Linux, Windows, and wasm32-unknown-unknown"
 );
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
@@ -180,6 +181,75 @@ pub fn set_type4_batch_executor(executor: Option<Type4BatchExecutor>) {
 
 pub(crate) fn type4_batch_executor() -> Option<Type4BatchExecutor> {
     TYPE4_BATCH_EXECUTOR.lock().ok().and_then(|slot| *slot)
+}
+
+thread_local! {
+    /// Wall-clock deadline for display-list construction (content evaluation).
+    /// Set by hosts that render with a per-request budget, so expensive
+    /// `/FunctionType 4` shading sampling cannot outlive the render deadline.
+    static CONTENT_DEADLINE: Cell<Option<web_time::Instant>> = const { Cell::new(None) };
+    /// Remaining PostScript VM instructions a shading may spend.  `None` when
+    /// no shading sampling scope is active; `Some(0)` means the budget is gone.
+    static TYPE4_REMAINING_STEPS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with a wall-clock deadline visible to content evaluation.
+/// Shading sampling that passes the deadline is skipped instead of running
+/// unbounded; nested scopes restore the previous deadline.
+pub fn with_content_deadline<T>(deadline: Option<web_time::Instant>, f: impl FnOnce() -> T) -> T {
+    CONTENT_DEADLINE.with(|slot| {
+        let previous = slot.replace(deadline);
+        let result = f();
+        slot.set(previous);
+        result
+    })
+}
+
+pub(crate) fn content_deadline_expired() -> bool {
+    CONTENT_DEADLINE.with(|slot| {
+        slot.get()
+            .is_some_and(|deadline| web_time::Instant::now() >= deadline)
+    })
+}
+
+/// Scope guard that gives one shading parse a bounded PostScript instruction
+/// budget and restores the previous budget on drop.
+pub(crate) struct Type4StepBudget {
+    previous: Option<u64>,
+}
+
+impl Type4StepBudget {
+    pub(crate) fn enter(budget: u64) -> Self {
+        let previous = TYPE4_REMAINING_STEPS.with(|slot| {
+            let previous = slot.get();
+            let effective = previous.map_or(budget, |remaining| remaining.min(budget));
+            slot.set(Some(effective));
+            previous
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for Type4StepBudget {
+    fn drop(&mut self) {
+        TYPE4_REMAINING_STEPS.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// True when a shading parse must stop: the host deadline passed or the
+/// cumulative PostScript instruction budget is exhausted.
+pub(crate) fn type4_budget_exhausted() -> bool {
+    content_deadline_expired()
+        || TYPE4_REMAINING_STEPS.with(|slot| slot.get().is_some_and(|remaining| remaining == 0))
+}
+
+/// Records PostScript instructions executed by a shading Type 4 evaluation.
+pub(crate) fn consume_type4_steps(steps: u64) {
+    TYPE4_REMAINING_STEPS.with(|slot| {
+        if let Some(remaining) = slot.get() {
+            slot.set(Some(remaining.saturating_sub(steps)));
+        }
+    });
 }
 
 use torcular_layout::{

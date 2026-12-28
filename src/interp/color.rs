@@ -671,6 +671,15 @@ pub(crate) fn extend_shadings(
     }
 }
 
+pub(crate) enum Type4BatchOutcome {
+    Values(Vec<f32>),
+    Unavailable,
+    Interrupted,
+}
+
+const TYPE4_SHADING_STEP_BUDGET: u64 = 100_000_000;
+const TYPE4_BATCH_CHUNK_SAMPLES: usize = 256;
+
 #[derive(Clone, Debug)]
 pub(crate) enum ShadingFunction {
     Exponential {
@@ -815,7 +824,7 @@ impl ShadingFunction {
     /// Returns `None` when no executor is installed, the input stride does
     /// not match `/Domain`, or the host rejected the program; callers then
     /// use the interpreter path unchanged.
-    pub(crate) fn eval_inputs_batch(&self, input_data: &[f32]) -> Option<Vec<f32>> {
+    pub(crate) fn eval_inputs_batch(&self, input_data: &[f32]) -> Type4BatchOutcome {
         let Self::Type4 {
             source,
             inputs,
@@ -825,26 +834,49 @@ impl ShadingFunction {
             ..
         } = self
         else {
-            return None;
+            return Type4BatchOutcome::Unavailable;
         };
         if *inputs == 0 || input_data.len() % *inputs != 0 {
-            return None;
+            return Type4BatchOutcome::Unavailable;
         }
         let count = input_data.len() / *inputs;
-        let values = if let Some(values) = crate::type4_batch_executor()
-            .and_then(|executor| executor(source, *inputs, *outputs, input_data))
-        {
-            values
-        } else {
-            #[cfg(feature = "interp")]
-            if crate::postscript_mode() == crate::PostScriptMode::Interp {
-                return None;
+        if let Some(executor) = crate::type4_batch_executor() {
+            // Chunk the host grid so a wall-clock deadline can stop between
+            // chunks; each chunk still uses the cached JIT/wasm program.
+            let mut values = Vec::with_capacity(count * *outputs);
+            let stride = *inputs * TYPE4_BATCH_CHUNK_SAMPLES;
+            for chunk in input_data.chunks(stride) {
+                if crate::type4_budget_exhausted() {
+                    return Type4BatchOutcome::Interrupted;
+                }
+                let chunk_count = chunk.len() / *inputs;
+                match executor(source, *inputs, *outputs, chunk) {
+                    Some(chunk_values) if chunk_values.len() == chunk_count * *outputs => {
+                        values.extend_from_slice(&chunk_values);
+                    }
+                    _ => return Type4BatchOutcome::Unavailable,
+                }
             }
-            let compiled =
-                compiled_vm.get_or_init(|| crate::ps_vm::compile_program_optimized(program));
-            crate::ps_vm::eval_type4_vm_batch(compiled, input_data, *inputs, *outputs)?
-        };
-        (values.len() == count * *outputs).then_some(values)
+            if crate::type4_budget_exhausted() {
+                return Type4BatchOutcome::Interrupted;
+            }
+            return if values.len() == count * *outputs {
+                Type4BatchOutcome::Values(values)
+            } else {
+                Type4BatchOutcome::Unavailable
+            };
+        }
+        #[cfg(feature = "interp")]
+        if crate::postscript_mode() == crate::PostScriptMode::Interp {
+            return Type4BatchOutcome::Unavailable;
+        }
+        let compiled = compiled_vm.get_or_init(|| crate::ps_vm::compile_program_optimized(program));
+        match crate::ps_vm::eval_type4_vm_batch(compiled, input_data, *inputs, *outputs) {
+            Some(values) if values.len() == count * *outputs => Type4BatchOutcome::Values(values),
+            Some(_) => Type4BatchOutcome::Unavailable,
+            None if crate::type4_budget_exhausted() => Type4BatchOutcome::Interrupted,
+            None => Type4BatchOutcome::Unavailable,
+        }
     }
 }
 
@@ -1630,6 +1662,10 @@ pub(crate) fn parse_shading(
     dict: &torcular_syntax::Dictionary,
     stream: Option<&torcular_syntax::lopdf::Stream>,
 ) -> Option<ShadingData> {
+    // One shading parse gets a bounded cumulative VM budget plus the host
+    // wall-clock deadline (when set); a pathological Type 4 program is
+    // skipped instead of stalling display-list construction.
+    let _budget = crate::Type4StepBudget::enter(TYPE4_SHADING_STEP_BUDGET);
     let shading_type = dict
         .get_deref(b"ShadingType", doc)
         .and_then(Object::as_i64)
@@ -1686,8 +1722,14 @@ pub(crate) fn parse_shading(
     let mut source_stops = policy_profile.as_ref().map(|_| Vec::with_capacity(2048));
     let mut source_ok = true;
     for index in 0..=2047 {
+        if crate::type4_budget_exhausted() {
+            return None;
+        }
         let t = index as f32 / 2047.0;
         let components = function.eval(t);
+        if crate::type4_budget_exhausted() {
+            return None;
+        }
         stops.push((t, color_space.to_rgba(&components)));
         if let Some(cmyk_stops) = cmyk_stops.as_mut() {
             if let Some(tint) = cmyk_tint(&components) {
@@ -2576,6 +2618,9 @@ pub(crate) fn parse_mesh_shading(
             } else {
                 components
             };
+            if crate::type4_budget_exhausted() {
+                return None;
+            }
             let tint = if cmyk { cmyk_tint(&components) } else { None };
             let source = if policy_profile.is_some() {
                 color_space.profile_components(&components)
@@ -3196,11 +3241,13 @@ pub(crate) fn parse_sampled_shading(
                     inputs.push(y as f32);
                 }
             }
-            if let Some(values) = functions[0].eval_inputs_batch(&inputs) {
-                if values.len() == width * height * outputs {
+            match functions[0].eval_inputs_batch(&inputs) {
+                Type4BatchOutcome::Values(values) if values.len() == width * height * outputs => {
                     batch_components = Some(values);
                     batch_outputs = outputs;
                 }
+                Type4BatchOutcome::Interrupted => return None,
+                _ => {}
             }
         }
     }
@@ -3212,6 +3259,9 @@ pub(crate) fn parse_sampled_shading(
         let y =
             domain[2] as f64 + (domain[3] as f64 - domain[2] as f64) * row as f64 / steps_y as f64;
         for column in 0..width {
+            if sample_index != 0 && sample_index & 63 == 0 && crate::type4_budget_exhausted() {
+                return None;
+            }
             let x = domain[0] as f64
                 + (domain[1] as f64 - domain[0] as f64) * column as f64 / steps_x as f64;
             let components = if let Some(batch) = batch_components.as_ref() {
@@ -3226,6 +3276,9 @@ pub(crate) fn parse_sampled_shading(
                 }
                 components
             };
+            if crate::type4_budget_exhausted() {
+                return None;
+            }
             sample_index += 1;
             let color = color_space.to_rgba(&components);
             pixels.extend_from_slice(&[

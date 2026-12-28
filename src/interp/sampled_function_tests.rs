@@ -125,3 +125,60 @@ fn direct_type4_sampled_shading_uses_batch_executor() {
         "batch result was not used"
     );
 }
+
+#[test]
+fn pathological_type4_shading_stops_at_wall_clock_deadline() {
+    let mut doc = Document::new();
+    let function = doc.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 4,
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Range" => vec![
+                0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()
+            ],
+        },
+        b"0 1 100000 { pop } for 0 0 0".to_vec(),
+    ));
+    let shading = dictionary! {
+        "ShadingType" => 1,
+        "ColorSpace" => "DeviceRGB",
+        "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+        "Matrix" => vec![
+            1.into(), 0.into(), 0.into(),
+            1.into(), 0.into(), 0.into()
+        ],
+        "Function" => Object::Reference(function),
+    };
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(5);
+    let parsed = crate::with_content_deadline(Some(deadline), || {
+        parse_shading(&doc, &shading, None)
+    });
+    assert!(parsed.is_none(), "pathological shading should time out");
+}
+
+#[test]
+fn cumulative_type4_budget_stops_sampled_shading() {
+    let mut doc = Document::new();
+    let function = doc.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 4,
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Range" => vec![
+                0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()
+            ],
+        },
+        b"dup dup mul mul".to_vec(),
+    ));
+    let shading = dictionary! {
+        "ShadingType" => 1,
+        "ColorSpace" => "DeviceRGB",
+        "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+        "Matrix" => vec![
+            1.into(), 0.into(), 2.into(),
+            1.into(), 0.into(), 2.into()
+        ],
+        "Function" => Object::Reference(function),
+    };
+    let _budget = crate::Type4StepBudget::enter(1_000);
+    assert!(parse_shading(&doc, &shading, None).is_none());
+}
