@@ -67,6 +67,19 @@ pub fn barcode_ops(item: &XfaItem) -> (String, Option<String>) {
         }
         XfaBarcodeKind::Codabar => codabar_ops(item, barcode),
         XfaBarcodeKind::Interleaved2Of5 => itf_ops(item, barcode),
+        XfaBarcodeKind::Standard2Of5 => code2of5_ops(
+            item,
+            barcode,
+            crate::xfa_code2of5::Code2Of5Variant::Standard,
+        ),
+        XfaBarcodeKind::Industrial2Of5 => code2of5_ops(
+            item,
+            barcode,
+            crate::xfa_code2of5::Code2Of5Variant::Industrial,
+        ),
+        XfaBarcodeKind::Matrix2Of5 => {
+            code2of5_ops(item, barcode, crate::xfa_code2of5::Code2Of5Variant::Matrix)
+        }
         XfaBarcodeKind::Code93 => code93_ops(item, barcode),
         XfaBarcodeKind::Code11 => code11_ops(item, barcode),
         XfaBarcodeKind::Code49 => code49_ops(item, barcode),
@@ -419,6 +432,16 @@ impl OnedSymbol for crate::xfa_itf::ItfSymbol {
     }
 }
 
+impl OnedSymbol for crate::xfa_code2of5::Code2Of5Symbol {
+    fn width(&self) -> usize {
+        crate::xfa_code2of5::Code2Of5Symbol::width(self)
+    }
+
+    fn is_dark(&self, index: usize) -> bool {
+        crate::xfa_code2of5::Code2Of5Symbol::is_dark(self, index)
+    }
+}
+
 impl OnedSymbol for crate::xfa_code93::Code93Symbol {
     fn width(&self) -> usize {
         crate::xfa_code93::Code93Symbol::width(self)
@@ -550,6 +573,47 @@ fn itf_ops(item: &XfaItem, barcode: &XfaBarcode) -> (String, Option<String>) {
         &symbol,
         crate::xfa_itf::QUIET_ZONE_MODULES,
         crate::xfa_itf::QUIET_ZONE_MODULES,
+    )
+}
+
+/// Paints a non-interleaved 2 of 5 symbol (Standard, Industrial or Matrix).
+/// The 2:1 and 3:1 wide/narrow ratios are the ones these codes define.
+fn code2of5_ops(
+    item: &XfaItem,
+    barcode: &XfaBarcode,
+    variant: crate::xfa_code2of5::Code2Of5Variant,
+) -> (String, Option<String>) {
+    let label = match variant {
+        crate::xfa_code2of5::Code2Of5Variant::Standard => "Standard 2 of 5",
+        crate::xfa_code2of5::Code2Of5Variant::Industrial => "Industrial 2 of 5",
+        crate::xfa_code2of5::Code2Of5Variant::Matrix => "Matrix 2 of 5",
+    };
+    if barcode.value.is_empty() {
+        return (
+            String::new(),
+            Some(format!("{}: {label} barcode has no value", item.name)),
+        );
+    }
+    let ratio = crate::xfa_code2of5::wide_narrow_ratio(barcode.wide_narrow_ratio);
+    let symbol = match crate::xfa_code2of5::encode_with_ratio(&barcode.value, variant, ratio) {
+        Ok(symbol) => symbol,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(format!(
+                    "{}: {label} barcode {error}; no symbol painted",
+                    item.name
+                )),
+            );
+        }
+    };
+    oned_ops(
+        item,
+        barcode,
+        label,
+        &symbol,
+        crate::xfa_code2of5::QUIET_ZONE_MODULES,
+        crate::xfa_code2of5::QUIET_ZONE_MODULES,
     )
 }
 
@@ -1508,6 +1572,98 @@ mod tests {
         let (ops, warning) = barcode_ops(&barcode_item("code2Of5Interleaved", "1234", 200.0));
         assert!(warning.is_none(), "{warning:?}");
         assert!(!ops.is_empty());
+    }
+
+    #[test]
+    fn non_interleaved_2of5_paints_known_geometry() {
+        // 200pt field, 54/45/62pt of integer padding, a ten-module quiet zone:
+        // first bar x = 10 + padding + 10, last dark x at the symbol end.
+        let cases = [
+            (
+                "code2Of5Standard",
+                "1234",
+                crate::xfa_code2of5::encode_standard("1234").expect("encode"),
+                74.0,
+                144.0,
+            ),
+            (
+                "code2Of5Industrial",
+                "12345",
+                crate::xfa_code2of5::encode_industrial("12345").expect("encode"),
+                65.0,
+                153.0,
+            ),
+            (
+                "code2Of5Matrix",
+                "1234",
+                crate::xfa_code2of5::encode_matrix("1234").expect("encode"),
+                82.0,
+                136.0,
+            ),
+        ];
+        for (kind, value, symbol, first_x, last_x) in cases {
+            let (ops, warning) = barcode_ops(&barcode_item(kind, value, 200.0));
+            assert!(warning.is_none(), "{kind}: {warning:?}");
+            let dark = (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .count();
+            assert_eq!(ops.matches(" re f Q").count(), dark, "{kind}");
+            assert_eq!(
+                ops.matches(" 1.0000 72.0000 re f Q").count(),
+                dark,
+                "{kind} must fill the field height"
+            );
+            assert!(
+                ops.contains(&format!(
+                    "q 0.0000 0.0000 0.0000 rg {first_x:.4} 20.0000 1.0000 72.0000 re f Q"
+                )),
+                "{kind} first bar at {first_x}pt: {ops}"
+            );
+            let last = (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .next_back()
+                .expect("dark module");
+            assert!(symbol.is_dark(last), "{kind}");
+            assert!(
+                ops.contains(&format!(
+                    "q 0.0000 0.0000 0.0000 rg {last_x:.4} 20.0000 1.0000 72.0000 re f Q"
+                )),
+                "{kind} last bar at {last_x}pt: {ops}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_interleaved_2of5_rejects_bad_values_with_a_warning() {
+        for (kind, label) in [
+            ("code2Of5Standard", "Standard 2 of 5"),
+            ("code2Of5Industrial", "Industrial 2 of 5"),
+            ("code2Of5Matrix", "Matrix 2 of 5"),
+        ] {
+            let (ops, warning) = barcode_ops(&barcode_item(kind, "", 200.0));
+            assert!(ops.is_empty(), "{kind}");
+            assert!(
+                warning
+                    .expect("empty")
+                    .contains(&format!("{label} barcode has no value")),
+                "{kind}"
+            );
+
+            let (ops, warning) = barcode_ops(&barcode_item(kind, "12a", 200.0));
+            assert!(ops.is_empty(), "{kind}");
+            let warning = warning.expect("non-digit");
+            assert!(
+                warning.contains(&format!("{label} barcode")),
+                "{kind}: {warning}"
+            );
+            assert!(warning.contains("is not a digit"), "{kind}: {warning}");
+            assert!(warning.contains("no symbol painted"), "{kind}: {warning}");
+
+            let long = "1".repeat(crate::xfa_code2of5::MAX_VALUE_CHARS + 1);
+            let (ops, warning) = barcode_ops(&barcode_item(kind, &long, 200000.0));
+            assert!(ops.is_empty(), "{kind}");
+            assert!(warning.expect("too long").contains("8192 limit"), "{kind}");
+        }
     }
     #[test]
     fn code39_paints_one_bar_per_dark_module_inside_its_quiet_zone() {

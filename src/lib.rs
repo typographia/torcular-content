@@ -56,6 +56,7 @@ pub use torcular_xfa;
 
 pub mod xfa_codabar;
 pub mod xfa_code11;
+pub mod xfa_code2of5;
 pub mod xfa_code128;
 pub mod xfa_code39;
 pub mod xfa_code49;
