@@ -367,7 +367,7 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
     }
     let mut heading_level: Option<u8> = None;
     for node in &report.nodes {
-        check_node(node, &mut heading_level, &mut issues);
+        check_node(node, &mut heading_level, &mut issues, false);
     }
     let mut tooltip_message = String::new();
     for field in document_form_fields(document) {
@@ -420,13 +420,28 @@ fn collect_issues(document: &Document, report: &mut A11yReport) {
     report.issues.extend(issues);
 }
 
-fn check_node(node: &A11yNode, heading_level: &mut Option<u8>, issues: &mut Vec<A11yIssue>) {
+fn check_node(
+    node: &A11yNode,
+    heading_level: &mut Option<u8>,
+    issues: &mut Vec<A11yIssue>,
+    inside_figure: bool,
+) {
     if node.role == "Figure" && node.text_alternative().is_none() {
         push_issue(
             issues,
             "a11y.figure-no-alt",
             A11ySeverity::Warning,
             "Figure has no /Alt or /ActualText alternative",
+            node.page,
+            Some("Figure"),
+        );
+    }
+    if node.role == "Figure" && inside_figure {
+        push_issue(
+            issues,
+            "a11y.nested-alt",
+            A11ySeverity::Warning,
+            "Figure is nested inside another Figure; nested figures need their own role/alt handling",
             node.page,
             Some("Figure"),
         );
@@ -443,8 +458,27 @@ fn check_node(node: &A11yNode, heading_level: &mut Option<u8>, issues: &mut Vec<
                     Some(&node.role),
                 );
             }
+        } else if level > 1 {
+            push_issue(
+                issues,
+                "a11y.heading-first",
+                A11ySeverity::Info,
+                format!("first heading is H{level} rather than H1"),
+                node.page,
+                Some(&node.role),
+            );
         }
         *heading_level = Some(level);
+    }
+    if node.role == "LI" && !contains_role(&node.kids, "LBody") {
+        push_issue(
+            issues,
+            "a11y.list-item-body",
+            A11ySeverity::Warning,
+            "LI list item has no LBody element",
+            node.page,
+            Some("LI"),
+        );
     }
     if node.role == "Table" && !contains_role(&node.kids, "TH") {
         push_issue(
@@ -510,7 +544,7 @@ fn check_node(node: &A11yNode, heading_level: &mut Option<u8>, issues: &mut Vec<
         );
     }
     for kid in &node.kids {
-        check_node(kid, heading_level, issues);
+        check_node(kid, heading_level, issues, inside_figure || node.role == "Figure");
     }
 }
 
