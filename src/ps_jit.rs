@@ -2588,7 +2588,12 @@ impl<'a> ImageScanState<'a> {
             return None;
         }
         let magnitude = divisor.abs();
-        if magnitude > 64.0 {
+        // The image-dictionary choice expander caps a field at 256 variants;
+        // PostScript `mod` can take both signs (2*n-1 values, so n <= 128)
+        // while Type 4's rem_euclid is always non-negative (n+1 values, so
+        // n <= 255).
+        let limit = if mode == VmMode::Type4 { 255.0 } else { 128.0 };
+        if magnitude > limit {
             return None;
         }
         let steps = magnitude as u32;
@@ -7051,6 +7056,20 @@ impl<'a> Compiler<'a> {
                 };
                 let count_value = count.number_value();
                 let base = state.clone();
+                if self.page_protocol()
+                    && count_value.is_some_and(|value| {
+                        !value.is_finite() || value.fract() != 0.0 || value < 0.0
+                    })
+                {
+                    // VM PostScript validates repeat counts; Type 4 clamps.
+                    self.pop_runtime();
+                    self.pop_runtime();
+                    self.i32_const(EVAL_ERROR_RANGE);
+                    self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+                    self.emit_abort_to_sample();
+                    state.clear();
+                    return Ok(());
+                }
                 if count_value.is_some_and(|value| (value.max(0.0) as usize).min(10_000) == 0) {
                     self.pop_runtime();
                     self.pop_runtime();
@@ -7101,8 +7120,12 @@ impl<'a> Compiler<'a> {
                         return Ok(());
                     }
                     let counter = self.alloc_local(ValType::I32);
+                    let raw = self.alloc_local(ValType::F32);
                     self.pop_runtime();
                     self.load_number_at_sp(0);
+                    self.local_set(raw);
+                    self.emit_repeat_count_validation(raw);
+                    self.local_get(raw);
                     self.body.push(Instruction::I32TruncSatF32S);
                     self.local_set(counter);
                     self.local_get(counter);
@@ -7149,9 +7172,13 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
                 let counter = self.alloc_local(ValType::I32);
+                let raw = self.alloc_local(ValType::F32);
                 // Pop the count, then load it from the slot SP now points at.
                 self.pop_runtime();
                 self.load_number_at_sp(0);
+                self.local_set(raw);
+                self.emit_repeat_count_validation(raw);
+                self.local_get(raw);
                 self.body.push(Instruction::I32TruncSatF32S);
                 self.local_set(counter);
                 // Match the VM: negative/NaN counts clamp to 0, huge counts
@@ -10337,16 +10364,46 @@ impl<'a> Compiler<'a> {
         self.dynamic_stack = true;
     }
 
+    fn emit_repeat_count_validation(&mut self, raw: u32) {
+        if !self.page_protocol() {
+            return;
+        }
+        self.local_get(raw);
+        self.local_get(raw);
+        self.body.push(Instruction::F32Trunc);
+        self.body.push(Instruction::F32Eq);
+        self.local_get(raw);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Ge);
+        self.body.push(Instruction::I32And);
+        self.local_get(raw);
+        self.f32_const(2_147_483_647.0);
+        self.body.push(Instruction::F32Le);
+        self.body.push(Instruction::I32And);
+        self.body.push(Instruction::I32Eqz);
+        self.body.push(Instruction::If(BlockType::Empty));
+        self.nesting += 1;
+        self.i32_const(EVAL_ERROR_RANGE);
+        self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
+        self.emit_abort_to_sample();
+        self.body.push(Instruction::End);
+        self.nesting -= 1;
+    }
+
     fn emit_dynamic_repeat(&mut self) {
         let word = self.alloc_local(ValType::I32);
         let counter = self.alloc_local(ValType::I32);
+        let raw = self.alloc_local(ValType::F32);
         self.load_bits_at_sp(4);
         self.local_set(word);
         self.pop_runtime();
         self.load_number_at_sp(4);
+        self.local_set(raw);
+        self.pop_runtime();
+        self.emit_repeat_count_validation(raw);
+        self.local_get(raw);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(counter);
-        self.pop_runtime();
         self.local_get(counter);
         self.i32_const(0);
         self.body.push(Instruction::I32LtS);
