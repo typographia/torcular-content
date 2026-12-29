@@ -6479,6 +6479,9 @@ impl<'a> Compiler<'a> {
             "add" | "sub" | "mul" | "div" => {
                 let b = self.pop_number_slot(state, operator)?;
                 let a = self.pop_number_slot(state, operator)?;
+                if operator == "div" {
+                    self.emit_postscript_divisor_check();
+                }
                 self.binary_f32(match operator {
                     "add" => Binary::Add,
                     "sub" => Binary::Sub,
@@ -6499,6 +6502,8 @@ impl<'a> Compiler<'a> {
             "idiv" => {
                 let b = self.pop_number_slot(state, operator)?;
                 let a = self.pop_number_slot(state, operator)?;
+                self.emit_postscript_divisor_check();
+                self.emit_postscript_integer_operand_check();
                 self.binary_f32(Binary::Div);
                 self.unary_f32(Unary::Trunc);
                 state.push(Slot::Number(match (a, b) {
@@ -6509,6 +6514,8 @@ impl<'a> Compiler<'a> {
             "mod" => {
                 let b = self.pop_number_slot(state, operator)?;
                 let a = self.pop_number_slot(state, operator)?;
+                self.emit_postscript_divisor_check();
+                self.emit_postscript_integer_operand_check();
                 // Match the VM/legacy Type 4 `rem_euclid`: first the truncated
                 // remainder a - b * trunc(a / b), then add |b| when negative.
                 let dividend = self.alloc_local(ValType::F32);
@@ -6561,7 +6568,22 @@ impl<'a> Compiler<'a> {
             "exp" => {
                 let b = self.pop_number_slot(state, operator)?;
                 let a = self.pop_number_slot(state, operator)?;
-                self.call_binary_import(MATH_POW);
+                let result = self.alloc_local(ValType::F32);
+                self.load_number_at_sp(8);
+                self.load_number_at_sp(4);
+                self.body.push(Instruction::Call(MATH_POW));
+                self.local_set(result);
+                if self.page_protocol() {
+                    self.local_get(result);
+                    self.body.push(Instruction::F32Abs);
+                    self.f32_const(f32::INFINITY);
+                    self.body.push(Instruction::F32Lt);
+                    self.body.push(Instruction::I32Eqz);
+                    self.emit_abort_if(EVAL_ERROR_RANGE);
+                }
+                self.local_get(result);
+                self.store_at_sp(8);
+                self.pop_runtime();
                 state.push(Slot::Number(match (a, b) {
                     (Some(a), Some(b)) => Some(a.powf(b)),
                     _ => None,
@@ -6579,11 +6601,23 @@ impl<'a> Compiler<'a> {
             }
             "sqrt" => {
                 let value = self.pop_number_slot(state, operator)?;
+                if self.page_protocol() {
+                    self.load_number_at_sp(4);
+                    self.f32_const(0.0);
+                    self.body.push(Instruction::F32Lt);
+                    self.emit_abort_if(EVAL_ERROR_RANGE);
+                }
                 self.unary_f32(Unary::Sqrt);
                 state.push(Slot::Number(value.map(|value| value.max(0.0).sqrt())));
             }
             "sin" | "cos" | "ln" | "log" => {
                 let value = self.pop_number_slot(state, operator)?;
+                if self.page_protocol() && matches!(operator, "ln" | "log") {
+                    self.load_number_at_sp(4);
+                    self.f32_const(0.0);
+                    self.body.push(Instruction::F32Le);
+                    self.emit_abort_if(EVAL_ERROR_RANGE);
+                }
                 self.unary_math(operator);
                 state.push(Slot::Number(value.map(|value| match operator {
                     "sin" => value.to_radians().sin(),
@@ -6621,6 +6655,16 @@ impl<'a> Compiler<'a> {
             "atan" => {
                 let x = self.pop_number_slot(state, operator)?;
                 let y = self.pop_number_slot(state, operator)?;
+                if self.page_protocol() {
+                    self.load_number_at_sp(8);
+                    self.f32_const(0.0);
+                    self.body.push(Instruction::F32Eq);
+                    self.load_number_at_sp(4);
+                    self.f32_const(0.0);
+                    self.body.push(Instruction::F32Eq);
+                    self.body.push(Instruction::I32And);
+                    self.emit_abort_if(EVAL_ERROR_RANGE);
+                }
                 self.atan();
                 state.push(Slot::Number(match (y, x) {
                     (Some(y), Some(x)) => {
@@ -10364,7 +10408,7 @@ impl<'a> Compiler<'a> {
         self.dynamic_stack = true;
     }
 
-    fn emit_repeat_count_validation(&mut self, raw: u32) {
+    fn emit_integer_validation(&mut self, raw: u32, allow_negative: bool) {
         if !self.page_protocol() {
             return;
         }
@@ -10373,7 +10417,11 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Trunc);
         self.body.push(Instruction::F32Eq);
         self.local_get(raw);
-        self.f32_const(0.0);
+        self.f32_const(if allow_negative {
+            -2_147_483_648.0
+        } else {
+            0.0
+        });
         self.body.push(Instruction::F32Ge);
         self.body.push(Instruction::I32And);
         self.local_get(raw);
@@ -10381,13 +10429,48 @@ impl<'a> Compiler<'a> {
         self.body.push(Instruction::F32Le);
         self.body.push(Instruction::I32And);
         self.body.push(Instruction::I32Eqz);
+        self.emit_abort_if(EVAL_ERROR_RANGE);
+    }
+
+    fn emit_repeat_count_validation(&mut self, raw: u32) {
+        self.emit_integer_validation(raw, false);
+    }
+
+    fn emit_abort_if(&mut self, code: i32) {
         self.body.push(Instruction::If(BlockType::Empty));
         self.nesting += 1;
-        self.i32_const(EVAL_ERROR_RANGE);
+        self.i32_const(code);
         self.body.push(Instruction::GlobalSet(RUNTIME_ERROR_GLOBAL));
         self.emit_abort_to_sample();
         self.body.push(Instruction::End);
         self.nesting -= 1;
+    }
+
+    fn emit_postscript_divisor_check(&mut self) {
+        if !self.page_protocol() {
+            return;
+        }
+        self.load_number_at_sp(4);
+        self.f32_const(0.0);
+        self.body.push(Instruction::F32Eq);
+        self.emit_abort_if(EVAL_ERROR_RANGE);
+    }
+
+    fn emit_postscript_integer_operand_check(&mut self) {
+        if !self.page_protocol() {
+            return;
+        }
+        // (a != trunc(a)) || (b != trunc(b)) -> TypeMismatch
+        self.load_number_at_sp(8);
+        self.body.push(Instruction::F32Trunc);
+        self.load_number_at_sp(8);
+        self.body.push(Instruction::F32Ne);
+        self.load_number_at_sp(4);
+        self.body.push(Instruction::F32Trunc);
+        self.load_number_at_sp(4);
+        self.body.push(Instruction::F32Ne);
+        self.body.push(Instruction::I32Or);
+        self.emit_abort_if(EVAL_ERROR_TYPE);
     }
 
     fn emit_dynamic_repeat(&mut self) {
@@ -11145,7 +11228,11 @@ impl<'a> Compiler<'a> {
         let count = self.alloc_local(ValType::I32);
         let avail = self.alloc_local(ValType::I32);
         let index = self.alloc_local(ValType::I32);
+        let raw = self.alloc_local(ValType::F32);
         self.load_number_at_sp(4);
+        self.local_set(raw);
+        self.emit_repeat_count_validation(raw);
+        self.local_get(raw);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(count);
         self.pop_runtime();
@@ -11153,6 +11240,12 @@ impl<'a> Compiler<'a> {
         self.i32_const(2);
         self.body.push(Instruction::I32ShrU);
         self.local_set(avail);
+        if self.page_protocol() {
+            self.local_get(count);
+            self.local_get(avail);
+            self.body.push(Instruction::I32GtS);
+            self.emit_abort_if(EVAL_ERROR_RANGE);
+        }
         self.local_get(count);
         self.i32_const(0);
         self.body.push(Instruction::I32GtS);
@@ -11218,7 +11311,11 @@ impl<'a> Compiler<'a> {
     fn emit_runtime_index(&mut self) {
         let index = self.alloc_local(ValType::I32);
         let avail = self.alloc_local(ValType::I32);
+        let raw = self.alloc_local(ValType::F32);
         self.load_number_at_sp(4);
+        self.local_set(raw);
+        self.emit_repeat_count_validation(raw);
+        self.local_get(raw);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(index);
         self.pop_runtime();
@@ -11226,6 +11323,12 @@ impl<'a> Compiler<'a> {
         self.i32_const(2);
         self.body.push(Instruction::I32ShrU);
         self.local_set(avail);
+        if self.page_protocol() {
+            self.local_get(index);
+            self.local_get(avail);
+            self.body.push(Instruction::I32GeS);
+            self.emit_abort_if(EVAL_ERROR_RANGE);
+        }
         self.local_get(index);
         self.i32_const(0);
         self.body.push(Instruction::I32GeS);
@@ -11264,10 +11367,18 @@ impl<'a> Compiler<'a> {
         let count_local = self.alloc_local(ValType::I32);
         let shift_local = self.alloc_local(ValType::I32);
         let avail_local = self.alloc_local(ValType::I32);
+        let raw_shift = self.alloc_local(ValType::F32);
+        let raw_count = self.alloc_local(ValType::F32);
         self.load_number_at_sp(4);
+        self.local_set(raw_shift);
+        self.emit_integer_validation(raw_shift, true);
+        self.load_number_at_sp(8);
+        self.local_set(raw_count);
+        self.emit_repeat_count_validation(raw_count);
+        self.local_get(raw_shift);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(shift_local);
-        self.load_number_at_sp(8);
+        self.local_get(raw_count);
         self.body.push(Instruction::I32TruncSatF32S);
         self.local_set(count_local);
         self.pop_runtime();
@@ -11276,6 +11387,12 @@ impl<'a> Compiler<'a> {
         self.i32_const(2);
         self.body.push(Instruction::I32ShrU);
         self.local_set(avail_local);
+        if self.page_protocol() {
+            self.local_get(count_local);
+            self.local_get(avail_local);
+            self.body.push(Instruction::I32GtS);
+            self.emit_abort_if(EVAL_ERROR_RANGE);
+        }
         self.local_get(count_local);
         self.i32_const(0);
         self.body.push(Instruction::I32GtS);
