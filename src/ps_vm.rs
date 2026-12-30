@@ -11721,6 +11721,26 @@ mod tests {
 
     #[cfg(feature = "ps-jit")]
     #[test]
+    fn jit_compiles_runtime_non_power_of_two_mod_and_arithmetic() {
+        for (mode, source) in [
+            (VmMode::PostScript, "1 mod 7 add 2 mul 3 sub 2 div"),
+            (VmMode::PostScript, "-5 3 mod pop 13 7 mod 2 add"),
+            (VmMode::Type4, "1 mod 2 mul 3 add"),
+        ] {
+            crate::ps_jit::compile_with_mode_and_fonts(
+                source,
+                1,
+                1,
+                crate::ps_jit::MemoryMode::Owned,
+                mode,
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("JIT must compile {mode:?} {source}: {error:?}"));
+        }
+    }
+
+    #[cfg(feature = "ps-jit")]
+    #[test]
     fn jit_stack_shape_scan_accepts_deep_operand_stacks() {
         let mut source = String::new();
         for _ in 0..600 {
