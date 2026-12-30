@@ -997,12 +997,6 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                 .get_tag_unsigned::<u16>(Tag::PlanarConfiguration)
                 .unwrap_or(1);
             let predictor = decoder.get_tag_unsigned::<u16>(Tag::Predictor).unwrap_or(1);
-            if planar != 1 {
-                return Err(
-                    "TIFF planar subsampled YCbCr is not supported; image skipped".to_string(),
-                );
-            }
-            let _ = predictor;
             let tables = ycbcr
                 .as_ref()
                 .expect("YCbCr tables are built for a YCbCr image");
@@ -1010,6 +1004,49 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
                 .get_tag_u64_vec(Tag::StripOffsets)
                 .ok()
                 .filter(|values| !values.is_empty());
+            if planar != 1 {
+                let Some(offsets) = strip_offsets else {
+                    return Err(
+                        "TIFF planar subsampled YCbCr tiles are not supported; image skipped"
+                            .to_string(),
+                    );
+                };
+                let counts = decoder
+                    .get_tag_u64_vec(Tag::StripByteCounts)
+                    .map_err(|error| {
+                        format!("TIFF strip byte counts failed: {error}; image skipped")
+                    })?;
+                if offsets.len() != counts.len() {
+                    return Err(
+                        "TIFF planar subsampled YCbCr has an inconsistent strip table; image skipped"
+                            .to_string(),
+                    );
+                }
+                let fill_order = decoder.get_tag_unsigned::<u16>(Tag::FillOrder).unwrap_or(1);
+                let samples = tiff_edges::planar_subsampled_ycbcr(
+                    data,
+                    &offsets,
+                    &counts,
+                    width,
+                    height,
+                    u32::from(subsampling.0),
+                    u32::from(subsampling.1),
+                    compression,
+                    predictor,
+                    fill_order,
+                    tables,
+                )?;
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    dpi,
+                    gray: false,
+                    samples,
+                    alpha: None,
+                    icc,
+                });
+            }
+            let _ = predictor;
             let samples = if let Some(offsets) = strip_offsets {
                 let counts = decoder
                     .get_tag_u64_vec(Tag::StripByteCounts)

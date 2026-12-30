@@ -117,3 +117,25 @@ fn planar_rgba_cmyk_and_rgb16_decode() {
     assert_eq!(cmyk.samples, vec![255, 255, 255, 0, 0, 0]);
     assert_eq!(cmyk.alpha, None);
 }
+
+#[cfg(feature = "image-tiff")]
+#[test]
+fn tiff_planar_subsampled_ycbcr_matches_interleaved() {
+    let baseline = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/ycbcr420.tif"),
+    )
+    .expect("baseline 4:2:0");
+    let planar = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/ycbcr420_planar.tif"),
+    )
+    .expect("planar 4:2:0");
+    assert_eq!(baseline, planar);
+    let predicted = decode_image(
+        F::Tiff,
+        include_bytes!("../../tests/fixtures/xfa_image/ycbcr420_planar_predictor.tif"),
+    )
+    .expect("planar predicted 4:2:0");
+    assert_eq!(baseline, predicted);
+}

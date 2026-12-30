@@ -10,6 +10,130 @@ pub(super) fn tiff_icc(decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> O
         .filter(|profile| profile.len() >= 20)
 }
 
+/// Decodes a PlanarConfiguration=2 chroma-subsampled YCbCr strip image.
+///
+/// Each component is stored in its own plane (`strips_per_plane` strips per
+/// plane, planes ordered Y, Cb, Cr).  The Y plane is full resolution (or
+/// padded to the MCU grid); Cb/Cr are stored at the subsampled dimensions
+/// `ceil(width/horiz) x ceil(height/vert)`, with full-resolution chroma
+/// planes accepted as well.  Predictor=2 horizontal differencing is undone
+/// per plane row when present.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn planar_subsampled_ycbcr(
+    data: &[u8],
+    offsets: &[u64],
+    counts: &[u64],
+    width: u32,
+    height: u32,
+    horiz: u32,
+    vert: u32,
+    compression: u16,
+    predictor: u16,
+    fill_order: u16,
+    tables: &YcbcrTables,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || horiz == 0 || vert == 0 {
+        return Err("TIFF planar YCbCr has a zero dimension; image skipped".to_string());
+    }
+    if offsets.is_empty() || offsets.len() != counts.len() || offsets.len() % 3 != 0 {
+        return Err(
+            "TIFF planar YCbCr strip table must hold three equal planes; image skipped".to_string(),
+        );
+    }
+    let strips_per_plane = offsets.len() / 3;
+    let mut planes: Vec<Vec<u8>> = Vec::with_capacity(3);
+    for plane in 0..3 {
+        let mut raw = Vec::new();
+        for strip in 0..strips_per_plane {
+            let index = plane * strips_per_plane + strip;
+            let mut chunk = tiff_chunk(data, offsets[index], counts[index], compression)?;
+            if fill_order == 2 {
+                for byte in &mut chunk {
+                    *byte = byte.reverse_bits();
+                }
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        planes.push(raw);
+    }
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let horiz_usize = horiz as usize;
+    let vert_usize = vert as usize;
+    let padded_width = width_usize.div_ceil(horiz_usize) * horiz_usize;
+    let padded_height = height_usize.div_ceil(vert_usize) * vert_usize;
+    let chroma_width = width_usize.div_ceil(horiz_usize);
+    let chroma_height = height_usize.div_ceil(vert_usize);
+    let y_geometry = [
+        (width_usize, height_usize),
+        (padded_width, padded_height),
+        (width_usize, padded_height),
+        (padded_width, height_usize),
+    ]
+    .into_iter()
+    .find(|&(stride, rows)| stride > 0 && stride.checked_mul(rows) == Some(planes[0].len()))
+    .ok_or_else(|| {
+        "TIFF planar YCbCr luminance plane has an unexpected size; image skipped".to_string()
+    })?;
+    let chroma_geometry = [
+        (chroma_width, chroma_height),
+        (width_usize, height_usize),
+        (chroma_width, padded_height.div_ceil(vert_usize)),
+    ]
+    .into_iter()
+    .find(|&(stride, rows)| {
+        stride > 0
+            && stride.checked_mul(rows) == Some(planes[1].len())
+            && stride.checked_mul(rows) == Some(planes[2].len())
+    })
+    .ok_or_else(|| {
+        "TIFF planar YCbCr chroma planes have unexpected sizes; image skipped".to_string()
+    })?;
+    if predictor == 2 {
+        for (plane, (stride, rows)) in
+            planes
+                .iter_mut()
+                .zip([y_geometry, chroma_geometry, chroma_geometry])
+        {
+            for row in plane[..stride * rows].chunks_exact_mut(stride) {
+                for x in 1..stride {
+                    row[x] = row[x].wrapping_add(row[x - 1]);
+                }
+            }
+        }
+    }
+    let y_plane = &planes[0];
+    let cb_plane = &planes[1];
+    let cr_plane = &planes[2];
+    let (y_stride, _) = y_geometry;
+    let (chroma_stride, chroma_rows) = chroma_geometry;
+    let full_resolution_chroma = chroma_stride == width_usize
+        && chroma_rows == height_usize
+        && planes[0].len() == planes[1].len();
+    let mut rgb = vec![0u8; width_usize * height_usize * 3];
+    for y in 0..height_usize {
+        let y_row = &y_plane[y * y_stride..];
+        for x in 0..width_usize {
+            let y_sample = y_row[x];
+            let (cb, cr) = if full_resolution_chroma {
+                (
+                    cb_plane[y * chroma_stride + x],
+                    cr_plane[y * chroma_stride + x],
+                )
+            } else {
+                let cx = (x / horiz_usize).min(chroma_width - 1);
+                let cy = (y / vert_usize).min(chroma_rows - 1);
+                let index = cy * chroma_stride + cx;
+                (cb_plane[index], cr_plane[index])
+            };
+            let pixel = ycbcr_pixel(y_sample, cb, cr, tables);
+            let target = (y * width_usize + x) * 3;
+            rgb[target..target + 3].copy_from_slice(&pixel);
+        }
+    }
+    Ok(rgb)
+}
+
 pub(super) fn decode_tiff_planar(
     data: &[u8],
     decoder: &mut tiff::decoder::Decoder<Cursor<&[u8]>>,
