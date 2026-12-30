@@ -9,8 +9,8 @@
 //! image's narrower TIFF wrapper.  TIFF colour handling follows libtiff's
 //! `TIFFReadRGBAImageOriented` path: 1/2/4/8/16-bit palette, gray 1/2/4/8/16,
 //! GrayA, RGB(A), CMYK/CMYKA, YCbCr (including uncompressed chroma
-//! subsampling), CIELab, ICCLab and ITULAB 8/12, with JPEG compression
-//! enabled.
+//! subsampling), CIELab, ICCLab and ITULAB 8/12, plus bilevel TransparencyMask
+//! shown as black with alpha, with JPEG compression enabled.
 //!
 //! Every format is behind its own content feature.  A disabled format returns
 //! an error string instead of panicking, and the callers turn that into the
@@ -1153,17 +1153,29 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, String> {
             icc: icc.clone(),
         });
     }
+    // A bilevel TransparencyMask (photometric 4) is not a picture: its 1 bits
+    // mark transparent pixels for another image.  Shown on its own, opaque
+    // (0) pixels become black and transparent (1) pixels carry alpha 0.
+    let transparency_mask = decoder
+        .get_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+        .ok()
+        == Some(4);
     let result = decoder
         .read_image()
         .map_err(|error| format!("TIFF decode failed: {error}; image skipped"))?;
     let (gray, samples, alpha): (bool, Vec<u8>, Option<Vec<u8>>) = match (color, result) {
         (tiff::ColorType::Gray(1), DecodingResult::U8(values)) => {
             checked_pixels(width, height, 1)?;
-            let samples = expand_packed(1, width, height, &values)?
+            let samples: Vec<u8> = expand_packed(1, width, height, &values)?
                 .into_iter()
                 .map(|sample| if sample == 0 { 0 } else { 255 })
                 .collect();
-            (true, samples, None)
+            if transparency_mask {
+                let alpha: Vec<u8> = samples.iter().map(|sample| 255 - sample).collect();
+                (true, vec![0; samples.len()], drop_opaque(Some(alpha)))
+            } else {
+                (true, samples, None)
+            }
         }
         (tiff::ColorType::Gray(bits @ (2 | 4)), DecodingResult::U8(values)) => {
             checked_pixels(width, height, 1)?;
@@ -1687,9 +1699,31 @@ mod tests {
 
     #[cfg(feature = "image-tiff")]
     #[test]
-    fn tiff_transparency_mask_is_rejected() {
-        // TransparencyMask (4) describes a mask for another image, not a
-        // displayable image; the tiff crate rejects the colour type.
+    fn tiff_transparency_mask_shows_as_black_with_alpha() {
+        // Photometric 4 is a bilevel mask: 1 bits are transparent, 0 bits
+        // opaque black.  Re-tag the bilevel fixture as a transparency mask.
+        let mask = patch_tag(
+            include_bytes!("../tests/fixtures/xfa_image/bilevel.tif"),
+            262,
+            |data, entry| data[entry + 8..entry + 10].copy_from_slice(&4u16.to_le_bytes()),
+        );
+        let decoded = decode_image(F::Tiff, &mask).expect("TransparencyMask TIFF");
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+        assert!(decoded.gray);
+        assert_eq!(decoded.samples, vec![0u8; 16]);
+        assert_eq!(
+            decoded.alpha,
+            Some(vec![
+                255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 255, 0, 255
+            ])
+        );
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn tiff_transparency_mask_with_colour_samples_is_rejected() {
+        // A mask with three colour samples is not a bilevel transparency
+        // mask; the colour type stays unsupported.
         let mask = patch_tag(
             include_bytes!("../tests/fixtures/xfa_image/itulab8.tif"),
             262,
