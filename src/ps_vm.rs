@@ -11719,6 +11719,26 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ps-jit")]
+    #[test]
+    fn jit_stack_shape_scan_accepts_deep_operand_stacks() {
+        let mut source = String::new();
+        for _ in 0..600 {
+            source.push_str("0 ");
+        }
+        for _ in 0..600 {
+            source.push_str("pop ");
+        }
+        source.push_str("<< >> image");
+        let program = compile_program(&parse_ps_program(&source).expect("parse"));
+        let options = crate::ps_jit::CompileOptions {
+            host_image_decode: true,
+            ..crate::ps_jit::CompileOptions::postscript(crate::ps_jit::MemoryMode::Owned)
+        };
+        crate::ps_jit::compile_ir_with_compile_options(&program, 1, 1, options)
+            .expect("JIT must accept a 600-deep operand stack");
+    }
+
     #[test]
     fn type4_batch_reuses_digest_and_produces_values() {
         let program = compile_program(&parse_ps_program("dup mul 1 add").expect("parse"));

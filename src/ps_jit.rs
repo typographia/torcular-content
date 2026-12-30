@@ -2295,8 +2295,8 @@ const MAX_IMAGE_SCAN_STEPS: usize = 200_000;
 const MAX_IMAGE_SCAN_LOOP: usize = 10_000;
 const MAX_IMAGE_SCAN_RECURSION: usize = 64;
 const MAX_IMAGE_SCAN_SIMULATED_LOOPS: usize = 256;
-const MAX_SCAN_STACK_SHAPES: usize = 16;
-const MAX_SCAN_STACK_DEPTH: usize = 512;
+const MAX_SCAN_STACK_SHAPES: usize = 32;
+const MAX_SCAN_STACK_DEPTH: usize = 2048;
 
 impl<'a> ImageScanState<'a> {
     fn new(
