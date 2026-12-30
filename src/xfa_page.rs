@@ -93,8 +93,12 @@ type FallbackKey = (char, bool, bool);
 /// on Date_FormCale the label "Date Field" at 10 pt is 41 px wide in the
 /// golden (Myriad Pro), 41 px with Liberation Serif and 45 px with the
 /// previous Chrome Sans, which measures ~10 % wide.  The serif face is thus
-/// the metric match rather than only the last resort.
-fn xfa_typeface_alias(family: &str) -> Option<&'static str> {
+/// the metric match rather than only the last resort.  Bold Times New Roman
+/// maps the same way (Test_CheckBox's bold caption matches Liberation Serif
+/// Bold better than the Foxit serif); regular Times New Roman keeps its
+/// existing Times substitution because Liberation Serif regresses
+/// Test_NumericField slightly.
+fn xfa_typeface_alias(family: &str, bold: bool) -> Option<&'static str> {
     let key: String = family
         .chars()
         .filter(char::is_ascii_alphanumeric)
@@ -110,6 +114,13 @@ fn xfa_typeface_alias(family: &str) -> Option<&'static str> {
         | "minionpro"
         | "minionproregular"
         | "minionprosmbd" => Some("Liberation Serif"),
+        "timesnewromanbold"
+        | "timesnewromanboldmt"
+        | "timesnewromanpsbold"
+        | "timesnewromanpsboldmt" => Some("Liberation Serif"),
+        "timesnewroman" | "timesnewromanpsmt" | "timesnewromanps" => {
+            bold.then_some("Liberation Serif")
+        }
         _ => None,
     }
 }
@@ -159,7 +170,7 @@ impl<'a> XfaFonts<'a> {
                 trimmed
             }
         };
-        let family = xfa_typeface_alias(family).unwrap_or(family);
+        let family = xfa_typeface_alias(family, bold).unwrap_or(family);
         let mut named = family.to_string();
         match (bold, italic) {
             (true, true) => named.push_str(",BoldItalic"),
@@ -1267,13 +1278,28 @@ mod tests {
         // Serif is the installed face with the same Times advances.
         for family in ["Myriad Pro", "MyriadPro", "Minion Pro", "MinionPro"] {
             assert_eq!(
-                xfa_typeface_alias(family),
+                xfa_typeface_alias(family, false),
                 Some("Liberation Serif"),
                 "{family}"
             );
         }
-        assert_eq!(xfa_typeface_alias("Arial"), None);
-        assert_eq!(xfa_typeface_alias("Times New Roman"), None);
+        assert_eq!(xfa_typeface_alias("Arial", false), None);
+        assert_eq!(xfa_typeface_alias("Times New Roman", false), None);
+        for family in [
+            "Times New Roman",
+            "TimesNewRomanPS-BoldMT",
+            "TimesNewRoman Bold",
+        ] {
+            assert_eq!(
+                xfa_typeface_alias(family, true),
+                Some("Liberation Serif"),
+                "{family}"
+            );
+        }
+        assert_eq!(
+            xfa_typeface_alias("TimesNewRomanPS-BoldMT", false),
+            Some("Liberation Serif")
+        );
 
         let search = FontSearch::bundled();
         let fonts = XfaFonts::new(&search);
@@ -1285,6 +1311,18 @@ mod tests {
             color: [0, 0, 0, 255],
         };
         let font = fonts.resolve(&spec);
+        assert_eq!(
+            font.substitute.as_ref().map(|face| face.family.as_str()),
+            Some("Liberation Serif")
+        );
+        let bold_times = XfaFont {
+            family: "Times New Roman".to_string(),
+            size: 14.0,
+            bold: true,
+            italic: false,
+            color: [0, 0, 0, 255],
+        };
+        let font = fonts.resolve(&bold_times);
         assert_eq!(
             font.substitute.as_ref().map(|face| face.family.as_str()),
             Some("Liberation Serif")
