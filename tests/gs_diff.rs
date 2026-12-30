@@ -823,10 +823,19 @@ fn large_bitshift_counts_match_ghostscript() {
 }
 
 #[test]
-#[ignore = "known reference discrepancy: Ghostscript 10.06 keeps string put across save/restore (90); VM restores it (97) as its save-restore test expects"]
-fn known_gap_string_save_restore_matches_ghostscript() {
-    compare_cases(
-        "known-gap-string-save",
-        &["/a (ab) def save /s exch def a 0 90 put s restore a 0 get"],
+fn string_save_restore_follows_the_spec_and_ghostscript_keeps_changes() {
+    let source = "/a (ab) def save /s exch def a 0 90 put s restore a 0 get";
+    assert_eq!(
+        vm_eval(source),
+        vec![97.0],
+        "Torcular restores string contents on restore like arrays and dictionaries"
+    );
+    if skip_gs_diff() {
+        return;
+    }
+    assert_eq!(
+        gs_eval(source),
+        Some(90.0),
+        "Ghostscript 10.06 keeps the string put across save/restore (recorded known reference quirk)"
     );
 }
