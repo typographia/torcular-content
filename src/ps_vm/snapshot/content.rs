@@ -10,10 +10,10 @@ use super::super::{
     CpReader, FileTable, FontMetrics, HostRegisters, ImageFilter, ImageSpec, PsProgram, Vm, VmMode,
     VmPageMetadata, VmPattern, VmShading, VmSoftMask,
 };
-use super::PageContent;
 use super::tables::{
     get_snapshot_patterns, get_snapshot_soft_masks, put_snapshot_patterns, put_snapshot_soft_masks,
 };
+use super::PageContent;
 use super::{JitPageState, PageSnapshot, PageTarget, ProgramDigest};
 
 const CONTENT_MAGIC: &[u8; 4] = b"PSPC";

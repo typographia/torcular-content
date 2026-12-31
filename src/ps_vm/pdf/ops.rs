@@ -93,7 +93,12 @@ pub(super) fn tile_opcode_error(opcode: u16) -> String {
     format!("tiling pattern cell emitted unknown opcode {opcode}")
 }
 
-pub(super) fn write_color_operator(out: &mut String, space: &PdfColorSpace, values: &[f32], stroke: bool) {
+pub(super) fn write_color_operator(
+    out: &mut String,
+    space: &PdfColorSpace,
+    values: &[f32],
+    stroke: bool,
+) {
     let (count, operator) = match space {
         PdfColorSpace::Gray => (
             1,

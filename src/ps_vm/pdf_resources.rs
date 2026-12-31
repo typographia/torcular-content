@@ -76,9 +76,9 @@ impl ExtGState {
     }
 }
 
+pub(crate) use ccitt::CcittParams;
 pub use gstate::parse_ext_gstate;
 use image::image_spec;
-pub(crate) use ccitt::CcittParams;
 pub(crate) use image::{
     decode_image_request, rasterized_image_spec, ImageDecodeRequest, ImageMaskSpec,
     MaskStencilSpec, SoftMaskSpec,

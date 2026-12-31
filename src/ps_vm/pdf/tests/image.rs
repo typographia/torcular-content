@@ -840,17 +840,9 @@ fn non_device_ccitt_group3_image_decodes_eol_and_bare_rows() {
         0x00, 0x19, 0x80, 0x09, 0xaa, 0x1d, 0x0e, 0x87, 0x43, 0x80, 0x09, 0xaf, 0x18, 0xe0,
     ];
     let mut expected = Vec::new();
-    for row in [
-        [1u8; 8],
-        [0, 1, 0, 1, 0, 1, 0, 1],
-        [0, 0, 1, 1, 1, 0, 0, 1],
-    ] {
+    for row in [[1u8; 8], [0, 1, 0, 1, 0, 1, 0, 1], [0, 0, 1, 1, 1, 0, 0, 1]] {
         for bit in row {
-            expected.extend_from_slice(if bit == 0 {
-                &[255, 0, 0]
-            } else {
-                &[0, 0, 255]
-            });
+            expected.extend_from_slice(if bit == 0 { &[255, 0, 0] } else { &[0, 0, 255] });
         }
     }
     for (data, eol) in [
@@ -902,9 +894,9 @@ fn non_device_ccitt_group3_image_decodes_eol_and_bare_rows() {
 fn non_device_ccitt_group3_mixed_image_decodes_2d_rows() {
     let data = vec![0x00, 0x1c, 0xc0, 0x05, 0x00, 0x11, 0x35, 0x14];
     let expected = vec![
-        0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,
-        0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,
-        255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0,
+        0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0,
+        0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255,
+        0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0,
     ];
     let (document, page_id) = page_document(
         |document| {

@@ -1406,16 +1406,25 @@ fn shading_from_vm(
         if meta.icc != 0 {
             data.icc = vm.metadata().profile(meta.icc);
         }
-        data.cmyk_stops = meta.cmyk_stops.as_ref().map(|stops| Arc::new(stops.clone()));
+        data.cmyk_stops = meta
+            .cmyk_stops
+            .as_ref()
+            .map(|stops| Arc::new(stops.clone()));
         data.cmyk_background = meta.cmyk_background;
-        data.cmyk_pixels = meta.cmyk_pixels.as_ref().map(|pixels| Arc::new(pixels.clone()));
+        data.cmyk_pixels = meta
+            .cmyk_pixels
+            .as_ref()
+            .map(|pixels| Arc::new(pixels.clone()));
         if let Some(source) = &meta.source {
             if let Some(profile) = vm.metadata().profile(source.profile) {
                 data.source = Some(ShadingSource {
                     profile,
                     stops: Arc::new(source.stops.clone()),
                     background: source.background,
-                    pixels: source.pixels.as_ref().map(|pixels| Arc::new(pixels.clone())),
+                    pixels: source
+                        .pixels
+                        .as_ref()
+                        .map(|pixels| Arc::new(pixels.clone())),
                 });
             }
         }

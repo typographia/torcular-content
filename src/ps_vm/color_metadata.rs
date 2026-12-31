@@ -363,10 +363,7 @@ fn put_profile(profile: &VmIccProfile, out: &mut Vec<u8>) -> Result<(), Checkpoi
     put_bytes(out, &profile.data)
 }
 
-fn get_profile(
-    reader: &mut CpReader<'_>,
-    bound: usize,
-) -> Result<VmIccProfile, CheckpointError> {
+fn get_profile(reader: &mut CpReader<'_>, bound: usize) -> Result<VmIccProfile, CheckpointError> {
     let components = reader.u8()?;
     if !matches!(components, 1 | 3 | 4) {
         return Err(CheckpointError(

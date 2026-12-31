@@ -185,9 +185,8 @@ impl PdfShadingInkMeta {
             source_profile,
             source_stops: source.map(|source| source.stops.as_ref().clone()),
             source_background: source.and_then(|source| source.background),
-            source_pixels: source.and_then(|source| {
-                source.pixels.as_deref().map(|pixels| pixels.to_vec())
-            }),
+            source_pixels: source
+                .and_then(|source| source.pixels.as_deref().map(|pixels| pixels.to_vec())),
         }
     }
 

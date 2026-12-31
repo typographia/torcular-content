@@ -1066,8 +1066,7 @@ fn fixed_print_watermark_applies_matrix_and_media_box_offsets() {
     let concats = commands_named(&vm, "concat");
     assert!(
         concats.iter().any(|command| {
-            command.args.len() >= 6
-                && command.args[..6] == [10.0, 0.0, 0.0, 10.0, 60.0, 120.0]
+            command.args.len() >= 6 && command.args[..6] == [10.0, 0.0, 0.0, 10.0, 60.0, 120.0]
         }),
         "{:?}",
         command_names(&vm)

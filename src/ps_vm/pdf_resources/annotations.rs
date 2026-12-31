@@ -294,7 +294,9 @@ impl<'a, 'r> Builder<'a, 'r> {
             let Some(rect) = annotation_rect(document, annotation) else {
                 continue;
             };
-            let rect = crate::interp::appearance::effective_annotation_rect(document, page_id, annotation, rect);
+            let rect = crate::interp::appearance::effective_annotation_rect(
+                document, page_id, annotation, rect,
+            );
             let subtype = annotation_subtype(annotation);
             let generated_rect = if subtype == Some(b"Text".as_slice()) {
                 Rect::new(
@@ -308,14 +310,12 @@ impl<'a, 'r> Builder<'a, 'r> {
             };
             let acroform = annotation_acroform(document);
             if need_appearances && annotation_has_generated_widget(document, annotation) {
-                if let Some((form, bbox)) =
-                    crate::interp::generated_annotation_appearance_default(
-                        document,
-                        annotation,
-                        generated_rect,
-                        acroform.as_ref(),
-                    )
-                {
+                if let Some((form, bbox)) = crate::interp::generated_annotation_appearance_default(
+                    document,
+                    annotation,
+                    generated_rect,
+                    acroform.as_ref(),
+                ) {
                     let resources =
                         generated_resources(&form, &mut self.next_font_id, &mut self.fonts)?;
                     out.push(appearance_from_generated(
@@ -331,21 +331,20 @@ impl<'a, 'r> Builder<'a, 'r> {
             }
             let Some(stream) = annotation_normal_appearance_stream(document, annotation) else {
                 if annotation_needs_generated_appearance(document, annotation) {
-                    let generated =
-                        crate::interp::generated_annotation_appearance_default(
+                    let generated = crate::interp::generated_annotation_appearance_default(
+                        document,
+                        annotation,
+                        generated_rect,
+                        acroform.as_ref(),
+                    )
+                    .or_else(|| {
+                        crate::interp::generated_shape_appearance_from_page_fonts_default(
                             document,
                             annotation,
                             generated_rect,
-                            acroform.as_ref(),
+                            &self.page_legacy_fonts,
                         )
-                        .or_else(|| {
-                            crate::interp::generated_shape_appearance_from_page_fonts_default(
-                                document,
-                                annotation,
-                                generated_rect,
-                                &self.page_legacy_fonts,
-                            )
-                        });
+                    });
                     let Some((form, bbox)) = generated else {
                         return Err("pdf annotation needs a generated appearance".to_string());
                     };
