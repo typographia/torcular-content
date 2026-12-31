@@ -366,7 +366,7 @@ pub(super) fn parse_pkcs12(
     bundle: &[u8],
     password: Option<&str>,
     recipient: Option<&super::PubSecRecipient>,
-) -> Result<(Certificate, super::RecipientKey), String> {
+) -> Result<(Certificate, super::RecipientKey, Vec<Certificate>), String> {
     let mut top = TlvReader::new(bundle);
     let outer = top.read()?;
     top.finish()?;
@@ -1865,9 +1865,9 @@ pub(super) fn cms3des_key_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, 
 }
 
 fn choose_recipient(
-    certificates: Vec<Certificate>,
+    mut certificates: Vec<Certificate>,
     keys: Vec<super::RecipientKey>,
-) -> Result<(Certificate, super::RecipientKey), String> {
+) -> Result<(Certificate, super::RecipientKey, Vec<Certificate>), String> {
     if keys.is_empty() {
         return Err(
             "PKCS#12 bundle has no private key (keyBag or pkcs8ShroudedKeyBag)".to_string(),
@@ -1877,10 +1877,12 @@ fn choose_recipient(
         return Err("PKCS#12 bundle has no X.509 certificate (certBag)".to_string());
     }
     for key in keys {
-        for certificate in &certificates {
-            if key.matches_certificate(certificate) {
-                return Ok((certificate.clone(), key));
-            }
+        if let Some(index) = certificates
+            .iter()
+            .position(|certificate| key.matches_certificate(certificate))
+        {
+            let certificate = certificates.remove(index);
+            return Ok((certificate, key, certificates));
         }
     }
     Err("PKCS#12 private key does not match any certificate in the bundle".to_string())
